@@ -11,6 +11,7 @@
 import typing as t
 from collections.abc import Iterable, Sequence
 from contextlib import nullcontext
+from copy import deepcopy
 from datetime import datetime
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -102,8 +103,8 @@ class SqlaNode(entities.SqlaModelEntity[models.DbNode], ExtrasMixin, BackendNode
             'dbcomputer': self.model.dbcomputer,
             'label': self.model.label,
             'description': self.model.description,
-            'attributes': self.model.attributes,
-            'extras': self.model.extras,
+            'attributes': deepcopy(self.model.attributes),
+            'extras': deepcopy(self.model.extras),
         }
 
         clone = self.__class__.__new__(self.__class__)

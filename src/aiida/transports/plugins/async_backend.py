@@ -686,7 +686,8 @@ class _OpenSSH(_AsynchronousSSHBackend):
 
     async def glob(self, path: str, ignore_nonexisting: bool = True):
         escaped_path = self._escape_for_glob(path)
-        commands = self.ssh_command_generator(f'find {escaped_path} -maxdepth 0')
+        # NUL-separated output, since remote file names may contain whitespace or newlines.
+        commands = self.ssh_command_generator(f'find {escaped_path} -maxdepth 0 -print0')
         returncode, stdout, _stderr = await self.openssh_execute(commands)
 
         if returncode != 0:
@@ -696,7 +697,7 @@ class _OpenSSH(_AsynchronousSSHBackend):
             msg = f'Either the path {path} does not exist, or a matching file/folder not found.'
             raise OSError(msg)
 
-        return list(stdout.strip().split())
+        return [name for name in stdout.split('\0') if name]
 
     async def symlink(self, source: str, destination: str):
         """Create a single link from source to destination.
@@ -760,7 +761,7 @@ class _OpenSSH(_AsynchronousSSHBackend):
         returncode, stdout, _stderr = await self.openssh_execute(commands)
         if returncode != 0:
             raise FileNotFoundError
-        return list(stdout.strip().split())
+        return [name for name in stdout.split('\n') if name]
 
     async def isdir(self, path: str):
         commands = self.ssh_command_generator('test -d {}', paths=[path])

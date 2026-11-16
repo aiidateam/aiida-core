@@ -21,6 +21,7 @@ from collections.abc import Hashable
 from aiida import orm
 from aiida.common import AttributeDict, exceptions
 from aiida.common.datastructures import CalcInfo, FileCopyOperation
+from aiida.common.files import check_relative_path
 from aiida.common.folders import Folder
 from aiida.common.lang import classproperty, override
 from aiida.common.links import LinkType
@@ -226,8 +227,17 @@ def validate_additional_retrieve_list(additional_retrieve_list: t.Any, _: t.Any)
 
     :return: string with error message in case the input is invalid.
     """
-    if any(not isinstance(value, str) or os.path.isabs(value) for value in additional_retrieve_list):
-        return f'`additional_retrieve_list` should only contain relative filepaths but got: {additional_retrieve_list}'
+    msg = (
+        '`additional_retrieve_list` should only contain relative filepaths without `..` but got: '
+        f'{additional_retrieve_list}'
+    )
+    for value in additional_retrieve_list:
+        if not isinstance(value, str):
+            return msg
+        try:
+            check_relative_path(value)
+        except ValueError:
+            return msg
 
     return None
 
@@ -1220,5 +1230,17 @@ class CalcJob(Process):
                     f'({dest_rel_path})'
                 )
                 raise PluginInternalError(msg)
+
+        # Destinations are paths inside the working directory.
+        destinations = [('local_copy_list', target) for _, _, target in local_copy_list if target]
+        destinations += [('remote_copy_list', dest_rel_path) for _, _, dest_rel_path in remote_copy_list]
+        remote_symlink_list = calc_info.remote_symlink_list or []
+        destinations += [('remote_symlink_list', dest_rel_path) for _, _, dest_rel_path in remote_symlink_list]
+        for list_name, destination in destinations:
+            try:
+                check_relative_path(destination)
+            except ValueError as exception:
+                msg = f'[presubmission of calc {this_pk}] invalid destination in `{list_name}`: {exception}'
+                raise PluginInternalError(msg) from exception
 
         return calc_info

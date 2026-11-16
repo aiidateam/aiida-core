@@ -28,6 +28,7 @@ from typing_extensions import assert_never
 
 from aiida.common import AIIDA_LOGGER, exceptions
 from aiida.common.datastructures import CalcInfo, FileCopyOperation, JobState
+from aiida.common.files import ensure_within
 from aiida.common.folders import Folder, SandboxFolder
 from aiida.common.links import LinkType
 from aiida.common.typing import FilePath
@@ -377,7 +378,7 @@ async def _copy_local_files(logger, node, transport, inputs, local_copy_list, wo
             if filename and await transport.isdir_async(workdir.joinpath(filename)):
                 filename_target = '.'
 
-            filepath_target = (dirpath / filename_target).resolve().absolute()
+            filepath_target = ensure_within(dirpath / filename_target, dirpath.resolve())
             filepath_target.parent.mkdir(parents=True, exist_ok=True)
 
             if file_type_source == FileType.DIRECTORY:
@@ -852,8 +853,10 @@ async def retrieve_files_from_list(
     :param transport: the Transport instance.
     :param folder: an absolute path to a folder that contains the files to retrieve.
     :param retrieve_list: the list of files to retrieve.
+    :raises ValueError: if a file would be written outside of ``folder``.
     """
     workdir = Path(calculation.get_remote_workdir())
+    resolved_folder = Path(folder).resolve()
     for item in retrieve_list:
         if isinstance(item, (list, tuple)):
             tmp_rname, tmp_lname, depth = item
@@ -875,7 +878,7 @@ async def retrieve_files_from_list(
                 local_names = [os.path.sep.join([tmp_lname] + to_append)]
             if depth is None or depth > 1:  # create directories in the folder, if needed
                 for this_local_file in local_names:
-                    new_folder = os.path.join(folder, os.path.split(this_local_file)[0])
+                    new_folder = ensure_within(os.path.join(folder, os.path.split(this_local_file)[0]), resolved_folder)
                     if not os.path.exists(new_folder):
                         os.makedirs(new_folder)
         else:
@@ -896,4 +899,5 @@ async def retrieve_files_from_list(
             else:
                 to_get = workdir.joinpath(rem)
 
-            await transport.get_async(to_get, os.path.join(folder, loc), ignore_nonexisting=True)
+            local_path = ensure_within(os.path.join(folder, loc), resolved_folder)
+            await transport.get_async(to_get, local_path, ignore_nonexisting=True)

@@ -17,6 +17,7 @@ from tabulate import tabulate
 from aiida import orm
 from aiida.common import timezone
 from aiida.common.exceptions import IncompatibleStorageSchema
+from aiida.common.files import check_relative_path
 from aiida.common.lang import type_check
 from aiida.common.links import LinkType
 from aiida.common.log import AIIDA_LOGGER
@@ -342,6 +343,7 @@ def _import_computers(
         def transform(row: dict) -> dict:
             data = row['entity']
             pk = data.pop('id')
+            _check_archive_path(data['label'], f'Computer {pk} label')
             nonlocal labels
             if data['label'] in labels:
                 for i in range(DUPLICATE_LABEL_MAX):
@@ -510,6 +512,30 @@ def _import_nodes(
     return {int(i): backend_uuid_id[uuid] for i, uuid in input_id_uuid.items()}
 
 
+# Node attributes that are later used as relative file paths: ``SinglefileData.filename`` and ``process_label``,
+# which names directories in process dumps. ``filepath_executable`` is only relative for ``PortableCode``; for
+# ``InstalledCode`` it is an absolute path on the remote computer.
+PATH_ATTRIBUTES = ('filename', 'process_label')
+PORTABLE_CODE_NODE_TYPE = 'data.core.code.portable.'
+
+
+def _check_archive_path(value: t.Any, description: str) -> None:
+    """Check an archive value that is later used as a relative file path.
+
+    Import writes rows directly, so values do not pass through the validation the ORM applies on creation.
+    ``/`` is allowed, since labels such as ``SSSP/1.3/PBE`` are common.
+
+    :raises ImportValidationError: if ``value`` is a string that is absolute or contains ``..``.
+    """
+    if not isinstance(value, str):
+        return
+    try:
+        check_relative_path(value)
+    except ValueError as exception:
+        msg = f'Archive {description} is not a valid relative path: {exception}'
+        raise ImportValidationError(msg) from exception
+
+
 class NodeTransform:
     """Callable to transform a Node DB row, between the source archive and target backend."""
 
@@ -528,6 +554,13 @@ class NodeTransform:
         """Perform the transform."""
         data = row['entity']
         pk = data.pop('id')
+        _check_archive_path(data.get('label'), f'Node {pk} label')
+        _check_archive_path(data.get('process_type'), f'Node {pk} process_type')
+        for key in PATH_ATTRIBUTES:
+            _check_archive_path(data['attributes'].get(key), f'Node {pk} attribute {key!r}')
+        if data.get('node_type', '').startswith(PORTABLE_CODE_NODE_TYPE):
+            executable = data['attributes'].get('filepath_executable')
+            _check_archive_path(executable, f"Node {pk} attribute 'filepath_executable'")
         try:
             data['user_id'] = self.user_ids_archive_backend[data['user_id']]
         except KeyError as exc:
@@ -923,6 +956,9 @@ def _import_links(
             for in_id, in_type, out_id, out_type, link_id, link_label in archive_query.iterall(batch_size=batch_size):
                 progress.update()
 
+                # Process dumps split link labels on the namespace separator into nested directories.
+                _check_archive_path(link_label.replace('__', '/'), f'Link {link_id} label')
+
                 # convert ids: archive -> profile
                 try:
                     in_id = node_ids_archive_backend[in_id]  # noqa: PLW2901
@@ -1008,6 +1044,7 @@ class GroupTransform:
         except KeyError as exc:
             msg = f'Archive Group {pk} has unknown User: {exc}'
             raise ImportValidationError(msg)
+        _check_archive_path(data['label'], f'Group {pk} label')
         # Labels should be unique, so we create new labels on clashes
         if data['label'] in self.labels:
             for i in range(DUPLICATE_LABEL_MAX):
@@ -1195,7 +1232,15 @@ def _get_new_object_keys(
     query = QueryBuilder(backend=backend_from).append(orm.Node, project='repository_metadata')
     with get_progress_reporter()(desc='Collecting archive Node file keys', total=query.count()) as progress:
         for (repository_metadata,) in query.iterall(batch_size=batch_size):
-            archive_hashkeys.update(key for key in Repository.flatten(repository_metadata).values() if key is not None)
+            flattened = Repository.flatten(repository_metadata)
+            # Repository paths are relative paths without `..`.
+            for path in flattened:
+                try:
+                    check_relative_path(path)
+                except ValueError as exception:
+                    msg = f'Archive contains an invalid repository path: {exception}'
+                    raise ImportValidationError(msg) from exception
+            archive_hashkeys.update(key for key in flattened.values() if key is not None)
             progress.update()
 
     IMPORT_LOGGER.report('Checking keys against repository ...')

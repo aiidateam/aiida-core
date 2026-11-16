@@ -23,6 +23,7 @@ from collections.abc import Iterator
 from typing_extensions import Self
 
 from aiida.common import timezone
+from aiida.common.files import ensure_within
 from aiida.common.lang import type_check
 from aiida.common.typing import FilePath
 
@@ -39,12 +40,6 @@ class Folder:
     specific given folder borders.
 
     .. todo::
-        fix this, os.path.commonprefix of /a/b/c and /a/b2/c will give
-        a/b, check if this is wanted or if we want to put trailing slashes.
-        (or if we want to use os.path.relpath and check for a string starting
-        with os.pardir?)
-
-    .. todo::
         rethink whether the folder_limit option is still useful. If not, remove
         it alltogether (it was a nice feature, but unfortunately all the calls
         to os.path.abspath or normpath are quite slow).
@@ -58,16 +53,18 @@ class Folder:
         else:
             folder_limit = os.path.abspath(folder_limit)
 
-            # check that it is a subfolder
-            if not os.path.commonprefix([abspath, folder_limit]) == folder_limit:
-                msg = (
-                    'The absolute path for this folder is not within the '
-                    f'folder_limit. abspath={abspath}, folder_limit={folder_limit}.'
-                )
-                raise ValueError(msg)
-
         self._abspath = abspath
         self._folder_limit = folder_limit
+        self._resolved_limit = pathlib.Path(folder_limit).resolve()
+
+        try:
+            ensure_within(abspath, self._resolved_limit)
+        except ValueError as exception:
+            msg = (
+                'The absolute path for this folder is not within the '
+                f'folder_limit. abspath={abspath}, folder_limit={folder_limit}.'
+            )
+            raise ValueError(msg) from exception
 
     @property
     def mode_dir(self) -> int:
@@ -268,14 +265,19 @@ class Folder:
         :param check_existence: if False, just return the file path.
             Otherwise, also check if the file or directory actually exists.
             Raise OSError if it does not.
+        :raises ValueError: if ``relpath`` is absolute or resolves outside of the folder limit.
         """
         if os.path.isabs(relpath):
             raise ValueError('relpath must be a relative path')
         dest_abs_path = os.path.join(self.abspath, relpath)
 
-        if not os.path.commonprefix([dest_abs_path, self.folder_limit]) == self.folder_limit:
+        # For a symlink, check where it lives rather than where it points, so links made by ``create_symlink`` work.
+        checked_path = os.path.dirname(dest_abs_path) if os.path.islink(dest_abs_path) else dest_abs_path
+        try:
+            ensure_within(checked_path, self._resolved_limit)
+        except ValueError as exception:
             errstr = f"You didn't specify a valid filename: {relpath}"
-            raise ValueError(errstr)
+            raise ValueError(errstr) from exception
 
         if check_existence:
             if not os.path.exists(dest_abs_path):
@@ -317,14 +319,18 @@ class Folder:
     def isfile(self, relpath: FilePath) -> bool:
         """Return True if 'relpath' exists inside the folder and is a file,
         False otherwise.
+
+        :raises ValueError: if ``relpath`` is absolute or resolves outside of the folder limit.
         """
-        return os.path.isfile(os.path.join(self.abspath, relpath))
+        return os.path.isfile(self.get_abs_path(relpath))
 
     def isdir(self, relpath: FilePath) -> bool:
         """Return True if 'relpath' exists inside the folder and is a directory,
         False otherwise.
+
+        :raises ValueError: if ``relpath`` is absolute or resolves outside of the folder limit.
         """
-        return os.path.isdir(os.path.join(self.abspath, relpath))
+        return os.path.isdir(self.get_abs_path(relpath))
 
     def erase(self, create_empty_folder: bool = False) -> None:
         """Erases the folder. Should be called only in very specific cases,

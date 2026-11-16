@@ -5,6 +5,7 @@ import pathlib
 import typing as t
 from collections.abc import Iterable, Iterator
 
+from aiida.common.files import check_relative_path, ensure_within
 from aiida.common.hashing import make_hash
 from aiida.common.lang import type_check
 from aiida.common.typing import FilePath
@@ -134,6 +135,7 @@ class Repository:
 
         :param path: the path as a ``pathlib.PurePath`` object or `None`.
         :raises TypeError: if the type of path was not a str nor a ``pathlib.PurePath`` instance.
+        :raises ValueError: if the path contains a ``..`` component.
         """
         if path is None:
             return pathlib.PurePath()
@@ -151,7 +153,7 @@ class Repository:
             msg = f'path `{path_obj}` is not a relative path.'
             raise TypeError(msg)
 
-        return path_obj
+        return check_relative_path(path_obj)
 
     @property
     def backend(self) -> AbstractRepositoryBackend:
@@ -500,6 +502,7 @@ class Repository:
         :param path: optional relative path whose contents to copy.
         :raises TypeError: if ``target`` is of incorrect type or not absolute.
         :raises NotADirectoryError: if ``path`` does not reference a directory.
+        :raises ValueError: if an object would be written outside of ``target``.
         """
         path = self._pre_process_path(path)
         file_object = self.get_object(path)
@@ -519,14 +522,16 @@ class Repository:
             msg = f'provided target `{target}` is not an absolute path.'
             raise TypeError(msg)
 
+        # Names come from stored metadata, which we validate are inside the target.
+        resolved_target = target.resolve()
         for root, dirnames, filenames in self.walk(path):
             for dirname in dirnames:
-                dirpath = target / (root / dirname).relative_to(path)
+                dirpath = ensure_within(target / (root / dirname).relative_to(path), resolved_target)
                 dirpath.mkdir(parents=True, exist_ok=True)
 
             for filename in filenames:
                 dirpath = target / root.relative_to(path)
-                filepath = dirpath / filename
+                filepath = ensure_within(dirpath / filename, resolved_target)
 
                 dirpath.mkdir(parents=True, exist_ok=True)
 

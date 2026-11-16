@@ -9,9 +9,41 @@
 """Utility functions to operate on filesystem files."""
 
 import hashlib
+import pathlib
 import typing as t
 
 from aiida.common.typing import FilePath
+
+
+def check_relative_path(path: FilePath) -> pathlib.PurePath:
+    """Return ``path`` as a ``PurePath`` after checking it is relative and contains no ``..`` components.
+
+    This is a purely lexical check, for paths that cannot be resolved on the local file system, such as virtual
+    repository paths or paths on a remote computer. Use :func:`ensure_within` for local paths, which also resolves
+    symlinks.
+
+    :raises ValueError: if ``path`` is absolute or contains a ``..`` component.
+    """
+    path_obj = pathlib.PurePath(path)
+    if path_obj.is_absolute() or '..' in path_obj.parts:
+        msg = f'path `{path}` must be relative and must not contain `..`.'
+        raise ValueError(msg)
+    return path_obj
+
+
+def ensure_within(path: FilePath, resolved_root: pathlib.Path) -> pathlib.Path:
+    """Return ``path`` fully resolved after checking it lies inside ``resolved_root`` on the local file system.
+
+    :param resolved_root: the containing directory, already passed through ``Path.resolve()``. Resolve it once and
+        reuse it across calls, since resolving costs file system lookups. An unresolved root fails closed: paths
+        through a symlinked root are rejected rather than allowed.
+    :raises ValueError: if the resolved ``path`` is not ``resolved_root`` or inside it.
+    """
+    resolved = pathlib.Path(path).resolve()
+    if not resolved.is_relative_to(resolved_root):
+        msg = f'path `{path}` resolves outside of `{resolved_root}`.'
+        raise ValueError(msg)
+    return resolved
 
 
 def md5_from_filelike(filelike: t.BinaryIO, block_size_factor: int = 128) -> str:

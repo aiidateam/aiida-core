@@ -525,7 +525,7 @@ Steps they completed after that checkpoint run again, so effects outside AiiDA, 
 
             rsync -arvz /path/to/backup/container "<repository_path>/"
 
-        A backup taken while processes were running also holds a ``checkpoints`` directory beside ``container``, which carries the class of any process whose class the daemon cannot import.
+        A backup taken while processes were running also holds a ``checkpoints`` directory beside ``container``, containing the files needed to resume those processes.
         Restore it the same way, or those processes cannot be continued:
 
         .. code-block:: console

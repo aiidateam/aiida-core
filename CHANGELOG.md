@@ -51,6 +51,15 @@ The process persistence primitives have been replaced with explicit checkpoint c
 - `Persister` is replaced by `CheckpointPersister`.
 - `AiiDAPersister` is replaced by `AiidaCheckpointPersister`.
 
+New process checkpoints store picklable Python state in files under the profile's `checkpoints` directory.
+The process node's `checkpoints` attribute, formerly inline YAML in the database, now holds a versioned file reference.
+The submitting interpreter and all daemon workers must share access to that directory.
+Only load checkpoints from trusted profiles: unpickling can execute code.
+Existing checkpoints from AiiDA v2 cannot be resumed under this version.
+Finish running processes before upgrading, or restart them under v3.
+Restore backups using the AiiDA version and a compatible Python and dependency environment that created them; checkpoint conversion across major versions is unsupported.
+Storage plugins must provide a shared checkpoint directory through `StorageBackend.get_checkpoint_directory` to save process checkpoints.
+
 The `aiida.manage.tests.pytest_fixtures` module, deprecated since `aiida-core==2.6`, has been removed.
 Use `aiida.tools.pytest_fixtures` instead, which provides the fixtures for plugin packages and can be loaded with:
 ```python
@@ -105,12 +114,12 @@ Replace `from aiida_shell import launch_shell_job` with `from aiida.tools import
 
 ### Behavior changes
 
-#### Checkpoint class files
+#### Checkpoint files
 
-Serialized process classes are stored as `<node uuid>-<digest>.pkl` in the profile's `checkpoints` directory, with digest references in node checkpoints.
-Backups must include this directory; storage plugins provide its location through `StorageBackend.get_checkpoint_directory`.
+Process checkpoints are stored as `<node uuid>-<digest>.pkl` in the profile's `checkpoints` directory, with digest references in node checkpoints.
+Backups must include this directory.
 
-`verdi storage maintain` deletes class files of sealed nodes.
+`verdi storage maintain` deletes checkpoint files of sealed nodes.
 `verdi storage maintain --full` also deletes files whose nodes were deleted.
 
 ### Fixes

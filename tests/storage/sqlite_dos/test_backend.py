@@ -41,8 +41,8 @@ def test_backup(aiida_config, aiida_profile_factory, tmp_path, manager):
         assert (dirpath_backup / FILENAME_CONTAINER).exists()
 
 
-def test_backup_includes_checkpoint_classes(aiida_config, aiida_profile_factory, tmp_path, manager):
-    """The class-file directory is copied with the rest of the backup."""
+def test_backup_includes_checkpoint_files(aiida_config, aiida_profile_factory, tmp_path, manager):
+    """The checkpoint-file directory is copied with the rest of the backup."""
     with aiida_profile_factory(aiida_config, storage_backend='core.sqlite_dos'):
         storage = manager.get_profile_storage()
         directory = storage.get_checkpoint_directory()

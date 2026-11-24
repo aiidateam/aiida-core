@@ -10,7 +10,7 @@
 
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import backref, relationship
-from sqlalchemy.schema import Column
+from sqlalchemy.schema import CheckConstraint, Column, UniqueConstraint
 from sqlalchemy.sql.schema import ForeignKey, Index
 from sqlalchemy.types import DateTime, Integer, String, Text
 
@@ -33,6 +33,8 @@ class DbNode(Base):
     - ``extras``, on the other hand,
       can be added and removed after the node has been stored and are usually set by the user.
 
+    ``owner_id`` identifies the immediate owner of an owned node. A referenced
+    member has no owner, even though it has a :class:`DbMembership` row.
     """
 
     __tablename__ = 'db_dbnode'
@@ -58,6 +60,16 @@ class DbNode(Base):
         Integer,
         ForeignKey('db_dbuser.id', deferrable=True, initially='DEFERRED', ondelete='RESTRICT'),
         nullable=False,
+        index=True,
+    )
+    # NOTE: the default NO ACTION (not RESTRICT) is deliberate. RESTRICT cannot be deferred: SQLite processes
+    # RESTRICT immediately even for deferred constraints and PostgreSQL forbids deferring it, which would make
+    # whole-subtree single-statement deletes impossible. NO ACTION keeps the same safeguard (deleting a referenced
+    # row while referencers remain fails) with end-of-transaction timing under the deferred constraint.
+    owner_id = Column(
+        Integer,
+        ForeignKey('db_dbnode.id', deferrable=True, initially='DEFERRED'),
+        nullable=True,
         index=True,
     )
 
@@ -198,3 +210,45 @@ class DbLink(Base):
             self.output.get_simple_name(invalid_result='Unknown node'),
             self.output.pk,
         )
+
+
+class DbMembership(Base):
+    """Record a container's direct membership edge to an owned or referenced child.
+
+    ``position`` preserves list order or dict insertion order. ``key`` is null for
+    list members and required for dict members.
+
+    For owned children, ``DbNode.owner_id`` is set atomically with the edge; for
+    referenced children, it remains null. The backend enforces these invariants,
+    checks for cycles and rejects changes to stored membership. Deletion planning
+    must explicitly include owned descendants.
+    """
+
+    __tablename__ = 'db_dbmembership'
+
+    id = Column(Integer, primary_key=True)
+    owner_id = Column(
+        Integer,
+        ForeignKey('db_dbnode.id', deferrable=True, initially='DEFERRED'),
+        nullable=False,
+        index=True,
+    )
+    child_id = Column(
+        Integer,
+        ForeignKey('db_dbnode.id', deferrable=True, initially='DEFERRED'),
+        nullable=False,
+        index=True,
+    )
+    position = Column(Integer, nullable=False)
+    key = Column(String(255), nullable=True, index=True)
+
+    __table_args__ = (
+        UniqueConstraint('child_id', name='uq_db_dbmembership_child_id'),
+        UniqueConstraint('owner_id', 'position', name='uq_db_dbmembership_owner_id_position'),
+        UniqueConstraint('owner_id', 'key', name='uq_db_dbmembership_owner_id_key'),
+        CheckConstraint('position >= 0', name='ck_db_dbmembership_position_nonnegative'),
+        CheckConstraint('owner_id != child_id', name='ck_db_dbmembership_no_self_ownership'),
+    )
+
+    def __str__(self):
+        return f'membership owner={self.owner_id} -> child={self.child_id} position={self.position} key={self.key}'

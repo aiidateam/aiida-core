@@ -12,6 +12,7 @@ from unittest import mock
 
 import pytest
 
+from aiida.common.links import LinkType
 from aiida.orm import Data, DataContainer, DataDict, DataList, Int, Node, load_node
 
 INT_TYPE = Int.class_node_type
@@ -111,3 +112,29 @@ def test_nested_failure_rolls_back_and_retries():
     assert outer.is_stored
     reloaded = load_node(outer.pk)
     assert [[child.value for child in nested] for nested in reloaded] == [[1, 2], [3]]
+
+
+@pytest.mark.requires_broker
+def test_process_container_output_retains_root_provenance() -> None:
+    """The output port links the container root with values preserved."""
+    from aiida.engine import calcfunction
+
+    @calcfunction
+    def wrap_in_list(value):
+        """Wrap one value in a new container (returned as the process output)."""
+        result = DataList()
+        result.append(value)
+        return result
+
+    source = Int(7)
+    result, calc_node = wrap_in_list.run_get_node(source)
+
+    # The output is a stored container linked at the root; provenance is CREATE, values preserved.
+    assert isinstance(result, DataList)
+    assert isinstance(result, Data)
+    assert result.is_stored
+    assert [child.value for child in result] == [7]
+    incoming = result.base.links.get_incoming(link_type=LinkType.CREATE).all()
+    assert len(incoming) == 1
+    assert incoming[0].node.uuid == calc_node.uuid
+    assert calc_node.is_stored

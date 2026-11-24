@@ -442,7 +442,7 @@ class TestAtomicAttach:
             target.add_incoming(source, LinkType.CREATE, 'label')
         for input_id, output_id, link_type in (
             (source.pk, target.pk, LinkType.CREATE),
-            (target.pk, source.pk, LinkType.INPUT_CALC),
+            (target.pk, source.pk, LinkType.RETURN),
         ):
             with pytest.raises(exceptions.IntegrityError, match='owned'):
                 backend.bulk_insert(

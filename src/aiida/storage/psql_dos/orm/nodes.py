@@ -206,6 +206,7 @@ class SqlaNode(entities.SqlaModelEntity[models.DbNode], ExtrasMixin, BackendNode
         """Add a single link"""
         from aiida.storage import ownership as ownership_contract
 
+        ownership_contract.validate_provenance_link_type(link_type)
         session = self.backend.get_session()
 
         if link_type not in (LinkType.INPUT_CALC, LinkType.INPUT_WORK):

@@ -68,6 +68,7 @@ __all__ = (
     'validate_link_rows',
     'validate_membership_spec',
     'validate_ownership_graph',
+    'validate_provenance_link_type',
 )
 
 #: Exact ``node_type`` identifiers eligible to own nodes. This is the single source of truth for the
@@ -512,8 +513,19 @@ def validate_bulk_node_update(rows: list[dict]) -> None:
             raise IntegrityError(msg)
 
 
+def validate_provenance_link_type(value: object) -> None:
+    """Reject ``CONTAINS`` when writing to the provenance link table.
+
+    :param value: the link type enum or its stored value.
+    :raises IntegrityError: if the type is ``CONTAINS``.
+    """
+    if value in (LinkType.CONTAINS, LinkType.CONTAINS.value):
+        msg = 'Rejected non-provenance CONTAINS link: use membership storage instead.'
+        raise IntegrityError(msg)
+
+
 def validate_link_rows(session, node_model, rows: list[dict]) -> None:
-    """Reject disallowed provenance links involving owned nodes.
+    """Reject non-provenance links and disallowed links involving owned nodes.
 
     Input links may originate at an owned member but no link may target one.
 
@@ -521,7 +533,9 @@ def validate_link_rows(session, node_model, rows: list[dict]) -> None:
     """
     endpoints: set[int] = set()
     for row in rows:
-        if row.get('type') not in (LinkType.INPUT_CALC.value, LinkType.INPUT_WORK.value):
+        link_type = row.get('type')
+        validate_provenance_link_type(link_type)
+        if link_type not in (LinkType.INPUT_CALC.value, LinkType.INPUT_WORK.value):
             endpoints.add(row['input_id'])
         endpoints.add(row['output_id'])
     for endpoint_id in endpoints:

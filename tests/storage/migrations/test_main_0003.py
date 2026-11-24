@@ -9,6 +9,7 @@
 """Tests shared by profile storage backends for ``main_0003``."""
 
 import pytest
+import sqlalchemy as sa
 
 from aiida.common import timezone
 from aiida.common.utils import get_new_uuid
@@ -135,3 +136,62 @@ def test_migrate_legacy_code(migration_profile):
             assert installed.attributes == {'filepath_executable': '/usr/bin/bash'}
             assert installed.extras == {'_aiida_hash': 'hash', 'is_hidden': False}
             assert installed.extras['is_hidden'] is False
+
+
+def test_ownership_migration_preserves_provenance(migration_profile):
+    """Check that adding ownership storage leaves existing provenance intact.
+
+    Unlike the empty-database schema checks, this upgrades a profile with a
+    live provenance link. On SQLite, rebuilding ``db_dbnode`` with foreign keys
+    enabled can fail or disturb links that still reference it.
+    """
+    with migration_profile.storage_cls.migrator(migration_profile) as migrator:
+        migrator.migrate_up('main@main_0002')
+        assert not sa.inspect(migrator.connection).has_table('db_dbmembership')
+        migrator.connection.commit()
+        user_model = migrator.get_current_table('db_dbuser')
+        node_model = migrator.get_current_table('db_dbnode')
+        link_model = migrator.get_current_table('db_dblink')
+        with migrator.session() as session:
+            user = user_model(email='test@localhost', first_name='', last_name='', institution='')
+            session.add(user)
+            session.flush()
+            leaf, process = (
+                node_model(
+                    uuid=get_new_uuid(),
+                    user_id=user.id,
+                    node_type=node_type,
+                    ctime=timezone.now(),
+                    mtime=timezone.now(),
+                    label='',
+                    description='',
+                    repository_metadata={},
+                    attributes={},
+                    extras={'_aiida_hash': 'unchanged'},
+                )
+                for node_type in ('data.core.int.Int.', 'process.calculation.calcjob.CalcJobNode.')
+            )
+            session.add_all((leaf, process))
+            session.flush()
+            leaf_id, process_id = leaf.id, process.id
+            session.add(link_model(input_id=leaf_id, output_id=process_id, type='input_calc', label='input'))
+            session.commit()
+
+        migrator.migrate_up('main@main_0003')
+        migrator.connection.commit()
+        assert migrator.get_schema_version_profile() == 'main_0003'
+        node_model = migrator.get_current_table('db_dbnode')
+        link_model = migrator.get_current_table('db_dblink')
+        member_model = migrator.get_current_table('db_dbmembership')
+        with migrator.session() as session:
+            leaf, process = (session.get(node_model, pk) for pk in (leaf_id, process_id))
+            assert leaf.owner_id is process.owner_id is None
+            assert leaf.extras == process.extras == {'_aiida_hash': 'unchanged'}
+            assert session.query(member_model).count() == 0
+            link = session.query(link_model).one()
+            assert (link.input_id, link.output_id, link.label, link.type) == (
+                leaf_id,
+                process_id,
+                'input',
+                'input_calc',
+            )

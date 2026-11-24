@@ -77,19 +77,22 @@ def is_owned(node: Node) -> bool:
     return stored_owner_id(node) is not None
 
 
-def _owned_root(node: Node) -> Node | None:
-    """Return the outermost in-memory owner of ``node`` or ``None`` if standalone."""
-    seen: set[int] = set()
-    current = node
-    while True:
-        owner = getattr(current, '_container_owner', None)
-        if owner is None:
-            return None if current is node else current
-        if id(owner) in seen:  # defensive: ownership must be acyclic
-            msg = 'container ownership cycle detected'
-            raise exceptions.InvalidOperation(msg)
-        seen.add(id(owner))
-        current = owner
+class ContainerCaching(NodeCaching):
+    """Hash nested member content rather than node identity.
+
+    List order contributes to the hash; dictionary insertion order does not.
+    A process can observe dictionary order, so this hash is unsafe for cache reuse.
+    """
+
+    @override
+    def get_objects_to_hash(self) -> dict[str, t.Any]:
+        """Return the content objects contributing to the container hash."""
+        objects = super().get_objects_to_hash()
+        node = self._node
+        assert isinstance(node, DataContainer)
+        node._ensure_materialized()
+        objects['members'] = node._hashable_members()
+        return objects
 
 
 class DataContainer(Data):
@@ -108,8 +111,6 @@ class DataContainer(Data):
         super().initialize()
         self._container_owner: DataContainer | None = None
         self._container_materialized = False
-        self._container_guard_armed = False
-        self._container_recovery_snapshot: dict[str, dict[str, t.Any]] | None = None
 
     @property
     @abstractmethod
@@ -119,10 +120,6 @@ class DataContainer(Data):
 
     def _owns(self, child: Node) -> bool:
         return getattr(child, '_container_owner', None) is self
-
-    def _owned_children(self) -> Iterator[Node]:
-        """Yield the owned children in persisted position order."""
-        return (child for _, child in self._iter_positioned() if self._owns(child))
 
     # -- in-memory membership primitives (implemented by subclasses) --
 
@@ -135,13 +132,6 @@ class DataContainer(Data):
     def _hashable_members(self) -> t.Any:
         """Return member content hashes without owner IDs or child UUIDs."""
         raise NotImplementedError
-
-    def _iter_containers(self) -> Iterator[DataContainer]:
-        """Yield this container and every nested owned container."""
-        yield self
-        for child in self._owned_children():
-            if isinstance(child, DataContainer):
-                yield from child._iter_containers()
 
     # -- loading / materialization --
 
@@ -243,45 +233,6 @@ class DataContainer(Data):
                 child._container_owner = self  # type: ignore[attr-defined]
             self._materialize_child(key, child)
 
-    def _container_root(self) -> DataContainer:
-        """Return the outermost in-memory owner of this container (itself if standalone)."""
-        root = _owned_root(self)
-        return root if isinstance(root, DataContainer) else self
-
-    @property
-    @override
-    def is_stored(self) -> bool:
-        """Report whether the node is stored, recovering if an enclosing transaction rolled back."""
-        owner = getattr(self, '_container_owner', None)
-        if getattr(self, '_container_guard_armed', False) or owner is not None:
-            self._container_root()._verify_outer_persisted()
-        return super().is_stored
-
-    def _verify_outer_persisted(self) -> None:
-        """Disarm the enclosing-transaction guard, recovering the subtree if its rows are gone."""
-        if not getattr(self, '_container_guard_armed', False):
-            return
-        if self.backend.in_transaction:
-            return
-        if not self.backend_entity.is_stored:
-            self._container_guard_armed = False
-            self._container_recovery_snapshot = None
-            return
-        try:
-            with _joined_transaction(self.backend):
-                self.backend.nodes.get(pk=self.backend_entity.id)
-        except exceptions.NotExistent:
-            snapshot = self._container_recovery_snapshot
-            # Disarm before recovering: recovery mutates attributes, whose mutability checks consult
-            # `is_stored`, which would otherwise re-enter this verification and recurse on nested subtrees.
-            self._container_guard_armed = False
-            self._container_recovery_snapshot = None
-            if snapshot is not None:
-                self._recover_subtree(self._collect_subtree(stored=True), snapshot)
-        else:
-            self._container_guard_armed = False
-            self._container_recovery_snapshot = None
-
     # -- insertion / copy --
 
     def _require_mutable(self) -> None:
@@ -335,8 +286,8 @@ class DataContainer(Data):
 
     # -- subtree storage --
 
-    def _collect_subtree(self, *, stored: bool = False) -> list[Node]:
-        """Validate a draft and collect nodes to store, or collect owned nodes for rollback.
+    def _collect_subtree(self) -> list[Node]:
+        """Validate a draft and collect nodes to store.
 
         Nodes are returned in post-order. The draft walk checks identities across the
         entire tree, including members that will be linked as stored references.
@@ -348,8 +299,7 @@ class DataContainer(Data):
         def visit(node: Node) -> None:
             visiting.add(node.uuid)
             if isinstance(node, DataContainer):
-                children = node._owned_children() if stored else (child for _, child in node._iter_positioned())
-                for child in children:
+                for _, child in node._iter_positioned():
                     if child.uuid in visiting:
                         msg = f'container ownership cycle detected at node {child.uuid}'
                         raise exceptions.IntegrityError(msg)
@@ -360,7 +310,7 @@ class DataContainer(Data):
                         )
                         raise exceptions.IntegrityError(msg)
                     owners[child.uuid] = node.uuid
-                    if not stored and node._validate_member_for_store(child):
+                    if node._validate_member_for_store(child):
                         continue
                     visit(child)
             visiting.remove(node.uuid)
@@ -524,6 +474,9 @@ class DataContainer(Data):
             self._recover_subtree(subtree, snapshot)
             raise
 
+        if joined_outer:
+            backend.add_rollback_callback(lambda: self._recover_subtree(subtree, snapshot))
+
         for node in subtree:
             if isinstance(node, DataContainer):
                 for _, child in node._iter_positioned():
@@ -531,13 +484,6 @@ class DataContainer(Data):
                         child._container_owner = node  # type: ignore[attr-defined]
         self.base.links.incoming_cache = []
         self.base.caching.rehash()
-        if joined_outer:
-            # Retain the snapshot for lazy recovery if the enclosing transaction rolls back.
-            self._container_guard_armed = True
-            self._container_recovery_snapshot = snapshot
-        else:
-            self._container_guard_armed = False
-            self._container_recovery_snapshot = None
 
         if self.backend.autogroup.is_to_be_grouped(self):
             group = self.backend.autogroup.get_or_create_group()

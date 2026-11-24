@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from aiida.common import exceptions
 from aiida.common.links import LinkType
-from aiida.orm import Data, Float
+from aiida.orm import Data
 from aiida.orm.entities import EntityTypes
 from aiida.storage import ownership
 from aiida.storage.ownership import (
@@ -75,7 +75,7 @@ class TestEligibility:
     def test_data_types_eligible_as_children(self):
         assert is_data_node_type('data.Data.')
         assert is_data_node_type(FLOAT_TYPE)
-        # Containers share node identity but are decoupled from ``Data``: they are ownable children via
+        # Containers are ownable children via
         # ``is_ownable_node_type``, not leaf data.
         assert not is_data_node_type(LIST_OWNER_TYPE)
         assert is_ownable_node_type(LIST_OWNER_TYPE)
@@ -543,3 +543,12 @@ class TestOwnershipDeletion:
             assert sa.inspect(stored_owner).deleted
         assert session.query(node_model).filter(node_model.id.in_([owner_pk])).count() == 0
         assert session.query(membership_model).filter(membership_model.owner_id == owner_pk).count() == 0
+
+
+def test_container_node_types_match_orm():
+    """Storage and the ORM agree on the recognized container types."""
+    from aiida.orm import DataDict, DataList
+
+    assert set(ownership.CONTAINER_NODE_TYPES) == {DataList.class_node_type, DataDict.class_node_type}
+    assert ownership.is_container_node_type(DataList.class_node_type)
+    assert ownership.is_container_node_type(DataDict.class_node_type)

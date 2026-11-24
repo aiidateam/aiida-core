@@ -43,6 +43,9 @@ class _EntityMapper(t.Protocol):
     def Link(self) -> type[Model]: ...
 
     @property
+    def Membership(self) -> type[Model]: ...
+
+    @property
     def User(self) -> type[Model]: ...
 
     @property
@@ -115,6 +118,8 @@ class SqlaJoiner:
                 'with_comment': self._join_comment_node,
                 'with_incoming': self._join_node_outputs,
                 'with_outgoing': self._join_node_inputs,
+                'with_owner': self._join_node_owner,
+                'with_members': self._join_node_members,
                 'with_descendants': self._join_node_ancestors_recursive,
                 'with_ancestors': self._join_node_descendants_recursive,
                 'with_computer': self._join_computer_node,
@@ -347,6 +352,38 @@ class SqlaJoiner:
             return q.join(entity_to_join, joined_entity.user_id == entity_to_join.id, isouter=isouterjoin)
 
         return JoinReturn(new_query)
+
+    def _join_node_owner(self, joined_entity, entity_to_join, isouterjoin: bool, **_kw):
+        """Join a member to its immediate container, exposing the membership edge.
+
+        :param joined_entity: member node alias.
+        :param entity_to_join: container node alias.
+        """
+        _check_dbentities((joined_entity, self._entities.Node), (entity_to_join, self._entities.Node), 'with_owner')
+        aliased_edge = aliased(self._entities.Membership)
+
+        def new_query(q):
+            return q.join(aliased_edge, aliased_edge.child_id == joined_entity.id, isouter=isouterjoin).join(
+                entity_to_join, aliased_edge.owner_id == entity_to_join.id, isouter=isouterjoin
+            )
+
+        return JoinReturn(new_query, aliased_edge)
+
+    def _join_node_members(self, joined_entity, entity_to_join, isouterjoin: bool, **_kw):
+        """Join a container to its immediate members, exposing the membership edge.
+
+        :param joined_entity: container node alias.
+        :param entity_to_join: member node alias.
+        """
+        _check_dbentities((joined_entity, self._entities.Node), (entity_to_join, self._entities.Node), 'with_members')
+        aliased_edge = aliased(self._entities.Membership)
+
+        def new_query(q):
+            return q.join(aliased_edge, aliased_edge.owner_id == joined_entity.id, isouter=isouterjoin).join(
+                entity_to_join, aliased_edge.child_id == entity_to_join.id, isouter=isouterjoin
+            )
+
+        return JoinReturn(new_query, aliased_edge)
 
     def _join_node_outputs(self, joined_entity, entity_to_join, isouterjoin: bool, **_kw):
         """:param joined_entity: The (aliased) ORMclass that is an input

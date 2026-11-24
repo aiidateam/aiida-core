@@ -32,6 +32,7 @@ from aiida.storage.utils import _create_smarter_in_clause
 
 if t.TYPE_CHECKING:
     from aiida.orm.implementation import BackendNode
+    from aiida.orm.implementation.storage_backend import RollbackCallback
     from aiida.orm.utils import LinkTriple
 
 __all__ = (
@@ -461,6 +462,9 @@ class WritableOwnershipBackend(t.Protocol):
 
     def transaction(self) -> AbstractContextManager[Session]:
         """Open a backend transaction, using a savepoint if nested."""
+
+    def add_rollback_callback(self, callback: RollbackCallback) -> None:
+        """Run the callback if the active transaction or an enclosing transaction rolls back."""
 
     def bulk_insert(self, entity_type: EntityTypes, rows: list[dict], allow_defaults: bool = False) -> list[int]:
         """Insert rows through the backend's bulk-write guards."""

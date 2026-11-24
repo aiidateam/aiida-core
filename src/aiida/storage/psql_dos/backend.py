@@ -36,6 +36,7 @@ from aiida.storage.utils import _create_smarter_in_clause
 
 if t.TYPE_CHECKING:
     from aiida.repository.backend import DiskObjectStoreRepositoryBackend
+    from aiida.storage.ownership import OwnershipWriteModels
 
 __all__ = ('PsqlDosBackend',)
 
@@ -355,6 +356,23 @@ class PsqlDosBackend(StorageBackend):
         keys = {key for key, col in mapper.c.items() if with_pk or col not in mapper.primary_key}
         return mapper, keys
 
+    def _ownership_models(self) -> tuple[t.Any, t.Any]:
+        """Return the ``(DbNode, DbMembership)`` model classes for this backend.
+
+        Overridden by the SQLite backend, which uses converted model copies.
+        """
+        from aiida.storage.psql_dos.models.node import DbMembership, DbNode
+
+        return DbNode, DbMembership
+
+    def get_ownership_write_models(self) -> OwnershipWriteModels:
+        """Return the mapped classes for ownership writes, using the active backend's models."""
+        from aiida.storage.ownership import OwnershipWriteModels
+
+        node_model, membership_model = self._ownership_models()
+        link_mapper, _ = self._get_mapper_from_entity(EntityTypes.LINK, with_pk=True)
+        return OwnershipWriteModels(node_model, membership_model, link_mapper.class_)
+
     def bulk_insert(self, entity_type: EntityTypes, rows: list[dict], allow_defaults: bool = False) -> list[int]:
         mapper, keys = self._get_mapper_from_entity(entity_type, False)
         if not rows:
@@ -362,6 +380,13 @@ class PsqlDosBackend(StorageBackend):
         if entity_type in (EntityTypes.COMPUTER, EntityTypes.LOG, EntityTypes.AUTHINFO):
             for row in rows:
                 row['_metadata'] = row.pop('metadata')
+        if entity_type is EntityTypes.NODE:
+            from aiida.storage import ownership
+
+            ownership.default_bulk_node_rows(rows)
+            ownership.validate_bulk_node_insert(rows)
+        if entity_type is EntityTypes.LINK:
+            self._validate_bulk_link_insert(rows)
         if allow_defaults:
             for row in rows:
                 if not keys.issuperset(row):
@@ -380,6 +405,13 @@ class PsqlDosBackend(StorageBackend):
             result = session.execute(insert(mapper).returning(mapper, column('id')), rows).fetchall()
         return [row.id for row in result]
 
+    def _validate_bulk_link_insert(self, rows: list[dict]) -> None:
+        """Reject low-level provenance links touching owned nodes."""
+        from aiida.storage import ownership as ownership_contract
+
+        node_model, _ = self._ownership_models()
+        ownership_contract.validate_link_rows(self.get_session(), node_model, rows)
+
     def bulk_update(self, entity_type: EntityTypes, rows: list[dict]) -> None:
         mapper, keys = self._get_mapper_from_entity(entity_type, True)
         if not rows:
@@ -391,6 +423,12 @@ class PsqlDosBackend(StorageBackend):
             if not keys.issuperset(row):
                 msg = f'Incorrect fields given for {entity_type}: {set(row)} not subset of {keys}'
                 raise IntegrityError(msg)
+        if entity_type is EntityTypes.NODE:
+            # Stored ownership and membership cannot be changed in place (no triggers; the backend
+            # contract is the enforcement boundary).
+            from aiida.storage import ownership as ownership_contract
+
+            ownership_contract.validate_bulk_node_update(rows)
         session = self.get_session()
         with nullcontext() if self.in_transaction else self.transaction():
             session.execute(update(mapper), rows)
@@ -423,15 +461,18 @@ class PsqlDosBackend(StorageBackend):
             LOGGER.report(f'Deleted database user `{config["database_username"]}`.')
 
     def delete_nodes_and_connections(self, pks_to_delete: Iterable[int]) -> None:
+        from aiida.storage import ownership as ownership_contract
+
         if not self.in_transaction:
             raise AssertionError('Cannot delete nodes and links outside a transaction')
 
         pks = list(pks_to_delete)
 
         session = self.get_session()
+        node_model, membership_model = self._ownership_models()
+        ownership_contract.prepare_membership_deletion(session, node_model, membership_model, pks)
         group_node_model = self._get_mapper_from_entity(EntityTypes.GROUP_NODE, with_pk=True)[0].class_
         link_model = self._get_mapper_from_entity(EntityTypes.LINK, with_pk=True)[0].class_
-        node_model = self._get_mapper_from_entity(EntityTypes.NODE, with_pk=True)[0].class_
         # Use the active backend's mapped classes so the deletes also update its session identity map.
         for model, id_column in (
             (group_node_model, group_node_model.dbnode_id),

@@ -189,6 +189,18 @@ class BackendNode(BackendEntity, BackendEntityExtrasMixin, metaclass=abc.ABCMeta
         :param clean: boolean, if True, will clean the attributes and extras before attempting to store
         """
 
+    def store_container(
+        self: BackendNodeType, links: Sequence['LinkTriple'] | None = None, *, clean: bool = True
+    ) -> BackendNodeType:
+        """Store a container row as part of an active subtree transaction.
+
+        :param links: incoming provenance links for the container.
+        :param clean: whether to clean attributes and extras before storing.
+        :raises NotImplementedError: if the backend does not support owned containers.
+        """
+        msg = 'This backend does not support storing owned data containers.'
+        raise NotImplementedError(msg)
+
     @abc.abstractmethod
     def clean_values(self):
         """Clean the values of the node fields.

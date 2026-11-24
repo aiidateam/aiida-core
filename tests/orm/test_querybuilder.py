@@ -2162,3 +2162,79 @@ class TestJsonFilters:
             {'dict': {f'attributes.{key}': {'order': 'asc', 'cast': cast_type}}}
         )
         assert qbuilder.all(flat=True) == [dict2.pk, dict1.pk, dict3.pk]
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_with_members_join():
+    from aiida.orm import DataList, Int, QueryBuilder, load_node
+
+    container = DataList([Int(1), Int(2)])
+    container.store()
+    Int(99).store()
+    builder = (
+        QueryBuilder()
+        .append(DataList, filters={'id': container.pk}, tag='owner')
+        .append(Int, with_members='owner', project='id')
+    )
+    assert sorted(builder.all(flat=True)) == sorted(c.pk for c in load_node(container.pk))
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_with_members_position_filter():
+    from aiida.orm import DataList, Int, QueryBuilder, load_node
+
+    container = DataList([Int(1), Int(2)])
+    container.store()
+    first_pk = load_node(container.pk)[0].pk
+    builder = (
+        QueryBuilder()
+        .append(DataList, filters={'id': container.pk}, tag='owner')
+        .append(Int, with_members='owner', edge_filters={'position': 0}, project='id')
+    )
+    assert builder.all(flat=True) == [first_pk]
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_with_members_key_filter():
+    from aiida.orm import DataDict, Int, QueryBuilder, load_node
+
+    mapping = DataDict({'a': Int(1), 'b': Int(2)})
+    mapping.store()
+    builder = (
+        QueryBuilder()
+        .append(DataDict, filters={'id': mapping.pk}, tag='owner')
+        .append(Int, with_members='owner', edge_filters={'key': 'b'}, project='id')
+    )
+    assert builder.all(flat=True) == [load_node(mapping.pk)['b'].pk]
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_with_owner_reverse():
+    from aiida.orm import DataList, Int, QueryBuilder, load_node
+
+    container = DataList([Int(1)])
+    container.store()
+    builder = (
+        QueryBuilder()
+        .append(Int, filters={'id': load_node(container.pk)[0].pk}, tag='child')
+        .append(DataList, with_owner='child', project='id')
+    )
+    assert builder.all(flat=True) == [container.pk]
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_separate_joins_match_different_children():
+    from aiida.orm import DataList, Int, QueryBuilder, load_node
+
+    container = DataList([Int(1), Int(2)])
+    container.store()
+    kids = list(load_node(container.pk))
+    builder = (
+        QueryBuilder()
+        .append(DataList, filters={'id': container.pk}, tag='owner')
+        .append(Int, with_members='owner', edge_filters={'position': 0}, tag='first', project='id')
+        .append(Int, with_members='owner', edge_filters={'position': 1}, tag='second', project='id')
+    )
+    assert builder.count() == 1
+    (first_pk, second_pk) = builder.all(flat=True)
+    assert (first_pk, second_pk) == (kids[0].pk, kids[1].pk)

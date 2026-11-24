@@ -135,7 +135,7 @@ class Process(ProcessBase):
             valid_type=bool,
             help='Do not consider the cache for this process, ignoring all other caching configuration rules.',
         )
-        spec.inputs.valid_type = orm.Data
+        spec.inputs.valid_type = (orm.Data,)
         spec.inputs.dynamic = False  # Settings a ``valid_type`` automatically makes it dynamic, so we reset it again
         spec.exit_code(
             1, 'ERROR_UNSPECIFIED', invalidates_cache=True, message='The process has failed with an unspecified error.'
@@ -766,11 +766,13 @@ class Process(ProcessBase):
 
         Does nothing, if self.metadata.store_provenance is False.
         """
+        from aiida.orm.nodes.data.container import is_owned
+
         if self.metadata.store_provenance is False:
             return
 
         outputs_flat = {
-            PORT_NAMESPACE_SEPARATOR.join(path): (path, output)
+            PORT_NAMESPACE_SEPARATOR.join(path): output
             for path, output in self._flatten_outputs(self.output_ports, self.outputs)
         }
         outputs_stored = self.node.base.links.get_outgoing(
@@ -778,16 +780,24 @@ class Process(ProcessBase):
         ).all_link_labels()
         outputs_new = set(outputs_flat) - set(outputs_stored)
 
-        for link_label, (_, output) in outputs_flat.items():
+        for link_label, output in outputs_flat.items():
             if link_label not in outputs_new:
                 continue
 
+            if isinstance(output, orm.Data) and is_owned(output):
+                if isinstance(self.node, orm.CalculationNode):
+                    hint = 'call clone() explicitly to create an independent output'
+                else:
+                    hint = 'return the whole standalone container instead'
+                msg = f'processes cannot return an owned container child ({output!r}); {hint}'
+                raise exceptions.InvalidOperation(msg)
+
             if isinstance(self.node, orm.CalculationNode):
                 output.base.links.add_incoming(self.node, LinkType.CREATE, link_label)
+                output.store()
             elif isinstance(self.node, orm.WorkflowNode):
                 output.base.links.add_incoming(self.node, LinkType.RETURN, link_label)
-
-            output.store()
+                output.store()
 
     def _build_process_label(self) -> str:
         """Construct the process label that should be set on ``ProcessNode`` instances for this process class.

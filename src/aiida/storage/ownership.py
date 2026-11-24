@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from sqlalchemy.orm import Session
 
 from aiida.common.exceptions import IntegrityError
+from aiida.common.links import LinkType
 from aiida.orm.entities import EntityTypes
 from aiida.storage.utils import _create_smarter_in_clause
 
@@ -422,16 +423,16 @@ def validate_bulk_node_update(rows: list[dict]) -> None:
 
 
 def validate_link_rows(session, node_model, rows: list[dict]) -> None:
-    """Reject low-level provenance link rows touching owned nodes.
+    """Reject disallowed provenance links involving owned nodes.
 
-    Direct provenance links to owned children are rejected; automatic copying belongs at the process
-    input/calculation-output boundary (deferred integration).
+    Input links may originate at an owned member but no link may target one.
 
     :raises IntegrityError: on any violation.
     """
     endpoints: set[int] = set()
     for row in rows:
-        endpoints.add(row['input_id'])
+        if row.get('type') not in (LinkType.INPUT_CALC.value, LinkType.INPUT_WORK.value):
+            endpoints.add(row['input_id'])
         endpoints.add(row['output_id'])
     for endpoint_id in endpoints:
         assert_no_provenance_link_to_owned(session, node_model, endpoint_id=endpoint_id)
@@ -602,11 +603,7 @@ def store_container_subtree(
 
 
 def assert_no_provenance_link_to_owned(session, node_model, *, endpoint_id: int, role: str = 'endpoint') -> None:
-    """Reject low-level provenance links touching an owned node.
-
-    Direct provenance links to owned children are rejected; automatic
-    copying belongs at the process input/calculation-output boundary
-    (deferred integration). Either link endpoint being owned raises.
+    """Reject an owned node at a link endpoint where ownership is not allowed.
 
     :param session: the active SQLAlchemy session.
     :param endpoint_id: pk of the link endpoint to check.
@@ -617,6 +614,6 @@ def assert_no_provenance_link_to_owned(session, node_model, *, endpoint_id: int,
     if row is not None and getattr(row, 'owner_id') is not None:
         msg = (
             f'Rejected provenance link to owned {role} node {endpoint_id} '
-            f'(owned by {getattr(row, "owner_id")}). Owned children cannot appear in provenance links.'
+            f'(owned by {getattr(row, "owner_id")}). This link type does not permit an owned node at this endpoint.'
         )
         raise IntegrityError(msg)

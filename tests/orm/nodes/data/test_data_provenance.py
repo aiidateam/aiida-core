@@ -81,6 +81,25 @@ def test_querybuilder_data_subclass_excludes_containers(aiida_profile_clean):
     assert QueryBuilder().append(Dict).count() == 0
 
 
+def test_process_ports_accept_data_and_containers():
+    """Process ports declared with ``Data`` accept data and containers alike."""
+    from aiida.engine.processes.ports import InputPort
+
+    port = InputPort('port', valid_type=Data)
+    assert port.validate(Int(1)) is None
+    assert port.validate(DataList([Int(1)])) is None
+    assert port.validate(DataDict({'a': Int(1)})) is None
+
+
+def test_infer_data_node_types():
+    """Type inference preserves the declared data class."""
+    from aiida.engine.processes.ports import _infer_node_types
+
+    assert _infer_node_types(Data) == (Data,)
+    assert _infer_node_types(Int) == (Int,)
+    assert _infer_node_types(DataContainer) == (DataContainer,)
+
+
 def test_links_accept_containers():
     """Provenance link validation treats containers like data at the boundary."""
     from aiida.common.links import LinkType
@@ -90,3 +109,75 @@ def test_links_accept_containers():
     target = DataList([Int(1)])
     validate_link(source, target, LinkType.CREATE, 'result')
     validate_link(target, source, LinkType.INPUT_CALC, 'input')
+
+
+def test_calcfunction_container_output(aiida_profile_clean):
+    """A ``calcfunction`` can return a container and the launcher-equivalent filter finds it."""
+    from aiida.engine import calcfunction, run_get_node
+
+    @calcfunction
+    def make_list():
+        return DataList([Int(1), Int(2)])
+
+    results, node = run_get_node(make_list)
+    assert isinstance(results, DataList)
+    assert results.is_stored
+
+    # This mirrors ``ProcessLauncher`` for finished processes: outputs are collected as data nodes.
+    outputs = {entry.link_label: entry.node for entry in node.base.links.get_outgoing(node_class=Data)}
+    assert set(outputs) == {'result'}
+    assert isinstance(outputs['result'], DataList)
+    assert outputs['result'].uuid == results.uuid
+    # The stored container plus its two owned children are all data-node rows.
+    assert QueryBuilder().append(Data).count() == 3
+
+
+def test_calcfunction_explicitly_cloned_child_output(aiida_profile_clean):
+    """A calculation can explicitly clone an owned child as a new output."""
+    from aiida.engine import calcfunction
+
+    @calcfunction
+    def take_first(container: DataList):
+        return container[0].clone()
+
+    source = DataList([Int(1), Int(2)]).store()
+    result, node = take_first.run_get_node(source)
+
+    assert result.value == 1
+    assert result.uuid != source[0].uuid
+    assert result.creator == node
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_calcfunction_accepts_owned_child_input() -> None:
+    """Link the original owned node without adding its container as an input."""
+    from aiida.common.links import LinkType
+    from aiida.engine import calcfunction
+
+    container = DataList([Int(1)]).store()
+    child = container[0]
+
+    @calcfunction
+    def copy_input(x):
+        return x.clone()
+
+    result, calculation = copy_input.run_get_node(child)
+    assert result.value == child.value
+    assert calculation.inputs.x.uuid == child.uuid
+    assert calculation.base.links.get_incoming(link_type=LinkType.INPUT_CALC).all_nodes() == [child]
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize('port', ['nested.value', 'literal__value'])
+def test_calcfunction_rejects_owned_child_output(port):
+    """Calculations cannot return an owned child directly, including from a nested port."""
+    from aiida.common.exceptions import InvalidOperation
+    from aiida.engine import calcfunction
+
+    @calcfunction
+    def first(container):
+        return {port: container[0]}
+
+    container = DataList([Int(7)]).store()
+    with pytest.raises(InvalidOperation, match=r'cannot return an owned container child.*clone\(\)'):
+        first(container)

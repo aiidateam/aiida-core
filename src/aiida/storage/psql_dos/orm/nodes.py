@@ -18,6 +18,7 @@ from typing_extensions import Self
 
 from aiida.common import exceptions
 from aiida.common.lang import override, type_check
+from aiida.common.links import LinkType
 from aiida.orm.implementation import BackendNode, BackendNodeCollection
 from aiida.orm.implementation.utils import clean_value, validate_attribute_extra_key
 from aiida.storage.psql_dos.models import node as models
@@ -207,12 +208,10 @@ class SqlaNode(entities.SqlaModelEntity[models.DbNode], ExtrasMixin, BackendNode
 
         session = self.backend.get_session()
 
-        # Membership rows are containment edges, not provenance: direct low-level provenance links to owned
-        # children are rejected at the backend contract level (automatic copying belongs at the deferred
-        # process-boundary integration).
-        ownership_contract.assert_no_provenance_link_to_owned(
-            session, self.MODEL_CLASS, endpoint_id=source.pk, role='source'
-        )
+        if link_type not in (LinkType.INPUT_CALC, LinkType.INPUT_WORK):
+            ownership_contract.assert_no_provenance_link_to_owned(
+                session, self.MODEL_CLASS, endpoint_id=source.pk, role='source'
+            )
         ownership_contract.assert_no_provenance_link_to_owned(
             session, self.MODEL_CLASS, endpoint_id=self.pk, role='target'
         )

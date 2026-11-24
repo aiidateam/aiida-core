@@ -15,13 +15,15 @@ but redefines the SQLAlchemy models to the SQLite compatible ones.
 
 import json
 import typing as t
+from collections.abc import Sequence
 from functools import singledispatch
 
 from sqlalchemy import JSON, case, func, select
 from sqlalchemy.orm.util import AliasedClass
 from sqlalchemy.sql import ColumnElement, null
+from typing_extensions import Self
 
-from aiida.common.lang import type_check
+from aiida.common.lang import override, type_check
 from aiida.orm.entities import EntityTypes
 from aiida.storage.psql_dos.orm import authinfos, comments, computers, entities, groups, logs, nodes, users, utils
 from aiida.storage.psql_dos.orm.querybuilder.main import (
@@ -38,6 +40,9 @@ from aiida.storage.psql_dos.orm.querybuilder.main import (
 from aiida.storage.sqlite_zip import models
 from aiida.storage.sqlite_zip.utils import ReadOnlyError
 from aiida.storage.utils import _create_smarter_in_clause
+
+if t.TYPE_CHECKING:
+    from aiida.orm.utils.links import LinkTriple
 
 
 class SqliteEntityOverride:
@@ -137,6 +142,14 @@ class SqliteNode(SqliteEntityOverride, nodes.SqlaNode):
     COMPUTER_CLASS = SqliteComputer
     LINK_CLASS = models.DbLink
 
+    @override
+    def store_container(self, links: Sequence['LinkTriple'] | None = None, *, clean: bool = True) -> Self:
+        backend = self._model._backend
+        if backend.read_only:
+            msg = f'Cannot store entity in read-only backend: {backend}'
+            raise ReadOnlyError(msg)
+        return super().store_container(links, clean=clean)
+
 
 class SqliteNodeCollection(nodes.SqlaNodeCollection):
     ENTITY_CLASS = SqliteNode
@@ -152,6 +165,10 @@ class SqliteQueryBuilder(SqlaQueryBuilder):
     @property
     def Link(self):
         return models.DbLink
+
+    @property
+    def Membership(self):
+        return models.DbMembership
 
     @property
     def Computer(self):

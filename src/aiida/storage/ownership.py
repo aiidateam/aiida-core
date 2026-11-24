@@ -1,0 +1,618 @@
+###########################################################################
+# Copyright (c), The AiiDA team. All rights reserved.                     #
+# This file is part of the AiiDA code.                                    #
+#                                                                         #
+# The code is hosted on GitHub at https://github.com/aiidateam/aiida-core #
+# For further information on the license, see the LICENSE.txt file        #
+# For further information please visit http://www.aiida.net               #
+###########################################################################
+"""Enforce container ownership in the storage layer.
+
+Membership records containment, not computational provenance. Owned children
+are part of their container's lifecycle; referenced children remain independent.
+The SQL backends share these rules so writes that bypass the ORM, such as archive
+imports, enforce the same ownership invariants.
+
+Cycle checks are best-effort under concurrent writes. Callers that need a strict
+acyclicity guarantee must serialize conflicting writes.
+"""
+
+from __future__ import annotations
+
+import typing as t
+from collections.abc import Sequence
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass, field
+
+from sqlalchemy.orm import Session
+
+from aiida.common.exceptions import IntegrityError
+from aiida.orm.entities import EntityTypes
+from aiida.storage.utils import _create_smarter_in_clause
+
+if t.TYPE_CHECKING:
+    from aiida.orm.implementation import BackendNode
+    from aiida.orm.utils import LinkTriple
+
+__all__ = (
+    'CONTAINER_KINDS',
+    'CONTAINER_NODE_TYPES',
+    'DICT_NODE_TYPE',
+    'LIST_NODE_TYPE',
+    'OwnedContainerSpec',
+    'OwnedMemberSpec',
+    'OwnershipWriteModels',
+    'WritableOwnershipBackend',
+    'assert_no_provenance_link_to_owned',
+    'attach_membership',
+    'container_kind_for',
+    'default_bulk_node_rows',
+    'expand_ownership_closure',
+    'is_container_node_type',
+    'is_data_node_type',
+    'is_ownable_node_type',
+    'prepare_membership_deletion',
+    'store_container_subtree',
+    'validate_bulk_node_insert',
+    'validate_bulk_node_update',
+    'validate_deletion_set',
+    'validate_link_rows',
+    'validate_membership_spec',
+    'validate_ownership_graph',
+)
+
+#: Exact ``node_type`` identifiers eligible to own nodes. This is the single source of truth for the
+#: supported container set, which is finite and closed: only ``DataList`` and ``DataDict`` (no
+#: third-party containers). The shared container base stays internal and owns nothing. These must equal
+#: ``DataList.class_node_type`` / ``DataDict.class_node_type`` (entry-point preserving underscore, e.g.
+#: ``data.core.data_list.DataList.``); comparison is always exact string equality, never plugin
+#: loading (storage must not import the ORM). Backend dispatch, class loading and QueryBuilder all
+#: consult this mapping instead of duplicating the identifiers.
+CONTAINER_NODE_TYPES: frozenset[str] = frozenset(
+    {
+        'data.core.data_list.DataList.',
+        'data.core.data_dict.DataDict.',
+    }
+)
+
+#: Exact ``node_type`` of the ordered container.
+LIST_NODE_TYPE: str = 'data.core.data_list.DataList.'
+#: Exact ``node_type`` of the keyed container.
+DICT_NODE_TYPE: str = 'data.core.data_dict.DataDict.'
+#: Mapping of container ``node_type`` to its membership kind (``'list'``/``'dict'``).
+CONTAINER_KINDS: dict[str, str] = {LIST_NODE_TYPE: 'list', DICT_NODE_TYPE: 'dict'}
+
+#: Membership kind: ``'list'`` (ordered, ``key IS NULL``) or ``'dict'`` (keyed, ``key IS NOT NULL``).
+ContainerKind = t.Literal['list', 'dict']
+
+
+def is_data_node_type(node_type: str | None) -> bool:
+    """Recognize leaf data without loading plugins; use :func:`is_ownable_node_type` to include containers."""
+    return isinstance(node_type, str) and node_type.startswith('data.') and node_type not in CONTAINER_NODE_TYPES
+
+
+def is_ownable_node_type(node_type: str | None) -> bool:
+    """Recognize leaf data or nested containers by their stored type, without loading plugins."""
+    return is_data_node_type(node_type) or is_container_node_type(node_type)
+
+
+def is_container_node_type(node_type: str | None) -> bool:
+    """Recognize supported containers without loading plugins."""
+    return node_type in CONTAINER_NODE_TYPES
+
+
+def container_kind_for(owner_node_type: str | None) -> ContainerKind | None:
+    """Return the membership kind from the owner's stored type, or ``None`` for a non-container."""
+    if owner_node_type is None:
+        return None
+    kind = CONTAINER_KINDS.get(owner_node_type)
+    return t.cast('ContainerKind | None', kind)
+
+
+def validate_membership_spec(
+    *,
+    owner_node_type: str | None,
+    child_node_type: str | None,
+    position: t.Any,
+    key: t.Any,
+) -> None:
+    """Validate an individual input row before checking it against the stored graph.
+
+    :raises IntegrityError: if the row's fields violate the membership rules.
+    """
+    if not is_container_node_type(owner_node_type):
+        msg = f'Ineligible owner node type: {owner_node_type!r}. Only containers may own nodes.'
+        raise IntegrityError(msg)
+    if not is_ownable_node_type(child_node_type):
+        msg = f'Ineligible child node type: {child_node_type!r}. Only data nodes and containers may be owned.'
+        raise IntegrityError(msg)
+    if not isinstance(position, int) or isinstance(position, bool) or position < 0:
+        msg = f'Invalid membership position: {position!r}. Position must be an integer >= 0.'
+        raise IntegrityError(msg)
+    # SQLite can coerce non-string values to text. Reject them before that loses the original key type.
+    if key is not None and not isinstance(key, str):
+        msg = f'Invalid membership key: {key!r}. Dictionary keys must be strings, never coerced.'
+        raise IntegrityError(msg)
+
+
+def _node_rows_by_id(session, node_model, ids: set[int]) -> dict[int, t.Any]:
+    """Return ``{id: row}`` for stored node rows (``id``, ``node_type``, ``owner_id``)."""
+    if not ids:
+        return {}
+    rows = session.query(node_model).filter(node_model.id.in_(sorted(ids))).all()
+    return {row.id: row for row in rows}
+
+
+def validate_ownership_graph(
+    session,
+    node_model,
+    membership_model,
+    *,
+    owner_id: int,
+    owner_node_type: str | None,
+    members: list[dict],
+    kind: ContainerKind | None = None,
+) -> None:
+    """Validate a container's proposed membership against the live database before writing.
+
+    A member marked ``reference=True`` remains standalone. Existing membership
+    is not replaced; a conflicting insertion is rejected as a whole.
+
+    :param session: active SQLAlchemy session; the caller owns the transaction.
+    :param node_model: backend node model.
+    :param membership_model: backend membership model.
+    :param owner_id: stored container ID.
+    :param owner_node_type: stored container type.
+    :param members: proposed membership records.
+    :param kind: expected kind, inferred from the owner's stored type if omitted.
+    :raises IntegrityError: if the proposed graph violates ownership rules.
+    """
+    if not is_container_node_type(owner_node_type):
+        msg = f'Ineligible owner node type: {owner_node_type!r}. Only containers may own nodes.'
+        raise IntegrityError(msg)
+    resolved_kind = kind if kind is not None else container_kind_for(owner_node_type)
+    if resolved_kind not in ('list', 'dict'):
+        msg = f'Unknown container kind for owner node type {owner_node_type!r} (kind={kind!r}).'
+        raise IntegrityError(msg)
+    if (
+        kind is not None
+        and container_kind_for(owner_node_type) is not None
+        and kind != container_kind_for(owner_node_type)
+    ):
+        msg = (
+            f'Container-kind mismatch: owner node type {owner_node_type!r} is a '
+            f'{container_kind_for(owner_node_type)} container but accessed as {kind}.'
+        )
+        raise IntegrityError(msg)
+
+    seen_positions: set[int] = set()
+    seen_keys: set[str] = set()
+    child_ids: list[int] = []
+    for spec in members:
+        try:
+            child_id = spec['child_id']
+            child_node_type = spec['child_node_type']
+            position = spec['position']
+            key = spec.get('key')
+        except KeyError as exc:
+            msg = f'Membership spec missing field: {exc}.'
+            raise IntegrityError(msg) from exc
+        if child_id == owner_id:
+            msg = f'Ownership cycle: node {owner_id} cannot own itself.'
+            raise IntegrityError(msg)
+        validate_membership_spec(
+            owner_node_type=owner_node_type,
+            child_node_type=child_node_type,
+            position=position,
+            key=key,
+        )
+        # List-vs-dict key discipline: list members carry key NULL (position is the
+        # semantic order); dict members carry a NOT NULL string key (position is insertion order,
+        # ORDER BY-only, never a lookup).
+        if resolved_kind == 'list' and key is not None:
+            msg = (
+                f'Container-kind violation: list container {owner_id} member at position {position} '
+                f'carries key {key!r}; list entries must have key NULL.'
+            )
+            raise IntegrityError(msg)
+        if resolved_kind == 'dict' and key is None:
+            msg = (
+                f'Container-kind violation: dict container {owner_id} member at position {position} '
+                'has no key; dict entries must have a NOT NULL string key.'
+            )
+            raise IntegrityError(msg)
+        if position in seen_positions:
+            msg = f'Duplicate membership position {position} for owner {owner_id}.'
+            raise IntegrityError(msg)
+        seen_positions.add(position)
+        if key is not None:
+            if key in seen_keys:
+                msg = f'Duplicate membership key {key!r} for owner {owner_id}.'
+                raise IntegrityError(msg)
+            seen_keys.add(key)
+        if spec.get('reference', False) and not is_data_node_type(child_node_type):
+            msg = f'Reference target {child_id} must be a standalone data node, not a container.'
+            raise IntegrityError(msg)
+        child_ids.append(child_id)
+
+    if len(set(child_ids)) != len(child_ids):
+        msg = f'Exclusive ownership violation: duplicate child in membership insert for owner {owner_id}.'
+        raise IntegrityError(msg)
+
+    # Cross-check live database state: children must exist, be data nodes
+    # matching the spec types, and currently be standalone (owner_id NULL)
+    # with no pre-existing membership row.
+    rows = _node_rows_by_id(session, node_model, set(child_ids) | {owner_id})
+    if owner_id not in rows:
+        msg = f'Owner node {owner_id} does not exist.'
+        raise IntegrityError(msg)
+    for spec in members:
+        child_id = spec['child_id']
+        row = rows.get(child_id)
+        if row is None:
+            msg = f'Child node {child_id} does not exist.'
+            raise IntegrityError(msg)
+        if getattr(row, 'node_type') != spec['child_node_type']:
+            msg = (
+                f'Child node {child_id} type {getattr(row, "node_type")!r} disagrees with '
+                f'spec type {spec["child_node_type"]!r}.'
+            )
+            raise IntegrityError(msg)
+        if getattr(row, 'owner_id') is not None:
+            msg = (
+                f'Exclusive ownership violation: child {child_id} is already owned '
+                f'by node {getattr(row, "owner_id")}. Ownership cannot be transferred in place.'
+            )
+            raise IntegrityError(msg)
+        existing = session.query(membership_model).filter(membership_model.child_id == child_id).one_or_none()
+        if existing is not None:
+            msg = (
+                f'Agreement violation: child {child_id} already has a membership row '
+                f'from owner {existing.owner_id}. One membership row per owned child.'
+            )
+            raise IntegrityError(msg)
+
+    # Stored membership is immutable: reject overlap with existing rows.
+    if members:
+        clashes = session.query(membership_model).filter(membership_model.owner_id == owner_id).all()
+        if clashes:
+            msg = (
+                f'Stored membership is immutable: owner {owner_id} already has '
+                f'{len(clashes)} stored membership row(s); cannot add more in place.'
+            )
+            raise IntegrityError(msg)
+
+    # Acyclicity: walk stored ownership edges upward from the owner; no
+    # candidate child may be an ancestor of the owner.
+    ancestors: set[int] = set()
+    cursor: int | None = owner_id
+    while cursor is not None:
+        cursor_row = rows.get(cursor)
+        if cursor_row is None:
+            cursor_row = session.query(node_model).filter(node_model.id == cursor).one_or_none()
+            if cursor_row is None:
+                break
+        parent = getattr(cursor_row, 'owner_id')
+        if parent is None:
+            break
+        if parent in ancestors:
+            msg = f'Ownership cycle detected above node {owner_id}.'
+            raise IntegrityError(msg)
+        ancestors.add(parent)
+        if parent in child_ids:
+            msg = f'Ownership cycle: child {parent} is an ancestor of owner {owner_id}.'
+            raise IntegrityError(msg)
+        rows[parent] = rows.get(parent) or cursor_row
+        cursor = parent
+
+
+def expand_ownership_closure(session, node_model, membership_model, pks: t.Iterable[int]) -> set[int]:
+    """Return the ownership roots of the given nodes and all their owned descendants.
+
+    References do not join ownership units.
+    """
+    targets = set(pks)
+    if not targets:
+        return set()
+    rows = _node_rows_by_id(session, node_model, set(targets))
+    roots: set[int] = set()
+    for pk in targets:
+        cursor = pk
+        seen: set[int] = set()
+        while True:
+            if cursor in seen:
+                break
+            seen.add(cursor)
+            row = rows.get(cursor)
+            if row is None:
+                row = session.query(node_model).filter(node_model.id == cursor).one_or_none()
+                if row is None:
+                    break
+                rows[cursor] = row
+            parent = getattr(row, 'owner_id')
+            if parent is None:
+                break
+            cursor = parent
+        roots.add(cursor)
+
+    expanded = set(roots)
+    frontier = list(roots)
+    while frontier:
+        current = frontier.pop()
+        children = session.query(membership_model.child_id).join(node_model, node_model.id == membership_model.child_id)
+        for (child_id,) in children.filter(membership_model.owner_id == current, node_model.owner_id == current):
+            if child_id not in expanded:
+                expanded.add(child_id)
+                frontier.append(child_id)
+    return expanded
+
+
+def validate_deletion_set(session, node_model, membership_model, pks: t.Iterable[int]) -> None:
+    """Require explicit approval of the full ownership units, without relying on cascades.
+
+    :raises IntegrityError: if the set omits part of an ownership unit or leaves a surviving reference.
+    """
+    targets = set(pks)
+    if not targets:
+        return
+    expanded = expand_ownership_closure(session, node_model, membership_model, targets)
+    if not expanded.issubset(targets):
+        missing = sorted(expanded - targets)
+        msg = (
+            'Deletion set is not ownership-closed: ownership expansion requires '
+            f'nodes {missing}. Expand the request to the full ownership unit(s) '
+            'and revalidate with explicit approval; database cascades alone are not sufficient.'
+        )
+        raise IntegrityError(msg)
+    edge = (
+        session.query(membership_model)
+        .filter(membership_model.child_id.in_(targets), membership_model.owner_id.not_in(targets))
+        .first()
+    )
+    if edge is not None:
+        msg = f'Cannot delete node {edge.child_id}: container {edge.owner_id} still references it.'
+        raise IntegrityError(msg)
+
+
+def prepare_membership_deletion(session: Session, node_model: t.Any, membership_model: t.Any, pks: list[int]) -> None:
+    """Validate an ownership-closed deletion and remove its membership edges before deleting nodes.
+
+    :param session: active session in the deletion transaction.
+    :param node_model: mapped class for nodes.
+    :param membership_model: mapped class for membership edges.
+    :param pks: IDs of the nodes to delete.
+    :raises IntegrityError: if the deletion is not ownership-closed.
+    """
+    validate_deletion_set(session, node_model, membership_model, pks)
+    session.query(membership_model).filter(
+        _create_smarter_in_clause(session=session, column=membership_model.owner_id, values=pks)
+    ).delete(synchronize_session='fetch')
+
+
+def default_bulk_node_rows(rows: list[dict]) -> None:
+    """Default older archive rows to standalone in place before the backend checks their keys."""
+    for row in rows:
+        row.setdefault('owner_id', None)
+
+
+def validate_bulk_node_insert(rows: list[dict]) -> None:
+    """Require owned nodes to be written with their membership via :func:`attach_membership`.
+
+    :raises IntegrityError: if a bulk row already has an owner.
+    """
+    for row in rows:
+        if row.get('owner_id') is not None:
+            msg = (
+                'Cannot bulk-insert an owned node: owner references must be created atomically '
+                'with membership rows via `attach_membership`.'
+            )
+            raise IntegrityError(msg)
+
+
+def validate_bulk_node_update(rows: list[dict]) -> None:
+    """Protect stored ownership from bulk updates; the database has no immutability trigger.
+
+    :raises IntegrityError: if an update touches ``owner_id``.
+    """
+    for row in rows:
+        if 'owner_id' in row:
+            msg = 'Cannot update stored ownership: `owner_id` is immutable once stored.'
+            raise IntegrityError(msg)
+
+
+def validate_link_rows(session, node_model, rows: list[dict]) -> None:
+    """Reject low-level provenance link rows touching owned nodes.
+
+    Direct provenance links to owned children are rejected; automatic copying belongs at the process
+    input/calculation-output boundary (deferred integration).
+
+    :raises IntegrityError: on any violation.
+    """
+    endpoints: set[int] = set()
+    for row in rows:
+        endpoints.add(row['input_id'])
+        endpoints.add(row['output_id'])
+    for endpoint_id in endpoints:
+        assert_no_provenance_link_to_owned(session, node_model, endpoint_id=endpoint_id)
+
+
+class OwnershipWriteModels(t.NamedTuple):
+    """Mapped classes for the writable backend's ownership and provenance tables."""
+
+    # SQLite builds these mapped classes dynamically; their columns aren't statically typed.
+    node: t.Any
+    membership: t.Any
+    link: t.Any
+
+
+@t.runtime_checkable
+class WritableOwnershipBackend(t.Protocol):
+    """SQLAlchemy backend capability required by ownership writes."""
+
+    def get_ownership_write_models(self) -> OwnershipWriteModels:
+        """Return the mapped classes bound to this backend's session."""
+
+    def get_session(self) -> Session:
+        """Return the active session."""
+
+    @property
+    def in_transaction(self) -> bool:
+        """Whether an explicit backend transaction is active."""
+
+    def transaction(self) -> AbstractContextManager[Session]:
+        """Open a backend transaction, using a savepoint if nested."""
+
+    def bulk_insert(self, entity_type: EntityTypes, rows: list[dict], allow_defaults: bool = False) -> list[int]:
+        """Insert rows through the backend's bulk-write guards."""
+
+
+def attach_membership(
+    backend: WritableOwnershipBackend, owner_id: int, members: list[dict], *, kind: ContainerKind | None = None
+) -> None:
+    """Write membership edges and their owner references in one transaction.
+
+    Join an enclosing transaction if present.
+
+    :param backend: SQL storage backend that supports ownership writes.
+    :param owner_id: stored container ID.
+    :param members: proposed membership records; ``reference=True`` leaves a child standalone.
+    :param kind: expected kind, inferred from the owner's stored type if omitted.
+    :raises IntegrityError: if the proposed membership violates ownership rules.
+    """
+    node_model, membership_model, _ = backend.get_ownership_write_models()
+    session = backend.get_session()
+    with nullcontext() if backend.in_transaction else backend.transaction():
+        owner = session.query(node_model).filter(node_model.id == owner_id).one_or_none()
+        if owner is None:
+            msg = f'Owner node {owner_id} does not exist.'
+            raise IntegrityError(msg)
+        if not is_container_node_type(owner.node_type):
+            msg = f'Ineligible owner node type: {owner.node_type!r}. Only containers may own nodes.'
+            raise IntegrityError(msg)
+        if kind is not None:
+            resolved_kind = kind
+        else:
+            inferred = container_kind_for(owner.node_type)
+            if inferred is None:
+                msg = f'Unknown container kind for owner {owner_id} (node_type={owner.node_type!r}).'
+                raise IntegrityError(msg)
+            resolved_kind = inferred
+        validate_ownership_graph(
+            session,
+            node_model,
+            membership_model,
+            owner_id=owner_id,
+            owner_node_type=owner.node_type,
+            members=members,
+            kind=resolved_kind,
+        )
+        sqlite = session.get_bind().dialect.name == 'sqlite'
+        for spec in members:
+            key = spec.get('key')
+            # SQLite ignores the VARCHAR length and accepts embedded NULs. PostgreSQL already rejects both.
+            if sqlite and key is not None:
+                if len(key) > 255:
+                    msg = 'Membership keys cannot exceed 255 characters.'
+                    raise IntegrityError(msg)
+                if '\x00' in key:
+                    msg = 'Membership keys cannot contain NUL characters.'
+                    raise IntegrityError(msg)
+            if not spec.get('reference', False):
+                child = session.query(node_model).filter(node_model.id == spec['child_id']).one()
+                child.owner_id = owner_id
+            session.add(
+                membership_model(
+                    owner_id=owner_id,
+                    child_id=spec['child_id'],
+                    position=spec['position'],
+                    key=key,
+                )
+            )
+        session.flush()
+
+
+@dataclass
+class OwnedMemberSpec:
+    """Describe a member before storage has assigned its database ID."""
+
+    entity: BackendNode
+    position: int
+    key: str | None = None
+    reference: bool = False
+
+
+@dataclass
+class OwnedContainerSpec:
+    """Describe a container using backend entities, with members in iteration order."""
+
+    owner: BackendNode
+    members: list[OwnedMemberSpec] = field(default_factory=list)
+    kind: ContainerKind | None = None
+
+
+def store_container_subtree(
+    backend: WritableOwnershipBackend,
+    entities: Sequence[BackendNode],
+    containers: Sequence[OwnedContainerSpec],
+    root_links: Sequence[LinkTriple] | None = None,
+    *,
+    clean: bool = True,
+) -> None:
+    """Persist a subtree in one transaction without involving the ORM.
+
+    The caller prepares repository content and recovers in-memory state on failure.
+
+    :param backend: SQL storage backend.
+    :param entities: nonempty sequence of backend entities in post-order (root last).
+    :param containers: membership specs, nested containers first.
+    :param root_links: incoming provenance links for the root.
+    :param clean: whether to clean attributes and extras before storing.
+    """
+    if not entities:
+        msg = 'Cannot store an empty container subtree: at least the ownership root is required.'
+        raise IntegrityError(msg)
+    root = entities[-1]
+    with backend.transaction():
+        for entity in entities:
+            links = root_links if entity is root else None
+            if is_container_node_type(entity.node_type):
+                entity.store_container(links, clean=clean)
+            else:
+                entity.store(links, clean=clean)
+        for spec in containers:
+            members = [
+                {
+                    'child_id': member.entity.pk,
+                    'child_node_type': member.entity.node_type,
+                    'position': member.position,
+                    'key': member.key,
+                    'reference': member.reference,
+                }
+                for member in spec.members
+            ]
+            owner_id = spec.owner.pk
+            if owner_id is None:
+                msg = f'Membership owner {spec.owner.uuid} was not stored.'
+                raise IntegrityError(msg)
+            attach_membership(backend, owner_id, members, kind=spec.kind)
+
+
+def assert_no_provenance_link_to_owned(session, node_model, *, endpoint_id: int, role: str = 'endpoint') -> None:
+    """Reject low-level provenance links touching an owned node.
+
+    Direct provenance links to owned children are rejected; automatic
+    copying belongs at the process input/calculation-output boundary
+    (deferred integration). Either link endpoint being owned raises.
+
+    :param session: the active SQLAlchemy session.
+    :param endpoint_id: pk of the link endpoint to check.
+    :param role: label used in the error message (``'source'``/``'target'``).
+    :raises IntegrityError: if the endpoint node is owned.
+    """
+    row = session.query(node_model).filter(node_model.id == endpoint_id).one_or_none()
+    if row is not None and getattr(row, 'owner_id') is not None:
+        msg = (
+            f'Rejected provenance link to owned {role} node {endpoint_id} '
+            f'(owned by {getattr(row, "owner_id")}). Owned children cannot appear in provenance links.'
+        )
+        raise IntegrityError(msg)

@@ -199,3 +199,22 @@ def test_store_validates_each_leaf_once():
     assert outer.is_stored
     assert sorted(calls) == sorted(child.uuid for child in outer[0])
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize('missing_plugin', [False, True])
+def test_materialize_container_element_plugin(backend, missing_plugin):
+    """Typed access distinguishes a missing entry point from a genuine base Data node."""
+    from aiida.common.exceptions import MissingEntryPointError
+    from aiida.orm.entities import EntityTypes
+
+    child = Data()
+    container = DataList([child]).store()
+    if missing_plugin:
+        backend.bulk_update(EntityTypes.NODE, [{'id': child.pk, 'node_type': 'data.core.nonexistent.Missing.'}])
+    reloaded = load_node(container.pk)
+    if missing_plugin:
+        with pytest.raises(MissingEntryPointError, match='cannot load container element'):
+            _ = reloaded[0]
+    else:
+        assert type(reloaded[0]) is Data
+        assert reloaded[0].uuid == child.uuid

@@ -511,14 +511,38 @@ def test_removed_child_standalone_reusable():
     assert container[0].uuid == removed.uuid
 
 
-def test_draft_member_can_store_independently():
+@pytest.mark.parametrize('key', [0, 'value'], ids=['list', 'dict'])
+def test_draft_member_can_store_independently(key: int | str) -> None:
+    """Using a draft member as an input stores it without storing the container."""
+    from aiida.engine import calcfunction
+    from aiida.tools import delete_nodes
+
+    @calcfunction
+    def copy_input(value: Int) -> Int:
+        return value.clone()
+
     node = Int(1)
-    container = DataDict({'value': node})
-    node.store()
+    container = DataList([node]) if isinstance(key, int) else DataDict({key: node})
+    result, calculation = copy_input.run_get_node(node)
     assert node.is_stored
     assert not container.is_stored
+    assert result.value == 1
+    assert calculation.inputs.value.uuid == node.uuid
+
     container.store()
-    assert load_node(container.pk)['value'].uuid == node.uuid
+    reloaded = load_node(container.pk)
+    assert reloaded[key].uuid == node.uuid
+    assert delete_nodes([container.pk]) == ({container.pk}, False)
+
+
+def test_membership_reload_relational():
+    """Membership reloads from relational storage, not attributes."""
+    container = DataList([Int(1)])
+    container.store()
+    reloaded = load_node(container.pk)
+    assert isinstance(reloaded[0], Int)
+    assert '_container_element_type' not in reloaded.base.attributes.all
+    assert '_container_membership' not in reloaded.base.attributes.all
 
 
 def test_equal_copies_equal_hashes():

@@ -153,6 +153,7 @@ def test_calcfunction_accepts_owned_child_input() -> None:
     """Link the original owned node without adding its container as an input."""
     from aiida.common.links import LinkType
     from aiida.engine import calcfunction
+    from aiida.tools import delete_nodes
 
     container = DataList([Int(1)]).store()
     child = container[0]
@@ -165,6 +166,8 @@ def test_calcfunction_accepts_owned_child_input() -> None:
     assert result.value == child.value
     assert calculation.inputs.x.uuid == child.uuid
     assert calculation.base.links.get_incoming(link_type=LinkType.INPUT_CALC).all_nodes() == [child]
+    assert delete_nodes([container.pk]) == ({container.pk, child.pk, calculation.pk, result.pk}, False)
+    assert delete_nodes([container.pk], contains_forward=False) == ({container.pk}, False)
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -180,4 +183,19 @@ def test_calcfunction_rejects_owned_child_output(port):
 
     container = DataList([Int(7)]).store()
     with pytest.raises(InvalidOperation, match=r'cannot return an owned container child.*clone\(\)'):
+        first(container)
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_workfunction_rejects_owned_child_output():
+    """Workfunctions must return the container, not an owned child."""
+    from aiida.common.exceptions import InvalidOperation
+    from aiida.engine import workfunction
+
+    @workfunction
+    def first(container):
+        return container[0]
+
+    container = DataList([Int(1)]).store()
+    with pytest.raises(InvalidOperation, match='cannot return an owned container child'):
         first(container)

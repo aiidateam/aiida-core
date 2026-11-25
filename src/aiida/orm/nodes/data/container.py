@@ -30,6 +30,8 @@ from aiida.orm.nodes.data.data import Data
 from aiida.orm.nodes.node import Node
 
 if t.TYPE_CHECKING:
+    from datetime import datetime
+
     from typing_extensions import Self
 
     from aiida.storage.ownership import OwnedContainerSpec
@@ -60,21 +62,20 @@ def stored_owner_id(node: Node) -> int | None:
     try:
         node_model, _ = get_models()
         with _joined_transaction(node.backend):
-            row = get_session().query(node_model).filter(node_model.id == node.pk).one_or_none()
+            return get_session().query(node_model.owner_id).filter(node_model.id == node.pk).scalar()
     except Exception:
         return None
-    return getattr(row, 'owner_id', None) if row is not None else None
 
 
 def is_owned(node: Node) -> bool:
-    """Return whether ``node`` is an owned container child (in memory or stored).
+    """Return whether ``node`` is an owned container child.
 
-    Draft memberships do not confer ownership. Check the in-memory owner of
-    stored or materialized members, falling back to the stored ``owner_id``.
+    Stored ownership is authoritative: a retained member handle can outlive
+    its owner when the owner is deleted with detachment enabled.
     """
-    if getattr(node, '_container_owner', None) is not None:
-        return True
-    return stored_owner_id(node) is not None
+    if node.is_stored:
+        return stored_owner_id(node) is not None
+    return getattr(node, '_container_owner', None) is not None
 
 
 class ContainerCaching(NodeCaching):
@@ -110,7 +111,9 @@ class DataContainer(Data):
         """Initialize the in-memory state of a standalone, unmaterialized container."""
         super().initialize()
         self._container_owner: DataContainer | None = None
+        self._container_entries: list[Node] | dict[str, Node]
         self._container_materialized = False
+        self._container_membership_mtime: datetime | None = None
 
     @property
     @abstractmethod
@@ -218,20 +221,25 @@ class DataContainer(Data):
         return child
 
     def _ensure_materialized(self) -> None:
-        """Load stored members for typed access."""
-        if getattr(self, '_container_materialized', False):
-            return
-        self._container_materialized = True
+        """Refresh a stored handle when deletion or archive import changes its membership."""
         if not self.is_stored:
+            self._container_materialized = True
+            return
+        mtime = self.mtime
+        if self._container_materialized and self._container_membership_mtime in (None, mtime):
+            self._container_membership_mtime = mtime
             return
         edges = self._read_storage_records()
         if edges is None:
             return
-        for _position, key, child_id, child_node_type, owned in edges:
-            child = self._load_stored_child(child_id, child_node_type)
+        children = [(key, self._load_stored_child(pk, node_type), owned) for _, key, pk, node_type, owned in edges]
+        self._container_entries.clear()
+        for key, child, owned in children:
             if owned:
                 child._container_owner = self  # type: ignore[attr-defined]
             self._materialize_child(key, child)
+        self._container_materialized = True
+        self._container_membership_mtime = mtime
 
     # -- insertion / copy --
 
@@ -484,6 +492,7 @@ class DataContainer(Data):
                         child._container_owner = node  # type: ignore[attr-defined]
         self.base.links.incoming_cache = []
         self.base.caching.rehash()
+        self._container_membership_mtime = self.mtime
 
         if self.backend.autogroup.is_to_be_grouped(self):
             group = self.backend.autogroup.get_or_create_group()

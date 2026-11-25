@@ -28,6 +28,7 @@ from aiida.common.pydantic import AiiDABaseModel, MetadataField
 from aiida.manage.configuration.profile import Profile
 from aiida.orm.entities import EntityTypes
 from aiida.orm.implementation import BackendEntity, StorageBackend
+from aiida.orm.implementation.storage_backend import MembershipDeletion
 from aiida.storage.log import STORAGE_LOGGER
 from aiida.storage.psql_dos.migrator import REPOSITORY_UUID_KEY, PsqlDosMigrator
 from aiida.storage.psql_dos.models import base
@@ -469,7 +470,15 @@ class PsqlDosBackend(StorageBackend):
             postgres.drop_dbuser(config['database_username'])
             LOGGER.report(f'Deleted database user `{config["database_username"]}`.')
 
-    def delete_nodes_and_connections(self, pks_to_delete: Iterable[int]) -> None:
+    def get_membership_deletion(self, pks_to_delete: Iterable[int]) -> MembershipDeletion:
+        """Return the membership changes for surviving nodes."""
+        from aiida.storage.ownership import get_membership_deletion
+
+        return get_membership_deletion(self.get_session(), *self._ownership_models(), list(pks_to_delete))
+
+    def delete_nodes_and_connections(
+        self, pks_to_delete: Iterable[int], *, membership: MembershipDeletion | None = None
+    ) -> None:
         from aiida.storage import ownership as ownership_contract
 
         if not self.in_transaction:
@@ -479,7 +488,7 @@ class PsqlDosBackend(StorageBackend):
 
         session = self.get_session()
         node_model, membership_model = self._ownership_models()
-        ownership_contract.prepare_membership_deletion(session, node_model, membership_model, pks)
+        ownership_contract.prepare_membership_deletion(session, node_model, membership_model, pks, plan=membership)
         group_node_model = self._get_mapper_from_entity(EntityTypes.GROUP_NODE, with_pk=True)[0].class_
         link_model = self._get_mapper_from_entity(EntityTypes.LINK, with_pk=True)[0].class_
         # Use the active backend's mapped classes so the deletes also update its session identity map.

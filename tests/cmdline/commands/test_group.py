@@ -804,3 +804,30 @@ class TestVerdiGroup:
         options = ['nonexistent_group_label']
         result = run_cli_command(cmd_group.group_dump, options, raises=True)
         assert 'no Group found with LABEL<nonexistent_group_label>' in result.stderr
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_cli_group_add_child_only(run_cli_command):
+    from aiida.cmdline.commands import cmd_group
+    from aiida.orm import DataList, Int, load_group
+
+    container = DataList([Int(1), Int(2)]).store()
+    child_pk = container[0].pk
+    run_cli_command(cmd_group.group_create, ['clitest'])
+    run_cli_command(cmd_group.group_add_nodes, ['--force', '--group=clitest', str(child_pk)])
+    assert {node.pk for node in load_group(label='clitest').nodes} == {child_pk}
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_cli_group_add_child_requires_confirmation(run_cli_command):
+    from aiida.cmdline.commands import cmd_group
+    from aiida.orm import DataList, Int, load_group
+
+    container = DataList([Int(1)])
+    container.store()
+    child_pk = container[0].pk
+    run_cli_command(cmd_group.group_create, ['clitest2'])
+    # Declining the prompt aborts without changing the group.
+    run_cli_command(cmd_group.group_add_nodes, ['--group=clitest2', str(child_pk)], user_input='n', raises=True)
+
+    assert not list(load_group(label='clitest2').nodes)

@@ -1078,3 +1078,18 @@ def test_iter_repo_keys():
         '3c9683017f9e4bf33d0fbedd26bf143fd72de9b9dd145441b75f0604047ea28e',
         '89dc6ae7f06a9f46b565af03eab0ece0bf6024d3659b7e3a1d03573cfeb0b59d',
     }
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_orm_single_row_delete_requires_expansion():
+    """ORM ``nodes.delete`` rejects owned-child and container targets (closure UX)."""
+    from aiida.common.exceptions import IntegrityError
+    from aiida.orm import DataList
+
+    container = DataList([Int(1), Int(2)])
+    container.store()
+    child_pk = load_node(container.pk)[0].pk
+    with pytest.raises(IntegrityError, match=r'[Ee]xpand|[Oo]wnership unit|[Oo]wned'):
+        load_node(container.pk).backend.nodes.delete(child_pk)
+    with pytest.raises(IntegrityError, match=r'[Ee]xpand|[Oo]wnership unit|[Ss]ubtree'):
+        load_node(container.pk).backend.nodes.delete(container.pk)

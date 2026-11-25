@@ -916,3 +916,78 @@ class TestNodeList:
         result = run_cli_command(cmd_node.node_list, ['--project', 'id', '--raw'] + options)
         # Raw output omits headers, but the table still aligns numeric columns.
         assert [line.strip() for line in result.output.splitlines()] == expected_projections
+
+
+@pytest.fixture(scope='class')
+def create_nodes_datanode(aiida_profile_clean_class):
+    return (
+        orm.Int(0).store(),
+        orm.DataList([orm.Int(1)]).store(),
+        orm.DataDict({'a': orm.Int(2)}).store(),
+    )
+
+
+@pytest.mark.usefixtures('create_nodes_datanode')
+class TestVerdiNodeData:
+    """Tests for ``verdi node`` commands over data nodes and containers."""
+
+    def test_node_list_container_entry_point(self, run_cli_command):
+        """``verdi node list -e core.data_list`` resolves through the container factory fallback."""
+        result = run_cli_command(cmd_node.node_list, ['-e', 'core.data_list', '--project', 'id', '--raw'])
+        assert result.exit_code == 0
+        assert len(result.output.strip().splitlines()) == 1
+
+    def test_node_list_data_entry_point_excludes_containers(self, run_cli_command):
+        """``verdi node list -e core.int`` lists data only, never containers."""
+        result = run_cli_command(cmd_node.node_list, ['-e', 'core.int', '--project', 'id', '--raw'])
+        assert result.exit_code == 0
+        listed = {int(pk) for pk in result.output.strip().splitlines()}
+        expected = set(orm.QueryBuilder().append(orm.Int, project='id').all(flat=True))
+        assert listed == expected
+        containers = set(orm.QueryBuilder().append(orm.DataContainer, project='id').all(flat=True))
+        assert listed.isdisjoint(containers)
+
+    def test_rehash_default_includes_containers(self, run_cli_command):
+        """The default ``verdi node rehash`` set covers data and containers (``Data``)."""
+        result = run_cli_command(cmd_node.rehash, ['-f'])
+        # Standalone ``Int`` plus both containers plus their two owned ``Int`` children: all are data nodes.
+        assert '5 nodes re-hashed' in result.output
+
+    def test_rehash_container_entry_point(self, run_cli_command):
+        """``verdi node rehash -e aiida.data:core.data_list`` rehashes just the list container."""
+        result = run_cli_command(cmd_node.rehash, ['-f', '-e', 'aiida.data:core.data_list'])
+        assert '1 nodes re-hashed' in result.output
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_cli_node_delete_child_keeps_container(run_cli_command):
+    from aiida.cmdline.commands import cmd_node
+    from aiida.common.exceptions import NotExistent
+    from aiida.orm import DataList, Int, load_node
+
+    container = DataList([Int(1), Int(2)]).store()
+    child_pk = container[0].pk
+    run_cli_command(cmd_node.node_delete, [str(child_pk)], user_input='n', raises=True)
+    assert len(container) == 2
+    run_cli_command(cmd_node.node_delete, ['--force', str(child_pk)])
+    with pytest.raises(NotExistent):
+        load_node(child_pk)
+    assert [member.value for member in container] == [2]
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_cli_node_delete_without_following_members(run_cli_command):
+    from aiida.cmdline.commands import cmd_node
+    from aiida.common.exceptions import NotExistent
+    from aiida.orm import DataList, Int, load_node
+    from aiida.orm.nodes.data.container import is_owned
+
+    container = DataList([Int(1)]).store()
+    root_pk, child_pk = container.pk, container[0].pk
+    args = ['--no-contains-forward', str(root_pk)]
+    run_cli_command(cmd_node.node_delete, [*args, '--dry-run'])
+    assert is_owned(load_node(child_pk))
+    run_cli_command(cmd_node.node_delete, [*args, '--force'])
+    with pytest.raises(NotExistent):
+        load_node(root_pk)
+    assert not is_owned(load_node(child_pk))

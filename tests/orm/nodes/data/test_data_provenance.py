@@ -124,12 +124,57 @@ def test_calcfunction_container_output(aiida_profile_clean):
     assert results.is_stored
 
     # This mirrors ``ProcessLauncher`` for finished processes: outputs are collected as data nodes.
-    outputs = {entry.link_label: entry.node for entry in node.base.links.get_outgoing(node_class=Data)}
+    outputs = {
+        entry.link_label: entry.node
+        for entry in node.base.links.get_outgoing(node_class=Data, include_container_members=False)
+    }
     assert set(outputs) == {'result'}
     assert isinstance(outputs['result'], DataList)
     assert outputs['result'].uuid == results.uuid
     # The stored container plus its two owned children are all data-node rows.
     assert QueryBuilder().append(Data).count() == 3
+
+
+def test_create_links_for_nested_members():
+    """Every newly created member has its own CREATE link, but only the root is an output port."""
+    from aiida.common.links import LinkType
+    from aiida.engine import calcfunction, run_get_node
+    from aiida.orm import load_node
+
+    @calcfunction
+    def make_summary():
+        return DataDict({'numbers': DataList([Int(1)])})
+
+    summary, calculation = run_get_node(make_summary)
+    numbers = summary['numbers']
+    leaf = load_node(numbers[0].pk)
+
+    for node in (summary, numbers, leaf):
+        assert node.base.links.get_incoming(link_type=LinkType.CREATE).one().node == calculation
+        assert node.creator == calculation
+    assert set(calculation.outputs) == {'result'}
+
+
+def test_input_calc_links_for_nested_members():
+    """Nested containers, owned leaves, and references are dependencies, not separate ports."""
+    from aiida.common.links import LinkType
+    from aiida.engine import calcfunction
+
+    @calcfunction
+    def consume(first, second):
+        return Int(first[0][0].value + second[1].value)
+
+    referenced = Int(2).store()
+    container = DataList([DataList([Int(1)]), referenced])
+    result, calculation = consume.run_get_node(container, container)
+
+    assert result.value == 3
+    assert set(calculation.inputs) == {'first', 'second'}
+    assert calculation.inputs.first.uuid == calculation.inputs.second.uuid == container.uuid
+    inputs = calculation.base.links.get_incoming(link_type=LinkType.INPUT_CALC).all_nodes()
+    assert sorted(node.uuid for node in inputs) == sorted(
+        [container.uuid, container.uuid, container[0].uuid, container[0][0].uuid, referenced.uuid]
+    )
 
 
 def test_calcfunction_explicitly_cloned_child_output(aiida_profile_clean):

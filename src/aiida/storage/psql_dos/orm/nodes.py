@@ -10,6 +10,7 @@
 
 import typing as t
 from collections.abc import Iterable, Sequence
+from contextlib import nullcontext
 from datetime import datetime
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -258,21 +259,39 @@ class SqlaNode(entities.SqlaModelEntity[models.DbNode], ExtrasMixin, BackendNode
         if clean:
             self.clean_values()
 
-        session.add(self.model)
+        calculation_inputs = {
+            pk: source
+            for source, kind, _ in links or ()
+            if kind is LinkType.INPUT_CALC and (pk := source.pk) is not None
+        }
+        container_ids = {pk for pk, source in calculation_inputs.items() if _is_container_node_type(source.node_type)}
 
-        if links:
-            for link_triple in links:
+        with self.backend.transaction() if container_ids else nullcontext():
+            session.add(self.model)
+            for link_triple in links or ():
                 self._add_link(*link_triple)
 
-        if not session.in_nested_transaction():
-            try:
-                session.commit()
-            except SQLAlchemyError:
-                session.rollback()
-                raise
-        else:
-            # Make sure the new addition is flushed to, e.g., populate automatic primary keys.
-            session.flush()
+            if container_ids:
+                from aiida.storage.ownership import store_container_input_links
+
+                calculation_id = self.pk
+                assert calculation_id is not None
+                store_container_input_links(
+                    self.backend,
+                    calculation_id=calculation_id,
+                    container_ids=container_ids,
+                    direct_input_ids=set(calculation_inputs),
+                )
+
+            if not session.in_nested_transaction():
+                try:
+                    session.commit()
+                except SQLAlchemyError:
+                    session.rollback()
+                    raise
+            else:
+                # Make sure the new addition is flushed to, e.g., populate automatic primary keys.
+                session.flush()
 
         return self
 

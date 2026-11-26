@@ -87,6 +87,38 @@ def test_ownership_round_trip(tmp_path, aiida_profile_clean, selection):
         assert {node.uuid for node in imported_group.nodes} == original_group_uuids
 
 
+def test_import_preserves_provenance_links_to_owned_members(tmp_path, aiida_profile_clean):
+    """Archive round trips preserve both declared inputs and implicit member dependencies."""
+
+    @calcfunction
+    def produce():
+        return orm.DataList([orm.DataList([orm.Int(1)])])
+
+    @calcfunction
+    def consume(container, leaf):
+        return orm.Int(container[0][0].value + leaf.value)
+
+    root, creator = produce.run_get_node()
+    _, consumer = consume.run_get_node(root, root[0][0])
+    root_uuid, creator_uuid, consumer_uuid = root.uuid, creator.uuid, consumer.uuid
+    path = create_archive([consumer], filename=tmp_path / 'created-container.aiida')
+
+    aiida_profile_clean.reset_storage()
+    import_archive(path, create_group=False)
+
+    imported = orm.load_node(root_uuid)
+    members = (imported, imported[0], imported[0][0])
+    for node in members:
+        assert node.creator.uuid == creator_uuid
+    assert set(orm.load_node(creator_uuid).outputs) == {'result'}
+    consumer = orm.load_node(consumer_uuid)
+    inputs = consumer.base.links.get_incoming(link_type=LinkType.INPUT_CALC).all_nodes()
+    assert sorted(node.uuid for node in inputs) == sorted(node.uuid for node in members)
+    assert set(consumer.inputs) == {'container', 'leaf'}
+    assert consumer.inputs.container.uuid == root_uuid
+    assert consumer.inputs.leaf.uuid == imported[0][0].uuid
+
+
 @pytest.mark.parametrize('selection', ['leaf', 'group', 'nested', 'root-and-leaf', 'root-and-group', 'nested-and-leaf'])
 def test_export_projects_ownership(tmp_path, aiida_profile_clean, selection):
     """Export follows membership to ancestors but does not pull in unselected descendants."""

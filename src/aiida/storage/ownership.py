@@ -23,13 +23,14 @@ import typing as t
 from collections.abc import Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
+from uuid import UUID
 
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from aiida.common import timezone
 from aiida.common.exceptions import IntegrityError
-from aiida.common.links import LinkType
+from aiida.common.links import CONTAINER_MEMBER_LINK_PREFIX, LinkType
 from aiida.orm.entities import EntityTypes
 from aiida.orm.implementation.storage_backend import MembershipDeletion
 from aiida.storage.utils import _create_smarter_in_clause
@@ -61,6 +62,7 @@ __all__ = (
     'is_ownable_node_type',
     'merge_membership',
     'prepare_membership_deletion',
+    'store_container_input_links',
     'store_container_subtree',
     'validate_bulk_node_insert',
     'validate_bulk_node_update',
@@ -527,7 +529,8 @@ def validate_provenance_link_type(value: object) -> None:
 def validate_link_rows(session, node_model, rows: list[dict]) -> None:
     """Reject non-provenance links and disallowed links involving owned nodes.
 
-    Input links may originate at an owned member but no link may target one.
+    Input links may originate at an owned member. Only creation links with reserved
+    member labels may target one.
 
     :raises IntegrityError: on any violation.
     """
@@ -535,9 +538,11 @@ def validate_link_rows(session, node_model, rows: list[dict]) -> None:
     for row in rows:
         link_type = row.get('type')
         validate_provenance_link_type(link_type)
+        member_link = row.get('label', '').startswith(CONTAINER_MEMBER_LINK_PREFIX)
         if link_type not in (LinkType.INPUT_CALC.value, LinkType.INPUT_WORK.value):
             endpoints.add(row['input_id'])
-        endpoints.add(row['output_id'])
+        if not (member_link and link_type == LinkType.CREATE.value):
+            endpoints.add(row['output_id'])
     for endpoint_id in endpoints:
         assert_no_provenance_link_to_owned(session, node_model, endpoint_id=endpoint_id)
 
@@ -632,7 +637,7 @@ def _write_membership(
                 raise IntegrityError(msg)
             resolved_kind = inferred
         if merge:
-            members = _members_to_merge(session, node_model, membership_model, link_model, owner_id, members)
+            members = _members_to_merge(session, node_model, membership_model, link_model, owner, members)
             if not members:
                 return
         validate_ownership_graph(
@@ -672,12 +677,16 @@ def _write_membership(
         session.flush()
 
 
-def _members_to_merge(
-    session, node_model, membership_model, link_model, owner_id: int, members: list[dict]
-) -> list[dict]:
-    """Reuse matching edges and reject changes to existing membership or adoption of linked nodes."""
+def _member_link_label(owner_uuid: str | UUID, child_uuid: str | UUID) -> str:
+    """Use UUIDs to preserve the link label when an archive remaps database IDs."""
+    return f'{CONTAINER_MEMBER_LINK_PREFIX}{owner_uuid}_{child_uuid}'.replace('-', '')
+
+
+def _members_to_merge(session, node_model, membership_model, link_model, owner, members: list[dict]) -> list[dict]:
+    """Reuse matching edges and reject changes to existing membership or adoption of unrelated linked nodes."""
     from sqlalchemy import or_
 
+    owner_id = owner.id
     rows = (
         session.query(membership_model, node_model.owner_id, node_model.node_type)
         .join(node_model, node_model.id == membership_model.child_id)
@@ -706,21 +715,32 @@ def _members_to_merge(
             raise IntegrityError(msg)
         pending.append(spec)
 
-    owned = [spec['child_id'] for spec in pending if not spec.get('reference', False)]
-    if (
-        owned
-        and session.query(link_model.id)
-        .filter(
+    owned = {spec['child_id'] for spec in pending if not spec.get('reference', False)}
+    if owned:
+        owned_ids = tuple(owned)
+        member_uuids = dict(
+            session.query(node_model.id, node_model.uuid)
+            .filter(_create_smarter_in_clause(session, node_model.id, owned_ids))
+            .all()
+        )
+        links = session.query(link_model.input_id, link_model.output_id, link_model.type, link_model.label).filter(
             or_(
-                _create_smarter_in_clause(session, link_model.input_id, owned),
-                _create_smarter_in_clause(session, link_model.output_id, owned),
+                _create_smarter_in_clause(session, link_model.input_id, owned_ids),
+                _create_smarter_in_clause(session, link_model.output_id, owned_ids),
             )
         )
-        .first()
-        is not None
-    ):
-        msg = 'Cannot adopt a node with existing provenance links as a container member.'
-        raise IntegrityError(msg)
+        for source_id, target_id, link_type, label in links:
+            # A partial archive may keep a member's provenance without its owner.
+            member_id = None
+            if link_type == LinkType.CREATE.value and source_id not in owned:
+                member_id = target_id
+            elif link_type == LinkType.INPUT_CALC.value and target_id not in owned:
+                member_id = source_id
+            child_uuid = member_uuids.get(member_id)
+            if child_uuid is not None and label == _member_link_label(owner.uuid, child_uuid):
+                continue
+            msg = 'Cannot adopt a node with existing provenance links as a container member.'
+            raise IntegrityError(msg)
     return pending
 
 
@@ -754,17 +774,19 @@ def store_container_subtree(
     """Persist a subtree in one transaction without involving the ORM.
 
     The caller prepares repository content and recovers in-memory state on failure.
+    If a calculation creates the root, it also creates every newly stored descendant.
 
     :param backend: SQL storage backend.
     :param entities: nonempty sequence of backend entities in post-order (root last).
     :param containers: membership specs, nested containers first.
-    :param root_links: incoming provenance links for the root.
+    :param root_links: incoming links for the root, including its creator if applicable.
     :param clean: whether to clean attributes and extras before storing.
     """
     if not entities:
         msg = 'Cannot store an empty container subtree: at least the ownership root is required.'
         raise IntegrityError(msg)
     root = entities[-1]
+    creator = next((link.node for link in root_links or () if link.link_type is LinkType.CREATE), None)
     with backend.transaction():
         for entity in entities:
             links = root_links if entity is root else None
@@ -789,6 +811,68 @@ def store_container_subtree(
                 raise IntegrityError(msg)
             attach_membership(backend, owner_id, members, kind=spec.kind)
 
+        if creator is not None and len(entities) > 1:
+            backend.bulk_insert(
+                EntityTypes.LINK,
+                [
+                    {
+                        'input_id': creator.pk,
+                        'output_id': member.entity.pk,
+                        'type': LinkType.CREATE.value,
+                        'label': _member_link_label(spec.owner.uuid, member.entity.uuid),
+                    }
+                    for spec in containers
+                    for member in spec.members
+                    if not member.reference
+                ],
+            )
+
+
+def store_container_input_links(
+    backend: t.Any, *, calculation_id: int, container_ids: set[int], direct_input_ids: set[int]
+) -> None:
+    """Record member dependencies within the transaction storing the calculation's port links.
+
+    Walk membership from each container input, including references. The same member needs only
+    one dependency link, even if its container is passed to several ports. A member already
+    linked through a declared port does not need an extra link.
+    """
+    from sqlalchemy.orm import aliased
+
+    session = backend.get_session()
+    node_model, membership_model = backend._ownership_models()
+    owner = aliased(node_model)
+    frontier = container_ids
+    seen = set(direct_input_ids)
+    rows = []
+
+    while frontier:
+        members = (
+            session.query(owner.uuid, node_model.id, node_model.uuid, node_model.node_type)
+            .select_from(membership_model)
+            .join(owner, owner.id == membership_model.owner_id)
+            .join(node_model, node_model.id == membership_model.child_id)
+            .filter(_create_smarter_in_clause(session, membership_model.owner_id, tuple(frontier)))
+        )
+        frontier = set()
+        for owner_uuid, member_id, member_uuid, member_type in members:
+            if member_id in seen:
+                continue
+            seen.add(member_id)
+            rows.append(
+                {
+                    'input_id': member_id,
+                    'output_id': calculation_id,
+                    'type': LinkType.INPUT_CALC.value,
+                    'label': _member_link_label(owner_uuid, member_uuid),
+                }
+            )
+            if is_container_node_type(member_type):
+                frontier.add(member_id)
+
+    if rows:
+        backend.bulk_insert(EntityTypes.LINK, rows)
+
 
 def assert_no_provenance_link_to_owned(session, node_model, *, endpoint_id: int, role: str = 'endpoint') -> None:
     """Reject an owned node at a link endpoint where ownership is not allowed.
@@ -802,6 +886,6 @@ def assert_no_provenance_link_to_owned(session, node_model, *, endpoint_id: int,
     if row is not None and getattr(row, 'owner_id') is not None:
         msg = (
             f'Rejected provenance link to owned {role} node {endpoint_id} '
-            f'(owned by {getattr(row, "owner_id")}). This link type does not permit an owned node at this endpoint.'
+            f'(owned by {getattr(row, "owner_id")}). Use container member provenance links instead.'
         )
         raise IntegrityError(msg)

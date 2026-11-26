@@ -122,6 +122,7 @@ Backups must include this directory.
 `verdi node delete` also deletes the checkpoint files of the nodes it deletes.
 `verdi storage maintain` deletes checkpoint files of sealed nodes.
 `verdi storage maintain --full` also deletes files whose nodes were deleted.
+Without `flock` support, only `verdi storage maintain --full` deletes checkpoint files.
 
 ### Fixes
 

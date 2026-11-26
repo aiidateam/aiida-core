@@ -36,7 +36,7 @@ from aiida.orm.implementation.storage_backend import MembershipDeletion
 from aiida.repository.backend.sandbox import SandboxRepositoryBackend
 from aiida.storage.sqlite_zip import models, orm
 from aiida.storage.sqlite_zip.migrator import get_schema_version_head
-from aiida.storage.sqlite_zip.utils import create_sqla_engine
+from aiida.storage.sqlite_zip.utils import create_sqla_engine, sqlite_transaction
 
 if t.TYPE_CHECKING:
     from aiida.repository.backend.abstract import InfoDictType
@@ -227,25 +227,21 @@ class SqliteTempBackend(StorageBackend):
         session = self.get_session()
         scope = self._push_rollback_scope()
         try:
-            if session.in_nested_transaction():
-                # Already inside an explicit transaction: join it and let the outermost transaction own the commit,
-                # so nested work rolls back together with the outer transaction on failure.
-                with session.begin_nested():
-                    yield session
-            elif session.in_transaction():
-                # An autobegun transaction (for example from preceding reads) is active, but no explicit outer
-                # transaction owns the commit, so commit on successful exit as before.
-                with session.begin_nested():
-                    yield session
-                try:
-                    session.commit()
-                except SQLAlchemyError:
-                    session.rollback()
-                    raise
-            else:
-                with session.begin():
+            with sqlite_transaction(session=session):
+                if session.in_nested_transaction():
+                    # Already inside an explicit transaction: join it and let the outermost transaction own the commit,
+                    # so nested work rolls back together with the outer transaction on failure.
                     with session.begin_nested():
                         yield session
+                else:
+                    # No explicit outer transaction owns the commit, so commit on successful exit.
+                    with session.begin_nested():
+                        yield session
+                    try:
+                        session.commit()
+                    except SQLAlchemyError:
+                        session.rollback()
+                        raise
         except BaseException:
             self._fail_rollback_scope(scope)
             raise

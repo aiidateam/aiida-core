@@ -115,28 +115,29 @@ class AiidaCheckpointPersister(process_persistence.CheckpointPersister):
 
         store = get_manager().get_profile_storage().checkpoint_store
 
-        try:
-            calculation = load_node(pid)
-        except (MultipleObjectsError, NotExistent):
-            msg = f'Failed to load the node for process<{pid}>: {traceback.format_exc()}'
-            raise PersistenceError(msg)
+        with store.retain_files():
+            try:
+                calculation = load_node(pid)
+            except (MultipleObjectsError, NotExistent):
+                msg = f'Failed to load the node for process<{pid}>: {traceback.format_exc()}'
+                raise PersistenceError(msg)
 
-        checkpoint = calculation.checkpoint
+            checkpoint = calculation.checkpoint
 
-        if checkpoint is None:
-            msg = f'Calculation<{calculation.pk}> does not have a saved checkpoint'
-            raise PersistenceError(msg)
+            if checkpoint is None:
+                msg = f'Calculation<{calculation.pk}> does not have a saved checkpoint'
+                raise PersistenceError(msg)
 
-        if not checkpoint.startswith(_PICKLE_PREFIX):
-            msg = f'Process<{pid}> has an unsupported checkpoint format.'
-            raise PersistenceError(msg)
+            if not checkpoint.startswith(_PICKLE_PREFIX):
+                msg = f'Process<{pid}> has an unsupported checkpoint format.'
+                raise PersistenceError(msg)
 
-        try:
-            data = store.read(node_uuid=calculation.uuid, digest=checkpoint.removeprefix(_PICKLE_PREFIX))
-            payload = _checkpoint_pickle.loads_unsafe(data)
-        except Exception:
-            msg = f'Failed to load the checkpoint for process<{pid}>: {traceback.format_exc()}'
-            raise PersistenceError(msg)
+            try:
+                data = store.read(node_uuid=calculation.uuid, digest=checkpoint.removeprefix(_PICKLE_PREFIX))
+                payload = _checkpoint_pickle.loads_unsafe(data)
+            except Exception:
+                msg = f'Failed to load the checkpoint for process<{pid}>: {traceback.format_exc()}'
+                raise PersistenceError(msg)
 
         return payload
 

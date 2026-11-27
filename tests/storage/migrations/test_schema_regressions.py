@@ -8,12 +8,15 @@
 """Schema regression tests shared by storage migration backends."""
 
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
-from alembic.command import upgrade
+from alembic.command import stamp, upgrade
 
+from aiida.manage.configuration import Profile
+from aiida.storage.sqlite_zip.backend import SqliteZipBackend
 from aiida.storage.sqlite_zip.migrator import _alembic_connect, list_versions
-from aiida.storage.sqlite_zip.utils import create_sqla_engine
+from aiida.storage.sqlite_zip.utils import DB_FILENAME, create_sqla_engine
 from tests.storage.migrations.utils import reflect_schema
 
 PROFILE_MAIN_VERSIONS = ('main_0001', 'main_0002', 'main_0003')
@@ -34,16 +37,38 @@ def _check_main_schema(version: str, backend: str, profile, data_regression) -> 
         )
 
 
-def _check_initialised_schema(backend: str, profile, data_regression) -> None:
-    """Check that a freshly initialised profile storage matches its migration head."""
-    migrator_class = profile.storage_cls.migrator
-    with migrator_class(profile) as migrator:
-        head_version = migrator.get_schema_version_head()
+def _reflect_initialised_profile_schema(profile: Profile) -> tuple[str, dict]:
+    """Return the head revision and schema of a freshly initialised profile."""
+    with profile.storage_cls.migrator(profile) as migrator:
         migrator.initialise()
-        data_regression.check(
-            reflect_schema(migrator.connection),
-            fullpath=REFERENCE_SCHEMAS / f'{backend}_{head_version}.yml',
-        )
+        return migrator.get_schema_version_head(), reflect_schema(migrator.connection)
+
+
+def _reflect_initialised_archive_schema(tmp_path: Path) -> tuple[str, dict]:
+    """Return the head revision and schema of a freshly initialised archive."""
+    head_version = SqliteZipBackend.version_head()
+    archive_path = tmp_path / 'archive.aiida'
+    SqliteZipBackend.initialise(SqliteZipBackend.create_profile(archive_path))
+    with ZipFile(archive_path) as archive:
+        database_path = Path(archive.extract(DB_FILENAME, tmp_path))
+
+    with _alembic_connect(database_path) as config:
+        # Fresh archives record the revision in metadata.json. Stamp the extracted
+        # copy so it has the same bookkeeping table as the migration snapshot.
+        stamp(config, head_version)
+        connection = config.attributes['connection']
+        # Fresh archives can inherit this unused profile table from the shared models.
+        connection.exec_driver_sql('DROP TABLE IF EXISTS db_dbsetting')
+        schema = reflect_schema(connection)
+
+    # Migrations use CHAR(32) for UUIDs; the models use VARCHAR(32). Both
+    # declarations have TEXT affinity in SQLite.
+    for columns in schema['columns'].values():
+        for column in columns:
+            if column['name'] == 'uuid' and column['type'] == 'VARCHAR(32)':
+                column['type'] = 'CHAR(32)'
+
+    return head_version, schema
 
 
 @pytest.mark.parametrize('version', PROFILE_MAIN_VERSIONS)
@@ -52,9 +77,18 @@ def test_profile_main(version, migration_backend, migration_profile, data_regres
     _check_main_schema(version, migration_backend, migration_profile, data_regression)
 
 
-def test_initialised_schema_matches_head(migration_backend, migration_profile, data_regression):
-    """Test that a freshly initialized storage matches its migration head schema."""
-    _check_initialised_schema(migration_backend, migration_profile, data_regression)
+@pytest.mark.parametrize(
+    'backend', (pytest.param('psql_dos', marks=pytest.mark.requires_psql), 'sqlite_dos', 'sqlite_zip')
+)
+def test_initialised_schema_matches_head(backend, request, tmp_path, data_regression):
+    """Check that fresh storage matches the reference schema produced by its head migration."""
+    if backend == 'sqlite_zip':
+        version, schema = _reflect_initialised_archive_schema(tmp_path)
+    else:
+        profile = request.getfixturevalue(f'{backend}_migration_profile')
+        version, schema = _reflect_initialised_profile_schema(profile)
+
+    data_regression.check(schema, fullpath=REFERENCE_SCHEMAS / f'{backend}_{version}.yml')
 
 
 @pytest.mark.parametrize('version', [version for version in list_versions() if version.startswith('main')])

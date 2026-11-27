@@ -21,6 +21,7 @@ from aiida import get_profile
 from aiida.storage.psql_dos.utils import create_sqlalchemy_engine
 from aiida.storage.sqlite_zip import models, utils
 from aiida.storage.sqlite_zip.migrator import get_schema_version_head, migrate
+from tests.storage.migrations.utils import reflect_foreign_keys
 from tests.utils.archives import get_archive_file
 
 
@@ -127,17 +128,11 @@ def diff_schemas(psql_insp: Inspector, sqlite_insp: Inspector):
             if uq_constraint not in psql_uq_constraints:
                 diffs.setdefault(table_name, {}).setdefault('uq_constraints', {})[uq_constraint] = 'additional'
 
-        # Compare the local columns, referenced table, and referenced columns, not
-        # the foreign key constraint name. This works around a likely bug in
-        # SQLAlchemy's SQLite inspector: it detects inline REFERENCES constraints
-        # but does not recover their names from the stored Data Definition Language
-        # (DDL) statement. For example:
-        #     CREATE TABLE child (parent_id INTEGER CONSTRAINT fk_parent REFERENCES parent (id));
-        # Compare parent_id -> parent(id), not the constraint name fk_parent.
         def foreign_keys(inspector: Inspector) -> set[str]:
             return {
-                f'{",".join(fk["constrained_columns"])} -> {fk["referred_table"]}({",".join(fk["referred_columns"])})'
-                for fk in inspector.get_foreign_keys(table_name)
+                f'{fk["name"]}: {",".join(fk["constrained_columns"])} -> '
+                f'{fk["referred_table"]}({",".join(fk["referred_columns"])})'
+                for fk in reflect_foreign_keys(inspector, table_name)
             }
 
         psql_fk_constraints = foreign_keys(psql_insp)

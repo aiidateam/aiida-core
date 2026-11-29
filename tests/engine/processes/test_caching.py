@@ -4,7 +4,7 @@ import pytest
 
 from aiida.engine import Process, calcfunction, run
 from aiida.manage import enable_caching
-from aiida.orm import CalcJobNode, DataDict, Int
+from aiida.orm import CalcJobNode, DataDict, DataList, Int
 
 
 class NestedOutputsProcess(Process):
@@ -40,8 +40,51 @@ def test_caching_nested_output_namespace():
 
 
 @calcfunction
+def _create_container_for_cache_test() -> dict[str, DataList | Int]:
+    return {'tree': DataList([DataDict({'value': Int(1)}), Int(2)]), 'plain': Int(3)}
+
+
+@calcfunction
 def _first_dict_value_for_cache_test(container: DataDict) -> Int:
     return Int(next(iter(container.values())).value)
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_process_cache_clones_container_output_tree():
+    """Replay clones each output root once and recreates the member provenance."""
+    from aiida.common.links import LinkType
+
+    with enable_caching():
+        original, source = _create_container_for_cache_test.run_get_node()
+        result, cached = _create_container_for_cache_test.run_get_node()
+
+    assert cached.base.caching.get_cache_source() == source.uuid
+    assert set(result) == {'tree', 'plain'}
+    tree = result['tree']
+    assert (tree[0]['value'].value, tree[1].value, result['plain'].value) == (1, 2, 3)
+    assert cached.outputs.tree.uuid == tree.uuid
+    assert cached.outputs.plain.uuid == result['plain'].uuid
+
+    nodes = (tree, tree[0], tree[0]['value'], tree[1], result['plain'])
+    outgoing = cached.base.links.get_outgoing(link_type=LinkType.CREATE).all()
+    assert sorted(entry.node.uuid for entry in outgoing) == sorted(node.uuid for node in nodes)
+    assert all(node.creator.uuid == cached.uuid for node in nodes)
+    assert {node.uuid for node in nodes}.isdisjoint(
+        entry.node.uuid for entry in source.base.links.get_outgoing(link_type=LinkType.CREATE)
+    )
+    assert tree.uuid != original['tree'].uuid
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_process_cache_skips_container_output_without_recorded_hash():
+    """A container whose membership hash was invalidated cannot be replayed."""
+    with enable_caching():
+        original = _create_container_for_cache_test()
+        original['tree'].base.caching.clear_hash()
+        result, calc = _create_container_for_cache_test.run_get_node()
+
+    assert calc.base.caching.get_cache_source() is None
+    assert result['tree'][0]['value'].value == 1
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')

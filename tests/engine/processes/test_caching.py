@@ -1,8 +1,10 @@
 """Test the caching functionality for a :class:`aiida.engine.processes.process.Process`."""
 
-from aiida.engine import Process, run
+import pytest
+
+from aiida.engine import Process, calcfunction, run
 from aiida.manage import enable_caching
-from aiida.orm import CalcJobNode, Int
+from aiida.orm import CalcJobNode, DataDict, Int
 
 
 class NestedOutputsProcess(Process):
@@ -35,3 +37,39 @@ def test_caching_nested_output_namespace():
     assert list(outputs.keys()) == ['nested']
     assert list(outputs['nested'].keys()) == ['a']
     assert isinstance(outputs['nested']['a'], Int)
+
+
+@calcfunction
+def _first_dict_value_for_cache_test(container: DataDict) -> Int:
+    return Int(next(iter(container.values())).value)
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_process_cache_reuses_equivalent_container_inputs():
+    """Distinct container and member UUIDs do not prevent a cache hit."""
+    first = DataDict({'a': Int(1), 'b': Int(2)})
+    second = first.clone()
+
+    with enable_caching():
+        _, original = _first_dict_value_for_cache_test.run_get_node(first)
+        result, cached = _first_dict_value_for_cache_test.run_get_node(second)
+
+    assert cached.base.caching.get_cache_source() == original.uuid
+    assert result.value == 1
+    assert cached.inputs.container.uuid == second.uuid
+    assert {entry.node.uuid for entry in cached.base.links.get_incoming()} == {
+        second.uuid,
+        second['a'].uuid,
+        second['b'].uuid,
+    }
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_process_cache_does_not_equate_dict_input_orders():
+    """Calculations can observe dictionary insertion order."""
+    with enable_caching():
+        assert _first_dict_value_for_cache_test(DataDict({'a': Int(1), 'b': Int(2)})).value == 1
+        result, calc = _first_dict_value_for_cache_test.run_get_node(DataDict({'b': Int(2), 'a': Int(1)}))
+
+    assert calc.base.caching.get_cache_source() is None
+    assert result.value == 2

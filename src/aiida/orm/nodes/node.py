@@ -939,7 +939,8 @@ class Node(Entity['BackendNode', NodeCollection['Node']], metaclass=AbstractNode
 
     def _add_outputs_from_cache(self, cache_node: Node) -> None:
         """Replicate the output links and nodes from the cached node onto this node."""
-        for entry in cache_node.base.links.get_outgoing(link_type=LinkType.CREATE):
+        # Storing a cloned container root recreates its member links with the new UUIDs.
+        for entry in cache_node.base.links.get_outgoing(link_type=LinkType.CREATE, include_container_members=False):
             new_node = entry.node.clone()
             new_node.base.links.add_incoming(self, link_type=LinkType.CREATE, link_label=entry.link_label)
             new_node.store()

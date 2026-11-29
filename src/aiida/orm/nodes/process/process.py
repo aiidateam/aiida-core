@@ -73,10 +73,15 @@ class ProcessNodeCaching(NodeCaching):
             if stored_hash is None or stored_hash != self.compute_hash():
                 return False
 
-        if self._node.base.links.get_outgoing(
-            node_class=DataContainer, link_type=(LinkType.CREATE, LinkType.RETURN), only_uuid=True
-        ):
-            return False
+        outputs = self._node.base.links.get_outgoing(
+            node_class=DataContainer, link_type=LinkType.CREATE, include_container_members=False
+        )
+        for entry in outputs:
+            # Membership edits invalidate the root hash; older archives may have a stale hash.
+            caching = entry.node.base.caching
+            stored_hash = caching.get_hash()
+            if stored_hash is None or stored_hash != caching.compute_hash():
+                return False
 
         try:
             process_class = self._node.process_class

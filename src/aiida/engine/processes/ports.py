@@ -24,6 +24,7 @@ from aiida.engine.processes.generic import ports
 from aiida.engine.processes.generic.ports import breadcrumbs_to_port
 from aiida.engine.processes.port_model import _is_a_plain_class, _is_structured, _namespace_value, _without_marks
 from aiida.orm import Bool, Dict, EnumData, Float, Int, List, Node, Str, from_aiida_type, to_aiida_type
+from aiida.orm.nodes.data.container import DataDict, DataList
 from aiida.orm.nodes.data.data import Data
 
 __all__ = (
@@ -36,6 +37,7 @@ __all__ = (
     'WithNonDb',
     'WithSerialize',
 )
+
 
 OutputPort = ports.OutputPort
 
@@ -168,6 +170,68 @@ def _is_union(annotation: t.Any) -> bool:
     return t.get_origin(annotation) in (t.Union, UnionType)
 
 
+def _check_member_type(declared: object) -> None:
+    """Reject member declarations that cannot describe a data node."""
+    if _is_union(declared) or t.get_origin(declared) in (DataList, DataDict):
+        for member in t.get_args(declared):
+            _check_member_type(member)
+    elif not isinstance(declared, type) or not issubclass(declared, Data):
+        msg = f'container member types must be Data classes or nested container types, not {declared!r}'
+        raise TypeError(msg)
+
+
+def _member_type_error(value: object, declared: t.Any, path: str) -> str | None:
+    """Find the first member type mismatch within one container declaration."""
+    origin = t.get_origin(declared)
+    if _is_union(declared):
+        if any(_member_type_error(value, alternative, path) is None for alternative in t.get_args(declared)):
+            return None
+    elif isinstance(value, declared if origin is None else origin):
+        if origin is None:
+            return None
+        (member_type,) = t.get_args(declared)
+        assert isinstance(value, (DataList, DataDict))
+        members = value.items() if isinstance(value, DataDict) else enumerate(value)
+        for key, member in members:
+            if (error := _member_type_error(member, member_type, f'{path}[{key!r}]')) is not None:
+                return error
+        return None
+    expected = getattr(declared, '__name__', str(declared)) if origin is None else str(declared)
+    return f'{path}: expected {expected}, got {type(value).__name__}'
+
+
+def with_container_validation(options: dict[str, t.Any]) -> dict[str, t.Any]:
+    """Translate parameterized container types into outer classes and a member validator."""
+    declared = options.get('valid_type')
+    entries = declared if isinstance(declared, (tuple, list)) else (declared,)
+    alternatives = tuple(item for entry in entries for item in (t.get_args(entry) if _is_union(entry) else (entry,)))
+    if not any(t.get_origin(item) in (DataList, DataDict) for item in alternatives):
+        return options
+
+    for item in alternatives:
+        if t.get_origin(item) in (DataList, DataDict):
+            _check_member_type(item)
+        elif not isinstance(item, type):
+            msg = f'expected a plain class or a parameterized DataList or DataDict, not {item!r}'
+            raise TypeError(msg)
+
+    validator: ports.VALIDATOR_TYPE | None = options.get('validator')
+    by_type = tuple((t.get_origin(item) or item, item) for item in alternatives)
+
+    def validate_members(value: object, port: ports.Port) -> str | None:
+        first_error = None
+        for outer, alternative in by_type:
+            if isinstance(value, outer):
+                error = _member_type_error(value, alternative, port.name)
+                if error is None:
+                    return None if validator is None else ports.call_validator(validator, value, port)
+                if first_error is None:
+                    first_error = error
+        return first_error
+
+    return {**options, 'valid_type': tuple(dict.fromkeys(outer for outer, _ in by_type)), 'validator': validate_members}
+
+
 class InputPort(WithMetadata, WithSerialize, WithNonDb, ports.InputPort):
     """Subclass of :class:`aiida.engine.processes.generic.ports.InputPort` with serialization and non-database support.
 
@@ -191,9 +255,7 @@ class InputPort(WithMetadata, WithSerialize, WithNonDb, ports.InputPort):
                 )
                 warnings.warn(UserWarning(message))
 
-        # A union declares a flat set of plain classes; expand it so downstream `isinstance`
-        # and `issubclass` checks only ever see plain classes. Real parametrized generics
-        # like `list[int]` keep their origin and are still rejected below.
+        # Expand unions before handling optional inputs and parameterized containers.
         declared_raw: t.Any = kwargs.get('valid_type')
         raw_entries: Sequence[t.Any] = declared_raw if isinstance(declared_raw, (tuple, list)) else (declared_raw,)
         if any(_is_union(entry) for entry in raw_entries):
@@ -214,16 +276,16 @@ class InputPort(WithMetadata, WithSerialize, WithNonDb, ports.InputPort):
             kwargs['valid_type'] = tuple(dict.fromkeys(kwargs['valid_type']))
 
         declared = kwargs.get('valid_type', ())
-        entries = declared if isinstance(declared, (tuple, list)) else (declared,)
+        entries: Sequence[object] = declared if isinstance(declared, (tuple, list)) else (declared,)
         for entry in entries:
-            if t.get_origin(entry) is not None:
+            if t.get_origin(entry) not in (None, DataList, DataDict):
                 msg = (
-                    f'valid types for port `{args[0]}` must be plain classes, not `{entry}`; '
-                    'check elements in the task body instead.'
+                    f'valid types for port `{args[0]}` must be plain classes or parameterized '
+                    f'DataList or DataDict, not `{entry}`.'
                 )
                 raise TypeError(msg)
 
-        super().__init__(*args, **kwargs)
+        super().__init__(*args, **with_container_validation(kwargs))
 
     def prepare(self, value: t.Any) -> PreparedInputs:
         """Convert a filled input to its runtime type without coercing unrelated values.

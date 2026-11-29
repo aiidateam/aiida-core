@@ -15,6 +15,7 @@ import dataclasses
 import typing as t
 from collections.abc import Callable, Mapping
 
+from aiida.common.lang import override
 from aiida.engine.processes.exit_code import ExitCode, ExitCodesNamespace
 from aiida.engine.processes.generic import spec
 from aiida.engine.processes.generic.ports import UNSPECIFIED
@@ -32,6 +33,7 @@ from aiida.engine.processes.ports import (
     _infer_node_types,
     _infer_runtime_types,
     _is_storable,
+    with_container_validation,
 )
 from aiida.orm import Dict, to_aiida_type
 from aiida.orm.nodes.data.data import Data
@@ -164,6 +166,11 @@ class ProcessSpec(spec.ProcessSpec):
     def __init__(self) -> None:
         super().__init__()
         self._exit_codes = ExitCodesNamespace()
+
+    @override
+    def output(self, name: str, **kwargs: t.Any) -> None:
+        """Define an output port, translating container member types into a validator."""
+        super().output(name, **with_container_validation(kwargs))
 
     def input_namespace_from(
         self,

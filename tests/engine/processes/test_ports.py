@@ -15,6 +15,7 @@ import pytest
 from aiida import orm
 from aiida.common.extendeddicts import AttributesFrozendict
 from aiida.engine.processes.ports import InputPort, PortNamespace
+from aiida.engine.processes.process_spec import ProcessSpec
 
 pytestmark = pytest.mark.presto
 
@@ -148,8 +149,37 @@ def test_namespace_validate_accepts_empty_inputs() -> None:
     assert namespace.validate(()) is None
 
 
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize('direction', ['input', 'output'])
+def test_nested_container_valid_type(direction: str) -> None:
+    """Named ports check nested members and report the offending key and index."""
+    spec = ProcessSpec()
+    declare, namespace = (spec.input, spec.inputs) if direction == 'input' else (spec.output, spec.outputs)
+    declare('batches', valid_type=orm.DataDict[orm.DataList[orm.Int | orm.Float]])
+
+    good = orm.DataDict({'batch.1': orm.DataList([orm.Int(1), orm.Float(2.0)]), 'empty': orm.DataList()})
+    bad = orm.DataDict({'batch.1': orm.DataList([orm.Int(1), orm.Str('wrong')])})
+    if direction == 'input':
+        prepared = spec.inputs.prepare({'batches': good})
+        assert prepared.runtime['batches'] is good
+        assert prepared.sources['batches'] is good
+
+    assert namespace.validate({'batches': good}) is None
+    assert namespace.validate({'batches': orm.load_node(good.store().pk)}) is None
+    error = namespace.validate({'batches': bad})
+    assert error is not None
+    assert "batches['batch.1'][1]" in str(error)
+    assert 'got Str' in str(error)
+
+
+def test_container_valid_type_rejects_non_node_members() -> None:
+    """A malformed member declaration fails when the port is defined."""
+    with pytest.raises(TypeError, match='container member types must be Data classes'):
+        InputPort('batches', valid_type=orm.DataDict[orm.DataList[int]])
+
+
 def test_parametrized_valid_type_rejected() -> None:
-    """A parametrized generic cannot declare port types; `isinstance` needs plain classes."""
+    """Unrelated parametrized generics cannot declare port types."""
     with pytest.raises(TypeError, match='must be plain classes'):
         InputPort('x', valid_type=list[int])
 

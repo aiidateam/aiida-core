@@ -80,6 +80,14 @@ VALIDATOR_SIGNATURE_DEPRECATION_WARNING = """the validator `{}` has a signature 
 VALIDATOR_TYPE = Callable[[t.Any, 'Port'], str | None]
 
 
+def call_validator(validator: VALIDATOR_TYPE, value: object, port: Port) -> str | None:
+    """Run a port validator, including validators with the legacy one-argument signature."""
+    if len(inspect.getfullargspec(validator).args) == 1:
+        warnings.warn(VALIDATOR_SIGNATURE_DEPRECATION_WARNING.format(validator.__name__))
+        return validator(value)  # type: ignore[call-arg]
+    return validator(value, port)
+
+
 class PortValidationError(Exception):
     """Error when validation fails on a port"""
 
@@ -253,12 +261,7 @@ class Port:
             )
 
         if not validation_error and self.validator is not None and value is not UNSPECIFIED:
-            spec = inspect.getfullargspec(self.validator)
-            if len(spec[0]) == 1:
-                warnings.warn(VALIDATOR_SIGNATURE_DEPRECATION_WARNING.format(self.validator.__name__))
-                result = self.validator(value)  # type: ignore[call-arg]
-            else:
-                result = self.validator(value, self)
+            result = call_validator(self.validator, value, self)
             if result is not None:
                 assert isinstance(result, str), 'Validator returned non string type'
                 validation_error = result

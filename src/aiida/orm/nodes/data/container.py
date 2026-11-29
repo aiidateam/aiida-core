@@ -80,11 +80,7 @@ def is_owned(node: Node) -> bool:
 
 
 class ContainerCaching(NodeCaching):
-    """Hash nested member content rather than node identity.
-
-    List order contributes to the hash; dictionary insertion order does not.
-    A process can observe dictionary order, so this hash is unsafe for cache reuse.
-    """
+    """Hash ordered membership and nested member content rather than node identity."""
 
     @override
     def get_objects_to_hash(self) -> dict[str, t.Any]:
@@ -92,7 +88,6 @@ class ContainerCaching(NodeCaching):
         objects = super().get_objects_to_hash()
         node = self._node
         assert isinstance(node, DataContainer)
-        node._ensure_materialized()
         objects['members'] = node._hashable_members()
         return objects
 
@@ -132,10 +127,18 @@ class DataContainer(Data):
         """Record a copied or reloaded member (``key`` is ``None`` for lists)."""
         raise NotImplementedError
 
-    @abstractmethod
-    def _hashable_members(self) -> t.Any:
-        """Return member content hashes without owner IDs or child UUIDs."""
-        raise NotImplementedError
+    def _hashable_members(self) -> list[tuple[str | None, bool, str | None]]:
+        """Return ordered keys, ownership flags, and content hashes without node IDs."""
+        self._ensure_materialized()
+        stored = self.is_stored
+        return [
+            (
+                key,
+                self._owns(child) if stored else not child.is_stored,
+                child.base.caching._compute_hash(ignore_errors=False),
+            )
+            for key, child in self._iter_positioned()
+        ]
 
     # -- loading / materialization --
 
@@ -539,10 +542,6 @@ class DataList(DataContainer):
         for child in self._container_entries:
             yield None, child
 
-    def _hashable_members(self) -> list[str | None]:
-        self._ensure_materialized()
-        return [child.base.caching._compute_hash() for child in self._container_entries]
-
     def __len__(self) -> int:
         self._ensure_materialized()
         return len(self._container_entries)
@@ -672,10 +671,6 @@ class DataDict(DataContainer):
     def _iter_positioned(self) -> Iterator[tuple[str, Node]]:
         self._ensure_materialized()
         yield from self._container_entries.items()
-
-    def _hashable_members(self) -> dict[str, str | None]:
-        self._ensure_materialized()
-        return {key: child.base.caching._compute_hash() for key, child in self._container_entries.items()}
 
     def __len__(self) -> int:
         self._ensure_materialized()

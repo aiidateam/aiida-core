@@ -19,6 +19,7 @@ from aiida.common.lang import classproperty
 from aiida.common.links import LinkType
 from aiida.common.processes import ProcessState
 from aiida.orm.nodes.caching import NodeCaching
+from aiida.orm.nodes.data.container import DataContainer
 from aiida.orm.nodes.links import NodeLinks
 from aiida.orm.nodes.node import Node
 from aiida.orm.pydantic import OrmMetadataField
@@ -48,12 +49,10 @@ class ProcessNodeCaching(NodeCaching):
         if disable_cache:
             return False
 
-        return super().should_use_cache() and not self._has_container_inputs()
+        return super().should_use_cache()
 
     def _has_container_inputs(self) -> bool:
         """Return whether the process has a container among its stored or pending inputs."""
-        from aiida.orm.nodes.data.container import DataContainer
-
         inputs = self._node.base.links.get_incoming(
             link_type=(LinkType.INPUT_CALC, LinkType.INPUT_WORK), include_container_members=False
         )
@@ -65,14 +64,16 @@ class ProcessNodeCaching(NodeCaching):
 
         :returns: True if this process node is valid to be used for caching, False otherwise
         """
-        from aiida.orm.nodes.data.container import DataContainer
-
         if not (super().is_valid_cache and self._node.is_finished and self._node.is_sealed):
             return False
 
-        # Membership may change after the run (e.g. deleting a member), so the recorded
-        # inputs and outputs may no longer describe what the original run consumed or produced.
-        if self._has_container_inputs() or self._node.base.links.get_outgoing(
+        if self._has_container_inputs():
+            # Archive merges can change membership without updating the process's recorded hash.
+            stored_hash = self.get_hash()
+            if stored_hash is None or stored_hash != self.compute_hash():
+                return False
+
+        if self._node.base.links.get_outgoing(
             node_class=DataContainer, link_type=(LinkType.CREATE, LinkType.RETURN), only_uuid=True
         ):
             return False
@@ -107,7 +108,9 @@ class ProcessNodeCaching(NodeCaching):
         res.update(
             {
                 'inputs': {
-                    entry.link_label: entry.node.base.caching.compute_hash()
+                    entry.link_label: entry.node.base.caching.compute_hash(
+                        ignore_errors=not isinstance(entry.node, DataContainer)
+                    )
                     for entry in self._node.base.links.get_incoming(
                         link_type=(LinkType.INPUT_CALC, LinkType.INPUT_WORK), include_container_members=False
                     )

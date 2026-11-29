@@ -586,12 +586,16 @@ def test_list_hash_order_sensitive():
     assert first.base.caching.get_hash() != second.base.caching.get_hash()
 
 
-def test_dict_hash_order_insensitive():
-    first = DataDict({'a': Int(1), 'b': Int(2)})
-    second = DataDict({'b': Int(2), 'a': Int(1)})
-    first.store()
-    second.store()
-    assert first.base.caching.get_hash() == second.base.caching.get_hash()
+def test_dict_hash_order_sensitive():
+    first = DataDict({'a': Int(1), 'b': Int(2)}).store()
+    second = DataDict({'b': Int(2), 'a': Int(1)}).store()
+    assert first.base.caching.get_hash() != second.base.caching.get_hash()
+
+
+def test_list_hash_distinguishes_owned_members_from_references():
+    owned = DataList([Int(1)]).store()
+    referenced = DataList([Int(1).store()]).store()
+    assert owned.base.caching.get_hash() != referenced.base.caching.get_hash()
 
 
 def test_empty_hash_ignores_previous_members():

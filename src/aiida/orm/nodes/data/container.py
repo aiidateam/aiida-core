@@ -39,6 +39,8 @@ if t.TYPE_CHECKING:
 
 __all__ = ('DataContainer', 'DataDict', 'DataList')
 
+_Member = t.TypeVar('_Member', bound=Data)
+
 
 @contextlib.contextmanager
 def _joined_transaction(backend: t.Any) -> Iterator[None]:
@@ -509,7 +511,7 @@ class DataContainer(Data):
 
 
 @t.final
-class DataList(DataContainer):
+class DataList(DataContainer, t.Generic[_Member]):
     """An ordered container that retains each member's node identity.
 
     On storage, the list owns unstored nodes and references stored standalone leaf
@@ -628,7 +630,7 @@ class DataList(DataContainer):
 
 
 @t.final
-class DataDict(DataContainer):
+class DataDict(DataContainer, t.Generic[_Member]):
     """An insertion-ordered mapping from literal string keys to data nodes.
 
     On storage, the dictionary owns unstored nodes and references stored standalone

@@ -104,7 +104,9 @@ def is_data_node_type(node_type: str | None) -> bool:
 
 
 def is_ownable_node_type(node_type: str | None) -> bool:
-    """Recognize leaf data or nested containers by their stored type, without loading plugins."""
+    """Recognize eligible members by stored type, excluding built-in codes without loading plugins."""
+    if isinstance(node_type, str) and node_type.startswith('data.core.code.'):
+        return False
     return is_data_node_type(node_type) or is_container_node_type(node_type)
 
 
@@ -136,7 +138,7 @@ def validate_membership_spec(
         msg = f'Ineligible owner node type: {owner_node_type!r}. Only containers may own nodes.'
         raise IntegrityError(msg)
     if not is_ownable_node_type(child_node_type):
-        msg = f'Ineligible child node type: {child_node_type!r}. Only data nodes and containers may be owned.'
+        msg = f'Ineligible child node type: {child_node_type!r}. Only non-code data nodes may be container members.'
         raise IntegrityError(msg)
     if not isinstance(position, int) or isinstance(position, bool) or position < 0:
         msg = f'Invalid membership position: {position!r}. Position must be an integer >= 0.'

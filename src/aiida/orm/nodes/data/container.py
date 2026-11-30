@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import io
 import typing as t
 from abc import abstractmethod
 from collections.abc import Iterator, Mapping
@@ -366,7 +365,8 @@ class DataContainer(Data):
                 'extras': copy.deepcopy(node.base.extras.all),
                 'incoming_links': node.base.links.incoming_cache.copy(),
                 'repository_metadata': copy.deepcopy(node.backend_entity.repository_metadata),
-                'repository_content': node.base.repository.serialize_content(),
+                # Keep the original sandbox alive until the enclosing transaction finishes.
+                'repository': node.base.repository._repository,
                 'label': node.label,
                 'description': node.description,
                 'owner_id': getattr(bare_model, 'owner_id', None),
@@ -405,10 +405,6 @@ class DataContainer(Data):
         Database rollback does not undo repository writes; unreferenced objects are
         left for storage maintenance.
         """
-        from aiida.manage import get_config_option
-        from aiida.repository import Repository
-        from aiida.repository.backend import SandboxRepositoryBackend
-
         get_session = getattr(self.backend, 'get_session', None)
         try:
             session = get_session() if callable(get_session) else None
@@ -442,11 +438,7 @@ class DataContainer(Data):
                 node.backend_entity.repository_metadata = copy.deepcopy(state['repository_metadata'])
             except Exception:
                 pass
-            sandbox = get_config_option('storage.sandbox') or None
-            repository = Repository(backend=SandboxRepositoryBackend(sandbox))
-            for filepath, content in state['repository_content'].items():
-                repository.put_object_from_filelike(io.BytesIO(content), str(filepath))
-            node.base.repository._repository = repository
+            node.base.repository._repository = state['repository']
             node.label = state['label']
             node.description = state['description']
 

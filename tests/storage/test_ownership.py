@@ -15,8 +15,9 @@ from sqlalchemy.orm import Session
 
 from aiida.common import exceptions
 from aiida.common.links import LinkType
-from aiida.orm import Data
+from aiida.orm import CalcJobNode, Data, load_node
 from aiida.orm.entities import EntityTypes
+from aiida.orm.utils.links import LinkTriple
 from aiida.storage import ownership
 from aiida.storage.ownership import (
     expand_ownership_closure,
@@ -450,6 +451,26 @@ class TestAtomicAttach:
                     [{'input_id': input_id, 'output_id': output_id, 'label': 'x', 'type': link_type.value}],
                     allow_defaults=True,
                 )
+
+    def test_store_with_invalid_link_does_not_persist_calculation(self, backend) -> None:
+        owner, children = _make_graph(child_types=(FLOAT_TYPE,))
+        ownership.attach_membership(backend, owner.pk, _specs(children))
+        standalone = Data().store()
+        calculation = CalcJobNode().backend_entity
+        uuid = calculation.uuid
+        links = [
+            LinkTriple(standalone, LinkType.INPUT_CALC, 'standalone'),
+            LinkTriple(children[0], LinkType.RETURN, 'invalid'),
+        ]
+
+        assert not backend.in_transaction
+        with pytest.raises(exceptions.IntegrityError, match='owned source'):
+            calculation.store(links)
+
+        witness = Data().store()
+        assert load_node(witness.uuid).pk == witness.pk
+        with pytest.raises(exceptions.NotExistent):
+            load_node(uuid)
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')

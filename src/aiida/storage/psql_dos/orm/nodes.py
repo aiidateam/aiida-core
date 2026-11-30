@@ -195,32 +195,39 @@ class SqlaNode(entities.SqlaModelEntity[models.DbNode], ExtrasMixin, BackendNode
         if not source.is_stored:
             raise exceptions.ModificationNotAllowed('source node has to be stored when adding a link from it')
 
-        self._add_link(source, link_type, link_label)
+        self._validate_link(source.pk, link_type)
+        self._insert_link(source.pk, link_type, link_label)
         if not session.in_nested_transaction():
             session.commit()
         else:
             # Join the ambient transaction so the link rolls back together with it; the outermost transaction owns
-            # the commit. The link row was already flushed by the savepoint in `_add_link`.
+            # the commit. The link row was already flushed by the savepoint in `_insert_link`.
             session.flush()
 
-    def _add_link(self, source, link_type, link_label):
-        """Add a single link"""
+    def _validate_link(self, source_id: int | None, link_type: LinkType) -> None:
+        """Validate an ordinary provenance link before staging any rows."""
         from aiida.storage import ownership as ownership_contract
 
         ownership_contract.validate_provenance_link_type(link_type)
         session = self.backend.get_session()
 
-        if link_type not in (LinkType.INPUT_CALC, LinkType.INPUT_WORK):
+        # Process inputs may use an owned member without changing its ownership.
+        if source_id is not None and link_type not in (LinkType.INPUT_CALC, LinkType.INPUT_WORK):
             ownership_contract.assert_no_provenance_link_to_owned(
-                session, self.MODEL_CLASS, endpoint_id=source.pk, role='source'
+                session, self.MODEL_CLASS, endpoint_id=source_id, role='source'
             )
-        ownership_contract.assert_no_provenance_link_to_owned(
-            session, self.MODEL_CLASS, endpoint_id=self.pk, role='target'
-        )
+        if (target_id := self.pk) is not None:
+            ownership_contract.assert_no_provenance_link_to_owned(
+                session, self.MODEL_CLASS, endpoint_id=target_id, role='target'
+            )
+
+    def _insert_link(self, source_id: int | None, link_type: LinkType, link_label: str) -> None:
+        """Insert a previously validated link."""
+        session = self.backend.get_session()
 
         try:
             with session.begin_nested():
-                link = self.LINK_CLASS(input_id=source.pk, output_id=self.pk, label=link_label, type=link_type.value)
+                link = self.LINK_CLASS(input_id=source_id, output_id=self.pk, label=link_label, type=link_type.value)
                 session.add(link)
         except SQLAlchemyError as exception:
             msg = f'failed to create the link: {exception}'
@@ -267,9 +274,13 @@ class SqlaNode(entities.SqlaModelEntity[models.DbNode], ExtrasMixin, BackendNode
         container_ids = {pk for pk, source in calculation_inputs.items() if _is_container_node_type(source.node_type)}
 
         with self.backend.transaction() if container_ids else nullcontext():
+            # Validate every link before staging the node: the ownership queries can autoflush pending rows.
+            for source, kind, _ in links or ():
+                self._validate_link(source.pk, kind)
+
             session.add(self.model)
-            for link_triple in links or ():
-                self._add_link(*link_triple)
+            for source, kind, label in links or ():
+                self._insert_link(source.pk, kind, label)
 
             if container_ids:
                 from aiida.storage.ownership import store_container_input_links

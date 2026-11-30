@@ -359,6 +359,7 @@ class DataContainer(Data):
             entry: dict[str, t.Any] = {
                 'attributes': copy.deepcopy(node.base.attributes.all),
                 'extras': copy.deepcopy(node.base.extras.all),
+                'incoming_links': node.base.links.incoming_cache.copy(),
                 'repository_metadata': copy.deepcopy(node.backend_entity.repository_metadata),
                 'repository_content': node.base.repository.serialize_content(),
                 'label': node.label,
@@ -431,6 +432,7 @@ class DataContainer(Data):
                 pass
             node.base.attributes.reset(copy.deepcopy(state['attributes']))
             node.base.extras.reset(copy.deepcopy(state['extras']))
+            node.base.links.incoming_cache = state['incoming_links']
             try:
                 node.backend_entity.repository_metadata = copy.deepcopy(state['repository_metadata'])
             except Exception:

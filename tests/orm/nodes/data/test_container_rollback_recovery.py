@@ -13,7 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from aiida.orm import DataDict, DataList, Int, Str, load_node
+from aiida.common.links import LinkType
+from aiida.orm import CalculationNode, DataDict, DataList, Int, Str, load_node
 from aiida.storage.sqlite_temp import SqliteTempBackend
 
 pytestmark = pytest.mark.usefixtures('aiida_profile_clean')
@@ -117,6 +118,31 @@ def test_outer_rollback_nested_leaf_checked_first(backend):
     outer.store()
     assert outer.is_stored
     assert [[child.value for child in nested] for nested in load_node(outer.pk)] == [[1, 2], [3], [4]]
+
+
+def test_outer_rollback_preserves_creator_on_retry(backend) -> None:
+    """Retrying an output after rollback records the same creator for the whole subtree."""
+    calculation = CalculationNode().store()
+    leaf = Int(1)
+    nested = DataDict({'value': leaf})
+    container = DataList([nested])
+    container.base.links.add_incoming(calculation, LinkType.CREATE, 'result')
+
+    with pytest.raises(RuntimeError, match='outer failure'):
+        with backend.transaction():
+            container.store()
+            assert container.is_stored
+            raise RuntimeError('outer failure')
+
+    assert not container.is_stored
+    container.store()
+
+    stored = load_node(container.uuid)
+    link = stored.base.links.get_incoming(link_type=LinkType.CREATE).one()
+    assert link.node == calculation
+    assert link.link_label == 'result'
+    assert load_node(nested.uuid).creator == calculation
+    assert load_node(leaf.uuid).creator == calculation
 
 
 def test_nested_savepoint_rollback_caught_outer_continues(backend):

@@ -29,6 +29,21 @@ def test_entry_points():
     assert plain_dict.get_dict() == {'a': 1}
 
 
+@pytest.mark.parametrize('stored', [False, True])
+def test_containers_reject_codes(aiida_localhost, stored):
+    """Codes are neither owned members nor standalone references."""
+    from aiida.orm import InstalledCode
+
+    code = InstalledCode(computer=aiida_localhost, filepath_executable='/bin/bash', label='container-test')
+    if stored:
+        code.store()
+
+    with pytest.raises(TypeError, match='Codes cannot be container members'):
+        DataList([code])
+    with pytest.raises(TypeError, match='Codes cannot be container members'):
+        DataDict({'code': code})
+
+
 @pytest.mark.parametrize('store_inner_first', [False, True])
 def test_store_rejects_multiple_owners(aiida_profile_clean, store_inner_first):
     """Drafts retain the same nodes, and storing a conflicting tree commits nothing."""

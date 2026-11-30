@@ -258,7 +258,12 @@ class DataContainer(Data):
 
     @staticmethod
     def _validate_member(source: Node) -> Data:
-        """Accept a data node without claiming ownership until storage."""
+        """Accept an eligible data node without claiming ownership until storage."""
+        from aiida.orm.nodes.data.code import Code
+
+        if isinstance(source, Code):
+            msg = 'Codes cannot be container members; pass the code as a separate process input.'
+            raise TypeError(msg)
         if not isinstance(source, Data):
             msg = f'container elements must be data nodes or containers, got {type(source).__name__}'
             raise TypeError(msg)

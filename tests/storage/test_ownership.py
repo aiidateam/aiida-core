@@ -301,6 +301,16 @@ class TestAtomicAttach:
         assert session.query(membership_model).filter(membership_model.owner_id == owner.pk).count() == 0
         assert session.query(membership_model).count() == 0
 
+    @pytest.mark.parametrize('reference', [False, True])
+    def test_membership_rejects_code(self, backend, aiida_code_installed, reference):
+        owner, _ = _make_graph(child_types=())
+        code = aiida_code_installed()
+        specs = _specs([code])
+        specs[0]['reference'] = reference
+
+        with pytest.raises(exceptions.IntegrityError, match=r'Ineligible child.*non-code data nodes'):
+            ownership.attach_membership(backend, owner.pk, specs)
+
     def test_mixed_types_persisted(self, backend):
         owner, children = _make_graph(child_types=(FLOAT_TYPE, INT_TYPE))
         ownership.attach_membership(backend, owner.pk, _specs(children))

@@ -8,13 +8,13 @@
 ###########################################################################
 """Check that rollback restores retained member handles without first reading the container root."""
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 
 import pytest
 
 from aiida.common.links import LinkType
-from aiida.orm import CalculationNode, DataDict, DataList, Int, Str, load_node
+from aiida.orm import CalculationNode, Data, DataDict, DataList, Int, Str, load_node
 from aiida.storage.sqlite_temp import SqliteTempBackend
 
 pytestmark = pytest.mark.usefixtures('aiida_profile_clean')
@@ -195,6 +195,36 @@ def test_successful_outer_commit_keeps_subtree_stored(backend):
     reloaded = load_node(container.pk)
     assert isinstance(reloaded, DataDict)
     assert [child.value for child in reloaded.values()] == [1]
+
+
+@pytest.mark.parametrize('rollback', [False, True])
+def test_draft_repository_survives_until_transaction_finishes(backend, rollback):
+    """Keep the original sandbox on disk until the enclosing transaction finishes."""
+    leaf = Data()
+    repository = leaf.base.repository
+    repository.put_object_from_bytes(b'original content', 'data.bin')
+    sandbox_path = Path(repository._repository.backend.sandbox.abspath)
+    container = DataList([leaf])
+
+    outcome = pytest.raises(RuntimeError, match='outer failure') if rollback else nullcontext()
+    with outcome, backend.transaction():
+        container.store()
+        assert sandbox_path.is_dir()
+        if rollback:
+            raise RuntimeError('outer failure')
+
+    if rollback:
+        assert not leaf.is_stored
+        assert sandbox_path.is_dir()
+        assert repository.get_object_content('data.bin', mode='rb') == b'original content'
+        repository.put_object_from_bytes(b'added after rollback', 'retry.bin')
+        container.store()
+
+    assert not sandbox_path.exists()
+    stored = load_node(leaf.uuid).base.repository
+    assert stored.get_object_content('data.bin', mode='rb') == b'original content'
+    if rollback:
+        assert stored.get_object_content('retry.bin', mode='rb') == b'added after rollback'
 
 
 def test_temporary_sqlite_recovers_retained_leaf(tmp_path: Path) -> None:

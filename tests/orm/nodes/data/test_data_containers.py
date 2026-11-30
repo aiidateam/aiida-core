@@ -322,17 +322,28 @@ def test_dict_keys_are_literal_strings() -> None:
 )
 def test_dict_rejects_unstorable_keys(backend, key: str, message: str) -> None:
     """Storage errors propagate without freezing the dictionary or its children."""
-    mapping = DataDict({key: Int(1)})
-    child = mapping[key]
+    child = Int(1)
+    child.label = 'retained member'
+    child.base.extras.set('retained', True)
+    mapping = DataDict({key: child})
+    root_uuid, child_uuid = mapping.uuid, child.uuid
+
     error = IntegrityError if backend.get_session().get_bind().dialect.name == 'sqlite' else DataError
     with pytest.raises(error, match=message):
         mapping.store()
 
     assert not mapping.is_stored
     assert not child.is_stored
-    del mapping[key]
-    mapping['valid'] = Int(2)
+    assert (mapping.uuid, child.uuid) == (root_uuid, child_uuid)
+    assert mapping.pop(key) is child
+    mapping['valid'] = child
     mapping.store()
+
+    stored = load_node(root_uuid)['valid']
+    assert stored.uuid == child_uuid
+    assert stored.value == 1
+    assert stored.label == 'retained member'
+    assert stored.base.extras.get('retained') is True
 
 
 def test_store_freezes_subtree_and_reloads_in_order():

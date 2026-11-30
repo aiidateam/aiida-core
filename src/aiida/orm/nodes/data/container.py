@@ -22,6 +22,9 @@ import typing as t
 from abc import abstractmethod
 from collections.abc import Iterator, Mapping
 
+from sqlalchemy import inspect
+from sqlalchemy.orm import make_transient
+
 from aiida.common import exceptions
 from aiida.common.lang import override
 from aiida.common.links import LinkType
@@ -355,23 +358,29 @@ class DataContainer(Data):
             raise exceptions.ValidationError(msg)
         return False
 
-    def _snapshot_subtree(self, subtree: list[Node]) -> dict[str, dict[str, t.Any]]:
-        """Capture the recoverable in-memory/database state of every subtree node."""
-        snapshot: dict[str, dict[str, t.Any]] = {}
+    def _snapshot_subtree(self, subtree: list[Node]) -> dict[int, dict[str, t.Any]]:
+        """Capture draft state without depending on ORM fields after rollback."""
+        snapshot: dict[int, dict[str, t.Any]] = {}
         for node in subtree:
             bare_model = t.cast(t.Any, node.backend_entity).bare_model
-            entry: dict[str, t.Any] = {
-                'attributes': copy.deepcopy(node.base.attributes.all),
-                'extras': copy.deepcopy(node.base.extras.all),
+            model_state = inspect(bare_model)
+            fields = {
+                column.key: copy.deepcopy(getattr(bare_model, column.key)) for column in model_state.mapper.column_attrs
+            }
+            # The first flush may have populated these foreign keys from the relationships.
+            # Restore them explicitly because a retry cannot rely on the old relationship history.
+            computer = node.computer
+            fields['user_id'] = node.user.pk
+            fields['dbcomputer_id'] = computer.pk if computer is not None else None
+            for relationship in model_state.mapper.relationships:
+                if not relationship.uselist and relationship.key in model_state.dict:
+                    fields[relationship.key] = model_state.dict[relationship.key]
+            snapshot[id(node)] = {
+                'fields': fields,
                 'incoming_links': node.base.links.incoming_cache.copy(),
-                'repository_metadata': copy.deepcopy(node.backend_entity.repository_metadata),
                 # Keep the original sandbox alive until the enclosing transaction finishes.
                 'repository': node.base.repository._repository,
-                'label': node.label,
-                'description': node.description,
-                'owner_id': getattr(bare_model, 'owner_id', None),
             }
-            snapshot[node.uuid] = entry
         return snapshot
 
     @abstractmethod
@@ -399,48 +408,24 @@ class DataContainer(Data):
             if isinstance(container, DataContainer)
         ]
 
-    def _recover_subtree(self, subtree: list[Node], snapshot: dict[str, dict[str, t.Any]]) -> None:
+    def _recover_subtree(self, subtree: list[Node], snapshot: dict[int, dict[str, t.Any]]) -> None:
         """Restore the retained subtree to an editable state so storage can be retried.
 
         Database rollback does not undo repository writes; unreferenced objects are
         left for storage maintenance.
         """
-        get_session = getattr(self.backend, 'get_session', None)
-        try:
-            session = get_session() if callable(get_session) else None
-        except Exception:
-            session = None
-
         for node in subtree:
-            state = snapshot.get(node.uuid)
-            if state is None:
-                continue
+            # A failed flush can expire even the UUID and primary key of a rolled-back node.
+            state = snapshot[id(node)]
             node._container_owner = None  # type: ignore[attr-defined]
             bare_model = t.cast(t.Any, node.backend_entity).bare_model
-            if session is not None:
-                try:
-                    session.expunge(bare_model)
-                except Exception:
-                    pass
-            try:
-                bare_model.id = None
-                # Ownership references are set in memory by `attach_membership`; a rolled-back
-                # attach leaves them populated on the retained models, so restore the snapshotted
-                # (pre-store, standalone) references to keep the subtree retryable.
-                if hasattr(bare_model, 'owner_id'):
-                    bare_model.owner_id = state.get('owner_id')
-            except Exception:
-                pass
-            node.base.attributes.reset(copy.deepcopy(state['attributes']))
-            node.base.extras.reset(copy.deepcopy(state['extras']))
+            make_transient(bare_model)
+            for key, value in state['fields'].items():
+                setattr(bare_model, key, value)
             node.base.links.incoming_cache = state['incoming_links']
-            try:
-                node.backend_entity.repository_metadata = copy.deepcopy(state['repository_metadata'])
-            except Exception:
-                pass
             node.base.repository._repository = state['repository']
-            node.label = state['label']
-            node.description = state['description']
+            if isinstance(node, DataContainer):
+                node._container_membership_mtime = None
 
     @override
     def store(self) -> Self:
@@ -496,7 +481,7 @@ class DataContainer(Data):
         for node in subtree:
             if isinstance(node, DataContainer):
                 for _, child in node._iter_positioned():
-                    if child.uuid in snapshot:
+                    if id(child) in snapshot:
                         child._container_owner = node  # type: ignore[attr-defined]
         self.base.links.incoming_cache = []
         self.base.caching.rehash()

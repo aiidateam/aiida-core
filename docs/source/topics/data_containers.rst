@@ -135,7 +135,10 @@ Using containers in processes
 
 When a calculation takes a container as input, AiiDA records an ``INPUT_CALC`` link from the container and from each member, including members of nested containers and referenced nodes.
 When a calculation creates a container as output, AiiDA records a ``CREATE`` link to the container and to every member it creates, including members of nested containers.
-These additional links record which nodes the calculation used or created without adding extra ports to ``node.inputs`` or ``node.outputs``.
+Workflows record ``INPUT_WORK`` when consuming a container and ``RETURN`` when returning one.
+Tasks and graphs use ``INPUT`` instead of ``INPUT_CALC`` and ``INPUT_WORK``, respectively.
+Workflow input and return links include nested and referenced members, and a ``RETURN`` link never changes a member's creator.
+These additional links are visible through ``node.base.links`` but do not add ports to ``node.inputs`` or ``node.outputs``.
 
 You can also pass a member directly as an input: the port links the member itself, without cloning it or linking its owner.
 If the member is unstored, recording the calculation stores the member but not its draft container.

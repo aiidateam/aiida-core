@@ -155,26 +155,78 @@ def test_create_links_for_nested_members():
     assert set(calculation.outputs) == {'result'}
 
 
-def test_input_calc_links_for_nested_members():
+@pytest.mark.parametrize('kind', ['calculation', 'workflow'])
+def test_input_links_for_nested_members(kind: str) -> None:
     """Nested containers, owned leaves, and references are dependencies, not separate ports."""
     from aiida.common.links import LinkType
-    from aiida.engine import calcfunction
+    from aiida.engine import calcfunction, workfunction
 
     @calcfunction
     def consume(first, second):
         return Int(first[0][0].value + second[1].value)
 
+    @workfunction
+    def forward(first, second):
+        return second[1]
+
     referenced = Int(2).store()
     container = DataList([DataList([Int(1)]), referenced])
-    result, calculation = consume.run_get_node(container, container)
+    if kind == 'calculation':
+        result, node = consume.run_get_node(container, container)
+        assert result.value == 3
+        link_type = LinkType.INPUT_CALC
+    else:
+        result, node = forward.run_get_node(container, container)
+        assert result.uuid == referenced.uuid
+        link_type = LinkType.INPUT_WORK
 
-    assert result.value == 3
-    assert set(calculation.inputs) == {'first', 'second'}
-    assert calculation.inputs.first.uuid == calculation.inputs.second.uuid == container.uuid
-    inputs = calculation.base.links.get_incoming(link_type=LinkType.INPUT_CALC).all_nodes()
+    assert set(node.inputs) == {'first', 'second'}
+    assert node.inputs.first.uuid == node.inputs.second.uuid == container.uuid
+    inputs = node.base.links.get_incoming(link_type=link_type).all_nodes()
     assert sorted(node.uuid for node in inputs) == sorted(
         [container.uuid, container.uuid, container[0].uuid, container[0][0].uuid, referenced.uuid]
     )
+
+
+def test_workfunction_return_links_for_nested_members() -> None:
+    """Returning a container links its members without adding ports or claiming creation."""
+    from aiida.common.links import LinkType
+    from aiida.engine import workfunction
+
+    @workfunction
+    def forward(container):
+        return {'reference': container[1], 'first': container, 'second': container}
+
+    referenced = Int(2).store()
+    container = DataList([DataList([Int(1)]), referenced]).store()
+    _, node = forward.run_get_node(container)
+
+    assert set(node.outputs) == {'reference', 'first', 'second'}
+    assert node.outputs.reference.uuid == referenced.uuid
+    assert node.outputs.first.uuid == node.outputs.second.uuid == container.uuid
+    returned = node.base.links.get_outgoing(link_type=LinkType.RETURN).all_nodes()
+    assert sorted(member.uuid for member in returned) == sorted(
+        [container.uuid, container.uuid, container[0].uuid, container[0][0].uuid, referenced.uuid, referenced.uuid]
+    )
+    assert all(member.creator is None for member in returned)
+
+
+def test_container_return_links_roll_back_together() -> None:
+    """An outer rollback removes both the port link and the implied member links."""
+    from aiida.common.links import LinkType
+    from aiida.orm import WorkFunctionNode
+
+    container = DataList([Int(1)]).store()
+    workflow = WorkFunctionNode().store()
+    with pytest.raises(RuntimeError, match='roll back returns'):
+        with workflow.backend.transaction():
+            container.base.links.add_incoming(workflow, LinkType.RETURN, 'result')
+            returned = workflow.base.links.get_outgoing(link_type=LinkType.RETURN).all_nodes()
+            assert {node.uuid for node in returned} == {container.uuid, container[0].uuid}
+            msg = 'roll back returns'
+            raise RuntimeError(msg)
+
+    assert workflow.base.links.get_outgoing(link_type=LinkType.RETURN).all() == []
 
 
 def test_calcfunction_explicitly_cloned_child_output(aiida_profile_clean):

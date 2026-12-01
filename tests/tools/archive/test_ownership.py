@@ -13,7 +13,7 @@ import pytest
 
 from aiida import orm
 from aiida.common.links import LinkType
-from aiida.engine import calcfunction
+from aiida.engine import calcfunction, workfunction
 from aiida.orm.entities import EntityTypes
 from aiida.tools.archive import create_archive, import_archive
 from aiida.tools.archive.exceptions import ImportValidationError
@@ -117,6 +117,34 @@ def test_import_preserves_provenance_links_to_owned_members(tmp_path, aiida_prof
     assert set(consumer.inputs) == {'container', 'leaf'}
     assert consumer.inputs.container.uuid == root_uuid
     assert consumer.inputs.leaf.uuid == imported[0][0].uuid
+
+
+def test_import_preserves_workflow_member_links(tmp_path, aiida_profile_clean):
+    """Workflow inputs and returns retain synthetic member links after archive import."""
+
+    @workfunction
+    def forward(container):
+        return container
+
+    root = orm.DataDict({'nested': orm.DataList([orm.Int(1), orm.Int(2).store()])})
+    _, workflow = forward.run_get_node(root)
+    workflow_uuid, root_uuid = workflow.uuid, root.uuid
+    member_uuids = {root_uuid, root['nested'].uuid, *(member.uuid for member in root['nested'])}
+    archive = create_archive([workflow], filename=tmp_path / 'workflow-container.aiida')
+
+    aiida_profile_clean.reset_storage()
+    import_archive(archive, create_group=False)
+    imported = orm.load_node(workflow_uuid)
+
+    assert set(imported.inputs) == {'container'}
+    assert set(imported.outputs) == {'result'}
+    assert imported.inputs.container.uuid == imported.outputs.result.uuid == root_uuid
+    assert {node.uuid for node in imported.base.links.get_incoming(link_type=LinkType.INPUT_WORK).all_nodes()} == (
+        member_uuids
+    )
+    assert {node.uuid for node in imported.base.links.get_outgoing(link_type=LinkType.RETURN).all_nodes()} == (
+        member_uuids
+    )
 
 
 @pytest.mark.parametrize('selection', ['leaf', 'group', 'nested', 'root-and-leaf', 'root-and-group', 'nested-and-leaf'])

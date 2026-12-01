@@ -196,6 +196,15 @@ class SqlaNode(entities.SqlaModelEntity[models.DbNode], ExtrasMixin, BackendNode
             raise exceptions.ModificationNotAllowed('source node has to be stored when adding a link from it')
 
         self._validate_link(source.pk, link_type)
+        if link_type is LinkType.RETURN and _is_container_node_type(self.node_type):
+            from aiida.storage.ownership import store_container_return_links
+
+            assert source.pk is not None and self.pk is not None
+            with self.backend.transaction():
+                self._insert_link(source.pk, link_type, link_label)
+                store_container_return_links(self.backend, workflow_id=source.pk, container_id=self.pk)
+            return
+
         self._insert_link(source.pk, link_type, link_label)
         if not session.in_nested_transaction():
             session.commit()
@@ -266,19 +275,15 @@ class SqlaNode(entities.SqlaModelEntity[models.DbNode], ExtrasMixin, BackendNode
         if clean:
             self.clean_values()
 
-        # Both legacy calculations and tasks record implicit dependencies on container members.
-        input_kind = (
-            LinkType.INPUT
-            if self.node_type.startswith('process.calculation.')
-            and any(kind is LinkType.INPUT for _, kind, _ in links or ())
-            else LinkType.INPUT_CALC
-        )
-        calculation_inputs = {
-            pk: source for source, kind, _ in links or () if kind is input_kind and (pk := source.pk) is not None
-        }
-        container_ids = {pk for pk, source in calculation_inputs.items() if _is_container_node_type(source.node_type)}
+        inputs: dict[LinkType, set[int]] = {}
+        containers: dict[LinkType, set[int]] = {}
+        for source, kind, _ in links or ():
+            if kind in INPUT_LINK_TYPES and (pk := source.pk) is not None:
+                inputs.setdefault(kind, set()).add(pk)
+                if _is_container_node_type(source.node_type):
+                    containers.setdefault(kind, set()).add(pk)
 
-        with self.backend.transaction() if container_ids else nullcontext():
+        with self.backend.transaction() if containers else nullcontext():
             # Validate every link before staging the node: the ownership queries can autoflush pending rows.
             for source, kind, _ in links or ():
                 self._validate_link(source.pk, kind)
@@ -287,18 +292,19 @@ class SqlaNode(entities.SqlaModelEntity[models.DbNode], ExtrasMixin, BackendNode
             for source, kind, label in links or ():
                 self._insert_link(source.pk, kind, label)
 
-            if container_ids:
+            if containers:
                 from aiida.storage.ownership import store_container_input_links
 
-                calculation_id = self.pk
-                assert calculation_id is not None
-                store_container_input_links(
-                    self.backend,
-                    calculation_id=calculation_id,
-                    link_type=input_kind,
-                    container_ids=container_ids,
-                    direct_input_ids=set(calculation_inputs),
-                )
+                process_id = self.pk
+                assert process_id is not None
+                for kind, container_ids in containers.items():
+                    store_container_input_links(
+                        self.backend,
+                        process_id=process_id,
+                        container_ids=container_ids,
+                        direct_input_ids=inputs[kind],
+                        link_type=kind,
+                    )
 
             if not session.in_nested_transaction():
                 try:

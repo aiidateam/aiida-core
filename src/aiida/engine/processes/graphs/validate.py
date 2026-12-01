@@ -100,7 +100,7 @@ def _validate_edge(graph: GraphIR, edge: Dependency) -> None:
     if (
         isinstance(source, ExpressionTask)
         and not isinstance(source.expression, Reference)
-        and not isinstance(target, (ExpressionTask, ProcessTask))
+        and not isinstance(target, (ExpressionTask, ProcessTask, BranchControl, LoopControl))
     ):
         msg = (
             f'inline result `{edge.source}` cannot cross into graph step `{edge.target}`; '
@@ -184,10 +184,9 @@ def _validate_output_tree(
     if tree.task is None:
         origin = _port_at(boundary, tree.port)
     else:
+        # Nested loop and branch bodies carry inline orchestration state as outputs;
+        # the lowering of root returns already rejects computed values with one message.
         source = graph.task(tree.task)
-        if isinstance(source, ExpressionTask) and not isinstance(source.expression, Reference):
-            msg = f'{context} cannot return a computed inline value; return a task output instead.'
-            raise GraphTypeCheckError(msg)
         origin = _port_at(source.output_ports(), tree.port)
     _check_types(origin, port, context)
 

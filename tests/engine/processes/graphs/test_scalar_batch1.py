@@ -1,0 +1,103 @@
+###########################################################################
+# Copyright (c), The AiiDA team. All rights reserved.                     #
+# This file is part of the AiiDA code.                                    #
+#                                                                         #
+# The code is hosted on GitHub at https://github.com/aiidateam/aiida-core #
+# For further information on the license, see the LICENSE.txt file        #
+# For further information please visit http://www.aiida.net               #
+###########################################################################
+"""Numeric ordering comparisons running inline.
+
+Covers :mod:`tests.engine.processes.graphs.programs.scalar_batch1`: `<`, `<=`, `>`,
+`>=` over known numeric `int`/`float` and `Int`/`Float` operands compute a plain
+Python `bool` wired into an explicit task argument or branch test. Computed values
+never return directly: only task outputs carry provenance.
+"""
+
+import json
+
+import pytest
+
+from aiida.common.exceptions import GraphLanguageError
+from aiida.common.links import LinkType
+from aiida.engine.launch import run_get_node
+from aiida.engine.processes.graphs.ir import ExpressionTask, GraphIR
+from tests.engine.processes.graphs.programs import scalar_batch1
+
+pytestmark = pytest.mark.presto
+
+
+def _expressions(template: GraphIR) -> list[ExpressionTask]:
+    """Return the inline expression steps of a template, in declaration order."""
+    return [task for task in template.tasks if isinstance(task, ExpressionTask)]
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'declaration, inputs, expected',
+    [
+        pytest.param(scalar_batch1.gt_flag, {'x': 3, 'y': 2}, True, id='gt-true'),
+        pytest.param(scalar_batch1.gt_flag, {'x': 1, 'y': 2}, False, id='gt-false'),
+        pytest.param(scalar_batch1.lt_flag, {'x': 1, 'y': 2}, True, id='lt'),
+        pytest.param(scalar_batch1.le_flag, {'x': 2, 'y': 2}, True, id='le'),
+        pytest.param(scalar_batch1.ge_flag, {'x': 2, 'y': 2}, True, id='ge'),
+        pytest.param(scalar_batch1.nested_ordering, {'x': 1, 'y': 2, 'z': 2.5}, True, id='nested'),
+        pytest.param(scalar_batch1.orm_ordering, {'x': 1, 'y': 1.5}, True, id='orm'),
+    ],
+)
+def test_ordering_runs(declaration, inputs, expected) -> None:
+    """Each ordering lowers to one expression step and runs through one task."""
+    template = declaration.build()
+    assert len(_expressions(template)) == 1
+    outputs, node = run_get_node(declaration, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value is expected
+    assert len(node.called) == 1
+    assert node.base.links.get_outgoing(link_type=LinkType.CREATE).all() == []
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'inputs, expected',
+    [
+        pytest.param({'x': 2}, 3, id='positive'),
+        pytest.param({'x': -1}, 1, id='non-positive'),
+    ],
+)
+def test_branch_on_ordering(inputs, expected) -> None:
+    """An `if` tests an inline comparison directly, running only the taken side."""
+    outputs, node = run_get_node(scalar_batch1.choose_by_sign, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_loop_on_ordering() -> None:
+    """Ordering inside a loop body runs each iteration and checkpoints loop state."""
+    outputs, node = run_get_node(scalar_batch1.count_down, n=3)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 0
+
+
+def test_ordering_json_roundtrip() -> None:
+    """Stored ordering declarations rebuild the same typed expression tree."""
+    template = scalar_batch1.gt_flag.build()
+    rebuilt = GraphIR.from_dict(json.loads(json.dumps(template.to_dict())))
+    assert rebuilt == template
+    assert len(_expressions(rebuilt)) == 1
+
+
+@pytest.mark.parametrize(
+    'declaration, message',
+    [
+        pytest.param(scalar_batch1.reject_bool_ordering, '`bool` values do not support', id='bool'),
+        pytest.param(scalar_batch1.reject_str_ordering, 'not `str`', id='str'),
+        pytest.param(scalar_batch1.reject_nullable_ordering, 'nullable', id='nullable'),
+        pytest.param(scalar_batch1.reject_chained, 'one comparison per line', id='chained'),
+        pytest.param(scalar_batch1.reject_direct, 'cannot return them directly', id='direct-return'),
+    ],
+)
+def test_ordering_rejection(declaration, message) -> None:
+    """Unsupported ordering operands and forms fail at build time with a source diagnostic."""
+    with pytest.raises(GraphLanguageError, match=message):
+        declaration.build()

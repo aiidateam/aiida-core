@@ -33,6 +33,7 @@ from aiida.engine.processes.calcjobs import CalcJob
 from aiida.engine.processes.exit_code import ExitCodeEnum
 from aiida.engine.processes.graphs.expressions import (
     BinaryOperation,
+    Comparison,
     Expression,
     ListComprehension,
     UnaryOperation,
@@ -622,7 +623,7 @@ def _lower_return(state: _LoweringState, expression: ast.expr) -> dict[str, _Ref
 
 def _lower_return_leaf(state: _LoweringState, expression: ast.expr) -> _Reference:
     """Lower one returned leaf, rejecting computed inline values with one message."""
-    if _is_arithmetic(expression) or _is_comprehension(expression):
+    if _is_arithmetic(expression) or _is_comprehension(expression) or _is_ordering(expression):
         _reject(state, node=expression, reason=_COMPUTED_RETURN_MESSAGE)
     reference = _lower_value(state, expression, allow_call=True)
     if not isinstance(reference, _Reference) or (
@@ -722,6 +723,58 @@ def _numeric_kind(state: _LoweringState, node: ast.AST, shape: Shape) -> type[in
         )
         _reject(state, node=node, reason=msg)
     return next(iter(kinds))
+
+
+_ORDERING_OPS: dict[type[ast.cmpop], t.Literal['lt', 'le', 'gt', 'ge']] = {
+    ast.Lt: 'lt',
+    ast.LtE: 'le',
+    ast.Gt: 'gt',
+    ast.GtE: 'ge',
+}
+
+
+def _is_ordering(node: ast.expr) -> bool:
+    """Return whether a value node uses a numeric ordering comparison.
+
+    Chained comparisons also match so they fail with the single-comparison guidance
+    instead of the generic operator diagnostic.
+    """
+    return isinstance(node, ast.Compare) and any(type(op) in _ORDERING_OPS for op in node.ops)
+
+
+def _lower_ordering(
+    state: _LoweringState,
+    node: ast.Compare,
+    item: _InlineItem | None = None,
+    captures: dict[str, _Reference] | None = None,
+) -> tuple[Expression, type[bool]]:
+    """Lower one `<`, `<=`, `>`, or `>=` comparison to a typed boolean expression."""
+    if captures is None:
+        captures = {}
+    if len(node.ops) != 1 or len(node.comparators) != 1 or type(node.ops[0]) not in _ORDERING_OPS:
+        msg = 'only one comparison per line runs inline; compare two values per line instead.'
+        _reject(state, node=node, reason=msg)
+    left, _ = _lower_inline_expression(state, node.left, item, captures)
+    right, _ = _lower_inline_expression(state, node.comparators[0], item, captures)
+    return Comparison(op=_ORDERING_OPS[type(node.ops[0])], left=left, right=right), bool
+
+
+def _materialize_ordering(state: _LoweringState, node: ast.Compare) -> _Reference:
+    """Evaluate one ordering comparison inline as an expression step."""
+    captures: dict[str, _Reference] = {}
+    expression, kind = _lower_ordering(state, node, captures=captures)
+    return _place_expression(state, expression=expression, captures=captures, kind=kind)
+
+
+def _bind_ordering_condition(state: _LoweringState, test: ast.Compare) -> ast.Name:
+    """Lower an ordering test to a fresh boolean binding."""
+    name = 'condition'
+    count = 2
+    while name in state.names:
+        name = f'condition_{count}'
+        count += 1
+    state.names[name] = _materialize_ordering(state, test)
+    return ast.Name(id=name, ctx=ast.Load())
 
 
 _InlineItem: t.TypeAlias = 'tuple[str, str, type[int] | type[float]]'
@@ -954,6 +1007,9 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
         ref = _lower_call(state, expression=statement.value)
     elif _is_arithmetic(statement.value):
         ref = _materialize_inline_expression(state, statement.value)
+    elif _is_ordering(statement.value):
+        assert isinstance(statement.value, ast.Compare)
+        ref = _materialize_ordering(state, statement.value)
     elif _is_comprehension(statement.value):
         assert isinstance(statement.value, ast.ListComp)
         ref = _materialize_comprehension(state, statement.value)
@@ -1141,6 +1197,9 @@ def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
     test: ast.expr = statement.test
     if isinstance(test, ast.Call):
         test = _bind_call_condition(state, test=test)
+    elif _is_ordering(test):
+        assert isinstance(test, ast.Compare)
+        test = _bind_ordering_condition(state, test=test)
     condition_test: t.Literal['truthy', 'is_none', 'is_not_none', 'is_member', 'is_not_member'] = 'truthy'
     condition_member: tuple[str, str] | None = None
     if (none_test := _match_none_test(test)) is not None:
@@ -1367,6 +1426,13 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
     test: ast.expr = statement.test
     if isinstance(test, ast.Call):
         test = _bind_call_condition(state, test=test)
+        update = ast.Assign(targets=[ast.Name(id=test.id, ctx=ast.Store())], value=copy.deepcopy(statement.test))
+        ast.copy_location(update, statement.test)
+        ast.copy_location(update.targets[0], statement.test)
+        body.append(update)
+    elif _is_ordering(test):
+        assert isinstance(test, ast.Compare)
+        test = _bind_ordering_condition(state, test=test)
         update = ast.Assign(targets=[ast.Name(id=test.id, ctx=ast.Store())], value=copy.deepcopy(statement.test))
         ast.copy_location(update, statement.test)
         ast.copy_location(update.targets[0], statement.test)
@@ -1726,6 +1792,8 @@ def _solved_spec(
         if _is_arithmetic(keyword.value):
             _, arithmetic_kind = _lower_inline_expression(state, keyword.value)
             kind = _node_type(arithmetic_kind)
+        elif _is_ordering(keyword.value):
+            kind = _node_type(bool)
         elif _is_comprehension(keyword.value):
             kind = _node_type(list)
         else:
@@ -2019,6 +2087,11 @@ def _lower_input(
         return
     if _is_arithmetic(expression):
         computed = _materialize_inline_expression(state, expression)
+        _wire(state, instance=instance, port=path, value=computed, given=given)
+        return
+    if _is_ordering(expression):
+        assert isinstance(expression, ast.Compare)
+        computed = _materialize_ordering(state, expression)
         _wire(state, instance=instance, port=path, value=computed, given=given)
         return
     if _is_comprehension(expression):

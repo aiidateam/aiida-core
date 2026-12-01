@@ -243,10 +243,9 @@ def boolean_condition(value: int, flag: bool) -> int:
     return chosen
 
 
-# rejected at lowering: conditions are calls or names.
 @graph
 def compare_condition(value: int) -> int:
-    """Compare inline; conditions are calls or names."""
+    """Compare inline; numeric ordering runs inline as a branch test."""
     if value > 0:
         chosen = add(x=value, y=1)
     else:

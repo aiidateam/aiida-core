@@ -1,0 +1,116 @@
+###########################################################################
+# Copyright (c), The AiiDA team. All rights reserved.                     #
+# This file is part of the AiiDA code.                                    #
+#                                                                         #
+# The code is hosted on GitHub at https://github.com/aiidateam/aiida-core #
+# For further information on the license, see the LICENSE.txt file        #
+# For further information please visit http://www.aiida.net               #
+###########################################################################
+"""Scalar batch 1 declarations: numeric ordering comparisons running inline.
+
+Each graph computes `<`, `<=`, `>`, or `>=` inline and passes the boolean to an
+explicit task argument or branch test. Graphs never return computed values directly:
+only task outputs carry provenance.
+"""
+
+from aiida.engine.processes.graphs.lowering import graph, task
+from aiida.orm import Float, Int
+from tests.engine.processes.graphs.programs.tasks import add, decrement, is_positive
+
+
+@task
+def echo_bool(value: bool) -> bool:
+    """Return one boolean, recording the inline comparison as task provenance."""
+    return value
+
+
+@graph
+def gt_flag(x: int, y: int) -> bool:
+    """Inline `>` passed to an explicit task."""
+    flag = x > y
+    return echo_bool(value=flag)
+
+
+@graph
+def lt_flag(x: int, y: int) -> bool:
+    """Inline `<` passed to an explicit task."""
+    return echo_bool(value=x < y)
+
+
+@graph
+def le_flag(x: int, y: int) -> bool:
+    """Inline `<=` passed to an explicit task."""
+    return echo_bool(value=x <= y)
+
+
+@graph
+def ge_flag(x: int, y: int) -> bool:
+    """Inline `>=` passed to an explicit task."""
+    return echo_bool(value=x >= y)
+
+
+@graph
+def nested_ordering(x: int, y: int, z: float) -> bool:
+    """Nested arithmetic inside a comparison, promoting to `float` for the check."""
+    return echo_bool(value=(x + y) * 1.0 >= z)
+
+
+@graph
+def orm_ordering(x: Int, y: Float) -> bool:
+    """Mixed `Int`/`Float` operands comparing inline."""
+    return echo_bool(value=x < y)
+
+
+@graph
+def choose_by_sign(x: int) -> int:
+    """Branch directly on an inline comparison."""
+    if x > 0:
+        chosen = add(x=x, y=1)
+    else:
+        chosen = add(x=x, y=2)
+    return chosen
+
+
+@graph
+def count_down(n: int) -> int:
+    """Exercise ordering inside restartable loop state without carrying inline values."""
+    total = add(x=n, y=0)
+    while is_positive(value=total):
+        if total > 2:
+            total = decrement(value=total)
+        else:
+            total = decrement(value=total)
+    return total
+
+
+# Rejected at build time: the message after the colon is matched by the suite.
+
+
+@graph
+def reject_bool_ordering(flag: bool) -> bool:
+    """Booleans do not support ordering."""
+    return echo_bool(value=flag > True)  # type: ignore[operator]
+
+
+@graph
+def reject_str_ordering(name: str) -> bool:
+    """Strings do not support ordering."""
+    return echo_bool(value=name > 'a')  # type: ignore[operator]
+
+
+@graph
+def reject_nullable_ordering(value: int | None) -> bool:
+    """Nullable inputs may be absent, so ordering cannot use them."""
+    return echo_bool(value=value > 0)  # type: ignore[operator]
+
+
+@graph
+def reject_chained(x: int, y: int, z: int) -> bool:
+    """Only one comparison per line runs inline."""
+    return echo_bool(value=x < y < z)  # type: ignore[operator]
+
+
+@graph
+def reject_direct(x: int) -> bool:
+    """Computed values are not stored nodes, so graphs cannot return them directly."""
+    return x > 0  # type: ignore[return-value]

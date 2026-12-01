@@ -29,6 +29,7 @@ from aiida.engine.processes.graphs.shapes import json_default
 
 __all__ = (
     'BinaryOperation',
+    'Comparison',
     'Expression',
     'ListComprehension',
     'Literal',
@@ -74,6 +75,15 @@ class BinaryOperation:
 
 
 @dataclass(frozen=True, kw_only=True)
+class Comparison:
+    """A numeric ordering `<`, `<=`, `>`, or `>=` computing a `bool`."""
+
+    op: t.Literal['lt', 'le', 'gt', 'ge']
+    left: Expression
+    right: Expression
+
+
+@dataclass(frozen=True, kw_only=True)
 class ListComprehension:
     """A `[element for item in source]` map over a list, evaluated inline."""
 
@@ -84,8 +94,8 @@ class ListComprehension:
     source_kind: type[int] | type[float]
 
 
-Expression: t.TypeAlias = 'Literal | Reference | UnaryOperation | BinaryOperation | ListComprehension'
-"""A serializable inline expression: a literal, an input alias, numeric arithmetic, or a list map."""
+Expression: t.TypeAlias = 'Literal | Reference | UnaryOperation | BinaryOperation | Comparison | ListComprehension'
+"""A serializable inline expression: a literal, an input alias, numeric arithmetic, a comparison, or a list map."""
 
 
 def literal(value: t.Any) -> Literal:
@@ -112,6 +122,13 @@ def dump_expression(expression: Expression) -> dict[str, t.Any]:
     if isinstance(expression, BinaryOperation):
         return {
             'kind': 'binary',
+            'op': expression.op,
+            'left': dump_expression(expression.left),
+            'right': dump_expression(expression.right),
+        }
+    if isinstance(expression, Comparison):
+        return {
+            'kind': 'comparison',
             'op': expression.op,
             'left': dump_expression(expression.left),
             'right': dump_expression(expression.right),
@@ -156,6 +173,15 @@ def load_expression(data: Mapping[str, t.Any]) -> Expression:
             msg = 'malformed binary expression declaration.'
             raise GraphTypeCheckError(msg)
         return BinaryOperation(op=data['op'], left=load_expression(left), right=load_expression(right))
+    if kind == 'comparison':
+        if data.get('op') not in ('lt', 'le', 'gt', 'ge') or 'left' not in data or 'right' not in data:
+            msg = 'malformed comparison expression declaration.'
+            raise GraphTypeCheckError(msg)
+        left, right = data['left'], data['right']
+        if not isinstance(left, Mapping) or not isinstance(right, Mapping):
+            msg = 'malformed comparison expression declaration.'
+            raise GraphTypeCheckError(msg)
+        return Comparison(op=data['op'], left=load_expression(left), right=load_expression(right))
     if kind == 'comprehension':
         element, source, item = data.get('element'), data.get('source'), data.get('item')
         element_type, source_element_type = data.get('element_type'), data.get('source_element_type')
@@ -217,6 +243,8 @@ def _unwrap_list(value: t.Any) -> list[t.Any]:
 
 def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t.Any:
     """Evaluate an expression against already-bound step inputs."""
+    import operator as _operator
+
     if isinstance(expression, Literal):
         return json_default(expression.value)
     if isinstance(expression, Reference):
@@ -228,6 +256,16 @@ def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t
     if isinstance(expression, UnaryOperation):
         operand = _unwrap_number(evaluate_expression(expression.operand, scope))
         return _check_finite(-operand if expression.op == 'neg' else +operand)
+    if isinstance(expression, Comparison):
+        left = _unwrap_number(evaluate_expression(expression.left, scope))
+        right = _unwrap_number(evaluate_expression(expression.right, scope))
+        comparator = {
+            'lt': _operator.lt,
+            'le': _operator.le,
+            'gt': _operator.gt,
+            'ge': _operator.ge,
+        }[expression.op]
+        return bool(comparator(left, right))
     if isinstance(expression, BinaryOperation):
         left = _unwrap_number(evaluate_expression(expression.left, scope))
         right = _unwrap_number(evaluate_expression(expression.right, scope))

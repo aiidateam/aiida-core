@@ -13,6 +13,7 @@ its entries before acting and assert diffs, with premises pinning the snapshot.
 """
 
 import asyncio
+import contextlib
 import hashlib
 import os
 import pathlib
@@ -1051,6 +1052,62 @@ def test_maintenance_leaves_a_file_it_cannot_attribute():
 
     assert foreign.exists()
     foreign.unlink()
+
+
+def test_node_deletion_deletes_checkpoint_files(
+    persister: AiidaCheckpointPersister, make_process: Callable[..., Process]
+):
+    """Node deletion deletes the checkpoint files of deleted nodes and keeps those of other nodes."""
+    from aiida.tools import delete_nodes
+
+    before = checkpoint_files()
+    deleted = make_process(carried=True)
+    kept = make_process(carried=True)
+    persister.save_checkpoint(deleted)
+    persister.save_checkpoint(kept)
+    assert len(checkpoint_files() - before) == 2, 'premise: each node has a file'
+
+    delete_nodes([deleted.node.pk], dry_run=False)
+
+    assert checkpoint_files() - before == {f'{kept.node.uuid}-{checkpoint_digest(kept.node)}.pkl'}
+
+
+@pytest.mark.parametrize(
+    'in_caller_transaction', [pytest.param(False, id='top-level'), pytest.param(True, id='in-caller-transaction')]
+)
+def test_failed_node_deletion_keeps_nodes_and_checkpoint_files(
+    persister: AiidaCheckpointPersister,
+    make_process: Callable[..., Process],
+    monkeypatch: pytest.MonkeyPatch,
+    in_caller_transaction: bool,
+):
+    """A failed node deletion rolls back its partial deletes, also when the caller catches the error and commits."""
+    from aiida.tools import delete_nodes
+
+    live = make_process(carried=True)
+    persister.save_checkpoint(live)
+    filename: str = f'{live.node.uuid}-{checkpoint_digest(live.node)}.pkl'
+    backend: StorageBackend = get_manager().get_profile_storage()
+    original = backend.delete_nodes_and_connections
+    during: list[list[int]] = []
+
+    def stored() -> list[int]:
+        builder = orm.QueryBuilder(backend=backend).append(orm.ProcessNode, filters={'id': live.pid}, project='id')
+        return builder.all(flat=True)
+
+    def fail(*args: t.Any, **kwargs: t.Any) -> None:
+        original(*args, **kwargs)
+        during.append(stored())
+        raise RuntimeError('deletion failed')
+
+    monkeypatch.setattr(backend, 'delete_nodes_and_connections', fail)
+    with backend.transaction() if in_caller_transaction else contextlib.nullcontext():
+        with pytest.raises(RuntimeError, match='deletion failed'):
+            delete_nodes([live.pid], dry_run=False)
+
+    assert during == [[]], 'premise: the node was deleted before the failure'
+    assert stored() == [live.pid]
+    assert filename in checkpoint_files()
 
 
 def test_deleting_the_checkpoint_on_a_storage_without_checkpoint_files(

@@ -119,6 +119,7 @@ Replace `from aiida_shell import launch_shell_job` with `from aiida.tools import
 Process checkpoints are stored as `<node uuid>-<digest>.pkl` in the profile's `checkpoints` directory, with digest references in node checkpoints.
 Backups must include this directory.
 
+`verdi node delete` also deletes the checkpoint files of the nodes it deletes.
 `verdi storage maintain` deletes checkpoint files of sealed nodes.
 `verdi storage maintain --full` also deletes files whose nodes were deleted.
 

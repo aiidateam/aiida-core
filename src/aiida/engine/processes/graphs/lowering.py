@@ -869,7 +869,7 @@ def _lower_str_operand(
     captures: dict[str, _Reference],
 ) -> Expression:
     """Lower one `str` operand: a literal, a wire, or a nested `lower()` call."""
-    if isinstance(node, ast.Constant) and isinstance(node.value, str) and not isinstance(node.value, bool):
+    if isinstance(node, ast.Constant) and type(node.value) is str:
         try:
             return literal(node.value)
         except GraphTypeCheckError:
@@ -929,9 +929,7 @@ def _lower_startswith_call(
     if len(node.args) != 1 or node.keywords:
         msg = '`str.startswith()` takes one positional prefix; put this calculation in a task instead.'
         _reject(state, node=node, reason=msg)
-    if item is not None and (
-        _names_base(node.func.value) == item[0] or _names_base(node.args[0]) == item[0]
-    ):
+    if item is not None and (_names_base(node.func.value) == item[0] or _names_base(node.args[0]) == item[0]):
         msg = 'attributes on the iteration variable are not supported; use the variable directly instead.'
         _reject(state, node=node, reason=msg)
     obj = _lower_str_operand(state, node.func.value, item, captures)
@@ -951,22 +949,22 @@ def _check_field_spec(state: _LoweringState, node: ast.expr, kind: type, spec: s
     if kind is int:
         if spec == '' or _re.fullmatch(r'0?\d*d', spec):
             return
-        msg = f"unsupported integer format specifier `{spec}`; use ``, `d`, or a width like `04d` instead."
+        msg = f'unsupported integer format specifier `{spec}`; use ``, `d`, or a width like `04d` instead.'
         _reject(state, node=node, reason=msg)
     if kind is float:
         if spec in ('', 'f', 'e') or _re.fullmatch(r'\.\d+[fe]', spec):
             return
-        msg = f"unsupported float format specifier `{spec}`; use ``, `f`, or a precision like `.2f` instead."
+        msg = f'unsupported float format specifier `{spec}`; use ``, `f`, or a precision like `.2f` instead.'
         _reject(state, node=node, reason=msg)
     if kind is str:
         if spec in ('', 's'):
             return
-        msg = f"unsupported string format specifier `{spec}`; use `` or `s` instead."
+        msg = f'unsupported string format specifier `{spec}`; use `` or `s` instead.'
         _reject(state, node=node, reason=msg)
     if kind is bool:
         if spec in ('', 's'):
             return
-        msg = f"unsupported boolean format specifier `{spec}`; use `` or `s` instead."
+        msg = f'unsupported boolean format specifier `{spec}`; use `` or `s` instead.'
         _reject(state, node=node, reason=msg)
     msg = 'inline f-strings format `int`, `float`, `str`, or `bool` fields only.'
     _reject(state, node=node, reason=msg)
@@ -1008,17 +1006,21 @@ def _lower_format_field_value(
         reference = _lower_value(state, node)
         assert isinstance(reference, _Reference)
         shape = reference.shape
-        if not isinstance(shape, LeafShape) or not shape.types or not shape.required or type(None) in shape.types:
+        if not isinstance(shape, LeafShape):
             msg = 'inline f-strings format present scalar wires; annotate a single `int`, `float`, `str`, or `bool`.'
             _reject(state, node=node, reason=msg)
-        assert isinstance(shape, LeafShape) and shape.types is not None
+        types = shape.types
+        if not types or not shape.required or type(None) in types:
+            msg = 'inline f-strings format present scalar wires; annotate a single `int`, `float`, `str`, or `bool`.'
+            _reject(state, node=node, reason=msg)
+        assert types is not None
         from aiida.orm import Bool as _Bool
         from aiida.orm import Float as _Float
         from aiida.orm import Int as _Int
         from aiida.orm import Str as _Str
 
         kinds: set[type] = set()
-        for option in shape.types:
+        for option in types:
             if option is bool or option is _Bool:
                 kinds.add(bool)
             elif option is int or (inspect.isclass(option) and issubclass(option, _Int)):
@@ -1087,6 +1089,8 @@ def _lower_add_operand(
     captures: dict[str, _Reference],
 ) -> tuple[Expression, type[int] | type[float] | type[bool] | type[str]]:
     """Lower one `+` operand, accepting numbers, `bool`, and `str` wires and literals."""
+    if isinstance(node, ast.Name) and item is not None and node.id == item[0]:
+        return ref(item[1]), item[2]
     if isinstance(node, ast.Constant):
         value = node.value
         if isinstance(value, bool):
@@ -1747,7 +1751,12 @@ def _lower_comparison_operand(
         except GraphLanguageError:
             pass
         return ref(_capture_wire(captures, reference)), _bool_kind(state, node, reference.shape)
-    return _lower_inline_expression(state, node, item, captures)
+    inline_expression, inline_kind = _lower_inline_expression(state, node, item, captures)
+    if inline_kind is str:
+        msg = 'inline comparisons need `int`, `float`, or `bool`, not `str`.'
+        _reject(state, node=node, reason=msg)
+    # `is` does not narrow `type[...]` unions; the rejection above settled the `str` case.
+    return inline_expression, t.cast('type[int] | type[float]', inline_kind)
 
 
 def _materialize_ordering(state: _LoweringState, node: ast.Compare) -> _Reference:
@@ -1938,11 +1947,15 @@ def _lower_abs_call(
         shape = reference.shape
         from aiida.orm import Int as _Int
 
-        if not isinstance(shape, LeafShape) or not shape.types or not shape.required or type(None) in shape.types:
+        if not isinstance(shape, LeafShape):
             msg = '`abs()` reads a present `int`; annotate a single `int` instead.'
             _reject(state, node=operand_node, reason=msg)
-        assert isinstance(shape, LeafShape) and shape.types is not None
-        for option in shape.types:
+        types = shape.types
+        if not types or not shape.required or type(None) in types:
+            msg = '`abs()` reads a present `int`; annotate a single `int` instead.'
+            _reject(state, node=operand_node, reason=msg)
+        assert types is not None
+        for option in types:
             if option is bool or option is float or (inspect.isclass(option) and issubclass(option, float)):
                 msg = '`abs()` reads `int`, not `bool` or `float`; put this calculation in a task instead.'
                 _reject(state, node=operand_node, reason=msg)
@@ -2010,15 +2023,19 @@ def _lower_sum_start(
         reference = _lower_value(state, node)
         assert isinstance(reference, _Reference)
         shape = reference.shape
-        if not isinstance(shape, LeafShape) or not shape.types or not shape.required or type(None) in shape.types:
+        if not isinstance(shape, LeafShape):
             msg = '`sum()` start reads a present number; wire a present value instead.'
             _reject(state, node=node, reason=msg)
-        assert isinstance(shape, LeafShape) and shape.types is not None
+        types = shape.types
+        if not types or not shape.required or type(None) in types:
+            msg = '`sum()` start reads a present number; wire a present value instead.'
+            _reject(state, node=node, reason=msg)
+        assert types is not None
         from aiida.orm import Float as _Float
         from aiida.orm import Int as _Int
 
         start_kinds: set[type] = set()
-        for option in shape.types:
+        for option in types:
             if option is bool or option is Bool:
                 msg = '`sum()` start reads `int` or `float`, not `bool`.'
                 _reject(state, node=node, reason=msg)
@@ -2094,7 +2111,7 @@ def _lower_bytes_call(
         msg = f'`bytes()` encoding is known at build time; use one of {sorted(_BYTES_ENCODINGS)} instead.'
         _reject(state, node=encoding_node, reason=msg)
     if encoding_node.value not in _BYTES_ENCODINGS:
-        msg = f"unsupported encoding `{encoding_node.value}`; use one of {sorted(_BYTES_ENCODINGS)} instead."
+        msg = f'unsupported encoding `{encoding_node.value}`; use one of {sorted(_BYTES_ENCODINGS)} instead.'
         _reject(state, node=encoding_node, reason=msg)
     return BuiltinCall(func='bytes', args=(text, literal(encoding_node.value))), bytes
 
@@ -2111,7 +2128,7 @@ def _lower_len_operand(
     captures: dict[str, _Reference],
 ) -> Expression:
     """Lower one `len()` operand: a `str`/`list` wire, a `str` literal, or a nested `str` expression."""
-    if isinstance(node, ast.Constant) and isinstance(node.value, str) and not isinstance(node.value, bool):
+    if isinstance(node, ast.Constant) and type(node.value) is str:
         try:
             return literal(node.value)
         except GraphTypeCheckError:
@@ -2132,15 +2149,19 @@ def _lower_len_operand(
         reference = _lower_value(state, node)
         assert isinstance(reference, _Reference)
         shape = reference.shape
-        if not isinstance(shape, LeafShape) or not shape.types or not shape.required or type(None) in shape.types:
+        if not isinstance(shape, LeafShape):
             msg = '`len()` reads a present `str` or `list`; annotate a single `str` or `list[T]` instead.'
             _reject(state, node=node, reason=msg)
-        assert isinstance(shape, LeafShape) and shape.types is not None
+        types = shape.types
+        if not types or not shape.required or type(None) in types:
+            msg = '`len()` reads a present `str` or `list`; annotate a single `str` or `list[T]` instead.'
+            _reject(state, node=node, reason=msg)
+        assert types is not None
         from aiida.orm import Str as _Str
         from aiida.orm.nodes.data.list import List as _List
 
         kinds: set[str] = set()
-        for option in shape.types:
+        for option in types:
             if option is str or (inspect.isclass(option) and issubclass(option, _Str)):
                 kinds.add('str')
             elif option is list or (inspect.isclass(option) and issubclass(option, _List)):
@@ -2247,11 +2268,15 @@ def _materialize_comprehension(state: _LoweringState, node: ast.ListComp) -> _Re
     element, element_kind = _lower_inline_expression(
         state, node.elt, item=(target, _COMPREHENSION_ITEM, source_kind), captures=captures
     )
+    if element_kind is str:
+        msg = 'comprehensions map numbers, not `str`; put string maps in a task instead.'
+        _reject(state, node=node.elt, reason=msg)
+    # `is` does not narrow `type[...]` unions; the rejection above settled the `str` case.
     expression = ListComprehension(
         element=element,
         source=ref(source_placeholder),
         item=_COMPREHENSION_ITEM,
-        kind=element_kind,
+        kind=t.cast('type[int] | type[float]', element_kind),
         source_kind=source_kind,
     )
     return _place_expression(state, expression=expression, captures=captures, kind=list)

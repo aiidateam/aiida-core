@@ -253,8 +253,9 @@ def _check_types(source: t.Any, target: t.Any, context: str) -> None:
     source_bytes, target_bytes = _has_bytes(source), _has_bytes(target)
     if source_bytes is not None and target_bytes is not None and source_bytes != target_bytes:
         if source_bytes:
+            names = _type_names(_stored_types(target)) or '`str`'
             msg = (
-                f'{context} has incompatible types: `bytes` cannot feed {_type_names(_stored_types(target)) or "`str`"}; '
+                f'{context} has incompatible types: `bytes` cannot feed {names}; '
                 'wire `bytes` to a `bytes` input instead.'
             )
         else:

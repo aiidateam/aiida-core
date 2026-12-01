@@ -155,9 +155,10 @@ class FormattedString:
 
 
 Expression: t.TypeAlias = (
-    'Literal | Reference | UnaryOperation | BinaryOperation | Comparison | IsNone | IsMember | ListComprehension | BuiltinCall | FormattedString'
+    'Literal | Reference | UnaryOperation | BinaryOperation | Comparison | IsNone | IsMember | '
+    'ListComprehension | BuiltinCall | FormattedString'
 )
-"""A serializable inline expression: a literal, an alias, arithmetic, a comparison, a predicate, a map, a builtin, or an f-string."""
+"""An inline expression: a literal, alias, arithmetic, comparison, predicate, map, builtin, or f-string."""
 
 
 def literal(value: t.Any) -> Literal:
@@ -221,9 +222,7 @@ def dump_expression(expression: Expression) -> dict[str, t.Any]:
         return {
             'kind': 'fstring',
             'template': list(expression.template),
-            'fields': [
-                {'value': dump_expression(field.value), 'spec': field.spec} for field in expression.fields
-            ],
+            'fields': [{'value': dump_expression(field.value), 'spec': field.spec} for field in expression.fields],
         }
     assert_never(expression)
 
@@ -515,8 +514,9 @@ def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t
         return bool(comparator(left, right))
     if isinstance(expression, BinaryOperation):
         if expression.op == 'add':
-            raw_left, raw_right = evaluate_expression(expression.left, scope), evaluate_expression(
-                expression.right, scope
+            raw_left, raw_right = (
+                evaluate_expression(expression.left, scope),
+                evaluate_expression(expression.right, scope),
             )
             if _as_plain_str(raw_left) is not None and _as_plain_str(raw_right) is not None:
                 return t.cast(str, _as_plain_str(raw_left)) + t.cast(str, _as_plain_str(raw_right))
@@ -570,7 +570,7 @@ def _check_int_spec(spec: str) -> None:
 
     if spec == '' or _re.fullmatch(r'0?\d*d', spec):
         return
-    msg = f"unsupported integer format specifier `{spec}`; use ``, `d`, or a width like `04d` instead."
+    msg = f'unsupported integer format specifier `{spec}`; use ``, `d`, or a width like `04d` instead.'
     raise GraphRuntimeError(msg)
 
 
@@ -580,7 +580,7 @@ def _check_float_spec(spec: str) -> None:
 
     if spec in ('', 'f', 'e') or _re.fullmatch(r'\.\d+[fe]', spec):
         return
-    msg = f"unsupported float format specifier `{spec}`; use ``, `f`, or a precision like `.2f` instead."
+    msg = f'unsupported float format specifier `{spec}`; use ``, `f`, or a precision like `.2f` instead.'
     raise GraphRuntimeError(msg)
 
 
@@ -588,7 +588,7 @@ def _check_str_spec(spec: str) -> None:
     """Reject a string format spec outside the explicit allowlist."""
     if spec in ('', 's'):
         return
-    msg = f"unsupported string format specifier `{spec}`; use `` or `s` instead."
+    msg = f'unsupported string format specifier `{spec}`; use `` or `s` instead.'
     raise GraphRuntimeError(msg)
 
 
@@ -596,7 +596,7 @@ def _check_bool_spec(spec: str) -> None:
     """Reject a boolean format spec outside the explicit allowlist."""
     if spec in ('', 's'):
         return
-    msg = f"unsupported boolean format specifier `{spec}`; use `` or `s` instead."
+    msg = f'unsupported boolean format specifier `{spec}`; use `` or `s` instead.'
     raise GraphRuntimeError(msg)
 
 
@@ -744,5 +744,4 @@ def _evaluate_builtin(expression: BuiltinCall, scope: Mapping[str, t.Any]) -> t.
                 raise GraphRuntimeError(msg)
             total = _check_finite(total + element)
         return total
-    msg = f'unsupported builtin `{expression.func}`.'
-    raise GraphRuntimeError(msg)
+    assert_never(expression.func)

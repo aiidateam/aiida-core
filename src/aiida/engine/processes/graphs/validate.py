@@ -14,7 +14,17 @@ import typing as t
 
 from aiida.common.exceptions import GraphTypeCheckError
 from aiida.engine.processes.graphs.bindings import validate_binding_mutability
-from aiida.engine.processes.graphs.ir import BranchControl, Endpoint, LoopControl, OutputTree, _input_ports_at, _port_at
+from aiida.engine.processes.graphs.expressions import Reference
+from aiida.engine.processes.graphs.ir import (
+    BranchControl,
+    Endpoint,
+    ExpressionTask,
+    LoopControl,
+    OutputTree,
+    ProcessTask,
+    _input_ports_at,
+    _port_at,
+)
 from aiida.engine.processes.ports import OutputPort, PortNamespace, _infer_node_types
 from aiida.orm.nodes.data.data import Data
 
@@ -87,6 +97,16 @@ def _validate_edge(graph: GraphIR, edge: Dependency) -> None:
     target = _task_at(graph, edge.target, 'dependency')
     if edge.carried_between is None:
         return
+    if (
+        isinstance(source, ExpressionTask)
+        and not isinstance(source.expression, Reference)
+        and not isinstance(target, (ExpressionTask, ProcessTask))
+    ):
+        msg = (
+            f'inline result `{edge.source}` cannot cross into graph step `{edge.target}`; '
+            'compute the value within that graph or pass a task output instead.'
+        )
+        raise GraphTypeCheckError(msg)
     origin = _port_at(source.output_ports(), edge.source_port or '')
     ports = _input_ports_at(target, edge.target_port or '')
     if origin is None:
@@ -161,11 +181,14 @@ def _validate_output_tree(
             _validate_output_tree(graph, boundary, child, child_port, f'{context}.{field}')
         return
     assert isinstance(tree, Endpoint)
-    origin = (
-        _port_at(boundary, tree.port)
-        if tree.task is None
-        else _port_at(graph.task(tree.task).output_ports(), tree.port)
-    )
+    if tree.task is None:
+        origin = _port_at(boundary, tree.port)
+    else:
+        source = graph.task(tree.task)
+        if isinstance(source, ExpressionTask) and not isinstance(source.expression, Reference):
+            msg = f'{context} cannot return a computed inline value; return a task output instead.'
+            raise GraphTypeCheckError(msg)
+        origin = _port_at(source.output_ports(), tree.port)
     _check_types(origin, port, context)
 
 

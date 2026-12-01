@@ -31,12 +31,21 @@ from aiida.common.links import validate_link_label
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.calcjobs import CalcJob
 from aiida.engine.processes.exit_code import ExitCodeEnum
+from aiida.engine.processes.graphs.expressions import (
+    BinaryOperation,
+    Expression,
+    ListComprehension,
+    UnaryOperation,
+    literal,
+    ref,
+)
 from aiida.engine.processes.graphs.inputs import _drops_none_value, _place
 from aiida.engine.processes.graphs.ir import (
     _CONDITION_PORT,
     BranchControl,
     Dependency,
     Endpoint,
+    ExpressionTask,
     GraphIR,
     LoopControl,
     OutputTree,
@@ -65,6 +74,7 @@ from aiida.engine.processes.graphs.tasks import (
 )
 from aiida.engine.processes.ports import _node_type
 from aiida.engine.processes.workchains.workchain import WorkChain
+from aiida.orm import Bool, Float, Int
 
 __all__ = ('Forward', 'GraphHandle', 'graph', 'task')
 
@@ -91,7 +101,8 @@ _VALUE_REJECTIONS: dict[tuple[type[ast.expr], ...], str] = {
     ),
     (ast.JoinedStr,): 'formatting is computation; build this text in a task instead',
     (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp): (
-        'scatter over runtime data has no fixed list of call sites; write out one call per value instead'
+        'only `[element for item in values]` over a `list` input or an earlier comprehension runs inline; '
+        + 'other forms need a task instead'
     ),
     (ast.Lambda,): 'anonymous functions carry no importable declaration; write a task instead',
     (ast.Call,): 'nested calls hide a call site; put the inner call on its own line first',
@@ -227,7 +238,7 @@ class _LoweringState:
 
     definition: _SourceDefinition
     stack: tuple[str, ...]
-    tasks: list[ProcessTask | SubgraphTask | BranchControl | LoopControl] = field(default_factory=list)
+    tasks: list[ProcessTask | SubgraphTask | BranchControl | LoopControl | ExpressionTask] = field(default_factory=list)
     dependencies: list[Dependency] = field(default_factory=list)
     inputs: dict[str, list[Route]] = field(default_factory=dict)
     input_shapes: dict[str, Shape] = field(default_factory=dict)
@@ -577,12 +588,42 @@ def _fields(reference: _Reference) -> dict[str, _Reference]:
     }
 
 
+_COMPUTED_RETURN_MESSAGE = (
+    'computed values are not stored nodes, so graphs cannot return them directly; '
+    + 'pass the value to a task and return the task output instead'
+)
+"""Guidance for returning an inline value instead of routing it through a task."""
+
+
+def _reject_computed_output(state: _LoweringState, node: ast.AST, reference: _Reference) -> None:
+    """Reject a graph output that would return a computed inline value.
+
+    Inline expressions evaluate to a plain value for an explicit task argument; returning one
+    directly would imply the graph creates data. Route computed values through a task that
+    records the provenance instead.
+    """
+    for task in state.tasks:
+        if isinstance(task, ExpressionTask) and task.name == reference.task:
+            _reject(state, node=node, reason=_COMPUTED_RETURN_MESSAGE)
+
+
 def _lower_return(state: _LoweringState, expression: ast.expr) -> dict[str, _ReferenceTree]:
     """Return a leaf reference, a namespace reference, or a nested mapping of those."""
     if isinstance(expression, ast.Dict):
         lowered = _lower_return_value(state, expression)
         assert isinstance(lowered, dict)
         return lowered
+    reference = _lower_return_leaf(state, expression)
+    if isinstance(reference.shape, NamespaceShape):
+        return {'result': reference}
+    port = reference.port.split('.')[-1]
+    return {port: reference}
+
+
+def _lower_return_leaf(state: _LoweringState, expression: ast.expr) -> _Reference:
+    """Lower one returned leaf, rejecting computed inline values with one message."""
+    if _is_arithmetic(expression) or _is_comprehension(expression):
+        _reject(state, node=expression, reason=_COMPUTED_RETURN_MESSAGE)
     reference = _lower_value(state, expression, allow_call=True)
     if not isinstance(reference, _Reference) or (
         not reference.port and not isinstance(reference.shape, NamespaceShape)
@@ -590,10 +631,8 @@ def _lower_return(state: _LoweringState, expression: ast.expr) -> dict[str, _Ref
         msg = 'graphs return existing nodes rather than creating data; ' + 'return a task output or graph input instead'
         _reject(state, node=expression, reason=msg)
     assert isinstance(reference, _Reference)
-    if isinstance(reference.shape, NamespaceShape):
-        return {'result': reference}
-    port = reference.port.split('.')[-1]
-    return {port: reference}
+    _reject_computed_output(state, expression, reference)
+    return reference
 
 
 def _lower_return_value(state: _LoweringState, expression: ast.expr) -> _ReferenceTree:
@@ -612,12 +651,275 @@ def _lower_return_value(state: _LoweringState, expression: ast.expr) -> _Referen
                 _reject(state, node=expression, reason=msg)
             nested[key.value] = _lower_return_value(state, value)
         return nested
-    reference = _lower_value(state, expression, allow_call=True)
-    if not isinstance(reference, _Reference):
-        msg = 'graphs return existing nodes rather than creating data; ' + 'return a task output or graph input instead'
-        _reject(state, node=expression, reason=msg)
-    assert isinstance(reference, _Reference)
-    return reference
+    return _lower_return_leaf(state, expression)
+
+
+_ARITHMETIC_BINOPS: dict[type[ast.operator], t.Literal['add', 'sub', 'mul', 'floordiv', 'mod']] = {
+    ast.Add: 'add',
+    ast.Sub: 'sub',
+    ast.Mult: 'mul',
+    ast.FloorDiv: 'floordiv',
+    ast.Mod: 'mod',
+}
+
+
+def _is_arithmetic(node: ast.expr) -> bool:
+    """Return whether a value node needs inline arithmetic lowering.
+
+    Signed literals stay literals: ``ast.literal_eval`` already folds ``-1`` so existing
+    finite-literal diagnostics keep firing on the literal itself.
+    """
+    if isinstance(node, ast.BinOp):
+        return True
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        try:
+            ast.literal_eval(node)
+        except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+            return True
+        return False
+    return False
+
+
+def _numeric_kind(state: _LoweringState, node: ast.AST, shape: Shape) -> type[int] | type[float]:
+    """Return the arithmetic kind of a leaf contract, rejecting the rest with a source diagnostic."""
+    if not isinstance(shape, LeafShape):
+        msg = (
+            'inline arithmetic needs numbers, not collections; '
+            + 'pick a numeric field or put this calculation in a task instead'
+        )
+        _reject(state, node=node, reason=msg)
+    types = shape.types
+    if types is None or not types:
+        msg = (
+            'inline arithmetic needs known `int` or `float` types; '
+            + 'annotate the value or put this calculation in a task instead'
+        )
+        _reject(state, node=node, reason=msg)
+    assert types is not None
+    if not shape.required or type(None) in types:
+        msg = (
+            'inline arithmetic cannot use a nullable value that may be absent; '
+            + 'wire a present number or put this calculation in a task instead'
+        )
+        _reject(state, node=node, reason=msg)
+    kinds: set[type[int] | type[float]] = set()
+    for kind in types:
+        if kind is bool or kind is Bool:
+            msg = '`bool` values do not support inline arithmetic; put this calculation in a task instead.'
+            _reject(state, node=node, reason=msg)
+        elif kind is int or issubclass(kind, Int):
+            kinds.add(int)
+        elif kind is float or issubclass(kind, Float):
+            kinds.add(float)
+        else:
+            name = getattr(kind, '__name__', repr(kind))
+            msg = f'inline arithmetic needs `int` or `float`, not `{name}`; ' + 'put this calculation in a task instead'
+            _reject(state, node=node, reason=msg)
+    if len(kinds) != 1:
+        msg = (
+            'inline arithmetic needs one known number type per operand; '
+            + 'annotate a single `int` or `float` or put this calculation in a task instead'
+        )
+        _reject(state, node=node, reason=msg)
+    return next(iter(kinds))
+
+
+_InlineItem: t.TypeAlias = 'tuple[str, str, type[int] | type[float]]'
+"""A comprehension iteration variable: user name, placeholder, and element kind."""
+
+_COMPREHENSION_ITEM = '__item'
+"""The placeholder a comprehension binds per element, never colliding with `argN` captures."""
+
+
+def _lower_inline_expression(
+    state: _LoweringState,
+    node: ast.expr,
+    item: _InlineItem | None = None,
+    captures: dict[str, _Reference] | None = None,
+) -> tuple[Expression, type[int] | type[float]]:
+    """Lower a whole arithmetic tree to one typed expression.
+
+    ``item`` carries a lexically local iteration variable shadowing the graph wires; only a
+    simple name intercepts it, so attributes on locals stay unsupported in this slice.
+    ``captures`` collects each distinct typed wire under its placeholder input name.
+    """
+    if captures is None:
+        captures = {}
+
+    if isinstance(node, ast.Constant):
+        value = node.value
+        if isinstance(value, bool) or value is None or not isinstance(value, (int, float)):
+            name = type(value).__name__
+            msg = (
+                f'inline arithmetic needs `int` or `float` literals, not `{name}`; '
+                + 'put this calculation in a task instead'
+            )
+            _reject(state, node=node, reason=msg)
+        try:
+            expression = literal(value)
+        except GraphTypeCheckError:
+            msg = (
+                'literals are saved with the graph, which only holds finite values; '
+                + 'inline numbers must be finite; compute non-finite values in tasks instead'
+            )
+            _reject(state, node=node, reason=msg)
+        return expression, int if isinstance(value, int) else float
+    if isinstance(node, ast.Name) and item is not None and node.id == item[0]:
+        return ref(item[1]), item[2]
+    if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
+        if item is not None and _names_base(node) == item[0]:
+            msg = 'attributes on the iteration variable are not supported; use the variable directly instead.'
+            _reject(state, node=node, reason=msg)
+        reference = _lower_value(state, node)
+        assert isinstance(reference, _Reference)
+        return ref(_capture_wire(captures, reference)), _numeric_kind(state, node, reference.shape)
+    if isinstance(node, ast.UnaryOp):
+        if not isinstance(node.op, (ast.UAdd, ast.USub)):
+            msg = 'only unary `+` and `-` run inline; put this calculation in a task instead.'
+            _reject(state, node=node, reason=msg)
+        operand, kind = _lower_inline_expression(state, node.operand, item, captures)
+        return UnaryOperation(op='pos' if isinstance(node.op, ast.UAdd) else 'neg', operand=operand), kind
+    if isinstance(node, ast.BinOp):
+        if type(node.op) not in _ARITHMETIC_BINOPS:
+            if isinstance(node.op, ast.Div):
+                msg = 'true division `/` is not supported inline; put this calculation in a task instead.'
+            elif isinstance(node.op, ast.Pow):
+                msg = 'powers `**` are not supported inline; put this calculation in a task instead.'
+            else:
+                msg = 'only `+`, `-`, `*`, `//`, and `%` run inline; put this calculation in a task instead.'
+            _reject(state, node=node, reason=msg)
+        left, left_kind = _lower_inline_expression(state, node.left, item, captures)
+        right, right_kind = _lower_inline_expression(state, node.right, item, captures)
+        op = _ARITHMETIC_BINOPS[type(node.op)]
+        return BinaryOperation(op=op, left=left, right=right), (
+            int if left_kind is int and right_kind is int else float
+        )
+    if isinstance(node, ast.Call):
+        msg = 'nested calls hide a call site; put the inner call on its own line first.'
+        _reject(state, node=node, reason=msg)
+    _reject(state, node=node, reason=_unsupported_reason(node))
+
+
+def _names_base(node: ast.expr) -> str | None:
+    """Return the base name of a field selection, or `None` when it has none."""
+    while isinstance(node, (ast.Attribute, ast.Subscript)):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def _materialize_inline_expression(state: _LoweringState, node: ast.expr) -> _Reference:
+    """Evaluate one arithmetic tree inline as an expression step."""
+    captures: dict[str, _Reference] = {}
+    expression, kind = _lower_inline_expression(state, node, captures=captures)
+    return _place_expression(state, expression=expression, captures=captures, kind=kind)
+
+
+def _is_comprehension(node: ast.expr) -> bool:
+    """Return whether a value node needs inline comprehension lowering."""
+    return isinstance(node, ast.ListComp)
+
+
+def _comprehension_source_kind(state: _LoweringState, node: ast.expr, reference: _Reference) -> type[int] | type[float]:
+    """Return the element kind of a comprehension source: a `list[T]` graph input or an earlier map."""
+    if reference.task is not None:
+        for task in state.tasks:
+            if (
+                isinstance(task, ExpressionTask)
+                and task.name == reference.task
+                and isinstance(task.expression, ListComprehension)
+            ):
+                return task.expression.kind
+        msg = (
+            'comprehensions map over a `list` graph input or an earlier comprehension; '
+            + 'pass any other collection through a task instead'
+        )
+        _reject(state, node=node, reason=msg)
+    annotation = state.definition.hints.get(reference.port)
+    if t.get_origin(annotation) is list:
+        args = t.get_args(annotation)
+        if args == (int,):
+            return int
+        if args == (float,):
+            return float
+    msg = 'comprehensions need a statically typed `list[T]` source; annotate it as `list[int]` or `list[float]`.'
+    _reject(state, node=node, reason=msg)
+
+
+def _materialize_comprehension(state: _LoweringState, node: ast.ListComp) -> _Reference:
+    """Evaluate one `[element for item in values]` map inline as an expression step."""
+    if len(node.generators) != 1:
+        msg = 'only one `for` clause runs inline; nest maps across lines or put the loop in a task instead.'
+        _reject(state, node=node, reason=msg)
+    (generator,) = node.generators
+    if generator.is_async:
+        msg = 'tasks run to completion without waiting, so only synchronous `for` runs inline.'
+        _reject(state, node=node, reason=msg)
+    if generator.ifs:
+        msg = 'filters choose values at runtime; branch in a task or write out one call per value instead.'
+        _reject(state, node=node, reason=msg)
+    if not isinstance(generator.target, ast.Name):
+        msg = 'only a simple name takes each element; unpack or match elements in a task instead.'
+        _reject(state, node=node, reason=msg)
+    if not isinstance(generator.iter, ast.Name):
+        if isinstance(generator.iter, ast.Call):
+            msg = 'calls hide a call site; put the collection on its own line before mapping over it.'
+        else:
+            msg = 'mapping needs a `list` input or an earlier comprehension; pass the collection by name instead.'
+        _reject(state, node=generator.iter, reason=msg)
+    target = generator.target.id
+    for child in ast.walk(node.elt):
+        if isinstance(child, ast.Call):
+            msg = (
+                'calls run once per line, but this call needs one run per element; '
+                + 'write out one call per value instead'
+            )
+            _reject(state, node=child, reason=msg)
+        if isinstance(child, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            msg = 'maps do not nest inline; put the inner map on its own line first.'
+            _reject(state, node=child, reason=msg)
+    source = _lower_value(state, generator.iter)
+    if not isinstance(source, _Reference):
+        msg = 'mapping needs a `list` input or an earlier comprehension; pass the collection by name instead.'
+        _reject(state, node=generator.iter, reason=msg)
+    assert isinstance(source, _Reference)
+    source_kind = _comprehension_source_kind(state, generator.iter, source)
+    captures: dict[str, _Reference] = {}
+    source_placeholder = _capture_wire(captures, source)
+    element, element_kind = _lower_inline_expression(
+        state, node.elt, item=(target, _COMPREHENSION_ITEM, source_kind), captures=captures
+    )
+    expression = ListComprehension(
+        element=element,
+        source=ref(source_placeholder),
+        item=_COMPREHENSION_ITEM,
+        kind=element_kind,
+        source_kind=source_kind,
+    )
+    return _place_expression(state, expression=expression, captures=captures, kind=list)
+
+
+def _place_expression(
+    state: _LoweringState, *, expression: Expression, captures: Mapping[str, _Reference], kind: type
+) -> _Reference:
+    """Place a completed expression tree and wire its captured graph values."""
+    instance = _claim_name(state, 'expression')
+    input_shape = NamespaceShape(fields=tuple((name, origin.shape) for name, origin in captures.items()))
+    result_shape = LeafShape(types=(kind,))
+    task = ExpressionTask(name=instance, expression=expression, input_shape=input_shape, result_shape=result_shape)
+    for name, origin in captures.items():
+        _wire(state, instance=instance, port=name, value=origin, given=task.inputs)
+    state.tasks.append(task)
+    return _Reference(instance, port='result', shape=result_shape)
+
+
+def _capture_wire(captures: dict[str, _Reference], reference: _Reference) -> str:
+    """Collect one typed wire under its placeholder input name, returning the placeholder."""
+    for placeholder, existing in captures.items():
+        if existing.task == reference.task and existing.port == reference.port:
+            return placeholder
+    placeholder = f'arg{len(captures)}'
+    captures[placeholder] = reference
+    return placeholder
 
 
 def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: bool = False) -> str:
@@ -648,10 +950,15 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
                 + 'assign each result a new name instead of reusing one'
             )
             _reject(state, node=statement, reason=msg)
-    if not isinstance(statement.value, ast.Call):
-        ref = _lower_alias(state, statement)
-    else:
+    if isinstance(statement.value, ast.Call):
         ref = _lower_call(state, expression=statement.value)
+    elif _is_arithmetic(statement.value):
+        ref = _materialize_inline_expression(state, statement.value)
+    elif _is_comprehension(statement.value):
+        assert isinstance(statement.value, ast.ListComp)
+        ref = _materialize_comprehension(state, statement.value)
+    else:
+        ref = _lower_alias(state, statement)
     for name in names:
         state.names[name] = ref
     return names[0]
@@ -1168,6 +1475,13 @@ def _member_test_skips(state: _LoweringState, statements: list[ast.stmt]) -> set
 def _collect_region_inputs(state: _LoweringState, statements: list[ast.stmt]) -> _LoweringState:
     """Collect the enclosing values a nested body reads as region inputs."""
     # Names read in the body become inputs of the nested graph. Calls are not values.
+    for node in _walk_region(statements):
+        if isinstance(node, ast.ListComp):
+            msg = (
+                'comprehensions run in straight-line code; '
+                + 'define the map before the branch or loop and use its name inside instead'
+            )
+            _reject(state, node=node, reason=msg)
     assigned = _assigned_names(statements)
     callees = _callee_ids(statements, state.names)
     skipped = _member_test_skips(state, statements)
@@ -1409,7 +1723,13 @@ def _solved_spec(
         keyword = next((keyword for keyword in keywords if keyword.arg == name), None)
         if keyword is None:
             continue
-        kind = _wired_type(_lower_value(state, keyword.value))
+        if _is_arithmetic(keyword.value):
+            _, arithmetic_kind = _lower_inline_expression(state, keyword.value)
+            kind = _node_type(arithmetic_kind)
+        elif _is_comprehension(keyword.value):
+            kind = _node_type(list)
+        else:
+            kind = _wired_type(_lower_value(state, keyword.value))
         if kind is None:
             tainted = True
         else:
@@ -1696,6 +2016,15 @@ def _lower_input(
             )
             _reject(state, node=expression, reason=msg)
         _place(given, path, checked)
+        return
+    if _is_arithmetic(expression):
+        computed = _materialize_inline_expression(state, expression)
+        _wire(state, instance=instance, port=path, value=computed, given=given)
+        return
+    if _is_comprehension(expression):
+        assert isinstance(expression, ast.ListComp)
+        computed = _materialize_comprehension(state, expression)
+        _wire(state, instance=instance, port=path, value=computed, given=given)
         return
     _wire(state, instance=instance, port=path, value=_lower_value(state, expression), given=given)
 

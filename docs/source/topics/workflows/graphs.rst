@@ -55,6 +55,7 @@ The graph body supports:
 * ``name = task(...)`` assignments, with keyword or positional arguments; positional arguments follow the declared input order. Calling another graph works the same way.
 * Graph inputs and names bound on an earlier line, such as ``product`` in ``add(x=product, y=z)``, as arguments.
 * Literal numbers, strings, booleans, and ``None`` as arguments, such as ``y=1``.
+* Inline arithmetic (``+``, ``-``, ``*``, ``//``, ``%``, unary ``+``/``-``) over numbers and ``[element for item in values]`` maps over lists, as arguments or assigned names.
 * ``if``, with or without ``elif`` and ``else``, and ``while``, see :ref:`topics:workflows:graphs:control_flow`.
 * One final ``return`` of a name, a field, or a call, or of a ``dict`` of those, possibly nested, with literal string keys.
 * ``.key`` or ``['key']`` to select an output of a multi-output call or a field of a namespace input; ``.result`` on a single-output call is optional.
@@ -88,13 +89,16 @@ fails with:
         if x > 0:
            ^
 
-Computations such as ``x > 0`` belong in tasks for three reasons:
+Small numeric calculations and list maps run inline, without a separately recorded compute step: they evaluate to plain serialized values wired into an explicit task argument.
+The supported subset is unary ``+``/``-`` and binary ``+``, ``-``, ``*``, ``//``, ``%`` over known ``int``/``float`` (or ``Int``/``Float``) operands with finite results, and ``[element for item in values]`` over a ``list[int]``/``list[float]`` graph input or an earlier map, with the element using the same literal, reference, and arithmetic syntax.
+The loop variable may shadow an outer name, the input may be empty, and the element may read captured outer wires.
+Comparisons such as ``x > 0`` still belong in tasks: only the supported arithmetic and maps run inline.
 
-* **Provenance:** every data node in AiiDA is created by a calculation that records its inputs (see :ref:`topics:provenance:concepts`). The ``Bool`` result of ``x > 0`` computed inline would have no creator.
-* **Explicit tasks:** every calculation in the provenance graph is a call written in the graph body. Compiling ``x > 0`` into an implicit task would record a calculation absent from the source.
-* **Non-blocking execution:** tasks run as separate processes, on daemon workers when submitted. Inline code would run inside the graph process and could block it, and AiiDA cannot tell in advance how expensive an expression is.
+A graph cannot return a computed value directly or pass it as input to a subgraph, branch, or loop.
+Put the calculation in a task if provenance needs to record which inputs produced the value.
+Comprehensions can be defined in straight-line code, not inside ``if`` or ``while`` bodies.
 
-Instead, a task returning the check creates the node, and the ``if`` branches on it:
+For the comparison above, a task returning the check creates the node, and the ``if`` branches on it:
 
 .. code:: python
 

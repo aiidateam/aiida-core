@@ -18,7 +18,7 @@ import typing as t
 from collections.abc import Callable, Mapping
 
 from aiida.common.exceptions import GraphRuntimeError, GraphTypeCheckError
-from aiida.engine.processes.graphs.expressions import Expression
+from aiida.engine.processes.graphs.expressions import Expression, Reference
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
     Endpoint,
@@ -91,15 +91,9 @@ def output_mutability(tree: OutputTree, resolve: Callable[[Endpoint], BindingMut
 
 def expression_mutability(expression: Expression, inputs: BindingMutability) -> BindingMutability:
     """Return the write permission of an evaluated expression leaf."""
-    from typing_extensions import assert_never
-
-    from aiida.engine.processes.graphs.expressions import Literal, Reference
-
     if isinstance(expression, Reference):
         return select_mutability(inputs, expression.path)
-    if isinstance(expression, Literal):
-        return True
-    assert_never(expression)
+    return True  # Non-reference expressions produce fresh values.
 
 
 def check_write_permissions(

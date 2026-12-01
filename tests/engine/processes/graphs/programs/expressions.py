@@ -12,11 +12,11 @@ from aiida.engine.processes.graphs.lowering import graph
 from tests.engine.processes.graphs.programs.tasks import add
 
 
-# rejected at lowering: every value needs a producing task.
+# rejected at lowering: true division stays in tasks.
 @graph
 def arithmetic_expression(value: int) -> int:
-    """Compute an input inline; every value needs a producing task."""
-    return add(x=value + 1, y=2)
+    """True division is not supported inline; put this calculation in a task instead."""
+    return add(x=value / 1, y=2)
 
 
 # rejected at lowering: every value needs a producing task.

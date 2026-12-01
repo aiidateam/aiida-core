@@ -6,24 +6,34 @@
 # For further information on the license, see the LICENSE.txt file        #
 # For further information please visit http://www.aiida.net               #
 ###########################################################################
-"""Pure inline expressions evaluated by the graph scheduler."""
+"""Pure inline expressions evaluated by the graph scheduler.
+
+Inline arithmetic and list comprehensions never create nodes: an expression evaluates to a
+plain Python value that wires into an explicit task argument through the same serialization
+path as literals. Precise computation recorded as scientific provenance belongs in a task,
+since inline ``@task`` inputs are materialized as values only.
+"""
 
 from __future__ import annotations
 
+import math
 import typing as t
 from collections.abc import Mapping
 from dataclasses import dataclass
 
 from typing_extensions import assert_never
 
-from aiida.common.exceptions import GraphTypeCheckError
+from aiida.common.exceptions import GraphRuntimeError, GraphTypeCheckError
 from aiida.engine.processes.graphs.inputs import _at
 from aiida.engine.processes.graphs.shapes import json_default
 
 __all__ = (
+    'BinaryOperation',
     'Expression',
+    'ListComprehension',
     'Literal',
     'Reference',
+    'UnaryOperation',
     'dump_expression',
     'evaluate_expression',
     'literal',
@@ -46,8 +56,36 @@ class Reference:
     path: str
 
 
-Expression: t.TypeAlias = 'Literal | Reference'
-"""A serializable inline expression: a literal value or an input alias."""
+@dataclass(frozen=True, kw_only=True)
+class UnaryOperation:
+    """A unary `+`/`-` over one numeric operand."""
+
+    op: t.Literal['pos', 'neg']
+    operand: Expression
+
+
+@dataclass(frozen=True, kw_only=True)
+class BinaryOperation:
+    """A binary `+`, `-`, `*`, `//`, or `%` over two numeric operands."""
+
+    op: t.Literal['add', 'sub', 'mul', 'floordiv', 'mod']
+    left: Expression
+    right: Expression
+
+
+@dataclass(frozen=True, kw_only=True)
+class ListComprehension:
+    """A `[element for item in source]` map over a list, evaluated inline."""
+
+    element: Expression
+    source: Expression
+    item: str
+    kind: type[int] | type[float]
+    source_kind: type[int] | type[float]
+
+
+Expression: t.TypeAlias = 'Literal | Reference | UnaryOperation | BinaryOperation | ListComprehension'
+"""A serializable inline expression: a literal, an input alias, numeric arithmetic, or a list map."""
 
 
 def literal(value: t.Any) -> Literal:
@@ -69,6 +107,24 @@ def dump_expression(expression: Expression) -> dict[str, t.Any]:
         return {'kind': 'literal', 'value': json_default(expression.value)}
     if isinstance(expression, Reference):
         return {'kind': 'ref', 'path': ref(expression.path).path}
+    if isinstance(expression, UnaryOperation):
+        return {'kind': 'unary', 'op': expression.op, 'operand': dump_expression(expression.operand)}
+    if isinstance(expression, BinaryOperation):
+        return {
+            'kind': 'binary',
+            'op': expression.op,
+            'left': dump_expression(expression.left),
+            'right': dump_expression(expression.right),
+        }
+    if isinstance(expression, ListComprehension):
+        return {
+            'kind': 'comprehension',
+            'element': dump_expression(expression.element),
+            'source': dump_expression(expression.source),
+            'item': expression.item,
+            'element_type': expression.kind.__name__,
+            'source_element_type': expression.source_kind.__name__,
+        }
     assert_never(expression)
 
 
@@ -82,8 +138,81 @@ def load_expression(data: Mapping[str, t.Any]) -> Expression:
         return literal(data['value'])
     if kind == 'ref':
         return ref(data.get('path'))
+    if kind == 'unary':
+        if data.get('op') not in ('pos', 'neg') or 'operand' not in data:
+            msg = 'malformed unary expression declaration.'
+            raise GraphTypeCheckError(msg)
+        operand = data['operand']
+        if not isinstance(operand, Mapping):
+            msg = 'malformed unary expression declaration.'
+            raise GraphTypeCheckError(msg)
+        return UnaryOperation(op=data['op'], operand=load_expression(operand))
+    if kind == 'binary':
+        if data.get('op') not in ('add', 'sub', 'mul', 'floordiv', 'mod') or 'left' not in data or 'right' not in data:
+            msg = 'malformed binary expression declaration.'
+            raise GraphTypeCheckError(msg)
+        left, right = data['left'], data['right']
+        if not isinstance(left, Mapping) or not isinstance(right, Mapping):
+            msg = 'malformed binary expression declaration.'
+            raise GraphTypeCheckError(msg)
+        return BinaryOperation(op=data['op'], left=load_expression(left), right=load_expression(right))
+    if kind == 'comprehension':
+        element, source, item = data.get('element'), data.get('source'), data.get('item')
+        element_type, source_element_type = data.get('element_type'), data.get('source_element_type')
+        if (
+            not isinstance(element, Mapping)
+            or not isinstance(source, Mapping)
+            or not isinstance(item, str)
+            or not item
+            or element_type not in ('int', 'float')
+            or source_element_type not in ('int', 'float')
+        ):
+            msg = 'malformed comprehension expression declaration.'
+            raise GraphTypeCheckError(msg)
+        return ListComprehension(
+            element=load_expression(element),
+            source=load_expression(source),
+            item=item,
+            kind=int if element_type == 'int' else float,
+            source_kind=int if source_element_type == 'int' else float,
+        )
     msg = f'unsupported expression kind `{kind}`.'
     raise GraphTypeCheckError(msg)
+
+
+def _unwrap_number(value: t.Any) -> int | float:
+    """Return a stored numeric binding as a plain Python number."""
+    from aiida.orm import Float, Int
+
+    if isinstance(value, (Int, Float)):
+        value = value.value
+    if type(value) not in (int, float):
+        msg = f'inline arithmetic needs `int` or `float`, not `{type(value).__name__}`.'
+        raise GraphRuntimeError(msg)
+    if isinstance(value, float) and not math.isfinite(value):
+        msg = 'inline arithmetic needs finite numbers; compute non-finite values in a task instead.'
+        raise GraphRuntimeError(msg)
+    return t.cast('int | float', value)
+
+
+def _check_finite(value: int | float) -> int | float:
+    """Reject non-finite float results, keeping stored inputs to finite JSON values."""
+    if isinstance(value, float) and not math.isfinite(value):
+        msg = 'inline arithmetic produced a non-finite result; compute it in a task instead.'
+        raise GraphRuntimeError(msg)
+    return value
+
+
+def _unwrap_list(value: t.Any) -> list[t.Any]:
+    """Return a stored list binding as a plain Python list."""
+    from aiida.orm.nodes.data.list import List
+
+    if isinstance(value, List):
+        return value.get_list()
+    if type(value) is list:
+        return value
+    msg = f'inline comprehensions need a `list`, not `{type(value).__name__}`.'
+    raise GraphRuntimeError(msg)
 
 
 def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t.Any:
@@ -96,4 +225,35 @@ def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t
         except KeyError:
             # An absent optional input simply binds nothing, so the reference reads as absent.
             return None
+    if isinstance(expression, UnaryOperation):
+        operand = _unwrap_number(evaluate_expression(expression.operand, scope))
+        return _check_finite(-operand if expression.op == 'neg' else +operand)
+    if isinstance(expression, BinaryOperation):
+        left = _unwrap_number(evaluate_expression(expression.left, scope))
+        right = _unwrap_number(evaluate_expression(expression.right, scope))
+        try:
+            if expression.op == 'add':
+                return _check_finite(left + right)
+            if expression.op == 'sub':
+                return _check_finite(left - right)
+            if expression.op == 'mul':
+                return _check_finite(left * right)
+            if expression.op == 'floordiv':
+                return _check_finite(left // right)
+            return _check_finite(left % right)
+        except (ZeroDivisionError, OverflowError) as exception:
+            msg = f'inline arithmetic failed: {exception}; put this calculation in a task instead.'
+            raise GraphRuntimeError(msg) from exception
+    if isinstance(expression, ListComprehension):
+        items = _unwrap_list(evaluate_expression(expression.source, scope))
+        local = dict(scope)
+        result = []
+        for index, item in enumerate(items):
+            if type(item) is not expression.source_kind or (isinstance(item, float) and not math.isfinite(item)):
+                kind = expression.source_kind.__name__
+                msg = f'inline comprehension item {index} must be a finite `{kind}`.'
+                raise GraphRuntimeError(msg)
+            local[expression.item] = item
+            result.append(evaluate_expression(expression.element, local))
+        return result
     assert_never(expression)

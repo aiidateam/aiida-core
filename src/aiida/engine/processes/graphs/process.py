@@ -20,7 +20,8 @@ from aiida.common.lang import override
 from aiida.common.processes import ProcessState
 from aiida.engine.processes.exit_code import ExitCode
 from aiida.engine.processes.graphs.inputs import _at, _prepare_graph_inputs
-from aiida.engine.processes.graphs.ir import GraphIR, ProcessTask, _input_ports_at
+from aiida.engine.processes.graphs.ir import GraphIR, MapControl, ProcessTask, _input_ports_at
+from aiida.engine.processes.graphs.parallel_map import _collect_dict, _collect_list
 from aiida.engine.processes.graphs.run import GraphRun, _GraphRunState, _Start
 from aiida.engine.processes.graphs.tasks import _merge_task_metadata, _needs_metadata
 from aiida.engine.processes.ports import PortNamespace
@@ -196,6 +197,9 @@ class GraphProcess(Process):
             inputs[self._GRAPH] = self._stored_body(start.body, inputs[self._GRAPH])
         elif isinstance(start.task, ProcessTask):
             process_class, inputs = start.task.spec.process_class, start.inputs
+        elif isinstance(start.task, MapControl):
+            collector = _collect_list if start.task.container == 'list' else _collect_dict
+            process_class, inputs = collector.process_class, start.inputs
         else:
             msg = f'unsupported task `{start.task.name}`.'
             raise GraphTypeCheckError(msg)
@@ -254,6 +258,9 @@ class GraphProcess(Process):
         state = self._run_state
         if state.failed:
             failed = state.failed[0]
+            if isinstance(state.graph.task(failed), MapControl):
+                for instance in state.failed_map_items(failed):
+                    self.report(f'map `{failed}` item `{instance}` did not finish successfully')
             if missing := state.missing_outputs(failed):
                 self.report(f'task `{failed}` finished without its declared outputs {missing}')
             for message in state.mistyped_outputs(failed):

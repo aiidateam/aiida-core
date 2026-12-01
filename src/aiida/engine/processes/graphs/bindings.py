@@ -7,7 +7,10 @@
 # For further information please visit http://www.aiida.net               #
 ###########################################################################
 
-"""Track write permission on graph bindings independently of node identity."""
+"""Track write permission on graph bindings independently of node identity.
+
+A port declares an endpoint. A binding identifies the source that supplies its value.
+"""
 
 from __future__ import annotations
 

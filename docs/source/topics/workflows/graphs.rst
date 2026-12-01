@@ -50,6 +50,8 @@ The engine executes this intermediate representation.
    **A graph body is never executed as Python.**
    It uses a very small subset of Python syntax; arbitrary Python code belongs in a ``@task``.
 
+The :ref:`reference:graph_python` design reference documents experimental syntax beyond the subset described here.
+
 The graph body supports:
 
 * ``name = task(...)`` assignments, with keyword or positional arguments; positional arguments follow the declared input order. Calling another graph works the same way.

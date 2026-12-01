@@ -11,4 +11,5 @@ Reference
    rest_api
    cheatsheet
    core_plugins
+   graph_python
    _changelog.md

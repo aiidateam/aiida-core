@@ -9,6 +9,12 @@ See [Data containers](https://aiida-core.readthedocs.io/en/stable/topics/data_co
 
 ### Breaking changes
 
+#### Function-backed tasks have a dedicated node type
+
+New function-backed `@task` runs are recorded as `aiida.orm.TaskNode` instead of `aiida.orm.CalcFunctionNode`.
+Query `TaskNode` for new task runs or `CalculationNode` to include both calculation types.
+Existing records retain their original type. `@calcfunction` runs and wrapped `CalcJob`s and `WorkChain`s are unchanged.
+
 `verdi quicksetup` and its Python entry point `aiida.cmdline.commands.cmd_setup.quicksetup` have been removed.
 Use `verdi presto --use-postgres` for automated PostgreSQL setup, `verdi profile setup core.psql_dos` for manual configuration, or `aiida.manage.configuration.create_profile()` to create a profile from Python.
 

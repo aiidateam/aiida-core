@@ -112,6 +112,7 @@ def default_node_styles(node: orm.Node) -> dict:
     if isinstance(node, orm.Code):
         return code_style
 
+    function_style = {'shape': 'rectangle', 'style': 'filled', 'fillcolor': '#de707f77', 'penwidth': 0}
     node_type_map = {
         'process.calculation.calcjob.CalcJobNode.': {
             'shape': 'rectangle',
@@ -119,12 +120,8 @@ def default_node_styles(node: orm.Node) -> dict:
             'fillcolor': '#de707fff',  # red
             'penwidth': 0,
         },
-        'process.calculation.calcfunction.CalcFunctionNode.': {
-            'shape': 'rectangle',
-            'style': 'filled',
-            'fillcolor': '#de707f77',  # red
-            'penwidth': 0,
-        },
+        orm.CalcFunctionNode.class_node_type: function_style,
+        orm.TaskNode.class_node_type: function_style,
         'process.workflow.workchain.WorkChainNode.': {
             'shape': 'rectangle',
             'style': 'filled',
@@ -153,6 +150,7 @@ def pstate_node_styles(node: orm.Node) -> dict:
 
     default = {'shape': 'rectangle', 'pencolor': 'black'}
 
+    function_style = {'shape': 'ellipse', 'style': 'filled', 'penwidth': 0, 'fillcolor': '#ffffffff'}
     process_map = {
         'process.calculation.calcjob.CalcJobNode.': {
             'shape': 'ellipse',
@@ -160,12 +158,8 @@ def pstate_node_styles(node: orm.Node) -> dict:
             'penwidth': 0,
             'fillcolor': '#ffffffff',
         },
-        'process.calculation.calcfunction.CalcFunctionNode.': {
-            'shape': 'ellipse',
-            'style': 'filled',
-            'penwidth': 0,
-            'fillcolor': '#ffffffff',
-        },
+        orm.CalcFunctionNode.class_node_type: function_style,
+        orm.TaskNode.class_node_type: function_style,
         'process.workflow.workchain.WorkChainNode.': {
             'shape': 'polygon',
             'sides': '6',

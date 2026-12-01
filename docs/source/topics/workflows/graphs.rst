@@ -56,7 +56,7 @@ The graph body supports:
 * Graph inputs and names bound on an earlier line, such as ``product`` in ``add(x=product, y=z)``, as arguments.
 * Literal numbers, strings, booleans, and ``None`` as arguments, such as ``y=1``.
 * Inline arithmetic (``+``, ``-``, ``*``, ``//``, ``%``, ``/``, unary ``+``/``-``) over numbers, numeric ordering (``<``, ``<=``, ``>``, ``>=``) and equality (``==``, ``!=``) producing booleans, and ``[element for item in values]`` maps over lists, as arguments or assigned names.
-* ``if``, with or without ``elif`` and ``else``, ``while``, and ``for ... in ...`` over a ``list`` wire, see :ref:`topics:workflows:graphs:control_flow`.
+* ``if``, with or without ``elif`` and ``else``, ``while``, and ``for ... in ...`` over a ``list`` wire or ``range(...)``, see :ref:`topics:workflows:graphs:control_flow`.
 * One final ``return`` of a name, a field, or a call, or of a ``dict`` of those, possibly nested, with literal string keys.
 * ``.key`` or ``['key']`` to select an output of a multi-output call or a field of a namespace input; ``.result`` on a single-output call is optional.
 * ``a, b = task(...)`` to bind every output of a multi-output call, in declaration order, outside branches; ``while`` and ``for`` bodies rebind unpacked names the same way.
@@ -594,6 +594,21 @@ A ``for`` iterates a ``list`` graph input or an earlier comprehension, one item 
 
 The loop carries an integer position and re-tests it against the length every pass, so an empty collection simply never enters the body, and each pass still runs as a numbered child graph process that checkpoints the position with the carried state.
 The item needs its own name, the iterated collection stays fixed while the loop runs, and a ``for`` takes no ``else``, like ``while``.
+
+A ``for`` over ``range(...)`` counts integer positions with one to three bounds, like ``range(stop)``, ``range(start, stop)``, or ``range(start, stop, step)``:
+
+.. code:: python
+
+    @graph
+    def total(n: int) -> int:
+        total = add(x=0, y=0)
+        for i in range(n):
+            total = add(x=total, y=1)
+        return total
+
+Bounds are integer literals, ``int`` wires, or inline integer expressions evaluated once before the loop; a ``range`` object never becomes a graph port, and no eager list of positions ever materializes.
+Negative bounds and steps follow Python semantics, an empty range never enters the body, and a zero step fails the graph like ``range()`` raising ``ValueError``.
+The range position takes a fresh name in each loop and the body must not rebind it, and the bounds stay fixed while the loop runs.
 
 Explicit ordering
 -----------------

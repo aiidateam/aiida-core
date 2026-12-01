@@ -305,3 +305,108 @@ def for_rebind(values: list[int]) -> int:
         values = values
         total = add(x=total, y=item)
     return total
+
+
+@graph
+def repeat_three() -> int:
+    """Count three `range(3)` passes."""
+    total = add(x=0, y=0)
+    for i in range(3):
+        total = add(x=total, y=1)
+    return total
+
+
+@graph
+def sum_range() -> int:
+    """Add `range(2, 6)` positions."""
+    total = add(x=0, y=0)
+    for i in range(2, 6):
+        total = add(x=total, y=i)
+    return total
+
+
+@graph
+def sum_stepped() -> int:
+    """Add `range(6, 0, -2)` positions."""
+    total = add(x=0, y=0)
+    for i in range(6, 0, -2):
+        total = add(x=total, y=i)
+    return total
+
+
+@graph
+def sum_negative() -> int:
+    """Add `range(-3, 0)` positions."""
+    total = add(x=0, y=0)
+    for i in range(-3, 0):
+        total = add(x=total, y=i)
+    return total
+
+
+@graph
+def sum_empty_range() -> int:
+    """Skip `range(0)` without entering the body."""
+    total = add(x=7, y=0)
+    for i in range(0):
+        total = add(x=total, y=i)
+    return total
+
+
+@graph
+def sum_runtime_step(n: int, step: int) -> int:
+    """Count `range(0, n, step)` passes with runtime bounds."""
+    total = add(x=0, y=0)
+    for i in range(0, n, step):
+        total = add(x=total, y=1)
+    return total
+
+
+# rejected at lowering: range() takes one to three positional integer bounds.
+@graph
+def range_arity() -> int:
+    """Call `range()` with no bounds; pass the bounds by position instead."""
+    total = add(x=0, y=0)
+    for i in range():
+        total = add(x=total, y=1)
+    return total
+
+
+# rejected at lowering: range() step must not be zero.
+@graph
+def range_zero_step() -> int:
+    """Step `range(0, 5, 0)`; pass a nonzero step instead."""
+    total = add(x=0, y=0)
+    for i in range(0, 5, 0):
+        total = add(x=total, y=1)
+    return total
+
+
+# rejected at lowering: range() stop must be an integer.
+@graph
+def range_float() -> int:
+    """Stop `range(2.5)`; pass integer literals or `int` wires instead."""
+    total = add(x=0, y=0)
+    for i in range(2.5):
+        total = add(x=total, y=i)
+    return total
+
+
+# rejected at lowering: the range position needs a name of its own.
+@graph
+def range_shadow() -> int:
+    """Reuse a bound name as the range position; bind the position to a new name instead."""
+    i = add(x=0, y=0)
+    for i in range(3):
+        i = add(x=i, y=1)
+    return i
+
+
+# rejected at lowering: the range position advances itself each pass.
+@graph
+def range_rebind() -> int:
+    """Rebind the range position in the body; bind progress to a new name instead."""
+    total = add(x=0, y=0)
+    for i in range(3):
+        i = add(x=total, y=1)
+        total = add(x=total, y=i)
+    return total

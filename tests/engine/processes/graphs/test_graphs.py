@@ -661,6 +661,50 @@ def test_augassign_branch_runs(flag: bool) -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'declaration, expected',
+    [
+        pytest.param(loops.repeat_three, 3, id='count'),
+        pytest.param(loops.sum_range, 14, id='start-stop'),
+        pytest.param(loops.sum_stepped, 12, id='negative-step'),
+        pytest.param(loops.sum_negative, -6, id='negative-bounds'),
+        pytest.param(loops.sum_empty_range, 7, id='empty'),
+    ],
+)
+def test_range_runs(declaration: GraphHandle, expected: int) -> None:
+    """`range()` with one to three integer bounds follows Python positions."""
+    outputs, node = run_get_node(declaration)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'count, step, expected',
+    [
+        pytest.param(5, 2, 3, id='step'),
+        pytest.param(0, 1, 0, id='zero-count'),
+        pytest.param(-3, 1, 0, id='negative-count'),
+        pytest.param(5, -1, 0, id='mismatched-step'),
+        pytest.param(0, -2, 0, id='negative-empty'),
+    ],
+)
+def test_range_runtime_step_runs(count: int, step: int, expected: int) -> None:
+    """Runtime bounds and steps checkpoint like literals, including empty ranges."""
+    outputs, node = run_get_node(loops.sum_runtime_step, n=count, step=step)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_range_runtime_zero_step_fails() -> None:
+    """A runtime zero step fails the graph instead of looping forever."""
+    outputs, node = run_get_node(loops.sum_runtime_step, n=5, step=0)
+    assert node.exit_status == 400
+    assert outputs == {}
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
 def test_for_sums_items() -> None:
     """A `for` over a typed list carries the running total like a `while`."""
     outputs, node = run_get_node(loops.sum_values, values=[1, 2, 3])

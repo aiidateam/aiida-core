@@ -3703,6 +3703,9 @@ def _lower_for(state: _LoweringState, statement: ast.For | ast.AsyncFor) -> None
         )
         _reject(state, node=statement, reason=msg)
     target: str = statement.target.id
+    if _is_range_call(statement.iter):
+        _lower_for_range(state, statement)
+        return
     if isinstance(statement.iter, ast.Call):
         msg = (
             'calls hide a call site, so the loop cannot see the collection it would run over; '
@@ -3747,6 +3750,185 @@ def _lower_for(state: _LoweringState, statement: ast.For | ast.AsyncFor) -> None
     loop = ast.While(
         test=ast.Name(id=condition, ctx=ast.Load()),
         body=[item_binding, *statement.body, advance, refresh],
+        orelse=[],
+    )
+    ast.copy_location(loop, statement)
+    ast.copy_location(loop.test, statement)
+    ast.fix_missing_locations(loop)
+    _lower_loop(state, loop)
+
+
+def _range_int_kind(state: _LoweringState, node: ast.AST, shape: Shape) -> None:
+    """Require a present `int` contract for a `range()` bound, with a bound-specific diagnostic."""
+    if not isinstance(shape, LeafShape):
+        msg = 'range() bounds are integers; pass integer literals or `int` wires instead.'
+        _reject(state, node=node, reason=msg)
+    types = shape.types
+    if not types or not shape.required or type(None) in types:
+        msg = 'range() bounds are present integers; pass integer literals or `int` wires instead.'
+        _reject(state, node=node, reason=msg)
+    assert types is not None
+    from aiida.orm import Int as _RangeInt
+
+    for kind in types:
+        if kind is not int and not (inspect.isclass(kind) and issubclass(kind, _RangeInt)):
+            name = getattr(kind, '__name__', repr(kind))
+            msg = f'range() bounds are integers, not `{name}`; pass integer literals or `int` wires instead.'
+            _reject(state, node=node, reason=msg)
+
+
+def _range_bound_ref(state: _LoweringState, node: ast.expr, *, role: str) -> _Reference:
+    """Bind one `range()` bound to an `int` wire evaluated once before the loop."""
+    if isinstance(node, ast.Constant):
+        if type(node.value) is not int:
+            name = type(node.value).__name__
+            msg = f'range() {role} is an integer, not `{name}`; pass integer literals or `int` wires instead.'
+            _reject(state, node=node, reason=msg)
+        return _place_expression(state, expression=literal(node.value), captures={}, kind=int)
+    if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
+        reference = _lower_value(state, node)
+        if not isinstance(reference, _Reference):
+            msg = f'range() {role} is an integer; pass integer literals or `int` wires instead.'
+            _reject(state, node=node, reason=msg)
+        assert isinstance(reference, _Reference)
+        _range_int_kind(state, node, reference.shape)
+        return reference
+    captures: dict[str, _Reference] = {}
+    expression, kind = _lower_inline_expression(state, node, None, captures)
+    if kind is not int:
+        msg = f'range() {role} is an integer; pass integer literals or `int` wires instead.'
+        _reject(state, node=node, reason=msg)
+    return _place_expression(state, expression=expression, captures=captures, kind=int)
+
+
+def _range_condition(*, index: str, condition: str, stop: str, step: str, location: ast.AST) -> ast.Assign:
+    """Build one range condition rebinding, failing fast on a zero step.
+
+    The position advances while `(step > 0 and index < stop) or (step < 0 and index > stop)`.
+    A zero step satisfies neither arm, so the trailing `1 // step == 2` guard runs and
+    fails the graph with a division-by-zero error, like `range()` raising `ValueError`.
+    The guard can never hold for a nonzero integer step, so it never ends the loop itself.
+    """
+
+    def load(name: str) -> ast.Name:
+        node = ast.Name(id=name, ctx=ast.Load())
+        ast.copy_location(node, location)
+        return node
+
+    def number(value: int) -> ast.Constant:
+        node = ast.Constant(value=value)
+        ast.copy_location(node, location)
+        return node
+
+    rising = ast.BoolOp(
+        op=ast.And(),
+        values=[
+            ast.Compare(left=load(step), ops=[ast.Gt()], comparators=[number(0)]),
+            ast.Compare(left=load(index), ops=[ast.Lt()], comparators=[load(stop)]),
+        ],
+    )
+    falling = ast.BoolOp(
+        op=ast.And(),
+        values=[
+            ast.Compare(left=load(step), ops=[ast.Lt()], comparators=[number(0)]),
+            ast.Compare(left=load(index), ops=[ast.Gt()], comparators=[load(stop)]),
+        ],
+    )
+    guard = ast.Compare(
+        left=ast.BinOp(left=number(1), op=ast.FloorDiv(), right=load(step)),
+        ops=[ast.Eq()],
+        comparators=[number(2)],
+    )
+    test = ast.BoolOp(op=ast.Or(), values=[rising, falling, guard])
+    binding = ast.Assign(targets=[ast.Name(id=condition, ctx=ast.Store())], value=test)
+    ast.copy_location(binding, location)
+    ast.fix_missing_locations(binding)
+    return binding
+
+
+def _range_advance(*, index: str, step: str, location: ast.AST) -> ast.Assign:
+    """Build one `index = index + step` rebinding for a range loop."""
+    left = ast.Name(id=index, ctx=ast.Load())
+    right = ast.Name(id=step, ctx=ast.Load())
+    target = ast.Name(id=index, ctx=ast.Store())
+    binding = ast.Assign(targets=[target], value=ast.BinOp(left=left, op=ast.Add(), right=right))
+    ast.copy_location(binding, location)
+    ast.fix_missing_locations(binding)
+    return binding
+
+
+def _lower_for_range(state: _LoweringState, statement: ast.For) -> None:
+    """Lower a `for` over `range(...)` to a resumable integer loop without materializing items.
+
+    The bounds are integer literals, `int` wires, or inline integer expressions, evaluated
+    once before the loop; the position, the step, and the carried state checkpoint through
+    the loop control task. A `range` object never becomes a graph port: only its integer
+    bounds travel as loop state. Negative bounds and steps follow Python semantics, and a
+    zero step fails the graph instead of looping forever.
+    """
+    call = statement.iter
+    assert isinstance(call, ast.Call)
+    if call.keywords or len(call.args) not in (1, 2, 3):
+        msg = (
+            'range() takes one to three positional integer bounds, like `range(stop)`, '
+            + '`range(start, stop)`, or `range(start, stop, step); pass the bounds by position instead'
+        )
+        _reject(state, node=call, reason=msg)
+    assert isinstance(statement.target, ast.Name)
+    target = statement.target.id
+    if target in state.names:
+        msg = (
+            'the range position counts from the start bound, so it would overwrite the wire it shadows; '
+            + 'bind the range position to a new name instead'
+        )
+        _reject(state, node=statement.target, reason=msg)
+    start_node: ast.expr
+    stop_node: ast.expr
+    step_node: ast.expr
+    if len(call.args) == 1:
+        start_node, stop_node, step_node = ast.Constant(value=0), call.args[0], ast.Constant(value=1)
+    elif len(call.args) == 2:
+        start_node, stop_node, step_node = call.args[0], call.args[1], ast.Constant(value=1)
+    else:
+        start_node, stop_node, step_node = call.args
+    try:
+        literal_step = ast.literal_eval(step_node)
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        literal_step = None
+    if type(literal_step) is int and literal_step == 0:
+        msg = 'range() step must not be zero; pass a nonzero step instead.'
+        _reject(state, node=step_node, reason=msg)
+    start = _range_bound_ref(state, start_node, role='start')
+    stop = _range_bound_ref(state, stop_node, role='stop')
+    step = _range_bound_ref(state, step_node, role='step')
+    stop_name = _fresh_wire(state, 'range_stop')
+    step_name = _fresh_wire(state, 'range_step')
+    state.names[stop_name] = stop
+    state.names[step_name] = step
+    for role, bound in (('start', start_node), ('stop', stop_node), ('step', step_node)):
+        base = _names_base(bound)
+        if base is not None and base in _body_state_names(statement.body):
+            msg = (
+                'the loop reads its range bounds every pass, so rebinding one would change the run; '
+                + f'range() {role} stays fixed while the loop runs; rebind a copy instead'
+            )
+            _reject(state, node=statement, reason=msg)
+    if target in _scope_bindings(statement.body):
+        msg = (
+            'the range position advances itself each pass, so the body must not rebind it; '
+            + 'bind progress to a new name instead'
+        )
+        _reject(state, node=statement.target, reason=msg)
+    index = target
+    condition = _fresh_wire(state, 'range_condition')
+    state.names[index] = start
+    first = _range_condition(index=index, condition=condition, stop=stop_name, step=step_name, location=statement)
+    _lower_assignment(state, first)
+    advance = _range_advance(index=index, step=step_name, location=statement)
+    refresh = _range_condition(index=index, condition=condition, stop=stop_name, step=step_name, location=statement)
+    loop = ast.While(
+        test=ast.Name(id=condition, ctx=ast.Load()),
+        body=[*statement.body, advance, refresh],
         orelse=[],
     )
     ast.copy_location(loop, statement)

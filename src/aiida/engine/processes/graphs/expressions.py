@@ -31,6 +31,7 @@ __all__ = (
     'BinaryOperation',
     'Comparison',
     'Expression',
+    'IsMember',
     'IsNone',
     'ListComprehension',
     'Literal',
@@ -93,6 +94,16 @@ class IsNone:
 
 
 @dataclass(frozen=True, kw_only=True)
+class IsMember:
+    """A declared error-member test `is` or `is not` computing a `bool`."""
+
+    op: t.Literal['is_member', 'is_not_member']
+    operand: Expression
+    enum_id: str
+    member: str
+
+
+@dataclass(frozen=True, kw_only=True)
 class ListComprehension:
     """A `[element for item in source]` map over a list, evaluated inline."""
 
@@ -104,9 +115,9 @@ class ListComprehension:
 
 
 Expression: t.TypeAlias = (
-    'Literal | Reference | UnaryOperation | BinaryOperation | Comparison | IsNone | ListComprehension'
+    'Literal | Reference | UnaryOperation | BinaryOperation | Comparison | IsNone | IsMember | ListComprehension'
 )
-"""A serializable inline expression: a literal, an alias, arithmetic, a comparison, a presence test, or a map."""
+"""A serializable inline expression: a literal, an alias, arithmetic, a comparison, a predicate, or a map."""
 
 
 def literal(value: t.Any) -> Literal:
@@ -147,6 +158,14 @@ def dump_expression(expression: Expression) -> dict[str, t.Any]:
         }
     if isinstance(expression, IsNone):
         return {'kind': 'is_none', 'op': expression.op, 'operand': dump_expression(expression.operand)}
+    if isinstance(expression, IsMember):
+        return {
+            'kind': 'is_member',
+            'op': expression.op,
+            'operand': dump_expression(expression.operand),
+            'enum_id': expression.enum_id,
+            'member': expression.member,
+        }
     if isinstance(expression, ListComprehension):
         return {
             'kind': 'comprehension',
@@ -196,6 +215,19 @@ def load_expression(data: Mapping[str, t.Any]) -> Expression:
             msg = 'malformed presence expression declaration.'
             raise GraphTypeCheckError(msg)
         return IsNone(op=data['op'], operand=load_expression(operand))
+    if kind == 'is_member':
+        if data.get('op') not in ('is_member', 'is_not_member') or 'operand' not in data:
+            msg = 'malformed member expression declaration.'
+            raise GraphTypeCheckError(msg)
+        operand = data['operand']
+        enum_id, member = data.get('enum_id'), data.get('member')
+        if not isinstance(operand, Mapping) or not isinstance(enum_id, str) or not enum_id:
+            msg = 'malformed member expression declaration.'
+            raise GraphTypeCheckError(msg)
+        if not isinstance(member, str) or not member:
+            msg = 'malformed member expression declaration.'
+            raise GraphTypeCheckError(msg)
+        return IsMember(op=data['op'], operand=load_expression(operand), enum_id=enum_id, member=member)
     if kind == 'comparison':
         if data.get('op') not in ('lt', 'le', 'gt', 'ge', 'eq', 'ne') or 'left' not in data or 'right' not in data:
             msg = 'malformed comparison expression declaration.'
@@ -317,6 +349,18 @@ def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t
             return not _unwrap_bool(evaluate_expression(expression.operand, scope))
         operand = _unwrap_number(evaluate_expression(expression.operand, scope))
         return _check_finite(-operand if expression.op == 'neg' else +operand)
+    if isinstance(expression, IsMember):
+        from aiida.common.loaders import get_object_loader
+        from aiida.orm import EnumData, from_aiida_type
+
+        value = evaluate_expression(expression.operand, scope)
+        if value is None:
+            matched = False
+        else:
+            expected = get_object_loader().load_object(expression.enum_id).__members__[expression.member]
+            actual = from_aiida_type(value) if isinstance(value, EnumData) else value
+            matched = actual is expected
+        return matched if expression.op == 'is_member' else not matched
     if isinstance(expression, IsNone):
         value = evaluate_expression(expression.operand, scope)
         # An absent optional input reads as `None`, so presence tests see it as absent.

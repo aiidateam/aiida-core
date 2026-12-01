@@ -211,6 +211,43 @@ def test_named_presence_wire() -> None:
     assert outputs['result'].value == 11
 
 
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'declaration, inputs, expected',
+    [
+        pytest.param(scalar_batch1.member_flag, {'value': 3}, True, id='is-member-true'),
+        pytest.param(scalar_batch1.member_flag, {'value': 2}, False, id='is-member-false'),
+        pytest.param(scalar_batch1.member_not_flag, {'value': 2}, True, id='is-not-member'),
+        pytest.param(scalar_batch1.negated_member, {'value': 3}, False, id='negated-member'),
+    ],
+)
+def test_member_runs(declaration, inputs, expected) -> None:
+    """Each member test lowers to one expression step and runs through one task."""
+    template = declaration.build()
+    assert len(_expressions(template)) >= 1
+    outputs, node = run_get_node(declaration, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value is expected
+    assert len(node.called) == 2
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_branch_on_member() -> None:
+    """An `if` tests an inline member directly, running only the taken side."""
+    outputs, node = run_get_node(scalar_batch1.choose_by_member, value=3, fallback=10)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 11
+    outputs, node = run_get_node(scalar_batch1.choose_by_member, value=2, fallback=10)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 10
+
+
+def test_arbitrary_identity_rejected() -> None:
+    """Arbitrary `x is y` identities fail at build time with member guidance."""
+    with pytest.raises(GraphLanguageError, match='declared error member'):
+        scalar_batch1.reject_arbitrary_identity.build()
+
+
 @pytest.mark.parametrize(
     'declaration, message',
     [

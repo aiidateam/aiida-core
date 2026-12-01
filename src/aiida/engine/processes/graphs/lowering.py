@@ -35,6 +35,7 @@ from aiida.engine.processes.graphs.expressions import (
     BinaryOperation,
     Comparison,
     Expression,
+    IsMember,
     IsNone,
     ListComprehension,
     UnaryOperation,
@@ -801,9 +802,61 @@ def _is_presence(node: ast.expr) -> bool:
     return left_none or right_none
 
 
+def _is_member(node: ast.expr, state: _LoweringState | None = None) -> bool:
+    """Return whether a value node tests a declared error member with `is` or `is not`.
+
+    Without state, any `is`/`is not` against a non-`None` constant counts, so the check
+    fails with the member guidance instead of the generic operator diagnostic. With state,
+    only a resolvable declared member counts.
+    """
+    if not isinstance(node, ast.Compare) or len(node.ops) != 1 or len(node.comparators) != 1:
+        return False
+    if not isinstance(node.ops[0], (ast.Is, ast.IsNot)):
+        return False
+    left_none = isinstance(node.left, ast.Constant) and node.left.value is None
+    right_none = isinstance(node.comparators[0], ast.Constant) and node.comparators[0].value is None
+    if left_none or right_none:
+        return False
+    if state is None:
+        return True
+    return _match_member_test(state, node) is not None
+
+
 def _is_bool_expr(node: ast.expr) -> bool:
     """Return whether a value node computes an inline boolean."""
-    return _is_comparison(node) or _is_not(node) or _is_presence(node)
+    return _is_comparison(node) or _is_not(node) or _is_presence(node) or _is_member(node)
+
+
+def _lower_member(
+    state: _LoweringState,
+    node: ast.Compare,
+    item: _InlineItem | None = None,
+    captures: dict[str, _Reference] | None = None,
+) -> tuple[Expression, type[bool]]:
+    """Lower one `is` or `is not` test against a declared error member."""
+    if captures is None:
+        captures = {}
+    matched = _match_member_test(state, node)
+    if matched is None:
+        msg = (
+            'only `is None`, `is not None`, and `is` against a declared error member are supported; '
+            'arbitrary `is` identity tests never run.'
+        )
+        _reject(state, node=node, reason=msg)
+    wire, kind, member = matched
+    if item is not None and isinstance(wire, ast.Name) and wire.id == item[0]:
+        msg = 'attributes on the iteration variable are not supported; use the variable directly instead.'
+        _reject(state, node=node, reason=msg)
+    reference = _lower_value(state, wire)
+    assert isinstance(reference, _Reference)
+    enum_id, member_name = member
+    op: t.Literal['is_member', 'is_not_member'] = kind
+    return (
+        IsMember(
+            op=op, operand=ref(_capture_wire(captures, reference)), enum_id=enum_id, member=member_name
+        ),
+        bool,
+    )
 
 
 def _lower_presence(
@@ -855,6 +908,9 @@ def _lower_bool_operand(
     if _is_presence(node):
         assert isinstance(node, ast.Compare)
         return _lower_presence(state, node, item, captures)
+    if _is_member(node):
+        assert isinstance(node, ast.Compare)
+        return _lower_member(state, node, item, captures)
     if _is_comparison(node):
         assert isinstance(node, ast.Compare)
         return _lower_ordering(state, node, item, captures)
@@ -898,6 +954,9 @@ def _materialize_bool_expr(state: _LoweringState, node: ast.expr) -> _Reference:
     if _is_presence(node):
         assert isinstance(node, ast.Compare)
         expression, kind = _lower_presence(state, node, captures=captures)
+    elif _is_member(node):
+        assert isinstance(node, ast.Compare)
+        expression, kind = _lower_member(state, node, captures=captures)
     elif isinstance(node, ast.Compare):
         expression, kind = _lower_ordering(state, node, captures=captures)
     elif _is_not(node):
@@ -955,6 +1014,9 @@ def _lower_comparison_operand(
     if _is_presence(node):
         assert isinstance(node, ast.Compare)
         return _lower_presence(state, node, item, captures)
+    if _is_member(node):
+        assert isinstance(node, ast.Compare)
+        return _lower_member(state, node, item, captures)
     if _is_not(node):
         assert isinstance(node, ast.UnaryOp)
         return _lower_not(state, node, item, captures)

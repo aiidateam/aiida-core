@@ -13,7 +13,9 @@ explicit task argument or branch test. Graphs never return computed values direc
 only task outputs carry provenance.
 """
 
+from aiida.engine.processes.exit_code import ExitCode, ExitCodeEnum
 from aiida.engine.processes.graphs.lowering import graph, task
+from aiida.engine.processes.graphs.results import Err, Ok, Result
 from aiida.orm import Float, Int
 from tests.engine.processes.graphs.programs.tasks import add, decrement, is_positive
 
@@ -242,3 +244,59 @@ def presence_as_condition(value: int | None, fallback: int) -> int:
     else:
         chosen = add(x=fallback, y=2)
     return chosen
+
+
+class ParityErrors(ExitCodeEnum):
+    """Declared failures of the parity check."""
+
+    ODD = ExitCode(410, 'Odd value.')
+
+
+@task
+def check_even(value: int) -> Result[int, ParityErrors]:
+    """Return the value when even, or the declared odd failure."""
+    if value % 2:
+        return Err(ParityErrors.ODD)
+    return Ok(value)
+
+
+@graph
+def member_flag(value: int) -> bool:
+    """Inline `is` against a declared error member."""
+    _, error = check_even(value=value)
+    return echo_bool(value=error is ParityErrors.ODD)
+
+
+@graph
+def member_not_flag(value: int) -> bool:
+    """Inline `is not` against a declared error member."""
+    _, error = check_even(value=value)
+    failed = error is not ParityErrors.ODD
+    return echo_bool(value=failed)
+
+
+@graph
+def negated_member(value: int) -> bool:
+    """Inline `not` over a member test."""
+    _, error = check_even(value=value)
+    return echo_bool(value=not (error is ParityErrors.ODD))  # noqa: E714 - the negation form is the regression
+
+
+@graph
+def choose_by_member(value: int, fallback: int) -> int:
+    """Branch directly on an inline member test."""
+    _, error = check_even(value=value)
+    if error is ParityErrors.ODD:
+        chosen = add(x=fallback, y=1)
+    else:
+        chosen = add(x=fallback, y=0)
+    return chosen
+
+
+# Rejected at build time for member tests: the message after the colon is matched by the suite.
+
+
+@graph
+def reject_arbitrary_identity(x: int, y: int) -> bool:
+    """Arbitrary `is` identities never run."""
+    return echo_bool(value=x is y)  # type: ignore[operator]

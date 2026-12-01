@@ -561,8 +561,14 @@ class TestVerdiRehash:
         run_cli_command(cmd_node.rehash, options, raises=True)
 
 
+@pytest.mark.usefixtures('aiida_profile_clean')
 class TestVerdiDelete:
-    """Tests for the ``verdi node delete`` command."""
+    """Tests for the ``verdi node delete`` command.
+
+    Each test runs against freshly reset storage: deletions issued through a subprocess leave rows
+    the parent session still maps, and SQLite reuses their primary keys on the next store, which
+    crashes old SQLAlchemy during flush. Resetting per test removes that cross-test state.
+    """
 
     @pytest.fixture(autouse=True)
     def init__(self):

@@ -54,6 +54,37 @@ def test_import_dry_run(run_cli_command, archive):
     assert f'import dry-run of archive {archive} completed' in result.output
 
 
+def test_import_migration_requires_development_consent(run_cli_command, unacknowledged_config, monkeypatch):
+    """Declining prevents importing a legacy archive, and accepting records consent."""
+    from aiida.manage.configuration import load_config
+
+    monkeypatch.setattr('aiida.__version__', '3.0.0.dev0')
+    archive = get_archive_file('export_0.9_simple.aiida', filepath=ARCHIVE_PATH)
+    prompt = 'Continue with this development version? [y/N]'
+    count = Group.collection.count()
+
+    result = run_cli_command(cmd_archive.import_archive, [archive], user_input='n\n', raises=True)
+    assert prompt in result.stderr
+    assert Group.collection.count() == count
+    assert load_config().get_option('warnings.development_version') is True
+
+    result = run_cli_command(cmd_archive.import_archive, [archive], user_input='y\n')
+    assert prompt in result.stderr
+    assert f'Success: imported archive {archive}' in result.output
+    assert load_config().get_option('warnings.development_version') is False
+
+
+@pytest.mark.usefixtures('unacknowledged_config')
+def test_import_without_migration_does_not_require_development_consent(run_cli_command, archive_head, monkeypatch):
+    """A current archive does not trigger the migration prompt."""
+    monkeypatch.setattr('aiida.__version__', '3.0.0.dev0')
+
+    result = run_cli_command(cmd_archive.import_archive, [archive_head, '--dry-run'])
+
+    assert 'Continue with this development version?' not in result.stderr
+    assert f'import dry-run of archive {archive_head} completed' in result.output
+
+
 def test_import_to_group(run_cli_command, archive_head):
     """Test import to existing Group and that Nodes are added correctly for multiple imports of the same,
     as well as separate, archives.

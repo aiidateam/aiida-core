@@ -75,6 +75,11 @@ Loading a node whose storage has not been migrated now raises `IncompatibleStora
 
 ### New features
 
+#### Parallel maps in graphs
+
+Use `aiida.engine.parallel_map` inside a `@graph` to run a unary task or graph for each element of a `DataList` or each value of a `DataDict`.
+The result preserves list order or dictionary keys and is created by a dedicated collector task.
+
 #### Processes defined in a notebook cell
 
 A `calcfunction`, `workfunction`, `CalcJob` or `WorkChain` defined in a Jupyter notebook, or in any script run as `__main__`, can now be submitted to the daemon.

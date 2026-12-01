@@ -151,7 +151,7 @@ def test_comprehension_rejects_value_outside_element_type() -> None:
 @pytest.mark.parametrize(
     'declaration, message',
     [
-        pytest.param(inline_expressions.reject_filter, 'filters choose values', id='filter'),
+        pytest.param(inline_expressions.reject_filter, 'compare the bound element', id='filter'),
         pytest.param(inline_expressions.reject_nested, 'only one `for` clause', id='nested'),
         pytest.param(inline_expressions.reject_tuple_target, 'simple name', id='tuple-target'),
         pytest.param(inline_expressions.reject_call_source, 'on its own line', id='call-source'),

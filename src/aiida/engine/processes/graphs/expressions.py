@@ -136,6 +136,7 @@ class ListComprehension:
     item: str
     kind: type[int] | type[float]
     source_kind: type[int] | type[float]
+    filters: tuple[Expression, ...] = ()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -149,6 +150,7 @@ class DictComprehension:
     value_item: str
     kind: type[int] | type[float]
     source_kind: type[int] | type[float]
+    filters: tuple[Expression, ...] = ()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -263,6 +265,7 @@ def dump_expression(expression: Expression) -> dict[str, t.Any]:
             'item': expression.item,
             'element_type': expression.kind.__name__,
             'source_element_type': expression.source_kind.__name__,
+            'filters': [dump_expression(item) for item in expression.filters],
         }
     if isinstance(expression, DictComprehension):
         return {
@@ -274,6 +277,7 @@ def dump_expression(expression: Expression) -> dict[str, t.Any]:
             'value_item': expression.value_item,
             'element_type': expression.kind.__name__,
             'source_element_type': expression.source_kind.__name__,
+            'filters': [dump_expression(item) for item in expression.filters],
         }
     if isinstance(expression, BuiltinCall):
         return {'kind': 'builtin', 'func': expression.func, 'args': [dump_expression(arg) for arg in expression.args]}
@@ -370,6 +374,7 @@ def load_expression(data: Mapping[str, t.Any]) -> Expression:
     if kind == 'comprehension':
         element, source, item = data.get('element'), data.get('source'), data.get('item')
         element_type, source_element_type = data.get('element_type'), data.get('source_element_type')
+        raw_filters = data.get('filters', [])
         if (
             not isinstance(element, Mapping)
             or not isinstance(source, Mapping)
@@ -377,6 +382,8 @@ def load_expression(data: Mapping[str, t.Any]) -> Expression:
             or not item
             or element_type not in ('int', 'float')
             or source_element_type not in ('int', 'float')
+            or not isinstance(raw_filters, list)
+            or any(not isinstance(part, Mapping) for part in raw_filters)
         ):
             msg = 'malformed comprehension expression declaration.'
             raise GraphTypeCheckError(msg)
@@ -386,11 +393,13 @@ def load_expression(data: Mapping[str, t.Any]) -> Expression:
             item=item,
             kind=int if element_type == 'int' else float,
             source_kind=int if source_element_type == 'int' else float,
+            filters=tuple(load_expression(part) for part in raw_filters),
         )
     if kind == 'dictcomprehension':
         key, value, source = data.get('key'), data.get('value'), data.get('source')
         key_item, value_item = data.get('key_item'), data.get('value_item')
         element_type, source_element_type = data.get('element_type'), data.get('source_element_type')
+        raw_filters = data.get('filters', [])
         if (
             not isinstance(key, Mapping)
             or not isinstance(value, Mapping)
@@ -402,6 +411,8 @@ def load_expression(data: Mapping[str, t.Any]) -> Expression:
             or key_item == value_item
             or element_type not in ('int', 'float')
             or source_element_type not in ('int', 'float')
+            or not isinstance(raw_filters, list)
+            or any(not isinstance(part, Mapping) for part in raw_filters)
         ):
             msg = 'malformed dict comprehension expression declaration.'
             raise GraphTypeCheckError(msg)
@@ -413,6 +424,7 @@ def load_expression(data: Mapping[str, t.Any]) -> Expression:
             value_item=value_item,
             kind=int if element_type == 'int' else float,
             source_kind=int if source_element_type == 'int' else float,
+            filters=tuple(load_expression(part) for part in raw_filters),
         )
     if kind == 'builtin':
         func, args = data.get('func'), data.get('args')
@@ -804,7 +816,21 @@ def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t
                 msg = f'inline comprehension item {index} must be a finite `{kind}`.'
                 raise GraphRuntimeError(msg)
             local[expression.item] = item
-            result.append(evaluate_expression(expression.element, local))
+            kept = True
+            for condition in expression.filters:
+                verdict = evaluate_expression(condition, local)
+                from aiida.orm import Bool as _FilterBool
+
+                if isinstance(verdict, _FilterBool):
+                    verdict = verdict.value
+                if type(verdict) is not bool:
+                    msg = 'comprehension filters keep true/false values.'
+                    raise GraphRuntimeError(msg)
+                if not verdict:
+                    kept = False
+                    break
+            if kept:
+                result.append(evaluate_expression(expression.element, local))
         return result
     if isinstance(expression, DictComprehension):
         raw = evaluate_expression(expression.source, scope)
@@ -834,6 +860,21 @@ def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t
                 raise GraphRuntimeError(msg)
             local[expression.key_item] = map_key
             local[expression.value_item] = map_value
+            kept = True
+            for condition in expression.filters:
+                verdict = evaluate_expression(condition, local)
+                from aiida.orm import Bool as _FilterBool
+
+                if isinstance(verdict, _FilterBool):
+                    verdict = verdict.value
+                if type(verdict) is not bool:
+                    msg = 'comprehension filters keep true/false values.'
+                    raise GraphRuntimeError(msg)
+                if not verdict:
+                    kept = False
+                    break
+            if not kept:
+                continue
             evaluated_key = evaluate_expression(expression.key, local)
             if type(evaluated_key) is not str:
                 msg = 'dict comprehensions key on strings.'

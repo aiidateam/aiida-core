@@ -2514,6 +2514,33 @@ def _materialize_list_index(state: _LoweringState, node: ast.Subscript) -> _Refe
     return _place_expression(state, expression=expression, captures=captures, kind=kind)
 
 
+def _lower_comprehension_filters(
+    state: _LoweringState,
+    conditions: list[ast.expr],
+    item: _InlineItem,
+    captures: dict[str, _Reference],
+) -> tuple[Expression, ...]:
+    """Lower comprehension `if` guards to bool expressions over the bound element."""
+    lowered: list[Expression] = []
+    for condition in conditions:
+        if not isinstance(condition, ast.Compare):
+            msg = 'comprehension filters compare the bound element; compare values instead.'
+            _reject(state, node=condition, reason=msg)
+        for child in ast.walk(condition):
+            if isinstance(child, ast.Call):
+                msg = (
+                    'calls run once per line, but this call needs one run per element; '
+                    + 'write out one call per value instead'
+                )
+                _reject(state, node=child, reason=msg)
+            if isinstance(child, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                msg = 'maps do not nest inline; put the inner map on its own line first.'
+                _reject(state, node=child, reason=msg)
+        expression, _ = _lower_ordering(state, condition, item, captures)
+        lowered.append(expression)
+    return tuple(lowered)
+
+
 def _materialize_comprehension(state: _LoweringState, node: ast.ListComp) -> _Reference:
     """Evaluate one `[element for item in values]` map inline as an expression step."""
     if len(node.generators) != 1:
@@ -2522,9 +2549,6 @@ def _materialize_comprehension(state: _LoweringState, node: ast.ListComp) -> _Re
     (generator,) = node.generators
     if generator.is_async:
         msg = 'tasks run to completion without waiting, so only synchronous `for` runs inline.'
-        _reject(state, node=node, reason=msg)
-    if generator.ifs:
-        msg = 'filters choose values at runtime; branch in a task or write out one call per value instead.'
         _reject(state, node=node, reason=msg)
     if not isinstance(generator.target, ast.Name):
         msg = 'only a simple name takes each element; unpack or match elements in a task instead.'
@@ -2554,9 +2578,9 @@ def _materialize_comprehension(state: _LoweringState, node: ast.ListComp) -> _Re
     source_kind = _comprehension_source_kind(state, generator.iter, source)
     captures: dict[str, _Reference] = {}
     source_placeholder = _capture_wire(captures, source)
-    element, element_kind = _lower_inline_expression(
-        state, node.elt, item=(target, _COMPREHENSION_ITEM, source_kind), captures=captures
-    )
+    item_binding: _InlineItem = (target, _COMPREHENSION_ITEM, source_kind)
+    filters = _lower_comprehension_filters(state, list(generator.ifs), item_binding, captures)
+    element, element_kind = _lower_inline_expression(state, node.elt, item=item_binding, captures=captures)
     if element_kind is str:
         msg = 'comprehensions map numbers, not `str`; put string maps in a task instead.'
         _reject(state, node=node.elt, reason=msg)
@@ -2567,6 +2591,7 @@ def _materialize_comprehension(state: _LoweringState, node: ast.ListComp) -> _Re
         item=_COMPREHENSION_ITEM,
         kind=t.cast('type[int] | type[float]', element_kind),
         source_kind=source_kind,
+        filters=filters,
     )
     return _place_expression(state, expression=expression, captures=captures, kind=list)
 
@@ -2600,9 +2625,6 @@ def _materialize_dictcomp(state: _LoweringState, node: ast.DictComp) -> _Referen
     (generator,) = node.generators
     if generator.is_async:
         msg = 'tasks run to completion without waiting, so only synchronous `for` runs inline.'
-        _reject(state, node=node, reason=msg)
-    if generator.ifs:
-        msg = 'filters choose values at runtime; branch in a task or write out one call per value instead.'
         _reject(state, node=node, reason=msg)
     if not isinstance(generator.target, (ast.Tuple, ast.List)) or len(generator.target.elts) != 2:
         msg = 'only `for key, value in mapping.items()` iterates mappings; name both parts instead.'
@@ -2645,9 +2667,9 @@ def _materialize_dictcomp(state: _LoweringState, node: ast.DictComp) -> _Referen
     source_kind = _dictcomp_source_kind(state, generator.iter, source)
     captures: dict[str, _Reference] = {}
     source_placeholder = _capture_wire(captures, source)
-    value_expr, value_kind = _lower_inline_expression(
-        state, node.value, item=(value_target.id, _COMPREHENSION_ITEM, source_kind), captures=captures
-    )
+    value_binding: _InlineItem = (value_target.id, _COMPREHENSION_ITEM, source_kind)
+    filters = _lower_comprehension_filters(state, list(generator.ifs), value_binding, captures)
+    value_expr, value_kind = _lower_inline_expression(state, node.value, item=value_binding, captures=captures)
     if value_kind is str:
         msg = 'dict comprehensions map numbers, not `str`; put string maps in a task instead.'
         _reject(state, node=node.value, reason=msg)
@@ -2659,6 +2681,7 @@ def _materialize_dictcomp(state: _LoweringState, node: ast.DictComp) -> _Referen
         value_item=_COMPREHENSION_ITEM,
         kind=t.cast('type[int] | type[float]', value_kind),
         source_kind=source_kind,
+        filters=filters,
     )
     # The key placeholder never wires as an input; evaluation binds it per entry.
     _ = key_target.id

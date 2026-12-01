@@ -192,8 +192,8 @@ def shadowed_map(values: list[int], value: int, scale: int) -> int:
 
 @graph
 def reject_filter(values: list[int]) -> int:
-    """Filters choose values at runtime; branch in a task instead."""
-    mapped = [value * 2 for value in values if value > 0]
+    """Comprehension filters compare the bound element once; combine checks in a task instead."""
+    mapped = [value * 2 for value in values if value > 0 and value < 10]
     return sum_list(values=mapped)
 
 

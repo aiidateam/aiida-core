@@ -163,6 +163,54 @@ def test_not_rejects_numbers() -> None:
         scalar_batch1.reject_not_int.build()
 
 
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'declaration, inputs, expected',
+    [
+        pytest.param(scalar_batch1.is_none_flag, {'value': None}, True, id='is-none-true'),
+        pytest.param(scalar_batch1.is_none_flag, {'value': 1}, False, id='is-none-false'),
+        pytest.param(scalar_batch1.is_not_none_flag, {'value': None}, False, id='is-not-none-false'),
+        pytest.param(scalar_batch1.is_not_none_flag, {'value': 2}, True, id='is-not-none-true'),
+        pytest.param(scalar_batch1.negated_presence, {'value': None}, False, id='negated-true'),
+        pytest.param(scalar_batch1.negated_presence, {'value': 1}, True, id='negated-false'),
+    ],
+)
+def test_presence_runs(declaration, inputs, expected) -> None:
+    """Each presence test lowers to one expression step and runs through one task."""
+    template = declaration.build()
+    assert len(_expressions(template)) >= 1
+    outputs, node = run_get_node(declaration, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value is expected
+    assert len(node.called) == 1
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'inputs, expected',
+    [
+        pytest.param({'value': None}, 2, id='absent'),
+        pytest.param({'value': 1}, 3, id='present'),
+    ],
+)
+def test_branch_on_presence(inputs, expected) -> None:
+    """An `if` tests presence inline, running only the taken side."""
+    outputs, node = run_get_node(scalar_batch1.choose_by_presence, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_named_presence_wire() -> None:
+    """A named presence wire branches like any other boolean."""
+    outputs, node = run_get_node(scalar_batch1.presence_as_condition, value=None, fallback=10)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 12
+    outputs, node = run_get_node(scalar_batch1.presence_as_condition, value=1, fallback=10)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 11
+
+
 @pytest.mark.parametrize(
     'declaration, message',
     [

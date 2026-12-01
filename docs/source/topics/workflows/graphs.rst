@@ -82,9 +82,9 @@ For example, an inline ordering comparison in an ``if`` condition just runs:
         return chosen
 
 Small numeric calculations, ordering comparisons, and list maps run inline, without a separately recorded compute step: they evaluate to plain serialized values wired into an explicit task argument or branch test.
-The supported subset is unary ``+``/``-`` and binary ``+``, ``-``, ``*``, ``//``, ``%`` over known ``int``/``float`` (or ``Int``/``Float``) operands with finite results, numeric ordering ``<``, ``<=``, ``>``, ``>=`` over known numbers (excluding ``bool``), equality ``==``, ``!=`` over numbers with numbers or ``bool`` with ``bool``, and unary ``not`` over ``bool``, all producing a ``bool``, and ``[element for item in values]`` over a ``list[int]``/``list[float]`` graph input or an earlier map, with the element using the same literal, reference, and arithmetic syntax.
+The supported subset is unary ``+``/``-`` and binary ``+``, ``-``, ``*``, ``//``, ``%`` over known ``int``/``float`` (or ``Int``/``Float``) operands with finite results, numeric ordering ``<``, ``<=``, ``>``, ``>=`` over known numbers (excluding ``bool``), equality ``==``, ``!=`` over numbers with numbers or ``bool`` with ``bool``, unary ``not`` over ``bool``, and presence ``is None``/``is not None`` over nullable wires, all producing a ``bool``, and ``[element for item in values]`` over a ``list[int]``/``list[float]`` graph input or an earlier map, with the element using the same literal, reference, and arithmetic syntax.
 The loop variable may shadow an outer name, the input may be empty, and the element may read captured outer wires.
-Boolean ``and``/``or`` combinations and other checks still belong in tasks: only the supported arithmetic, comparisons, negation, and maps run inline.
+Boolean ``and``/``or`` combinations, declared error-member tests, and other checks still belong in tasks: only the supported arithmetic, comparisons, negation, presence, and maps run inline.
 
 A graph cannot return a computed value directly or pass it as input to a subgraph, branch, or loop.
 Put the calculation in a task if provenance needs to record which inputs produced the value.

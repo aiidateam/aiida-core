@@ -35,6 +35,7 @@ from aiida.engine.processes.graphs.expressions import (
     BinaryOperation,
     Comparison,
     Expression,
+    IsNone,
     ListComprehension,
     UnaryOperation,
     literal,
@@ -789,9 +790,57 @@ def _is_not(node: ast.expr) -> bool:
     return isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not)
 
 
+def _is_presence(node: ast.expr) -> bool:
+    """Return whether a value node tests presence with `is None` or `is not None`."""
+    if not isinstance(node, ast.Compare) or len(node.ops) != 1 or len(node.comparators) != 1:
+        return False
+    if not isinstance(node.ops[0], (ast.Is, ast.IsNot)):
+        return False
+    left_none = isinstance(node.left, ast.Constant) and node.left.value is None
+    right_none = isinstance(node.comparators[0], ast.Constant) and node.comparators[0].value is None
+    return left_none or right_none
+
+
 def _is_bool_expr(node: ast.expr) -> bool:
-    """Return whether a value node computes an inline boolean (comparison or negation)."""
-    return _is_comparison(node) or _is_not(node)
+    """Return whether a value node computes an inline boolean."""
+    return _is_comparison(node) or _is_not(node) or _is_presence(node)
+
+
+def _lower_presence(
+    state: _LoweringState,
+    node: ast.Compare,
+    item: _InlineItem | None = None,
+    captures: dict[str, _Reference] | None = None,
+) -> tuple[Expression, type[bool]]:
+    """Lower one `is None` or `is not None` test to a typed boolean expression."""
+    if captures is None:
+        captures = {}
+    if len(node.ops) != 1 or len(node.comparators) != 1 or not isinstance(node.ops[0], (ast.Is, ast.IsNot)):
+        msg = 'only `is None` and `is not None` run inline; test presence explicitly instead.'
+        _reject(state, node=node, reason=msg)
+    left_none = isinstance(node.left, ast.Constant) and node.left.value is None
+    right_none = isinstance(node.comparators[0], ast.Constant) and node.comparators[0].value is None
+    if not left_none and not right_none:
+        msg = 'only `is None` and `is not None` run inline; test presence explicitly instead.'
+        _reject(state, node=node, reason=msg)
+    if left_none and right_none:
+        msg = 'comparing `None` with `None` is always true; write the constant directly instead.'
+        _reject(state, node=node, reason=msg)
+    wire = node.comparators[0] if left_none else node.left
+    is_test = isinstance(node.ops[0], ast.Is)
+    # `None is wire` inverts the sense of `wire is None`; normalize to the wire-first form.
+    if left_none:
+        is_test = not is_test
+    op: t.Literal['is_none', 'is_not_none'] = 'is_none' if is_test else 'is_not_none'
+    if isinstance(wire, (ast.Name, ast.Attribute, ast.Subscript)):
+        if item is not None and _names_base(wire) == item[0]:
+            msg = 'attributes on the iteration variable are not supported; use the variable directly instead.'
+            _reject(state, node=node, reason=msg)
+        reference = _lower_value(state, wire)
+        assert isinstance(reference, _Reference)
+        return IsNone(op=op, operand=ref(_capture_wire(captures, reference))), bool
+    msg = 'presence tests read a wire; test a bound name or field instead.'
+    _reject(state, node=node, reason=msg)
 
 
 def _lower_bool_operand(
@@ -803,6 +852,9 @@ def _lower_bool_operand(
     """Lower one boolean operand to a typed expression, accepting names and comparisons."""
     if captures is None:
         captures = {}
+    if _is_presence(node):
+        assert isinstance(node, ast.Compare)
+        return _lower_presence(state, node, item, captures)
     if _is_comparison(node):
         assert isinstance(node, ast.Compare)
         return _lower_ordering(state, node, item, captures)
@@ -841,9 +893,12 @@ def _lower_not(
 
 
 def _materialize_bool_expr(state: _LoweringState, node: ast.expr) -> _Reference:
-    """Evaluate one inline boolean (comparison or negation) as an expression step."""
+    """Evaluate one inline boolean as an expression step."""
     captures: dict[str, _Reference] = {}
-    if isinstance(node, ast.Compare):
+    if _is_presence(node):
+        assert isinstance(node, ast.Compare)
+        expression, kind = _lower_presence(state, node, captures=captures)
+    elif isinstance(node, ast.Compare):
         expression, kind = _lower_ordering(state, node, captures=captures)
     elif _is_not(node):
         assert isinstance(node, ast.UnaryOp)
@@ -897,6 +952,9 @@ def _lower_comparison_operand(
     captures: dict[str, _Reference],
 ) -> tuple[Expression, type[int] | type[float] | type[bool]]:
     """Lower one equality operand, accepting numbers or booleans but never mixing them."""
+    if _is_presence(node):
+        assert isinstance(node, ast.Compare)
+        return _lower_presence(state, node, item, captures)
     if _is_not(node):
         assert isinstance(node, ast.UnaryOp)
         return _lower_not(state, node, item, captures)

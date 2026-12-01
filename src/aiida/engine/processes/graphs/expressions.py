@@ -31,6 +31,7 @@ __all__ = (
     'BinaryOperation',
     'Comparison',
     'Expression',
+    'IsNone',
     'ListComprehension',
     'Literal',
     'Reference',
@@ -84,6 +85,14 @@ class Comparison:
 
 
 @dataclass(frozen=True, kw_only=True)
+class IsNone:
+    """A presence test `is None` or `is not None` computing a `bool`."""
+
+    op: t.Literal['is_none', 'is_not_none']
+    operand: Expression
+
+
+@dataclass(frozen=True, kw_only=True)
 class ListComprehension:
     """A `[element for item in source]` map over a list, evaluated inline."""
 
@@ -94,8 +103,10 @@ class ListComprehension:
     source_kind: type[int] | type[float]
 
 
-Expression: t.TypeAlias = 'Literal | Reference | UnaryOperation | BinaryOperation | Comparison | ListComprehension'
-"""A serializable inline expression: a literal, an input alias, numeric arithmetic, a comparison, or a list map."""
+Expression: t.TypeAlias = (
+    'Literal | Reference | UnaryOperation | BinaryOperation | Comparison | IsNone | ListComprehension'
+)
+"""A serializable inline expression: a literal, an alias, arithmetic, a comparison, a presence test, or a map."""
 
 
 def literal(value: t.Any) -> Literal:
@@ -134,6 +145,8 @@ def dump_expression(expression: Expression) -> dict[str, t.Any]:
             'left': dump_expression(expression.left),
             'right': dump_expression(expression.right),
         }
+    if isinstance(expression, IsNone):
+        return {'kind': 'is_none', 'op': expression.op, 'operand': dump_expression(expression.operand)}
     if isinstance(expression, ListComprehension):
         return {
             'kind': 'comprehension',
@@ -174,6 +187,15 @@ def load_expression(data: Mapping[str, t.Any]) -> Expression:
             msg = 'malformed binary expression declaration.'
             raise GraphTypeCheckError(msg)
         return BinaryOperation(op=data['op'], left=load_expression(left), right=load_expression(right))
+    if kind == 'is_none':
+        if data.get('op') not in ('is_none', 'is_not_none') or 'operand' not in data:
+            msg = 'malformed presence expression declaration.'
+            raise GraphTypeCheckError(msg)
+        operand = data['operand']
+        if not isinstance(operand, Mapping):
+            msg = 'malformed presence expression declaration.'
+            raise GraphTypeCheckError(msg)
+        return IsNone(op=data['op'], operand=load_expression(operand))
     if kind == 'comparison':
         if data.get('op') not in ('lt', 'le', 'gt', 'ge', 'eq', 'ne') or 'left' not in data or 'right' not in data:
             msg = 'malformed comparison expression declaration.'
@@ -295,6 +317,12 @@ def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t
             return not _unwrap_bool(evaluate_expression(expression.operand, scope))
         operand = _unwrap_number(evaluate_expression(expression.operand, scope))
         return _check_finite(-operand if expression.op == 'neg' else +operand)
+    if isinstance(expression, IsNone):
+        value = evaluate_expression(expression.operand, scope)
+        # An absent optional input reads as `None`, so presence tests see it as absent.
+        # EnumData and other nodes are never `None`; only a real `None` counts as absent.
+        is_none = value is None
+        return is_none if expression.op == 'is_none' else not is_none
     if isinstance(expression, Comparison):
         left = _unwrap_comparison_operand(evaluate_expression(expression.left, scope))
         right = _unwrap_comparison_operand(evaluate_expression(expression.right, scope))

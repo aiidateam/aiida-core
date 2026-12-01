@@ -202,3 +202,43 @@ def choose_by_negation(x: int) -> int:
 def reject_not_int(x: int) -> bool:
     """`not` reads booleans, not numbers."""
     return echo_bool(value=not x)  # type: ignore[operator]
+
+
+@graph
+def is_none_flag(value: int | None) -> bool:
+    """Inline `is None` over a nullable wire."""
+    return echo_bool(value=value is None)
+
+
+@graph
+def is_not_none_flag(value: int | None) -> bool:
+    """Inline `is not None` over a nullable wire."""
+    flag = value is not None
+    return echo_bool(value=flag)
+
+
+@graph
+def negated_presence(value: int | None) -> bool:
+    """Inline `not` over a presence test."""
+    return echo_bool(value=not (value is None))  # noqa: E714 - the negation form is the regression
+
+
+@graph
+def choose_by_presence(value: int | None) -> int:
+    """Branch directly on an inline presence test."""
+    if value is None:
+        chosen = add(x=1, y=1)
+    else:
+        chosen = add(x=1, y=2)
+    return chosen
+
+
+@graph
+def presence_as_condition(value: int | None, fallback: int) -> int:
+    """Bind presence once, then branch on the named wire."""
+    present = value is not None
+    if present:
+        chosen = add(x=fallback, y=1)
+    else:
+        chosen = add(x=fallback, y=2)
+    return chosen

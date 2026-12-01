@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Graph postfix call modifiers
+
+Graph calls accept postfix modifiers: `add(...).alias('scf')` names a placement explicitly instead of numbering it, and `value, error = divide(...).catch()` captures both arms of a declared failure explicitly.
+The alias names the compiled placement, the provenance call label, and the `task_metadata` entry; each placement in one graph body keeps its own name.
+`.catch()` requires a task declaring failures and an unpack into exactly two names; bare unpacking without `.catch()` keeps working unchanged.
+
 ### Graph explicit parallel regions
 
 Graph bodies accept `with dataflow():` to mark an explicit parallel region: placements inside run when their inputs are ready, may overlap, and lower into the surrounding template in source order, so bindings stay visible after the block.

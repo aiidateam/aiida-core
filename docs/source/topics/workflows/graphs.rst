@@ -65,6 +65,8 @@ The graph body supports:
 * ``dict`` literals with string keys as arguments: for namespace ports, such as ``nodes={'text': text}``, and for ``dict`` ports when every value is a literal.
 * ``**bundle`` to spread a namespace-typed name across the ports of a call, see :ref:`topics:workflows:graphs:spreading`.
 * ``after=first`` or ``after=(first, second)`` to wait for earlier calls without passing their values.
+* explicitly aliased placements (``add(...).alias('scf')``) to name a placement instead of numbering it, see :ref:`topics:workflows:graphs:placements`.
+* ``value, error = step(...).catch()`` to capture both arms of a declared failure explicitly, see :ref:`topics:workflows:graphs:declared_failures`.
 * ``with dataflow():`` to mark an explicit parallel region, see :ref:`topics:workflows:graphs:dataflow`.
 * ``partial`` bindings to fix some inputs of a task or graph once and reuse them for ordinary calls, see :ref:`topics:workflows:graphs:partial`; ``partial`` needs no import and cannot name an input, wire, or binding.
 * A docstring as the first statement.
@@ -164,6 +166,26 @@ Each call site uses a task in the graph, with its own input wiring and a fixed s
 When the call site executes, it runs the task as a child process of the graph.
 A work chain keeps its own outline and child processes, so it appears in the provenance as a workflow nested under the graph.
 Task and graph names become link labels in the provenance graph, so they must consist of alphanumerics and underscores and must not start or end with an underscore.
+
+.. _topics:workflows:graphs:placements:
+
+Explicit placement names
+^^^^^^^^^^^^^^^^^^^^^^^
+
+Calling one task twice numbers the placements (``add``, ``add_2``), each with its own input wiring.
+``.alias('name')`` on the call names a placement explicitly instead, for tasks, ``CalcJob`` and ``WorkChain`` tasks, nested graphs, unpacked multi-output calls, and binding uses alike:
+
+.. code:: python
+
+    @graph
+    def two_steps(x: int, y: int) -> int:
+        first = add(x=x, y=y).alias('scf')
+        return add(x=first, y=y).alias('nscf')
+
+The alias names the compiled placement, the provenance call label, and the ``task_metadata`` entry, without changing the task itself.
+It takes a non-empty string following the link-label contract, and each placement in one graph body needs its own name: repeating an alias, or mixing a bare call with an alias on the same name, fails when the graph is built.
+Branch arms, loop bodies, and nested graphs scope names independently.
+``.catch()`` also modifies the call (see :ref:`topics:workflows:graphs:declared_failures`); to name and capture the same placement, write ``value, error = step(...).alias('name').catch()``.
 
 Calculation job options
 ^^^^^^^^^^^^^^^^^^^^^^^
@@ -426,6 +448,7 @@ The body returns ``Ok`` with the outputs, or ``Err`` with the declared member:
         return selected
 
 The call unpacks into ``(value, error)``; exactly one arm is present.
+Appending ``.catch()`` to the call states this explicitly: ``value, error = divide_signed(...).catch()`` wires the same arms, but fails when the graph is built unless the target declares failures and the unpack names exactly two arms.
 The success arm passes the value through, and each declared member routes to its own handler task.
 Only the present arm creates data nodes; the absent arm reaches downstream inputs as ``None``.
 The success type may be structured: a ``PortModel``, a pydantic model, or a named tuple declares a ``value`` namespace, stored field by field, and consuming tasks take the model as their input type:

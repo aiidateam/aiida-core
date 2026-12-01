@@ -273,6 +273,7 @@ class _LoweringState:
     input_shapes: dict[str, Shape] = field(default_factory=dict)
     names: dict[str, _Reference] = field(default_factory=dict)
     used: Counter[str] = field(default_factory=Counter)
+    explicit_names: set[str] = field(default_factory=set)
     partials: dict[str, _PartialBinding] = field(default_factory=dict)
     synthetic_fixed: dict[str, _CapturedValue] = field(default_factory=dict)
 
@@ -3135,7 +3136,14 @@ def _lower_unpack(state: _LoweringState, statement: ast.Assign, *, rebind: bool 
             + 'bind it to one name instead'
         )
         _reject(state, node=statement.value, reason=msg)
-    ref: _Reference = _lower_call(state, expression=statement.value)
+    ref: _Reference = _lower_call(state, expression=statement.value, unpack=True)
+    assert isinstance(statement.value, ast.Call)
+    _, _, catch = _peel_modifiers(state, statement.value)
+    if catch:
+        _check_catch_target(state, statement.value)
+        if len(names) != 2 or names[0] == names[1]:
+            msg = '`.catch()` captures the value and the failure, so it unpacks into exactly two names'
+            _reject(state, node=target, reason=msg)
     if not isinstance(ref.shape, NamespaceShape):
         if len(names) == 1:
             state.names[names[0]] = ref
@@ -4542,6 +4550,10 @@ def _callee_ids(state: _LoweringState, statements: list[ast.stmt], enclosing: Ma
             # Only the bound target resolves as a declaration; fixed values are
             # ordinary wires and stay readable as region inputs.
             _add_partial_target_callees(state, node, enclosing, callees)
+        else:
+            core, _, _ = _peel_modifiers(state, node)
+            if core is not node and isinstance(core.func, ast.Call) and _is_partial_call(state, core.func):
+                _add_partial_target_callees(state, core.func, enclosing, callees)
         # Dotted calls read through a module, not a wire; a base shadowing an
         # enclosing wire stays a read so the call rejects the ambiguity.
         func: ast.expr = node.func
@@ -4702,6 +4714,85 @@ def _lower_region_body(state: _LoweringState, outputs: dict[str, _Reference]) ->
     )
 
 
+def _invocation_receiver(node: ast.Call, method: str) -> ast.Call | None:
+    """Return the invocation a postfix modifier applies to, or `None`.
+
+    Only an attribute call directly on another call counts: module-qualified
+    targets such as `tasks.add(...)` read through a name, not a call.
+    """
+    func = node.func
+    if isinstance(func, ast.Attribute) and func.attr == method and isinstance(func.value, ast.Call):
+        return func.value
+    return None
+
+
+def _alias_name(state: _LoweringState, alias_call: ast.Call) -> str:
+    """Read a literal alias and validate it as a provenance link label."""
+    candidate: ast.expr | None = alias_call.args[0] if len(alias_call.args) == 1 else None
+    if (
+        candidate is None
+        or not isinstance(candidate, ast.Constant)
+        or not isinstance(candidate.value, str)
+        or not candidate.value
+        or alias_call.keywords
+    ):
+        msg = "`.alias()` names the placement, so it takes one non-empty string; pass `.alias('name')` instead"
+        _reject(state, node=alias_call, reason=msg)
+    try:
+        validate_link_label(candidate.value)
+    except ValueError:
+        msg = (
+            'placement names become link labels, so they use alphanumerics and underscores; '
+            + 'use alphanumerics and underscores without leading or trailing underscores instead'
+        )
+        _reject(state, node=alias_call, reason=msg)
+    return candidate.value
+
+
+def _peel_modifiers(state: _LoweringState, expression: ast.Call) -> tuple[ast.Call, str | None, bool]:
+    """Split postfix `.alias()`/`.catch()` off an invocation, rejecting repeats."""
+    explicit: str | None = None
+    catch = False
+    while True:
+        aliased = _invocation_receiver(expression, 'alias')
+        if aliased is not None:
+            if explicit is not None:
+                msg = 'one placement takes one name; ' + 'name it once instead'
+                _reject(state, node=expression, reason=msg)
+            explicit = _alias_name(state, expression)
+            expression = aliased
+            continue
+        captured = _invocation_receiver(expression, 'catch')
+        if captured is not None:
+            if catch:
+                msg = 'declared failures are captured once; ' + 'capture them once instead'
+                _reject(state, node=expression, reason=msg)
+            catch = True
+            expression = captured
+            continue
+        return expression, explicit, catch
+
+
+def _check_catch_target(state: _LoweringState, expression: ast.Call) -> None:
+    """Require a `.catch()` use to capture a `Result` task with declared failures."""
+    core, _, _ = _peel_modifiers(state, expression)
+    binding = _partial_use_binding(state, core)
+    if binding is not None:
+        target = binding.target
+    else:
+        name = _call_target_name(state, expression=core)
+        target = _registered_target(state, expression=core, name=name)
+    if isinstance(target, GraphHandle):
+        msg = (
+            'graphs handle their own failures, so `.catch()` takes a `Result` task; '
+            + 'handle failures inside the graph instead'
+        )
+        _reject(state, node=expression, reason=msg)
+    if not target._task_spec.exit_codes:
+        msg = 'only tasks declaring failures capture them; unpack without `.catch()` instead'
+        _reject(state, node=expression, reason=msg)
+
+
 def _call_target_name(state: _LoweringState, expression: ast.expr) -> str:
     """Return the name of a direct call site, rejecting shadowed or indirect calls."""
     if not isinstance(expression, ast.Call):
@@ -4719,7 +4810,35 @@ def _call_target_name(state: _LoweringState, expression: ast.expr) -> str:
             _reject(state, node=expression, reason=msg)
         return expression.func.id
     if isinstance(expression.func, ast.Attribute):
+        split = _split_dotted(expression)
+        if split is not None and split[0] in state.partials:
+            msg = (
+                f'{split[0]!r} binds a `partial`, not a task output; '
+                + 'call it with its remaining inputs and modify that call instead'
+            )
+            _reject(state, node=expression, reason=msg)
         return _dotted_name(state, expression=expression)
+    if isinstance(expression.func, ast.Call):
+        inner = expression.func
+        for method in ('alias', 'catch'):
+            receiver = _invocation_receiver(inner, method)
+            fellow = inner.func.value if isinstance(inner.func, ast.Attribute) else None
+            if receiver is not None or (
+                isinstance(inner.func, ast.Attribute)
+                and inner.func.attr == method
+                and isinstance(inner.func.value, (ast.Name, ast.Attribute))
+            ):
+                if isinstance(fellow, ast.Name) and fellow.id in state.partials:
+                    msg = (
+                        f'{fellow.id!r} binds a `partial`, not a task output; '
+                        + 'call it with its remaining inputs and modify that call instead'
+                    )
+                else:
+                    msg = (
+                        f'`.{method}()` follows the call, not the declaration; '
+                        + "write `task(...).alias('name')` or `task(...).catch()` instead"
+                    )
+                _reject(state, node=expression, reason=msg)
     msg = (
         'calls resolve by module-level name to importable declarations; '
         + 'call tasks and graphs by their plain names instead'
@@ -4798,6 +4917,15 @@ def _resolve_dotted(state: _LoweringState, expression: ast.Call) -> tuple[t.Any,
     target = namespace.get(base)
     if target is None:
         msg = 'calls must name an importable declaration; ' + f'unknown name {dotted!r}; check the spelling instead'
+        _reject(state, node=expression, reason=msg)
+    if isinstance(target, (FunctionTaskHandle, CalcJobTaskHandle, WorkChainTaskHandle, GraphHandle)) and parts[0] in (
+        'alias',
+        'catch',
+    ):
+        msg = (
+            f'`.{parts[0]}()` follows the call, not the declaration; '
+            + f'call it as `{base}(...).{parts[0]}(...)` instead'
+        )
         _reject(state, node=expression, reason=msg)
     if not inspect.ismodule(target):
         msg = (
@@ -5156,8 +5284,14 @@ def _merge_given(given: dict[str, t.Any], port: str, value: t.Any) -> None:
         _place(given, port, value)
 
 
-def _claim_name(state: _LoweringState, name: str) -> str:
+def _claim_name(state: _LoweringState, name: str, node: ast.AST | None = None) -> str:
     """Return a step name unused in this graph body."""
+    if name in state.explicit_names:
+        msg = (
+            'each placement needs its own name, so a bare call cannot reuse an explicit one; '
+            + f'{name!r} already names a placement; name this call explicitly too instead'
+        )
+        _reject(state, node=node if node is not None else ast.Name(id=name), reason=msg)
     state.used[name] += 1
     count = state.used[name]
     taken: set[str] = {step.name for step in state.tasks}
@@ -5263,7 +5397,7 @@ def _solved_spec(
     return replace(spec, declared_outputs=narrowed)
 
 
-def _lower_call(state: _LoweringState, expression: ast.expr) -> _Reference:
+def _lower_call(state: _LoweringState, expression: ast.expr, *, unpack: bool = False) -> _Reference:
     """Place a task or graph call with wired graph inputs."""
     assert isinstance(expression, ast.Call)
     if _is_partial_call(state, expression):
@@ -5272,16 +5406,34 @@ def _lower_call(state: _LoweringState, expression: ast.expr) -> _Reference:
             + 'bind it to one name, then call the binding with its remaining inputs instead'
         )
         _reject(state, node=expression, reason=msg)
-    binding = _partial_use_binding(state, expression)
+    core, explicit, catch = _peel_modifiers(state, expression)
+    if catch and not unpack:
+        msg = '`.catch()` captures the failure arm, so it unpacks into exactly two names; unpack both arms instead'
+        _reject(state, node=expression, reason=msg)
+    binding = _partial_use_binding(state, core)
     if binding is not None:
         target = binding.target
-        name = binding.call_name
+        name = explicit or binding.call_name
+        call = core
         fixed: Mapping[str, _CapturedValue] = binding.fixed
     else:
-        name = _call_target_name(state, expression=expression)
-        target = _registered_target(state, expression=expression, name=name)
+        name = _call_target_name(state, expression=core)
+        target = _registered_target(state, expression=core, name=name)
+        call = core
         fixed = {}
-    instance: str = _claim_name(state, name=name)
+        name = explicit or name
+    if explicit is not None:
+        taken: set[str] = {step.name for step in state.tasks}
+        if explicit in taken or explicit in state.explicit_names:
+            msg = (
+                'each placement needs its own name, so explicit names cannot repeat; '
+                + f'{explicit!r} already names a placement; pick another name instead'
+            )
+            _reject(state, node=expression, reason=msg)
+        instance = explicit
+        state.explicit_names.add(explicit)
+    else:
+        instance = _claim_name(state, name=name, node=expression)
     if isinstance(target, GraphHandle):
         body: GraphIR = _lower_graph(target, stack=state.stack)
         task: ProcessTask | SubgraphTask = SubgraphTask(name=instance, inputs={}, body=body)
@@ -5299,7 +5451,7 @@ def _lower_call(state: _LoweringState, expression: ast.expr) -> _Reference:
         result_shape = spec.result_shape
     keywords: list[ast.keyword] = _bind_positional(
         state,
-        expression=expression,
+        expression=call,
         name=name,
         inputs=inputs,
         skip={port for port, value in fixed.items() if value != {}},
@@ -5689,6 +5841,22 @@ def _lower_value(
             _reject(state, node=expression, reason=msg)
         return state.names[expression.id]
     if isinstance(expression, ast.Attribute):
+        if (
+            expression.attr in ('alias', 'catch')
+            and isinstance(expression.value, ast.Name)
+            and (expression.value.id in state.names or expression.value.id in state.partials)
+        ):
+            if expression.value.id in state.partials:
+                msg = (
+                    f'{expression.value.id!r} binds a `partial`, not a task output; '
+                    + 'call it with its remaining inputs and modify that call instead'
+                )
+            else:
+                msg = (
+                    f'`.{expression.attr}()` applies to a call, not a wire; '
+                    + 'call the task first and modify that call instead'
+                )
+            _reject(state, node=expression, reason=msg)
         if expression.attr == 'value' and not allow_call:
             parent = _lower_value(state, expression.value, allow_call=allow_call)
             assert isinstance(parent, _Reference)

@@ -669,6 +669,7 @@ def _lower_return_leaf(state: _LoweringState, expression: ast.expr) -> _Referenc
         or _is_computed_str(expression)
         or _is_fstring(expression)
         or _is_len_call(expression)
+        or _is_abs_call(expression)
     ):
         _reject(state, node=expression, reason=_COMPUTED_RETURN_MESSAGE)
     if _is_ifexp(expression):
@@ -1529,6 +1530,9 @@ def _lower_bool_operand(
         if _is_len_call(node):
             msg = 'inline `len()` reads `int`, not `bool`; compare values or call a task instead.'
             _reject(state, node=node, reason=msg)
+        if _is_abs_call(node):
+            msg = 'inline `abs()` reads `int`, not `bool`; compare values or call a task instead.'
+            _reject(state, node=node, reason=msg)
         reference = _lower_call(state, expression=node)
         return ref(_capture_wire(captures, reference)), _bool_kind(state, node, reference.shape)
     if _is_startswith_call(node):
@@ -1680,6 +1684,8 @@ def _lower_comparison_operand(
             return _lower_startswith_call(state, node, item, captures)
         if _is_len_call(node):
             return _lower_len_call(state, node, item, captures)
+        if _is_abs_call(node):
+            return _lower_abs_call(state, node, item, captures)
         reference = _lower_call(state, expression=node)
         try:
             return ref(_capture_wire(captures, reference)), _numeric_kind(state, node, reference.shape)
@@ -1773,6 +1779,9 @@ def _lower_inline_expression(
     if _is_len_call(node):
         assert isinstance(node, ast.Call)
         return _lower_len_call(state, node, item, captures)
+    if _is_abs_call(node):
+        assert isinstance(node, ast.Call)
+        return _lower_abs_call(state, node, item, captures)
     if isinstance(node, ast.Constant):
         value = node.value
         if isinstance(value, bool) or value is None or not isinstance(value, (int, float)):
@@ -1865,6 +1874,9 @@ def _materialize_builtin(state: _LoweringState, node: ast.Call, *, kind: type) -
     if _is_len_call(node):
         expression, _ = _lower_len_call(state, node, None, captures)
         return _place_expression(state, expression=expression, captures=captures, kind=kind)
+    if _is_abs_call(node):
+        expression, _ = _lower_abs_call(state, node, None, captures)
+        return _place_expression(state, expression=expression, captures=captures, kind=kind)
     msg = 'only allowlisted builtins run inline; put this calculation in a task instead.'
     _reject(state, node=node, reason=msg)
 
@@ -1874,6 +1886,56 @@ def _materialize_fstring(state: _LoweringState, node: ast.JoinedStr) -> _Referen
     captures: dict[str, _Reference] = {}
     expression, _ = _lower_fstring(state, node, None, captures)
     return _place_expression(state, expression=expression, captures=captures, kind=str)
+
+
+def _is_abs_call(node: ast.expr) -> bool:
+    """Return whether a value node calls the `abs()` builtin."""
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'abs'
+
+
+def _lower_abs_call(
+    state: _LoweringState,
+    node: ast.Call,
+    item: _InlineItem | None,
+    captures: dict[str, _Reference],
+) -> tuple[Expression, type[int]]:
+    """Lower one `abs()` call over a known `int` to a builtin expression."""
+    if len(node.args) != 1 or node.keywords:
+        msg = '`abs()` takes one positional value; put this calculation in a task instead.'
+        _reject(state, node=node, reason=msg)
+    operand_node = node.args[0]
+    if isinstance(operand_node, ast.Constant) and type(operand_node.value) is int:
+        try:
+            return BuiltinCall(func='abs', args=(literal(operand_node.value),)), int
+        except GraphTypeCheckError:
+            msg = 'inline numbers must be finite; compute non-finite values in tasks instead.'
+            _reject(state, node=operand_node, reason=msg)
+    if isinstance(operand_node, (ast.Name, ast.Attribute, ast.Subscript)) and not (
+        item is not None and _names_base(operand_node) == item[0]
+    ):
+        reference = _lower_value(state, operand_node)
+        assert isinstance(reference, _Reference)
+        shape = reference.shape
+        from aiida.orm import Int as _Int
+
+        if not isinstance(shape, LeafShape) or not shape.types or not shape.required or type(None) in shape.types:
+            msg = '`abs()` reads a present `int`; annotate a single `int` instead.'
+            _reject(state, node=operand_node, reason=msg)
+        assert isinstance(shape, LeafShape) and shape.types is not None
+        for option in shape.types:
+            if option is bool or option is float or (inspect.isclass(option) and issubclass(option, float)):
+                msg = '`abs()` reads `int`, not `bool` or `float`; put this calculation in a task instead.'
+                _reject(state, node=operand_node, reason=msg)
+            if option is not int and not (inspect.isclass(option) and issubclass(option, _Int)):
+                name = getattr(option, '__name__', repr(option))
+                msg = f'`abs()` reads `int`, not `{name}`.'
+                _reject(state, node=node, reason=msg)
+        return BuiltinCall(func='abs', args=(ref(_capture_wire(captures, reference)),)), int
+    expression, kind = _lower_inline_expression(state, operand_node, item, captures)
+    if kind is not int:
+        msg = '`abs()` reads `int`, not `bool` or `float`; put this calculation in a task instead.'
+        _reject(state, node=operand_node, reason=msg)
+    return BuiltinCall(func='abs', args=(expression,)), int
 
 
 def _is_len_call(node: ast.expr) -> bool:
@@ -2093,6 +2155,9 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
         assert isinstance(statement.value, ast.Call)
         ref = _materialize_builtin(state, statement.value, kind=bool)
     elif _is_len_call(statement.value):
+        assert isinstance(statement.value, ast.Call)
+        ref = _materialize_builtin(state, statement.value, kind=int)
+    elif _is_abs_call(statement.value):
         assert isinstance(statement.value, ast.Call)
         ref = _materialize_builtin(state, statement.value, kind=int)
     elif isinstance(statement.value, ast.Call):
@@ -2919,6 +2984,8 @@ def _solved_spec(
             kind = _node_type(bool)
         elif _is_len_call(keyword.value):
             kind = _node_type(int)
+        elif _is_abs_call(keyword.value):
+            kind = _node_type(int)
         elif _is_bool_expr(keyword.value):
             kind = _node_type(bool)
         elif _is_ifexp(keyword.value):
@@ -3235,6 +3302,11 @@ def _lower_input(
         _wire(state, instance=instance, port=path, value=computed, given=given)
         return
     if _is_len_call(expression):
+        assert isinstance(expression, ast.Call)
+        computed = _materialize_builtin(state, expression, kind=int)
+        _wire(state, instance=instance, port=path, value=computed, given=given)
+        return
+    if _is_abs_call(expression):
         assert isinstance(expression, ast.Call)
         computed = _materialize_builtin(state, expression, kind=int)
         _wire(state, instance=instance, port=path, value=computed, given=given)

@@ -128,7 +128,7 @@ class BuiltinCall:
     below instead of adding one dataclass per call.
     """
 
-    func: t.Literal['lower', 'startswith', 'len']
+    func: t.Literal['lower', 'startswith', 'len', 'abs']
     args: tuple[Expression, ...]
 
 
@@ -312,13 +312,13 @@ def load_expression(data: Mapping[str, t.Any]) -> Expression:
         )
     if kind == 'builtin':
         func, args = data.get('func'), data.get('args')
-        if func not in ('lower', 'startswith', 'len') or not isinstance(args, list):
+        if func not in ('lower', 'startswith', 'len', 'abs') or not isinstance(args, list):
             msg = 'malformed builtin expression declaration.'
             raise GraphTypeCheckError(msg)
         if any(not isinstance(arg, Mapping) for arg in args):
             msg = 'malformed builtin expression declaration.'
             raise GraphTypeCheckError(msg)
-        expected = {'lower': 1, 'startswith': 2, 'len': 1}[func]
+        expected = {'lower': 1, 'startswith': 2, 'len': 1, 'abs': 1}[func]
         if len(args) != expected:
             msg = 'malformed builtin expression declaration.'
             raise GraphTypeCheckError(msg)
@@ -596,6 +596,21 @@ def _check_bool_spec(spec: str) -> None:
     raise GraphRuntimeError(msg)
 
 
+def _unwrap_abs_int(value: t.Any) -> int:
+    """Return a stored integer binding for `abs`, rejecting `bool` and `float`."""
+    from aiida.orm import Int
+
+    if isinstance(value, Int):
+        value = value.value
+    if type(value) is bool:
+        msg = '`abs()` reads `int`, not `bool`; put this calculation in a task instead.'
+        raise GraphRuntimeError(msg)
+    if type(value) is not int:
+        msg = f'`abs()` reads `int`, not `{type(value).__name__}`; put this calculation in a task instead.'
+        raise GraphRuntimeError(msg)
+    return abs(value)
+
+
 def _unwrap_len_list(value: t.Any) -> list[t.Any]:
     """Return a stored list binding for `len`, without checking element types."""
     from aiida.orm.nodes.data.list import List
@@ -675,5 +690,8 @@ def _evaluate_builtin(expression: BuiltinCall, scope: Mapping[str, t.Any]) -> t.
             return len(plain)
         items = _unwrap_len_list(value)
         return len(items)
+    if expression.func == 'abs':
+        (operand,) = expression.args
+        return _unwrap_abs_int(evaluate_expression(operand, scope))
     msg = f'unsupported builtin `{expression.func}`.'
     raise GraphRuntimeError(msg)

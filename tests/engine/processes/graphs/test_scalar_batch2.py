@@ -307,3 +307,47 @@ def test_len_rejection(declaration, message) -> None:
     """Unsupported `len()` forms fail at build time with a source diagnostic."""
     with pytest.raises(GraphLanguageError, match=message):
         declaration.build()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'declaration, inputs, expected',
+    [
+        pytest.param(scalar_batch2.abs_wire, {'x': -3}, 3, id='negative'),
+        pytest.param(scalar_batch2.abs_wire, {'x': 3}, 3, id='positive'),
+        pytest.param(scalar_batch2.abs_wire, {'x': 0}, 0, id='zero'),
+        pytest.param(scalar_batch2.abs_nested, {'x': -3}, 4, id='nested'),
+        pytest.param(scalar_batch2.abs_compared, {'x': -3}, True, id='compared-true'),
+        pytest.param(scalar_batch2.abs_compared, {'x': 1}, False, id='compared-false'),
+    ],
+)
+def test_abs_runs(declaration, inputs, expected) -> None:
+    """Each `abs()` lowers to one builtin step and runs through one task."""
+    template = declaration.build()
+    assert len(_expressions(template)) >= 1
+    outputs, node = run_get_node(declaration, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+    assert len(node.called) == 1
+
+
+def test_abs_json_roundtrip() -> None:
+    """Stored `abs()` declarations rebuild the same typed expression tree."""
+    template = scalar_batch2.abs_wire.build()
+    rebuilt = GraphIR.from_dict(json.loads(json.dumps(template.to_dict())))
+    assert rebuilt == template
+    assert len(_expressions(rebuilt)) == 1
+
+
+@pytest.mark.parametrize(
+    'declaration, message',
+    [
+        pytest.param(scalar_batch2.reject_abs_float, 'not `bool` or `float`', id='float'),
+        pytest.param(scalar_batch2.reject_abs_bool, 'not `bool`', id='bool'),
+        pytest.param(scalar_batch2.reject_abs_direct, 'cannot return them directly', id='direct'),
+    ],
+)
+def test_abs_rejection(declaration, message) -> None:
+    """Unsupported `abs()` forms fail at build time with a source diagnostic."""
+    with pytest.raises(GraphLanguageError, match=message):
+        declaration.build()

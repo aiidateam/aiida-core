@@ -319,3 +319,42 @@ def reject_len_int(x: int) -> int:
 def reject_len_direct(values: list[int]) -> int:
     """Computed integers are not stored nodes, so graphs cannot return them directly."""
     return len(values)  # type: ignore[return-value]
+
+
+@graph
+def abs_wire(x: int) -> int:
+    """Inline `abs(int)` passed to an explicit task."""
+    return echo_int(value=abs(x))
+
+
+@graph
+def abs_nested(x: int) -> int:
+    """Inline `abs()` nested inside arithmetic."""
+    return echo_int(value=abs(x) + 1)
+
+
+@graph
+def abs_compared(x: int) -> bool:
+    """Inline `abs()` inside a comparison."""
+    return echo_bool(value=abs(x) > 1)
+
+
+# Rejected at build time for `abs`: the message after the colon is matched by the suite.
+
+
+@graph
+def reject_abs_float(x: float) -> int:
+    """`abs()` reads `int`, not `float`."""
+    return echo_int(value=abs(x))  # type: ignore[arg-type]
+
+
+@graph
+def reject_abs_bool(flag: bool) -> int:
+    """`abs()` reads `int`, not `bool`."""
+    return echo_int(value=abs(flag))  # type: ignore[arg-type]
+
+
+@graph
+def reject_abs_direct(x: int) -> int:
+    """Computed integers are not stored nodes, so graphs cannot return them directly."""
+    return abs(x)  # type: ignore[return-value]

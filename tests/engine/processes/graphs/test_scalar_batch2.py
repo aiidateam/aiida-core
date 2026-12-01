@@ -1,0 +1,74 @@
+###########################################################################
+# Copyright (c), The AiiDA team. All rights reserved.                     #
+# This file is part of the AiiDA code.                                    #
+#                                                                         #
+# The code is hosted on GitHub at https://github.com/aiidateam/aiida-core #
+# For further information on the license, see the LICENSE.txt file        #
+# For further information please visit http://www.aiida.net               #
+###########################################################################
+"""Mixed `bool + int` addition running inline.
+
+Covers :mod:`tests.engine.processes.graphs.programs.scalar_batch2`: `bool + int` in
+either order (and `bool + bool`) counts `True` as `1` and computes a plain Python
+`int` wired into an explicit task argument. Other operators keep rejecting `bool`,
+and `bool` never mixes with `float`.
+"""
+
+import json
+
+import pytest
+
+from aiida.common.exceptions import GraphLanguageError
+from aiida.engine.launch import run_get_node
+from aiida.engine.processes.graphs.ir import ExpressionTask, GraphIR
+from tests.engine.processes.graphs.programs import scalar_batch2
+
+pytestmark = pytest.mark.presto
+
+
+def _expressions(template: GraphIR) -> list[ExpressionTask]:
+    """Return the inline expression steps of a template, in declaration order."""
+    return [task for task in template.tasks if isinstance(task, ExpressionTask)]
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'declaration, inputs, expected',
+    [
+        pytest.param(scalar_batch2.bool_add_left, {'flag': True, 'x': 2}, 3, id='left-true'),
+        pytest.param(scalar_batch2.bool_add_left, {'flag': False, 'x': 2}, 2, id='left-false'),
+        pytest.param(scalar_batch2.bool_add_right, {'x': 2, 'flag': True}, 3, id='right-true'),
+        pytest.param(scalar_batch2.bool_add_both, {'first': True, 'second': True}, 2, id='both-true'),
+        pytest.param(scalar_batch2.bool_add_both, {'first': True, 'second': False}, 1, id='mixed'),
+        pytest.param(scalar_batch2.bool_add_literal, {'flag': True}, 2, id='literal'),
+    ],
+)
+def test_bool_add_runs(declaration, inputs, expected) -> None:
+    """Each mixed addition lowers to one expression step and runs through one task."""
+    template = declaration.build()
+    assert len(_expressions(template)) == 1
+    outputs, node = run_get_node(declaration, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+    assert len(node.called) == 1
+
+
+def test_bool_add_json_roundtrip() -> None:
+    """Stored mixed-addition declarations rebuild the same typed expression tree."""
+    template = scalar_batch2.bool_add_left.build()
+    rebuilt = GraphIR.from_dict(json.loads(json.dumps(template.to_dict())))
+    assert rebuilt == template
+    assert len(_expressions(rebuilt)) == 1
+
+
+@pytest.mark.parametrize(
+    'declaration, message',
+    [
+        pytest.param(scalar_batch2.reject_bool_float, 'only with `int`', id='bool-float'),
+        pytest.param(scalar_batch2.reject_bool_sub, 'do not support inline arithmetic', id='bool-sub'),
+    ],
+)
+def test_bool_add_rejection(declaration, message) -> None:
+    """Unsupported boolean mixes fail at build time with a source diagnostic."""
+    with pytest.raises(GraphLanguageError, match=message):
+        declaration.build()

@@ -279,6 +279,31 @@ def _unwrap_number(value: t.Any) -> int | float:
     return t.cast('int | float', value)
 
 
+def _unwrap_add_operand(value: t.Any) -> tuple[int | float, bool]:
+    """Return an `add` operand as a number, marking whether it was a boolean.
+
+    Only addition mixes `bool` with `int`: `True` counts as `1`. Exact types keep
+    user subclasses from intercepting the operation; `bool` with `float` stays rejected.
+    """
+    from aiida.orm import Bool, Float, Int
+
+    if isinstance(value, (Int, Float)):
+        value = value.value
+    elif isinstance(value, Bool):
+        value = value.value
+    if type(value) is bool:
+        return int(value), True
+    if type(value) is int:
+        return value, False
+    if type(value) is float:
+        if not math.isfinite(value):
+            msg = 'inline arithmetic needs finite numbers; compute non-finite values in a task instead.'
+            raise GraphRuntimeError(msg)
+        return value, False
+    msg = f'inline `+` needs `int`, `float`, or `bool`, not `{type(value).__name__}`.'
+    raise GraphRuntimeError(msg)
+
+
 def _check_finite(value: int | float) -> int | float:
     """Reject non-finite float results, keeping stored inputs to finite JSON values."""
     if isinstance(value, float) and not math.isfinite(value):
@@ -390,11 +415,20 @@ def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t
         }[expression.op]
         return bool(comparator(left, right))
     if isinstance(expression, BinaryOperation):
+        if expression.op == 'add':
+            left, left_bool = _unwrap_add_operand(evaluate_expression(expression.left, scope))
+            right, right_bool = _unwrap_add_operand(evaluate_expression(expression.right, scope))
+            if (left_bool or right_bool) and (isinstance(left, float) or isinstance(right, float)):
+                msg = 'inline `+` mixes `bool` only with `int`, not `float`.'
+                raise GraphRuntimeError(msg)
+            try:
+                return _check_finite(left + right)
+            except (ZeroDivisionError, OverflowError) as exception:
+                msg = f'inline arithmetic failed: {exception}; put this calculation in a task instead.'
+                raise GraphRuntimeError(msg) from exception
         left = _unwrap_number(evaluate_expression(expression.left, scope))
         right = _unwrap_number(evaluate_expression(expression.right, scope))
         try:
-            if expression.op == 'add':
-                return _check_finite(left + right)
             if expression.op == 'sub':
                 return _check_finite(left - right)
             if expression.op == 'mul':

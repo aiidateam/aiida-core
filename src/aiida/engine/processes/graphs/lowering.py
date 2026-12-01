@@ -759,6 +759,112 @@ def _numeric_kind(state: _LoweringState, node: ast.AST, shape: Shape) -> type[in
     return next(iter(kinds))
 
 
+def _add_operand_kind(state: _LoweringState, node: ast.AST, shape: Shape) -> type[int] | type[float] | type[bool]:
+    """Return the `+` operand kind, accepting `bool` only for addition with `int`.
+
+    Other operators keep rejecting `bool` through `_numeric_kind`; `bool` with `float`
+    stays rejected here so only `bool + int` in either order (or `bool + bool`) mixes.
+    """
+    if not isinstance(shape, LeafShape):
+        msg = (
+            'inline `+` needs numbers or `bool`, not collections; '
+            + 'pick a scalar field or put this calculation in a task instead'
+        )
+        _reject(state, node=node, reason=msg)
+    types = shape.types
+    if types is None or not types:
+        msg = (
+            'inline `+` needs known `int`, `float`, or `bool` types; '
+            + 'annotate the value or put this calculation in a task instead'
+        )
+        _reject(state, node=node, reason=msg)
+    assert types is not None
+    if not shape.required or type(None) in types:
+        msg = (
+            'inline `+` cannot use a nullable value that may be absent; '
+            + 'wire a present value or put this calculation in a task instead'
+        )
+        _reject(state, node=node, reason=msg)
+    kinds: set[type[int] | type[float] | type[bool]] = set()
+    for kind in types:
+        if kind is bool or kind is Bool:
+            kinds.add(bool)
+        elif kind is int or issubclass(kind, Int):
+            kinds.add(int)
+        elif kind is float or issubclass(kind, Float):
+            kinds.add(float)
+        else:
+            name = getattr(kind, '__name__', repr(kind))
+            msg = f'inline `+` needs `int`, `float`, or `bool`, not `{name}`; ' + (
+                'put this calculation in a task instead'
+            )
+            _reject(state, node=node, reason=msg)
+    if len(kinds) != 1:
+        msg = (
+            'inline `+` needs one known type per operand; '
+            + 'annotate a single `int`, `float`, or `bool` or put this calculation in a task instead'
+        )
+        _reject(state, node=node, reason=msg)
+    return next(iter(kinds))
+
+
+def _lower_add_operand(
+    state: _LoweringState,
+    node: ast.expr,
+    item: _InlineItem | None,
+    captures: dict[str, _Reference],
+) -> tuple[Expression, type[int] | type[float] | type[bool]]:
+    """Lower one `+` operand, accepting `bool` wires and literals for mixed addition."""
+    if isinstance(node, ast.Constant):
+        value = node.value
+        if isinstance(value, bool):
+            return literal(value), bool
+        if value is None or not isinstance(value, (int, float)):
+            name = type(value).__name__
+            msg = (
+                f'inline `+` needs `int`, `float`, or `bool` literals, not `{name}`; '
+                + 'put this calculation in a task instead'
+            )
+            _reject(state, node=node, reason=msg)
+        try:
+            expression = literal(value)
+        except GraphTypeCheckError:
+            msg = (
+                'literals are saved with the graph, which only holds finite values; '
+                + 'inline numbers must be finite; compute non-finite values in tasks instead'
+            )
+            _reject(state, node=node, reason=msg)
+        return expression, int if isinstance(value, int) else float
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, left_kind = _lower_add_operand(state, node.left, item, captures)
+        right, right_kind = _lower_add_operand(state, node.right, item, captures)
+        return BinaryOperation(op='add', left=left, right=right), _join_add_kinds(state, node, left_kind, right_kind)
+    if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
+        if item is not None and _names_base(node) == item[0]:
+            msg = 'attributes on the iteration variable are not supported; use the variable directly instead.'
+            _reject(state, node=node, reason=msg)
+        reference = _lower_value(state, node)
+        assert isinstance(reference, _Reference)
+        return ref(_capture_wire(captures, reference)), _add_operand_kind(state, node, reference.shape)
+    return _lower_inline_expression(state, node, item, captures)
+
+
+def _join_add_kinds(
+    state: _LoweringState, node: ast.AST, left: type[int] | type[float] | type[bool], right: type[int] | type[float] | type[bool]
+) -> type[int] | type[float]:
+    """Return the result kind of `+`, allowing `bool` only with `int`."""
+    if left is bool and right is bool:
+        return int
+    if left is bool or right is bool:
+        other = right if left is bool else left
+        if other is int:
+            return int
+        msg = 'inline `+` mixes `bool` only with `int`, not `float`; put this calculation in a task instead.'
+        _reject(state, node=node, reason=msg)
+    assert left in (int, float) and right in (int, float)
+    return int if left is int and right is int else float
+
+
 _ORDERING_OPS: dict[type[ast.cmpop], t.Literal['lt', 'le', 'gt', 'ge']] = {
     ast.Lt: 'lt',
     ast.LtE: 'le',
@@ -1388,6 +1494,12 @@ def _lower_inline_expression(
             else:
                 msg = 'only `+`, `-`, `*`, `//`, `%`, and `/` run inline; put this calculation in a task instead.'
             _reject(state, node=node, reason=msg)
+        if isinstance(node.op, ast.Add):
+            left, left_kind = _lower_add_operand(state, node.left, item, captures)
+            right, right_kind = _lower_add_operand(state, node.right, item, captures)
+            return BinaryOperation(op='add', left=left, right=right), _join_add_kinds(
+                state, node, left_kind, right_kind
+            )
         left, left_kind = _lower_inline_expression(state, node.left, item, captures)
         right, right_kind = _lower_inline_expression(state, node.right, item, captures)
         op = _ARITHMETIC_BINOPS[type(node.op)]

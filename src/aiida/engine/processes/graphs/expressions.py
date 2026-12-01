@@ -65,7 +65,7 @@ class Reference:
 
 @dataclass(frozen=True, kw_only=True)
 class Index:
-    """An integer position into a `list[T]` collection, evaluated inline."""
+    """A position into a typed collection: an `int` into `list[T]`, a `str` into `dict[str, T]`."""
 
     target: Expression
     index: Expression
@@ -482,6 +482,49 @@ def _unwrap_list(value: t.Any) -> list[t.Any]:
     raise GraphRuntimeError(msg)
 
 
+def _unwrap_index_key(value: t.Any) -> str:
+    """Return a stored key binding as a plain `str`."""
+    from aiida.orm import Str
+
+    if isinstance(value, Str):
+        value = value.value
+    if type(value) is not str:
+        msg = f'indexing a dict needs a `str` key, not `{type(value).__name__}`.'
+        raise GraphRuntimeError(msg)
+    return value
+
+
+def _index_mapping(target: t.Any, key: t.Any) -> t.Any:
+    """Select one entry from a dict-like binding, with missing keys rejected."""
+    from aiida.orm.nodes.data.container import DataDict
+    from aiida.orm.nodes.data.dict import Dict as OrmDict
+
+    if type(key) is not str:
+        msg = f'indexing a dict needs a `str` key, not `{type(key).__name__}`.'
+        raise GraphRuntimeError(msg)
+    if isinstance(target, DataDict):
+        try:
+            return target[key]
+        except KeyError:
+            msg = f'indexing is missing key `{key}`.'
+            raise GraphRuntimeError(msg) from None
+    if isinstance(target, OrmDict):
+        mapping = target.get_dict()
+        try:
+            return mapping[key]
+        except KeyError:
+            msg = f'indexing is missing key `{key}`.'
+            raise GraphRuntimeError(msg) from None
+    if type(target) is dict:
+        try:
+            return target[key]
+        except KeyError:
+            msg = f'indexing is missing key `{key}`.'
+            raise GraphRuntimeError(msg) from None
+    msg = f'indexing reads `list` and `dict` collections, not `{type(target).__name__}`.'
+    raise GraphRuntimeError(msg)
+
+
 def _unwrap_index_position(value: t.Any) -> int:
     """Return a stored index binding as a plain `int`, rejecting `bool` and `float`."""
     from aiida.orm import Int
@@ -540,8 +583,16 @@ def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t
             return None
     if isinstance(expression, Index):
         target = evaluate_expression(expression.target, scope)
-        position = _unwrap_index_position(evaluate_expression(expression.index, scope))
-        return _index_list(target, position)
+        raw_index = evaluate_expression(expression.index, scope)
+        from aiida.orm import Int as _Int
+        from aiida.orm import Str as _Str
+
+        if isinstance(raw_index, _Int) or type(raw_index) is int:
+            return _index_list(target, _unwrap_index_position(raw_index))
+        if isinstance(raw_index, _Str) or type(raw_index) is str:
+            return _index_mapping(target, _unwrap_index_key(raw_index))
+        msg = f'indexing needs an `int` index or a `str` key, not `{type(raw_index).__name__}`.'
+        raise GraphRuntimeError(msg)
     if isinstance(expression, UnaryOperation):
         if expression.op == 'not':
             return not _unwrap_bool(evaluate_expression(expression.operand, scope))

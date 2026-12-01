@@ -666,6 +666,8 @@ def _lower_return_leaf(state: _LoweringState, expression: ast.expr) -> _Referenc
     if (
         _is_arithmetic(expression)
         or _is_list_index(expression)
+        or _is_dict_index(expression)
+        or _is_collection_index(expression)
         or _is_comprehension(expression)
         or _is_bool_expr(expression)
         or _is_lower_call(expression)
@@ -2253,7 +2255,7 @@ def _comprehension_source_kind(state: _LoweringState, node: ast.expr, reference:
 
 
 def _is_list_index(node: ast.expr) -> bool:
-    """Return whether a subscript reads a list element by integer position."""
+    """Return whether a subscript spells a static integer position into a list."""
     if not isinstance(node, ast.Subscript) or isinstance(node.slice, ast.Slice):
         return False
     target = node.slice
@@ -2261,7 +2263,63 @@ def _is_list_index(node: ast.expr) -> bool:
         return type(target.value) is int
     if isinstance(target, ast.UnaryOp) and isinstance(target.op, (ast.UAdd, ast.USub)):
         return isinstance(target.operand, ast.Constant) and type(target.operand.value) is int
-    return isinstance(target, (ast.Name, ast.Attribute, ast.Subscript, ast.BinOp, ast.Call))
+    return False
+
+
+def _is_collection_index(node: ast.expr) -> bool:
+    """Return whether a subscript reads a collection element, with the kind solved later."""
+    return isinstance(node, ast.Subscript) and not isinstance(node.slice, ast.Slice)
+
+
+def _is_dict_index(node: ast.expr) -> bool:
+    """Return whether a subscript spells a static string key into a mapping."""
+    if not isinstance(node, ast.Subscript) or isinstance(node.slice, ast.Slice):
+        return False
+    target = node.slice
+    if isinstance(target, ast.Constant):
+        return type(target.value) is str
+    return False
+
+
+def _dict_element_shape(state: _LoweringState, node: ast.AST, shape: Shape) -> LeafShape:
+    """Return the value contract of a `dict[str, T]` target, rejecting anything else statically."""
+    if not isinstance(shape, LeafShape):
+        msg = 'indexing a dict needs a `dict[str, T]` collection with a declared value type; pick a mapping instead.'
+        _reject(state, node=node, reason=msg)
+    element = shape.element
+    if element is None or not isinstance(element, LeafShape):
+        msg = 'indexing needs a declared value type; annotate the collection as `dict[str, T]` instead.'
+        _reject(state, node=node, reason=msg)
+    from aiida.orm.nodes.data.container import DataDict as _DataDict
+    from aiida.orm.nodes.data.dict import Dict as _Dict
+
+    kinds = {kind for kind in shape.types or () if kind is not type(None)}
+    if not kinds or any(
+        not (kind is dict or (inspect.isclass(kind) and issubclass(kind, (_Dict, _DataDict)))) for kind in kinds
+    ):
+        names = ', '.join(f'`{kind.__name__}`' for kind in kinds) if kinds else 'an unknown type'
+        msg = f'indexing a dict reads `dict` collections, not {names}.'
+        _reject(state, node=node, reason=msg)
+    return element
+
+
+def _index_key_kind(state: _LoweringState, node: ast.AST, shape: Shape) -> None:
+    """Reject a mapping key whose static type is not a present `str`."""
+    from aiida.orm import Str as _Str
+
+    if not isinstance(shape, LeafShape):
+        msg = 'indexing a dict needs a `str` key.'
+        _reject(state, node=node, reason=msg)
+    types = shape.types
+    if not types or not shape.required or type(None) in types:
+        msg = 'indexing a dict needs a present `str` key.'
+        _reject(state, node=node, reason=msg)
+    assert types is not None
+    for kind in types:
+        if kind is not str and not (inspect.isclass(kind) and issubclass(kind, _Str)):
+            name = getattr(kind, '__name__', repr(kind))
+            msg = f'indexing a dict needs a `str` key, not `{name}`.'
+            _reject(state, node=node, reason=msg)
 
 
 def _list_element_shape(state: _LoweringState, node: ast.AST, shape: Shape) -> LeafShape:
@@ -2363,6 +2421,79 @@ def _lower_list_index(
         msg = 'indexing needs one known member type; annotate a single `list[T]` instead.'
         _reject(state, node=node.value, reason=msg)
     return Index(target=target_expr, index=index_expr), next(iter(kinds))
+
+
+def _lower_dict_index(
+    state: _LoweringState,
+    node: ast.Subscript,
+    captures: dict[str, _Reference],
+) -> tuple[Index, type[int] | type[float] | type[str] | type[bool]]:
+    """Lower one string-key subscript over a typed mapping to an `Index` expression."""
+    target_ref = _lower_value(state, node.value)
+    assert isinstance(target_ref, _Reference)
+    element = _dict_element_shape(state, node.value, target_ref.shape)
+    index_node = node.slice
+    if isinstance(index_node, ast.Constant) and type(index_node.value) is str:
+        index_expr: Expression = literal(index_node.value)
+    elif isinstance(index_node, (ast.Name, ast.Attribute, ast.Subscript)):
+        index_ref = _lower_value(state, index_node)
+        assert isinstance(index_ref, _Reference)
+        _index_key_kind(state, index_node, index_ref.shape)
+        index_expr = ref(_capture_wire(captures, index_ref))
+    else:
+        index_expr = _lower_str_operand(state, index_node, None, captures)
+    target_expr = ref(_capture_wire(captures, target_ref))
+    element_types = element.types or ()
+    from aiida.orm import Bool as _Bool
+    from aiida.orm import Float as _Float
+    from aiida.orm import Int as _Int
+    from aiida.orm import Str as _Str
+
+    kinds: set[type[int] | type[float] | type[str] | type[bool]] = set()
+    for option in element_types:
+        if option is bool or option is _Bool:
+            kinds.add(bool)
+        elif option is int or (inspect.isclass(option) and issubclass(option, _Int)):
+            kinds.add(int)
+        elif option is float or (inspect.isclass(option) and issubclass(option, _Float)):
+            kinds.add(float)
+        elif option is str or (inspect.isclass(option) and issubclass(option, _Str)):
+            kinds.add(str)
+        else:
+            name = getattr(option, '__name__', repr(option))
+            msg = f'inline mapping values are `int`, `float`, `str`, or `bool`, not `{name}`.'
+            _reject(state, node=node.value, reason=msg)
+    if len(kinds) != 1:
+        msg = 'indexing needs one known value type; annotate a single `dict[str, T]` instead.'
+        _reject(state, node=node.value, reason=msg)
+    return Index(target=target_expr, index=index_expr), next(iter(kinds))
+
+
+def _materialize_dict_index(state: _LoweringState, node: ast.Subscript) -> _Reference:
+    """Evaluate one string-key subscript over a typed mapping inline as an expression step."""
+    captures: dict[str, _Reference] = {}
+    expression, kind = _lower_dict_index(state, node, captures)
+    return _place_expression(state, expression=expression, captures=captures, kind=kind)
+
+
+def _materialize_collection_index(state: _LoweringState, node: ast.Subscript) -> _Reference:
+    """Evaluate one wire-keyed subscript, solving list versus dict from the target contract."""
+    target_ref = _lower_value(state, node.value)
+    assert isinstance(target_ref, _Reference)
+    shape = target_ref.shape
+    kinds = {kind for kind in (shape.types or ()) if kind is not type(None)} if isinstance(shape, LeafShape) else set()
+    from aiida.orm.nodes.data.container import DataDict as _DataDict
+    from aiida.orm.nodes.data.container import DataList as _DataList
+    from aiida.orm.nodes.data.dict import Dict as _Dict
+    from aiida.orm.nodes.data.list import List as _List
+
+    is_mapping = any(kind is dict or (inspect.isclass(kind) and issubclass(kind, (_Dict, _DataDict))) for kind in kinds)
+    is_sequence = any(
+        kind is list or (inspect.isclass(kind) and issubclass(kind, (_List, _DataList))) for kind in kinds
+    )
+    if is_mapping and not is_sequence:
+        return _materialize_dict_index(state, node)
+    return _materialize_list_index(state, node)
 
 
 def _materialize_list_index(state: _LoweringState, node: ast.Subscript) -> _Reference:
@@ -3713,7 +3844,11 @@ def _lower_value(
         and isinstance(expression.slice, ast.Constant)
         and isinstance(expression.slice.value, str)
     ):
-        return _select_field(state, expression.value, expression.slice.value, expression, allow_call=allow_call)
+        parent = _lower_value(state, expression.value, allow_call=allow_call)
+        assert isinstance(parent, _Reference)
+        if isinstance(parent.shape, NamespaceShape):
+            return _select_field(state, expression.value, expression.slice.value, expression, allow_call=allow_call)
+        return _materialize_dict_index(state, expression)
     if isinstance(expression, (ast.Constant, ast.UnaryOp)):
         try:
             value = ast.literal_eval(expression)
@@ -3732,6 +3867,10 @@ def _lower_value(
             return value
     if isinstance(expression, ast.Subscript) and _is_list_index(expression):
         return _materialize_list_index(state, expression)
+    if isinstance(expression, ast.Subscript) and _is_dict_index(expression):
+        return _materialize_dict_index(state, expression)
+    if isinstance(expression, ast.Subscript) and _is_collection_index(expression):
+        return _materialize_collection_index(state, expression)
     _reject(state, node=expression, reason=_unsupported_reason(expression))
 
 

@@ -65,6 +65,7 @@ The graph body supports:
 * ``dict`` literals with string keys as arguments: for namespace ports, such as ``nodes={'text': text}``, and for ``dict`` ports when every value is a literal.
 * ``**bundle`` to spread a namespace-typed name across the ports of a call, see :ref:`topics:workflows:graphs:spreading`.
 * ``after=first`` or ``after=(first, second)`` to wait for earlier calls without passing their values.
+* ``with dataflow():`` to mark an explicit parallel region, see :ref:`topics:workflows:graphs:dataflow`.
 * ``partial`` bindings to fix some inputs of a task or graph once and reuse them for ordinary calls, see :ref:`topics:workflows:graphs:partial`; ``partial`` needs no import and cannot name an input, wire, or binding.
 * A docstring as the first statement.
 
@@ -684,6 +685,32 @@ The reserved ``after`` argument makes a task wait for another task without using
 
 ``after=(first, second)`` waits for both.
 Task functions cannot have a parameter named ``after``.
+
+.. _topics:workflows:graphs:dataflow:
+
+Explicit parallel regions
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A step runs as soon as the values it waits for are ready; independent steps never wait for each other.
+``with dataflow():`` marks this out explicitly for one region of the graph body:
+
+.. code:: python
+
+    from aiida.engine import dataflow, graph
+
+    @graph
+    def analyze(nscf: int) -> int:
+        with dataflow():
+            left = add(x=nscf, y=1)
+            right = add(x=nscf, y=2)
+            total = add(x=left, y=right)
+        return total
+
+Here ``left`` and ``right`` may run together, and ``total`` waits for both because it wires their outputs, not because of its position.
+The block changes nothing outside the region: it lowers its placements into the surrounding template in source order, so names bound before stay visible after, and steps outside still wait for the values they wire.
+Regions nest, and loop bodies may open one per pass; branch arms may not, since an arm holds one statement.
+A region declares steps, not results, so ``return`` stays outside it, and only the exact ``with dataflow():`` form lowers: no ``as`` target, no arguments, and no other context manager.
+``dataflow`` is imported from ``aiida.engine`` and reserved like ``partial``: it cannot name a wire, input, or binding.
 
 Provenance
 ----------

@@ -88,7 +88,7 @@ from aiida.engine.processes.ports import _node_type
 from aiida.engine.processes.workchains.workchain import WorkChain
 from aiida.orm import Bool, Float, Int
 
-__all__ = ('Forward', 'GraphHandle', 'graph', 'task')
+__all__ = ('Forward', 'GraphHandle', 'dataflow', 'graph', 'task')
 
 P = t.ParamSpec('P')
 R = t.TypeVar('R')
@@ -365,6 +365,19 @@ def task(
     return decorate
 
 
+def dataflow() -> t.Any:
+    """Declare a block of placements that may run together in a `@graph` body.
+
+    Placements in the block wait for their inputs rather than for source order.
+    The block changes nothing outside it: placements before and after still run
+    around the entire block, in dependency order.
+
+    :raises GraphLanguageError: if called directly rather than compiled as graph source.
+    """
+    msg = '`dataflow` is a graph declaration; use `with dataflow():` inside a `@graph` body.'
+    raise GraphLanguageError(msg)
+
+
 @t.overload
 def graph(function: Callable[P, R]) -> GraphHandle[P, R]: ...
 
@@ -514,6 +527,12 @@ def _declare_graph_inputs(state: _LoweringState, function: ast.FunctionDef) -> N
                 + 'so no graph input may take that name; rename the input instead'
             )
             _reject(state, node=arg, reason=msg)
+        if arg.arg == 'dataflow':
+            msg = (
+                '`dataflow` is reserved for explicit parallel regions, '
+                + 'so no graph input may take that name; rename the input instead'
+            )
+            _reject(state, node=arg, reason=msg)
         state.inputs[arg.arg] = []
         shape = boundary.select(arg.arg)
         state.input_shapes[arg.arg] = shape
@@ -544,6 +563,8 @@ def _lower_function(state: _LoweringState) -> GraphIR:
             _lower_loop(state, statement=statement)
         elif isinstance(statement, (ast.For, ast.AsyncFor)):
             _lower_for(state, statement=statement)
+        elif isinstance(statement, ast.With):
+            _lower_dataflow(state, statement)
         elif isinstance(statement, (ast.Import, ast.ImportFrom)):
             msg = (
                 'the body declares a template and never executes, so imports there would do nothing; '
@@ -2929,6 +2950,12 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
                 + 'so it cannot name a placement or binding; pick another name instead'
             )
             _reject(state, node=statement, reason=msg)
+        if name == 'dataflow':
+            msg = (
+                '`dataflow` is reserved for explicit parallel regions, '
+                + 'so it cannot name a placement or binding; pick another name instead'
+            )
+            _reject(state, node=statement, reason=msg)
         if name in state.partials:
             msg = (
                 'a `partial` binding is fixed where it is declared, so it cannot be rebound; '
@@ -3088,6 +3115,7 @@ def _lower_unpack(state: _LoweringState, statement: ast.Assign, *, rebind: bool 
         not names
         or len(names) != len(target.elts)
         or (not rebind and any(name in state.names or name in state.partials for name in names))
+        or any(name in ('partial', 'dataflow') for name in names)
     ):
         msg = (
             'unpacking maps positions to declared output ports, so every element needs a fresh name; '
@@ -3131,6 +3159,12 @@ def _lower_arm(state: _LoweringState, statements: list[ast.stmt]) -> _Arm:
     """Lower one branch arm to a named region body."""
     child = _collect_region_inputs(state, statements=statements)
     statement = statements[0]
+    if isinstance(statement, ast.With):
+        msg = (
+            'a branch arm holds one statement, so a `dataflow` block is not an arm; '
+            + 'use the block in straight-line code instead'
+        )
+        _reject(state, node=statement, reason=msg)
     if (
         isinstance(statement, ast.Assign)
         and len(statement.targets) == 1
@@ -3271,6 +3305,71 @@ def _rekey_alias(arm: _Arm, port: str) -> _Arm:
     [(_, endpoint)] = list(arm.body.outputs.items())
     assert isinstance(endpoint, Endpoint)
     return arm._replace(body=replace(arm.body, outputs={port: endpoint}))
+
+
+def _dataflow_context_error(state: _LoweringState, statement: ast.With) -> str | None:
+    """Return why a `with` statement is not the intrinsic parallel region, if it is not."""
+    if len(statement.items) != 1:
+        return 'only `with dataflow():` marks an explicit parallel region; write out one call per line instead'
+    item = statement.items[0]
+    context = item.context_expr
+    if not isinstance(context, ast.Call) or not isinstance(context.func, ast.Name) or context.func.id != 'dataflow':
+        return 'only `with dataflow():` marks an explicit parallel region; write out one call per line instead'
+    if item.optional_vars is not None:
+        return '`with dataflow():` binds nothing, so it takes no `as` target; drop the `as` name instead'
+    if context.args or context.keywords:
+        return '`with dataflow():` takes no arguments; drop them instead'
+    if 'dataflow' in state.names or 'dataflow' in state.partials or 'dataflow' in state.input_shapes:
+        return '`dataflow` is reserved for parallel regions, so it cannot name a wire; pick another name instead'
+    target = state.definition.function.__globals__.get('dataflow')
+    if target is None:
+        return '`dataflow` is the intrinsic parallel region; import it with `from aiida.engine import dataflow` instead'
+    if target is not dataflow:
+        return '`dataflow` names the intrinsic parallel region, so it cannot be rebound; import it instead'
+    return None
+
+
+def _lower_dataflow(state: _LoweringState, statement: ast.With, *, rebind: bool = False) -> None:
+    """Lower one explicit parallel region inline, without changing scheduling.
+
+    Placements in the block lower into the surrounding template in source order,
+    so names bound before stay visible after and the engine still runs each step
+    when its inputs are ready. The block only scopes the declaration: only this
+    exact form lowers, and results stay outside it.
+    """
+    if (reason := _dataflow_context_error(state, statement)) is not None:
+        _reject(state, node=statement, reason=reason)
+    for node in ast.walk(statement):
+        if isinstance(node, ast.Return):
+            msg = 'a `dataflow` block declares steps, not results; ' + 'move the return outside the block instead'
+            _reject(state, node=node, reason=msg)
+    for node in statement.body:
+        if isinstance(node, ast.If):
+            _lower_branch(state, statement=node)
+        elif isinstance(node, ast.While):
+            _lower_loop(state, statement=node)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            _lower_for(state, statement=node)
+        elif isinstance(node, ast.With):
+            _lower_dataflow(state, node, rebind=rebind)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            msg = (
+                'the body declares a template and never executes, so imports there would do nothing; '
+                + 'imports are not supported in graph bodies; import inside task bodies instead'
+            )
+            _reject(state, node=node, reason=msg)
+        elif isinstance(node, ast.ClassDef):
+            msg = (
+                'body-local classes have no importable source for the daemon to re-import; '
+                + 'define process classes at module scope and reference them with `@task` instead'
+            )
+            _reject(state, node=node, reason=msg)
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Tuple):
+            _lower_unpack(state, statement=node, rebind=rebind)
+        elif isinstance(node, ast.AugAssign):
+            _lower_augassign(state, node, rebind=rebind)
+        else:
+            _lower_assignment(state, node, rebind=rebind)
 
 
 def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
@@ -3518,6 +3617,8 @@ def _body_state_names(body: list[ast.stmt]) -> set[str]:
             assigned.update(_body_state_names(node.body))
         elif isinstance(node, (ast.For, ast.AsyncFor)):
             assigned.update(_body_state_names(node.body))
+        elif isinstance(node, ast.With):
+            assigned.update(_body_state_names(node.body))
     return assigned
 
 
@@ -3602,7 +3703,9 @@ def _scope_bindings(body: list[ast.stmt]) -> dict[str, list[ast.expr]]:
         for node in statements:
             if isinstance(node, (ast.While, ast.For, ast.AsyncFor)):
                 continue
-            if isinstance(node, ast.If):
+            if isinstance(node, ast.With):
+                visit(node.body)
+            elif isinstance(node, ast.If):
                 visit(node.body)
                 visit(node.orelse)
             elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
@@ -3718,6 +3821,9 @@ def _lower_loop(state: _LoweringState, statement: ast.While, *, jump_flags: tupl
             continue
         if isinstance(node, (ast.For, ast.AsyncFor)):
             _lower_for(child, node)
+            continue
+        if isinstance(node, ast.With):
+            _lower_dataflow(child, node, rebind=True)
             continue
         if isinstance(node, ast.AugAssign):
             _lower_augassign(child, node, rebind=True)
@@ -4076,6 +4182,8 @@ def _block_may_jump(body: list[ast.stmt]) -> bool:
     for node in body:
         if isinstance(node, (ast.Break, ast.Continue)):
             return True
+        if isinstance(node, ast.With) and _block_may_jump(node.body):
+            return True
         if isinstance(node, ast.If) and (_block_may_jump(node.body) or _block_may_jump(node.orelse)):
             return True
     return False
@@ -4123,6 +4231,17 @@ def _xform_block(
         stmt_brk = stmt_cont = False
         if isinstance(statement, ast.If):
             produced, stmt_brk, stmt_cont = _xform_if(state, statement, brk=brk, cont=cont)
+            if armed_brk or armed_cont:
+                produced = [
+                    _guard_stmt(item, brk=brk, cont=cont, armed_brk=armed_brk, armed_cont=armed_cont, location=item)
+                    for item in produced
+                ]
+        elif isinstance(statement, ast.With):
+            rewritten_body, stmt_brk, stmt_cont = _xform_block(state, statement.body, brk=brk, cont=cont)
+            rebuilt = ast.With(items=statement.items, body=rewritten_body)
+            ast.copy_location(rebuilt, statement)
+            ast.fix_missing_locations(rebuilt)
+            produced = [rebuilt]
             if armed_brk or armed_cont:
                 produced = [
                     _guard_stmt(item, brk=brk, cont=cont, armed_brk=armed_brk, armed_cont=armed_cont, location=item)

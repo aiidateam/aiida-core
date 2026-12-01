@@ -71,6 +71,7 @@ __all__ = (
     'await_processes',
     'calcfunction',
     'construct_awaitable',
+    'dataflow',
     'get_daemon_client',
     'get_object_loader',
     'graph',

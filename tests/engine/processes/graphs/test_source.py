@@ -238,7 +238,7 @@ def test_defaulted_none_falls_back_to_default() -> None:
         pytest.param(ports.missing_final_return, 'end the graph with a return', id='missing-return'),
         pytest.param(ports.nonfinite_dict_value, 'finite JSON', id='nonfinite-dict'),
         pytest.param(statements.nested_definition, 'move it into a task', id='nested-def'),
-        pytest.param(statements.with_block, 'move it into a task', id='with'),
+        pytest.param(statements.with_block, r'only `with dataflow\(\):`', id='with'),
         pytest.param(statements.try_block, 'move it into a task', id='try'),
         pytest.param(statements.raise_statement, 'move it into a task', id='raise'),
         pytest.param(statements.assert_statement, 'move it into a task', id='assert'),

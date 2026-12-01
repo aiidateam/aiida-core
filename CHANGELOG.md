@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Graph explicit parallel regions
+
+Graph bodies accept `with dataflow():` to mark an explicit parallel region: placements inside run when their inputs are ready, may overlap, and lower into the surrounding template in source order, so bindings stay visible after the block.
+The block changes no scheduling outside the region; it validates its shape instead (no `return` inside, exact form only, usable at top level and in loop bodies).
+`dataflow` is imported from `aiida.engine` and reserved like `partial`.
+
 ### Graph partial input bindings
 
 Graph bodies accept `partial` bindings that fix some inputs of a task or graph once and reuse them for ordinary calls: `configured = partial(add, y=y)` followed by `first = configured(x=x)` places one ordinary `add` task with both inputs wired.

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Data containers
+
+`aiida.orm.DataList` and `aiida.orm.DataDict` store data nodes in ordered sequences and string-keyed mappings, respectively, and can be used as process inputs and outputs.
+See [Data containers](https://aiida-core.readthedocs.io/en/stable/topics/data_containers.html) for details.
+
 ### Breaking changes
 
 `verdi quicksetup` and its Python entry point `aiida.cmdline.commands.cmd_setup.quicksetup` have been removed.

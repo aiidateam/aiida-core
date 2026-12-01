@@ -128,7 +128,7 @@ class BuiltinCall:
     below instead of adding one dataclass per call.
     """
 
-    func: t.Literal['lower', 'startswith', 'len', 'abs']
+    func: t.Literal['lower', 'startswith', 'len', 'abs', 'sum']
     args: tuple[Expression, ...]
 
 
@@ -312,14 +312,18 @@ def load_expression(data: Mapping[str, t.Any]) -> Expression:
         )
     if kind == 'builtin':
         func, args = data.get('func'), data.get('args')
-        if func not in ('lower', 'startswith', 'len', 'abs') or not isinstance(args, list):
+        if func not in ('lower', 'startswith', 'len', 'abs', 'sum') or not isinstance(args, list):
             msg = 'malformed builtin expression declaration.'
             raise GraphTypeCheckError(msg)
         if any(not isinstance(arg, Mapping) for arg in args):
             msg = 'malformed builtin expression declaration.'
             raise GraphTypeCheckError(msg)
-        expected = {'lower': 1, 'startswith': 2, 'len': 1, 'abs': 1}[func]
-        if len(args) != expected:
+        expected = {'lower': 1, 'startswith': 2, 'len': 1, 'abs': 1}.get(func)
+        if expected is None:
+            if func != 'sum' or len(args) not in (1, 2):
+                msg = 'malformed builtin expression declaration.'
+                raise GraphTypeCheckError(msg)
+        elif len(args) != expected:
             msg = 'malformed builtin expression declaration.'
             raise GraphTypeCheckError(msg)
         return BuiltinCall(func=func, args=tuple(load_expression(arg) for arg in args))
@@ -693,5 +697,36 @@ def _evaluate_builtin(expression: BuiltinCall, scope: Mapping[str, t.Any]) -> t.
     if expression.func == 'abs':
         (operand,) = expression.args
         return _unwrap_abs_int(evaluate_expression(operand, scope))
+    if expression.func == 'sum':
+        raw_values = evaluate_expression(expression.args[0], scope)
+        try:
+            values = _unwrap_len_list(raw_values)
+        except GraphRuntimeError:
+            msg = f'`sum()` reads `list`, not `{type(raw_values).__name__}`.'
+            raise GraphRuntimeError(msg) from None
+        start = 0
+        if len(expression.args) == 2:
+            start = evaluate_expression(expression.args[1], scope)
+            from aiida.orm import Float as _Float
+            from aiida.orm import Int as _Int
+
+            if isinstance(start, (_Int, _Float)):
+                start = start.value
+            if type(start) is bool or type(start) not in (int, float):
+                msg = f'`sum()` start reads `int` or `float`, not `{type(start).__name__}`.'
+                raise GraphRuntimeError(msg)
+            if isinstance(start, float) and not math.isfinite(start):
+                msg = 'inline `sum()` needs finite numbers; compute non-finite values in a task instead.'
+                raise GraphRuntimeError(msg)
+        total: int | float = start
+        for index, element in enumerate(values):
+            if type(element) is bool or type(element) not in (int, float):
+                msg = f'inline `sum()` item {index} must be a finite `int` or `float`.'
+                raise GraphRuntimeError(msg)
+            if isinstance(element, float) and not math.isfinite(element):
+                msg = f'inline `sum()` item {index} must be a finite `int` or `float`.'
+                raise GraphRuntimeError(msg)
+            total = _check_finite(total + element)
+        return total
     msg = f'unsupported builtin `{expression.func}`.'
     raise GraphRuntimeError(msg)

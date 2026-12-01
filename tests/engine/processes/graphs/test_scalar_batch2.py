@@ -351,3 +351,58 @@ def test_abs_rejection(declaration, message) -> None:
     """Unsupported `abs()` forms fail at build time with a source diagnostic."""
     with pytest.raises(GraphLanguageError, match=message):
         declaration.build()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'declaration, inputs, expected',
+    [
+        pytest.param(scalar_batch2.sum_ints, {'values': [1, 2, 3]}, 6, id='ints'),
+        pytest.param(scalar_batch2.sum_ints, {'values': []}, 0, id='empty-ints'),
+        pytest.param(scalar_batch2.sum_floats, {'values': [1.5, 2.5]}, 4.0, id='floats'),
+        pytest.param(scalar_batch2.sum_floats, {'values': []}, 0.0, id='empty-floats'),
+        pytest.param(scalar_batch2.sum_start, {'values': [1, 2], 'start': 10}, 13, id='start'),
+        pytest.param(scalar_batch2.sum_start, {'values': [], 'start': 5}, 5, id='empty-start'),
+        pytest.param(scalar_batch2.sum_mapped, {'values': [1, 2]}, 6, id='mapped'),
+        pytest.param(scalar_batch2.sum_nested, {'values': [1, 2]}, 4, id='nested'),
+    ],
+)
+def test_sum_runs(declaration, inputs, expected) -> None:
+    """Each `sum()` lowers to builtin steps and runs through one task."""
+    template = declaration.build()
+    assert len(_expressions(template)) >= 1
+    outputs, node = run_get_node(declaration, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+    assert len(node.called) == 1
+
+
+def test_sum_json_roundtrip() -> None:
+    """Stored `sum()` declarations rebuild the same typed expression tree."""
+    template = scalar_batch2.sum_mapped.build()
+    rebuilt = GraphIR.from_dict(json.loads(json.dumps(template.to_dict())))
+    assert rebuilt == template
+    assert len(_expressions(rebuilt)) == 2
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_sum_rejects_non_finite() -> None:
+    """The runtime rejects non-finite intermediates instead of storing them."""
+    from aiida.common.exceptions import GraphRuntimeError
+
+    with pytest.raises(GraphRuntimeError, match='non-finite'):
+        run_get_node(scalar_batch2.sum_floats, values=[1e308, 1e308])
+
+
+@pytest.mark.parametrize(
+    'declaration, message',
+    [
+        pytest.param(scalar_batch2.reject_sum_task, 'or an earlier map', id='task'),
+        pytest.param(scalar_batch2.reject_sum_start_type, 'takes an `int` start', id='start-type'),
+        pytest.param(scalar_batch2.reject_sum_direct, 'cannot return them directly', id='direct'),
+    ],
+)
+def test_sum_rejection(declaration, message) -> None:
+    """Unsupported `sum()` forms fail at build time with a source diagnostic."""
+    with pytest.raises(GraphLanguageError, match=message):
+        declaration.build()

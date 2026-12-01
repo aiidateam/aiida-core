@@ -358,3 +358,57 @@ def reject_abs_bool(flag: bool) -> int:
 def reject_abs_direct(x: int) -> int:
     """Computed integers are not stored nodes, so graphs cannot return them directly."""
     return abs(x)  # type: ignore[return-value]
+
+
+@graph
+def sum_ints(values: list[int]) -> int:
+    """Inline `sum(list[int])` passed to an explicit task."""
+    return echo_int(value=sum(values))
+
+
+@graph
+def sum_floats(values: list[float]) -> float:
+    """Inline `sum(list[float])` passed to an explicit task."""
+    return echo_float(value=sum(values))
+
+
+@graph
+def sum_start(values: list[int], start: int) -> int:
+    """Inline `sum()` with an explicit start."""
+    total = sum(values, start)
+    return echo_int(value=total)
+
+
+@graph
+def sum_mapped(values: list[int]) -> int:
+    """Inline `sum()` over an earlier map."""
+    mapped = [value * 2 for value in values]
+    return echo_int(value=sum(mapped))
+
+
+@graph
+def sum_nested(values: list[int]) -> int:
+    """Inline `sum()` nested inside arithmetic."""
+    return echo_int(value=sum(values) + 1)
+
+
+# Rejected at build time for `sum`: the message after the colon is matched by the suite.
+
+
+@graph
+def reject_sum_task(value: int) -> int:
+    """`sum()` aggregates lists, not task outputs."""
+    summed = echo_int(value=value)
+    return echo_int(value=sum(summed))  # type: ignore[arg-type]
+
+
+@graph
+def reject_sum_start_type(values: list[int], start: float) -> int:
+    """An `int` sum takes an `int` start."""
+    return echo_int(value=sum(values, start))  # type: ignore[arg-type]
+
+
+@graph
+def reject_sum_direct(values: list[int]) -> int:
+    """Computed numbers are not stored nodes, so graphs cannot return them directly."""
+    return sum(values)  # type: ignore[return-value]

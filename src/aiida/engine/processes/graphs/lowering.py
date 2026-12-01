@@ -670,6 +670,7 @@ def _lower_return_leaf(state: _LoweringState, expression: ast.expr) -> _Referenc
         or _is_fstring(expression)
         or _is_len_call(expression)
         or _is_abs_call(expression)
+        or _is_sum_call(expression)
     ):
         _reject(state, node=expression, reason=_COMPUTED_RETURN_MESSAGE)
     if _is_ifexp(expression):
@@ -1533,6 +1534,9 @@ def _lower_bool_operand(
         if _is_abs_call(node):
             msg = 'inline `abs()` reads `int`, not `bool`; compare values or call a task instead.'
             _reject(state, node=node, reason=msg)
+        if _is_sum_call(node):
+            msg = 'inline `sum()` reads numbers, not `bool`; compare values or call a task instead.'
+            _reject(state, node=node, reason=msg)
         reference = _lower_call(state, expression=node)
         return ref(_capture_wire(captures, reference)), _bool_kind(state, node, reference.shape)
     if _is_startswith_call(node):
@@ -1686,6 +1690,8 @@ def _lower_comparison_operand(
             return _lower_len_call(state, node, item, captures)
         if _is_abs_call(node):
             return _lower_abs_call(state, node, item, captures)
+        if _is_sum_call(node):
+            return _lower_sum_call(state, node, item, captures)
         reference = _lower_call(state, expression=node)
         try:
             return ref(_capture_wire(captures, reference)), _numeric_kind(state, node, reference.shape)
@@ -1782,6 +1788,9 @@ def _lower_inline_expression(
     if _is_abs_call(node):
         assert isinstance(node, ast.Call)
         return _lower_abs_call(state, node, item, captures)
+    if _is_sum_call(node):
+        assert isinstance(node, ast.Call)
+        return _lower_sum_call(state, node, item, captures)
     if isinstance(node, ast.Constant):
         value = node.value
         if isinstance(value, bool) or value is None or not isinstance(value, (int, float)):
@@ -1877,6 +1886,9 @@ def _materialize_builtin(state: _LoweringState, node: ast.Call, *, kind: type) -
     if _is_abs_call(node):
         expression, _ = _lower_abs_call(state, node, None, captures)
         return _place_expression(state, expression=expression, captures=captures, kind=kind)
+    if _is_sum_call(node):
+        expression, kind = _lower_sum_call(state, node, None, captures)
+        return _place_expression(state, expression=expression, captures=captures, kind=kind)
     msg = 'only allowlisted builtins run inline; put this calculation in a task instead.'
     _reject(state, node=node, reason=msg)
 
@@ -1936,6 +1948,118 @@ def _lower_abs_call(
         msg = '`abs()` reads `int`, not `bool` or `float`; put this calculation in a task instead.'
         _reject(state, node=operand_node, reason=msg)
     return BuiltinCall(func='abs', args=(expression,)), int
+
+
+def _is_sum_call(node: ast.expr) -> bool:
+    """Return whether a value node calls the `sum()` builtin."""
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'sum'
+
+
+def _sum_source_kind(state: _LoweringState, node: ast.expr, reference: _Reference) -> type[int] | type[float]:
+    """Return the element kind of a `sum()` source: a `list[T]` graph input or an earlier map."""
+    if reference.task is not None:
+        for task in state.tasks:
+            if (
+                isinstance(task, ExpressionTask)
+                and task.name == reference.task
+                and isinstance(task.expression, ListComprehension)
+            ):
+                return task.expression.kind
+        msg = (
+            '`sum()` aggregates a `list` graph input or an earlier map; '
+            + 'pass any other collection through a task instead'
+        )
+        _reject(state, node=node, reason=msg)
+    annotation = state.definition.hints.get(reference.port)
+    if t.get_origin(annotation) is list:
+        args = t.get_args(annotation)
+        if args == (int,):
+            return int
+        if args == (float,):
+            return float
+    msg = '`sum()` needs a statically typed `list[T]` source; annotate it as `list[int]` or `list[float]`.'
+    _reject(state, node=node, reason=msg)
+
+
+def _lower_sum_start(
+    state: _LoweringState,
+    node: ast.expr,
+    kind: type[int] | type[float],
+    item: _InlineItem | None,
+    captures: dict[str, _Reference],
+) -> Expression:
+    """Lower one `sum()` start value, accepting `int` (or `float` for `float` lists)."""
+    if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+        try:
+            return literal(node.value)
+        except GraphTypeCheckError:
+            msg = 'inline numbers must be finite; compute non-finite values in tasks instead.'
+            _reject(state, node=node, reason=msg)
+    if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
+        if item is not None and _names_base(node) == item[0]:
+            msg = 'attributes on the iteration variable are not supported; use the variable directly instead.'
+            _reject(state, node=node, reason=msg)
+        reference = _lower_value(state, node)
+        assert isinstance(reference, _Reference)
+        shape = reference.shape
+        if not isinstance(shape, LeafShape) or not shape.types or not shape.required or type(None) in shape.types:
+            msg = '`sum()` start reads a present number; wire a present value instead.'
+            _reject(state, node=node, reason=msg)
+        assert isinstance(shape, LeafShape) and shape.types is not None
+        from aiida.orm import Float as _Float
+        from aiida.orm import Int as _Int
+
+        start_kinds: set[type] = set()
+        for option in shape.types:
+            if option is bool or option is Bool:
+                msg = '`sum()` start reads `int` or `float`, not `bool`.'
+                _reject(state, node=node, reason=msg)
+            elif option is int or (inspect.isclass(option) and issubclass(option, _Int)):
+                start_kinds.add(int)
+            elif option is float or (inspect.isclass(option) and issubclass(option, _Float)):
+                start_kinds.add(float)
+            else:
+                name = getattr(option, '__name__', repr(option))
+                msg = f'`sum()` start reads `int` or `float`, not `{name}`.'
+                _reject(state, node=node, reason=msg)
+        if len(start_kinds) != 1:
+            msg = '`sum()` start needs one known number type; annotate a single `int` or `float` instead.'
+            _reject(state, node=node, reason=msg)
+        start_kind = next(iter(start_kinds))
+        if kind is int and start_kind is not int:
+            msg = '`sum()` over `list[int]` takes an `int` start; pass an `int` instead.'
+            _reject(state, node=node, reason=msg)
+        return ref(_capture_wire(captures, reference))
+    msg = '`sum()` start reads an `int` or `float` wire or literal; put anything else in a task instead.'
+    _reject(state, node=node, reason=msg)
+
+
+def _lower_sum_call(
+    state: _LoweringState,
+    node: ast.Call,
+    item: _InlineItem | None,
+    captures: dict[str, _Reference],
+) -> tuple[Expression, type[int] | type[float]]:
+    """Lower one `sum()` call over a typed list with an optional start."""
+    if len(node.args) not in (1, 2) or node.keywords:
+        msg = '`sum()` takes a list and an optional positional start; put this calculation in a task instead.'
+        _reject(state, node=node, reason=msg)
+    if item is not None and (_names_base(node.args[0]) == item[0]):
+        msg = 'attributes on the iteration variable are not supported; use the variable directly instead.'
+        _reject(state, node=node, reason=msg)
+    source = node.args[0]
+    if not isinstance(source, (ast.Name, ast.Attribute, ast.Subscript)):
+        msg = '`sum()` aggregates a `list` graph input or an earlier map; bind it on its own line first.'
+        _reject(state, node=source, reason=msg)
+    reference = _lower_value(state, source)
+    assert isinstance(reference, _Reference)
+    kind = _sum_source_kind(state, source, reference)
+    args: list[Expression] = [ref(_capture_wire(captures, reference))]
+    if len(node.args) == 2:
+        args.append(_lower_sum_start(state, node.args[1], kind, item, captures))
+    elif kind is float:
+        args.append(literal(0.0))
+    return BuiltinCall(func='sum', args=tuple(args)), kind
 
 
 def _is_len_call(node: ast.expr) -> bool:
@@ -2160,6 +2284,11 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
     elif _is_abs_call(statement.value):
         assert isinstance(statement.value, ast.Call)
         ref = _materialize_builtin(state, statement.value, kind=int)
+    elif _is_sum_call(statement.value):
+        assert isinstance(statement.value, ast.Call)
+        captures_sum: dict[str, _Reference] = {}
+        expression_sum, kind_sum = _lower_sum_call(state, statement.value, None, captures_sum)
+        ref = _place_expression(state, expression=expression_sum, captures=captures_sum, kind=kind_sum)
     elif isinstance(statement.value, ast.Call):
         ref = _lower_call(state, expression=statement.value)
     elif _is_arithmetic(statement.value):
@@ -2986,6 +3115,14 @@ def _solved_spec(
             kind = _node_type(int)
         elif _is_abs_call(keyword.value):
             kind = _node_type(int)
+        elif _is_sum_call(keyword.value):
+            assert isinstance(keyword.value, ast.Call)
+            try:
+                _, sum_kind = _lower_sum_call(state, keyword.value, None, {})
+            except GraphLanguageError:
+                tainted = True
+                continue
+            kind = _node_type(sum_kind)
         elif _is_bool_expr(keyword.value):
             kind = _node_type(bool)
         elif _is_ifexp(keyword.value):
@@ -3309,6 +3446,13 @@ def _lower_input(
     if _is_abs_call(expression):
         assert isinstance(expression, ast.Call)
         computed = _materialize_builtin(state, expression, kind=int)
+        _wire(state, instance=instance, port=path, value=computed, given=given)
+        return
+    if _is_sum_call(expression):
+        assert isinstance(expression, ast.Call)
+        captures_sum_arg: dict[str, _Reference] = {}
+        expression_sum_arg, kind_sum_arg = _lower_sum_call(state, expression, None, captures_sum_arg)
+        computed = _place_expression(state, expression=expression_sum_arg, captures=captures_sum_arg, kind=kind_sum_arg)
         _wire(state, instance=instance, port=path, value=computed, given=given)
         return
     if _is_comprehension(expression):

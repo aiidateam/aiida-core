@@ -70,7 +70,16 @@ class AiidaCheckpointPersister(process_persistence.CheckpointPersister):
             data = CheckpointBytes(content=_checkpoint_pickle.dumps(payload))
             reference = f'{_PICKLE_PREFIX}{data.digest}'
 
-            if reference == previous:
+            # A missing file (external deletion, partial restore) must be rewritten even when the
+            # reference is unchanged, otherwise the node keeps a permanently dangling reference. A present
+            # file is revalidated since mere existence cannot prove readability or digest integrity.
+            up_to_date = reference == previous
+            if up_to_date:
+                try:
+                    store.read(node_uuid=node.uuid, digest=data.digest)
+                except (ValueError, OSError):
+                    up_to_date = False
+            if up_to_date:
                 LOGGER.debug('checkpoint of process<%d> is unchanged, so nothing is written', process.pid)
             else:
                 # The bytes go in first, so the attribute never refers to a file that was not written.

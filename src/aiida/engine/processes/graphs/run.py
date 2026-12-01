@@ -22,15 +22,18 @@ from aiida.engine.processes.graphs.bindings import (
     BindingMutability,
     check_write_permissions,
     declared_input_mutability,
+    expression_mutability,
     output_mutability,
     process_output_mutability,
     select_mutability,
     set_binding_mutability,
 )
+from aiida.engine.processes.graphs.expressions import evaluate_expression
 from aiida.engine.processes.graphs.inputs import _at, _drops_none_value, _place
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
     Endpoint,
+    ExpressionTask,
     GraphIR,
     GraphTask,
     LoopControl,
@@ -356,6 +359,9 @@ class GraphRun:
         task = self.graph.task(name)
         if isinstance(task, ProcessTask):
             return process_output_mutability(task)
+        if isinstance(task, ExpressionTask):
+            _, mutability = self._bindings_for(task)
+            return {'result': expression_mutability(task.expression, mutability)}
         if name in self.passed:
             _, mutability = self._bindings_for(task)
             return mutability
@@ -425,11 +431,18 @@ class GraphRun:
             self._begin_branch(task, inputs, mutability, step)
         elif isinstance(task, LoopControl):
             self._begin_loop(task, inputs, mutability, step)
+        elif isinstance(task, ExpressionTask):
+            self._evaluate_expression(task, inputs)
         else:
             for ports in task.input_ports():
                 check_write_permissions(ports, mutability, name, values=inputs)
             self.instances[name] = [name]
             step.begin(name, task, inputs, task.body if isinstance(task, SubgraphTask) else None)
+
+    def _evaluate_expression(self, task: ExpressionTask, inputs: dict[str, t.Any]) -> None:
+        """Evaluate a pure expression inline: no dispatch, no child process, no stored node."""
+        self.instances[task.name] = [task.name]
+        self.passed[task.name] = {'result': evaluate_expression(task.expression, inputs)}
 
     def _begin_branch(
         self, task: BranchControl, inputs: dict[str, t.Any], mutability: dict[str, BindingMutability], step: _Step

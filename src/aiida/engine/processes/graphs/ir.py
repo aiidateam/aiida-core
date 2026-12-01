@@ -25,6 +25,7 @@ from aiida.common.exceptions import GraphTypeCheckError
 from aiida.common.lang import override
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.exit_code import ExitCode
+from aiida.engine.processes.graphs.expressions import Expression, dump_expression, load_expression
 from aiida.engine.processes.graphs.inputs import _port_for_shape, _shape_from_port
 from aiida.engine.processes.graphs.shapes import LeafShape, NamespaceShape, Shape, dump_shape, load_shape
 from aiida.engine.processes.ports import InputPort, OutputPort, PortNamespace, _infer_node_types
@@ -36,6 +37,7 @@ __all__ = (
     'BranchControl',
     'Dependency',
     'Endpoint',
+    'ExpressionTask',
     'GraphIR',
     'GraphTask',
     'LoopControl',
@@ -49,7 +51,7 @@ __all__ = (
 _GRAPH_IR_VERSION: t.Final = '0.1'
 _TASK_IR_VERSION: t.Final = '0.1'
 _CONDITION_PORT: t.Final = 'condition'
-_TaskKind: t.TypeAlias = t.Literal['process', 'graph', 'branch', 'loop']
+_TaskKind: t.TypeAlias = t.Literal['process', 'graph', 'branch', 'loop', 'expression']
 
 
 def _require_version(version: object, supported: str, what: str) -> str:
@@ -605,6 +607,18 @@ class GraphTask(abc.ABC):
             kind = data.get('kind')
             if kind == 'process':
                 return ProcessTask(spec=TaskIR.from_dict(data['spec']), **common)
+            if kind == 'expression':
+                input_shape = load_shape(data['input_shape'])
+                result_shape = load_shape(data['result_shape'])
+                if not isinstance(input_shape, NamespaceShape) or not isinstance(result_shape, LeafShape):
+                    msg = 'an expression step takes a namespace of inputs and a single leaf result.'
+                    raise GraphTypeCheckError(msg)
+                return ExpressionTask(
+                    expression=load_expression(data['expression']),
+                    input_shape=input_shape,
+                    result_shape=result_shape,
+                    **common,
+                )
             body = GraphIR.from_dict(data['body']) if kind in ('graph', 'branch', 'loop') else None
             if kind == 'graph':
                 if body is None:
@@ -754,6 +768,42 @@ class LoopControl(BodyTask):
     @override
     def to_dict(self) -> dict[str, t.Any]:
         return {**super().to_dict(), 'condition_port': self.condition_port, 'max_iterations': self.max_iterations}
+
+
+@dataclass(frozen=True, kw_only=True)
+class ExpressionTask(GraphTask):
+    """A pure expression evaluated inline by the scheduler, never as a child process."""
+
+    KIND: t.ClassVar[_TaskKind] = 'expression'
+    expression: Expression
+    input_shape: NamespaceShape = field(default_factory=NamespaceShape)
+    result_shape: LeafShape = field(default_factory=LeafShape)
+
+    @override
+    def input_ports(self) -> tuple[PortNamespace, ...]:
+        """Return the fixed input contracts of the expression."""
+        ports = _port_for_shape('inputs', self.input_shape)
+        assert isinstance(ports, PortNamespace)
+        return (ports,)
+
+    @override
+    def output_ports(self) -> PortNamespace:
+        """Return the single ``result`` leaf produced by the expression."""
+        outputs = PortNamespace('outputs')
+        outputs['result'] = OutputPort(
+            'result', valid_type=self.result_shape.types, required=self.result_shape.required
+        )
+        return outputs
+
+    @override
+    def to_dict(self) -> dict[str, t.Any]:
+        """Return the step with its serializable expression and contracts."""
+        return {
+            **super().to_dict(),
+            'expression': dump_expression(self.expression),
+            'input_shape': dump_shape(self.input_shape),
+            'result_shape': dump_shape(self.result_shape),
+        }
 
 
 @dataclass(frozen=True, kw_only=True)

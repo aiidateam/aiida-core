@@ -668,6 +668,7 @@ def _lower_return_leaf(state: _LoweringState, expression: ast.expr) -> _Referenc
         or _is_lower_call(expression)
         or _is_computed_str(expression)
         or _is_fstring(expression)
+        or _is_len_call(expression)
     ):
         _reject(state, node=expression, reason=_COMPUTED_RETURN_MESSAGE)
     if _is_ifexp(expression):
@@ -1525,6 +1526,9 @@ def _lower_bool_operand(
             _reject(state, node=node, reason=msg)
         if _is_startswith_call(node):
             return _lower_startswith_call(state, node, item, captures)
+        if _is_len_call(node):
+            msg = 'inline `len()` reads `int`, not `bool`; compare values or call a task instead.'
+            _reject(state, node=node, reason=msg)
         reference = _lower_call(state, expression=node)
         return ref(_capture_wire(captures, reference)), _bool_kind(state, node, reference.shape)
     if _is_startswith_call(node):
@@ -1674,6 +1678,8 @@ def _lower_comparison_operand(
             _reject(state, node=node, reason=msg)
         if _is_startswith_call(node):
             return _lower_startswith_call(state, node, item, captures)
+        if _is_len_call(node):
+            return _lower_len_call(state, node, item, captures)
         reference = _lower_call(state, expression=node)
         try:
             return ref(_capture_wire(captures, reference)), _numeric_kind(state, node, reference.shape)
@@ -1764,6 +1770,9 @@ def _lower_inline_expression(
     if captures is None:
         captures = {}
 
+    if _is_len_call(node):
+        assert isinstance(node, ast.Call)
+        return _lower_len_call(state, node, item, captures)
     if isinstance(node, ast.Constant):
         value = node.value
         if isinstance(value, bool) or value is None or not isinstance(value, (int, float)):
@@ -1853,6 +1862,9 @@ def _materialize_builtin(state: _LoweringState, node: ast.Call, *, kind: type) -
     if _is_startswith_call(node):
         expression, _ = _lower_startswith_call(state, node, None, captures)
         return _place_expression(state, expression=expression, captures=captures, kind=kind)
+    if _is_len_call(node):
+        expression, _ = _lower_len_call(state, node, None, captures)
+        return _place_expression(state, expression=expression, captures=captures, kind=kind)
     msg = 'only allowlisted builtins run inline; put this calculation in a task instead.'
     _reject(state, node=node, reason=msg)
 
@@ -1862,6 +1874,80 @@ def _materialize_fstring(state: _LoweringState, node: ast.JoinedStr) -> _Referen
     captures: dict[str, _Reference] = {}
     expression, _ = _lower_fstring(state, node, None, captures)
     return _place_expression(state, expression=expression, captures=captures, kind=str)
+
+
+def _is_len_call(node: ast.expr) -> bool:
+    """Return whether a value node calls the `len()` builtin."""
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'len'
+
+
+def _lower_len_operand(
+    state: _LoweringState,
+    node: ast.expr,
+    item: _InlineItem | None,
+    captures: dict[str, _Reference],
+) -> Expression:
+    """Lower one `len()` operand: a `str`/`list` wire, a `str` literal, or a nested `str` expression."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str) and not isinstance(node.value, bool):
+        try:
+            return literal(node.value)
+        except GraphTypeCheckError:
+            msg = 'inline strings must be JSON values; build longer text in a task instead.'
+            _reject(state, node=node, reason=msg)
+    if _is_lower_call(node):
+        assert isinstance(node, ast.Call)
+        expression, _ = _lower_lower_call(state, node, item, captures)
+        return expression
+    if _is_fstring(node):
+        assert isinstance(node, ast.JoinedStr)
+        expression, _ = _lower_fstring(state, node, item, captures)
+        return expression
+    if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
+        if item is not None and _names_base(node) == item[0]:
+            msg = 'attributes on the iteration variable are not supported; use the variable directly instead.'
+            _reject(state, node=node, reason=msg)
+        reference = _lower_value(state, node)
+        assert isinstance(reference, _Reference)
+        shape = reference.shape
+        if not isinstance(shape, LeafShape) or not shape.types or not shape.required or type(None) in shape.types:
+            msg = '`len()` reads a present `str` or `list`; annotate a single `str` or `list[T]` instead.'
+            _reject(state, node=node, reason=msg)
+        assert isinstance(shape, LeafShape) and shape.types is not None
+        from aiida.orm import Str as _Str
+        from aiida.orm.nodes.data.list import List as _List
+
+        kinds: set[str] = set()
+        for option in shape.types:
+            if option is str or (inspect.isclass(option) and issubclass(option, _Str)):
+                kinds.add('str')
+            elif option is list or (inspect.isclass(option) and issubclass(option, _List)):
+                kinds.add('list')
+            else:
+                name = getattr(option, '__name__', repr(option))
+                msg = f'`len()` reads `str` or `list`, not `{name}`.'
+                _reject(state, node=node, reason=msg)
+        if len(kinds) != 1:
+            msg = '`len()` needs one known type per operand; annotate a single `str` or `list[T]` instead.'
+            _reject(state, node=node, reason=msg)
+        return ref(_capture_wire(captures, reference))
+    msg = '`len()` reads a `str` or `list` wire, a `str` literal, or a `str` expression on its own line.'
+    _reject(state, node=node, reason=msg)
+
+
+def _lower_len_call(
+    state: _LoweringState,
+    node: ast.Call,
+    item: _InlineItem | None,
+    captures: dict[str, _Reference],
+) -> tuple[Expression, type[int]]:
+    """Lower one `len()` call to a builtin expression."""
+    if len(node.args) != 1 or node.keywords:
+        msg = '`len()` takes one positional value; put this calculation in a task instead.'
+        _reject(state, node=node, reason=msg)
+    if item is not None and _names_base(node.args[0]) == item[0]:
+        msg = 'attributes on the iteration variable are not supported; use the variable directly instead.'
+        _reject(state, node=node, reason=msg)
+    return BuiltinCall(func='len', args=(_lower_len_operand(state, node.args[0], item, captures),)), int
 
 
 def _is_comprehension(node: ast.expr) -> bool:
@@ -2006,6 +2092,9 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
     elif _is_startswith_call(statement.value):
         assert isinstance(statement.value, ast.Call)
         ref = _materialize_builtin(state, statement.value, kind=bool)
+    elif _is_len_call(statement.value):
+        assert isinstance(statement.value, ast.Call)
+        ref = _materialize_builtin(state, statement.value, kind=int)
     elif isinstance(statement.value, ast.Call):
         ref = _lower_call(state, expression=statement.value)
     elif _is_arithmetic(statement.value):
@@ -2828,6 +2917,8 @@ def _solved_spec(
             kind = _node_type(str)
         elif _is_startswith_call(keyword.value):
             kind = _node_type(bool)
+        elif _is_len_call(keyword.value):
+            kind = _node_type(int)
         elif _is_bool_expr(keyword.value):
             kind = _node_type(bool)
         elif _is_ifexp(keyword.value):
@@ -3141,6 +3232,11 @@ def _lower_input(
     if _is_ifexp(expression):
         assert isinstance(expression, ast.IfExp)
         computed = _lower_ifexp(state, expression)
+        _wire(state, instance=instance, port=path, value=computed, given=given)
+        return
+    if _is_len_call(expression):
+        assert isinstance(expression, ast.Call)
+        computed = _materialize_builtin(state, expression, kind=int)
         _wire(state, instance=instance, port=path, value=computed, given=given)
         return
     if _is_comprehension(expression):

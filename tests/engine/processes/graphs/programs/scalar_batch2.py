@@ -267,3 +267,55 @@ def reject_format_none(value: None) -> str:
 def reject_format_direct(count: int) -> str:
     """Computed strings are not stored nodes, so graphs cannot return them directly."""
     return f'{count:04d}'  # type: ignore[return-value]
+
+
+@graph
+def len_str(name: str) -> int:
+    """Inline `len(str)` passed to an explicit task."""
+    return echo_int(value=len(name))
+
+
+@graph
+def len_list(values: list[int]) -> int:
+    """Inline `len(list)` passed to an explicit task."""
+    total = len(values)
+    return echo_int(value=total)
+
+
+@graph
+def len_nested(values: list[int]) -> int:
+    """Inline `len()` nested inside arithmetic."""
+    return echo_int(value=len(values) + 1)
+
+
+@graph
+def len_lowered(name: str) -> int:
+    """Inline `len()` over a `lower()` result."""
+    return echo_int(value=len(name.lower()))
+
+
+@graph
+def len_float_list(values: list[float]) -> int:
+    """Inline `len()` over a `list[float]` input."""
+    return echo_int(value=len(values))
+
+
+# Rejected at build time for `len`: the message after the colon is matched by the suite.
+
+
+@graph
+def reject_len_arity(values: list[int]) -> int:
+    """`len()` takes one value."""
+    return echo_int(value=len(values, 0))  # type: ignore[arg-type]
+
+
+@graph
+def reject_len_int(x: int) -> int:
+    """`len()` reads `str` or `list`, not numbers."""
+    return echo_int(value=len(x))  # type: ignore[arg-type]
+
+
+@graph
+def reject_len_direct(values: list[int]) -> int:
+    """Computed integers are not stored nodes, so graphs cannot return them directly."""
+    return len(values)  # type: ignore[return-value]

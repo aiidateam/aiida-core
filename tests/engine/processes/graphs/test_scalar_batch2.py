@@ -262,3 +262,48 @@ def test_fstring_rejection(declaration, message) -> None:
     """Unsupported f-strings fail at build time with a source diagnostic."""
     with pytest.raises(GraphLanguageError, match=message):
         declaration.build()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'declaration, inputs, expected',
+    [
+        pytest.param(scalar_batch2.len_str, {'name': 'hello'}, 5, id='str'),
+        pytest.param(scalar_batch2.len_str, {'name': ''}, 0, id='empty-str'),
+        pytest.param(scalar_batch2.len_list, {'values': [1, 2, 3]}, 3, id='list'),
+        pytest.param(scalar_batch2.len_list, {'values': []}, 0, id='empty-list'),
+        pytest.param(scalar_batch2.len_nested, {'values': [1, 2]}, 3, id='nested'),
+        pytest.param(scalar_batch2.len_lowered, {'name': 'ABC'}, 3, id='lowered'),
+        pytest.param(scalar_batch2.len_float_list, {'values': [1.5, 2.5]}, 2, id='float-list'),
+    ],
+)
+def test_len_runs(declaration, inputs, expected) -> None:
+    """Each `len()` lowers to one builtin step and runs through one task."""
+    template = declaration.build()
+    assert len(_expressions(template)) >= 1
+    outputs, node = run_get_node(declaration, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+    assert len(node.called) == 1
+
+
+def test_len_json_roundtrip() -> None:
+    """Stored `len()` declarations rebuild the same typed expression tree."""
+    template = scalar_batch2.len_list.build()
+    rebuilt = GraphIR.from_dict(json.loads(json.dumps(template.to_dict())))
+    assert rebuilt == template
+    assert len(_expressions(rebuilt)) == 1
+
+
+@pytest.mark.parametrize(
+    'declaration, message',
+    [
+        pytest.param(scalar_batch2.reject_len_arity, 'one positional value', id='arity'),
+        pytest.param(scalar_batch2.reject_len_int, 'or `list`', id='int'),
+        pytest.param(scalar_batch2.reject_len_direct, 'cannot return them directly', id='direct'),
+    ],
+)
+def test_len_rejection(declaration, message) -> None:
+    """Unsupported `len()` forms fail at build time with a source diagnostic."""
+    with pytest.raises(GraphLanguageError, match=message):
+        declaration.build()

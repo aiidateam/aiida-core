@@ -128,7 +128,7 @@ class BuiltinCall:
     below instead of adding one dataclass per call.
     """
 
-    func: t.Literal['lower', 'startswith']
+    func: t.Literal['lower', 'startswith', 'len']
     args: tuple[Expression, ...]
 
 
@@ -312,13 +312,13 @@ def load_expression(data: Mapping[str, t.Any]) -> Expression:
         )
     if kind == 'builtin':
         func, args = data.get('func'), data.get('args')
-        if func not in ('lower', 'startswith') or not isinstance(args, list):
+        if func not in ('lower', 'startswith', 'len') or not isinstance(args, list):
             msg = 'malformed builtin expression declaration.'
             raise GraphTypeCheckError(msg)
         if any(not isinstance(arg, Mapping) for arg in args):
             msg = 'malformed builtin expression declaration.'
             raise GraphTypeCheckError(msg)
-        expected = {'lower': 1, 'startswith': 2}[func]
+        expected = {'lower': 1, 'startswith': 2, 'len': 1}[func]
         if len(args) != expected:
             msg = 'malformed builtin expression declaration.'
             raise GraphTypeCheckError(msg)
@@ -596,6 +596,18 @@ def _check_bool_spec(spec: str) -> None:
     raise GraphRuntimeError(msg)
 
 
+def _unwrap_len_list(value: t.Any) -> list[t.Any]:
+    """Return a stored list binding for `len`, without checking element types."""
+    from aiida.orm.nodes.data.list import List
+
+    if isinstance(value, List):
+        return value.get_list()
+    if type(value) is list:
+        return value
+    msg = f'`len()` reads `str` or `list`, not `{type(value).__name__}`.'
+    raise GraphRuntimeError(msg)
+
+
 def _format_scalar(value: t.Any, spec: str) -> str:
     """Format one exact scalar with an allowlisted spec, without user `__format__` dispatch."""
     from aiida.orm import Bool, Float, Int, Str
@@ -655,5 +667,13 @@ def _evaluate_builtin(expression: BuiltinCall, scope: Mapping[str, t.Any]) -> t.
             msg = f'`str.startswith()` reads `str`, not `{name}`; put this calculation in a task instead.'
             raise GraphRuntimeError(msg)
         return str.startswith(plain_obj, plain_prefix)
+    if expression.func == 'len':
+        (operand,) = expression.args
+        value = evaluate_expression(operand, scope)
+        plain = _as_plain_str(value)
+        if plain is not None:
+            return len(plain)
+        items = _unwrap_len_list(value)
+        return len(items)
     msg = f'unsupported builtin `{expression.func}`.'
     raise GraphRuntimeError(msg)

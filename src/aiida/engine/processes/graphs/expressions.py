@@ -31,6 +31,7 @@ __all__ = (
     'BinaryOperation',
     'BuiltinCall',
     'Comparison',
+    'DictComprehension',
     'Expression',
     'FormatField',
     'FormattedString',
@@ -138,6 +139,19 @@ class ListComprehension:
 
 
 @dataclass(frozen=True, kw_only=True)
+class DictComprehension:
+    """A `{key: value for key, item in source.items()}` rebuild over a mapping."""
+
+    key: Expression
+    value: Expression
+    source: Expression
+    key_item: str
+    value_item: str
+    kind: type[int] | type[float]
+    source_kind: type[int] | type[float]
+
+
+@dataclass(frozen=True, kw_only=True)
 class BuiltinCall:
     """A selected builtin or method call over inline values, evaluated without user dispatch.
 
@@ -176,7 +190,7 @@ class FormattedString:
 
 Expression: t.TypeAlias = (
     'Literal | Reference | Index | Slice | UnaryOperation | BinaryOperation | Comparison | IsNone | IsMember | '
-    'ListComprehension | BuiltinCall | FormattedString'
+    'ListComprehension | DictComprehension | BuiltinCall | FormattedString'
 )
 """An inline expression: a literal, alias, arithmetic, comparison, predicate, map, builtin, or f-string."""
 
@@ -247,6 +261,17 @@ def dump_expression(expression: Expression) -> dict[str, t.Any]:
             'element': dump_expression(expression.element),
             'source': dump_expression(expression.source),
             'item': expression.item,
+            'element_type': expression.kind.__name__,
+            'source_element_type': expression.source_kind.__name__,
+        }
+    if isinstance(expression, DictComprehension):
+        return {
+            'kind': 'dictcomprehension',
+            'key': dump_expression(expression.key),
+            'value': dump_expression(expression.value),
+            'source': dump_expression(expression.source),
+            'key_item': expression.key_item,
+            'value_item': expression.value_item,
             'element_type': expression.kind.__name__,
             'source_element_type': expression.source_kind.__name__,
         }
@@ -359,6 +384,33 @@ def load_expression(data: Mapping[str, t.Any]) -> Expression:
             element=load_expression(element),
             source=load_expression(source),
             item=item,
+            kind=int if element_type == 'int' else float,
+            source_kind=int if source_element_type == 'int' else float,
+        )
+    if kind == 'dictcomprehension':
+        key, value, source = data.get('key'), data.get('value'), data.get('source')
+        key_item, value_item = data.get('key_item'), data.get('value_item')
+        element_type, source_element_type = data.get('element_type'), data.get('source_element_type')
+        if (
+            not isinstance(key, Mapping)
+            or not isinstance(value, Mapping)
+            or not isinstance(source, Mapping)
+            or not isinstance(key_item, str)
+            or not key_item
+            or not isinstance(value_item, str)
+            or not value_item
+            or key_item == value_item
+            or element_type not in ('int', 'float')
+            or source_element_type not in ('int', 'float')
+        ):
+            msg = 'malformed dict comprehension expression declaration.'
+            raise GraphTypeCheckError(msg)
+        return DictComprehension(
+            key=load_expression(key),
+            value=load_expression(value),
+            source=load_expression(source),
+            key_item=key_item,
+            value_item=value_item,
             kind=int if element_type == 'int' else float,
             source_kind=int if source_element_type == 'int' else float,
         )
@@ -753,6 +805,40 @@ def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t
                 raise GraphRuntimeError(msg)
             local[expression.item] = item
             result.append(evaluate_expression(expression.element, local))
+        return result
+    if isinstance(expression, DictComprehension):
+        raw = evaluate_expression(expression.source, scope)
+        from aiida.orm.nodes.data.container import DataDict
+        from aiida.orm.nodes.data.dict import Dict as OrmDict
+
+        if isinstance(raw, DataDict):
+            mapping = {key: raw[key] for key in raw}
+        elif isinstance(raw, OrmDict):
+            mapping = dict(raw.get_dict())
+        elif type(raw) is dict:
+            mapping = dict(raw)
+        else:
+            msg = f'inline dict comprehensions need a `dict`, not `{type(raw).__name__}`.'
+            raise GraphRuntimeError(msg)
+        local = dict(scope)
+        result: dict[str, t.Any] = {}
+        for map_key, map_value in mapping.items():
+            if type(map_key) is not str:
+                msg = 'inline dict comprehension keys must be `str`.'
+                raise GraphRuntimeError(msg)
+            if type(map_value) is not expression.source_kind or (
+                isinstance(map_value, float) and not math.isfinite(map_value)
+            ):
+                kind = expression.source_kind.__name__
+                msg = f'inline comprehension item `{map_key}` must be a finite `{kind}`.'
+                raise GraphRuntimeError(msg)
+            local[expression.key_item] = map_key
+            local[expression.value_item] = map_value
+            evaluated_key = evaluate_expression(expression.key, local)
+            if type(evaluated_key) is not str:
+                msg = 'dict comprehensions key on strings.'
+                raise GraphRuntimeError(msg)
+            result[evaluated_key] = evaluate_expression(expression.value, local)
         return result
     if isinstance(expression, BuiltinCall):
         return _evaluate_builtin(expression, scope)

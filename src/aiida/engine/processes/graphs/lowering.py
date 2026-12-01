@@ -36,6 +36,7 @@ from aiida.engine.processes.graphs.expressions import (
     BinaryOperation,
     BuiltinCall,
     Comparison,
+    DictComprehension,
     Expression,
     FormatField,
     FormattedString,
@@ -1789,6 +1790,9 @@ _InlineItem: t.TypeAlias = 'tuple[str, str, type[int] | type[float]]'
 _COMPREHENSION_ITEM = '__item'
 """The placeholder a comprehension binds per element, never colliding with `argN` captures."""
 
+_COMPREHENSION_KEY = '__key'
+"""The placeholder a dict comprehension binds per key, never colliding with `argN` captures."""
+
 
 def _lower_inline_expression(
     state: _LoweringState,
@@ -2204,7 +2208,12 @@ def _lower_len_call(
 
 def _is_comprehension(node: ast.expr) -> bool:
     """Return whether a value node needs inline comprehension lowering."""
-    return isinstance(node, ast.ListComp)
+    return isinstance(node, (ast.ListComp, ast.DictComp))
+
+
+def _is_dictcomp(node: ast.expr) -> bool:
+    """Return whether a value node needs inline dict comprehension lowering."""
+    return isinstance(node, ast.DictComp)
 
 
 def _scalar_element_kind(shape: Shape) -> type[int] | type[float] | None:
@@ -2562,6 +2571,100 @@ def _materialize_comprehension(state: _LoweringState, node: ast.ListComp) -> _Re
     return _place_expression(state, expression=expression, captures=captures, kind=list)
 
 
+def _dictcomp_source_kind(state: _LoweringState, node: ast.expr, reference: _Reference) -> type[int] | type[float]:
+    """Return the value kind of a dict comprehension source: a `dict[str, T]` graph input."""
+    if reference.task is not None:
+        msg = (
+            'dict comprehensions rebuild a `dict` graph input inline; '
+            + 'pass any other collection through a task instead'
+        )
+        _reject(state, node=node, reason=msg)
+    if isinstance(reference.shape, LeafShape) and (_kind := _scalar_element_kind(reference.shape)) is not None:
+        return _kind
+    annotation = state.definition.hints.get(reference.port)
+    if t.get_origin(annotation) is dict:
+        args = t.get_args(annotation)
+        if args == (str, int):
+            return int
+        if args == (str, float):
+            return float
+    msg = 'dict comprehensions need a statically typed `dict[str, T]` source; annotate it as `dict[str, int]`.'
+    _reject(state, node=node, reason=msg)
+
+
+def _materialize_dictcomp(state: _LoweringState, node: ast.DictComp) -> _Reference:
+    """Evaluate one `{key: value for key, item in mapping.items()}` rebuild inline."""
+    if len(node.generators) != 1:
+        msg = 'only one `for` clause runs inline; nest maps across lines or put the loop in a task instead.'
+        _reject(state, node=node, reason=msg)
+    (generator,) = node.generators
+    if generator.is_async:
+        msg = 'tasks run to completion without waiting, so only synchronous `for` runs inline.'
+        _reject(state, node=node, reason=msg)
+    if generator.ifs:
+        msg = 'filters choose values at runtime; branch in a task or write out one call per value instead.'
+        _reject(state, node=node, reason=msg)
+    if not isinstance(generator.target, (ast.Tuple, ast.List)) or len(generator.target.elts) != 2:
+        msg = 'only `for key, value in mapping.items()` iterates mappings; name both parts instead.'
+        _reject(state, node=generator.target, reason=msg)
+    key_target, value_target = generator.target.elts
+    if not isinstance(key_target, ast.Name) or not isinstance(value_target, ast.Name):
+        msg = 'only `for key, value in mapping.items()` iterates mappings; name both parts instead.'
+        _reject(state, node=generator.target, reason=msg)
+    if key_target.id == value_target.id:
+        msg = 'comprehension targets bind distinct names.'
+        _reject(state, node=generator.target, reason=msg)
+    call = generator.iter
+    if not (
+        isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr == 'items'
+        and not call.args
+        and not call.keywords
+    ):
+        msg = 'dict comprehensions iterate `mapping.items()`; pass the mapping with `.items()` instead.'
+        _reject(state, node=generator.iter, reason=msg)
+    for child in (*ast.walk(node.key), *ast.walk(node.value)):
+        if isinstance(child, ast.Call):
+            msg = (
+                'calls run once per line, but this call needs one run per element; '
+                + 'write out one call per value instead'
+            )
+            _reject(state, node=child, reason=msg)
+        if isinstance(child, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            msg = 'maps do not nest inline; put the inner map on its own line first.'
+            _reject(state, node=child, reason=msg)
+    if not isinstance(node.key, ast.Name) or node.key.id != key_target.id:
+        msg = 'dict comprehension keys stay under their bound name; key on the bound key instead.'
+        _reject(state, node=node.key, reason=msg)
+    source = _lower_value(state, call.func.value)
+    if not isinstance(source, _Reference):
+        msg = 'dict comprehensions rebuild a `dict` input; pass the mapping by name instead.'
+        _reject(state, node=generator.iter, reason=msg)
+    assert isinstance(source, _Reference)
+    source_kind = _dictcomp_source_kind(state, generator.iter, source)
+    captures: dict[str, _Reference] = {}
+    source_placeholder = _capture_wire(captures, source)
+    value_expr, value_kind = _lower_inline_expression(
+        state, node.value, item=(value_target.id, _COMPREHENSION_ITEM, source_kind), captures=captures
+    )
+    if value_kind is str:
+        msg = 'dict comprehensions map numbers, not `str`; put string maps in a task instead.'
+        _reject(state, node=node.value, reason=msg)
+    expression = DictComprehension(
+        key=ref(_COMPREHENSION_KEY),
+        value=value_expr,
+        source=ref(source_placeholder),
+        key_item=_COMPREHENSION_KEY,
+        value_item=_COMPREHENSION_ITEM,
+        kind=t.cast('type[int] | type[float]', value_kind),
+        source_kind=source_kind,
+    )
+    # The key placeholder never wires as an input; evaluation binds it per entry.
+    _ = key_target.id
+    return _place_expression(state, expression=expression, captures=captures, kind=dict)
+
+
 def _is_slice(node: ast.expr) -> bool:
     """Return whether a subscript spells a `lower:upper:step` slice."""
     return isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice)
@@ -2753,6 +2856,9 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
     elif _is_ifexp(statement.value):
         assert isinstance(statement.value, ast.IfExp)
         ref = _lower_ifexp(state, statement.value)
+    elif _is_dictcomp(statement.value):
+        assert isinstance(statement.value, ast.DictComp)
+        ref = _materialize_dictcomp(state, statement.value)
     elif _is_comprehension(statement.value):
         assert isinstance(statement.value, ast.ListComp)
         ref = _materialize_comprehension(state, statement.value)
@@ -3310,7 +3416,7 @@ def _collect_region_inputs(state: _LoweringState, statements: list[ast.stmt]) ->
     """Collect the enclosing values a nested body reads as region inputs."""
     # Names read in the body become inputs of the nested graph. Calls are not values.
     for node in _walk_region(statements):
-        if isinstance(node, ast.ListComp):
+        if isinstance(node, (ast.ListComp, ast.DictComp)):
             msg = (
                 'comprehensions run in straight-line code; '
                 + 'define the map before the branch or loop and use its name inside instead'
@@ -3587,6 +3693,8 @@ def _solved_spec(
             # Selections create branches as a side effect; keep the generic contract instead.
             tainted = True
             continue
+        elif _is_dictcomp(keyword.value):
+            kind = _node_type(dict)
         elif _is_comprehension(keyword.value):
             kind = _node_type(list)
         else:
@@ -3918,6 +4026,11 @@ def _lower_input(
         captures_bytes_arg: dict[str, _Reference] = {}
         expression_bytes_arg, _ = _lower_bytes_call(state, expression, None, captures_bytes_arg)
         computed = _place_expression(state, expression=expression_bytes_arg, captures=captures_bytes_arg, kind=bytes)
+        _wire(state, instance=instance, port=path, value=computed, given=given)
+        return
+    if _is_dictcomp(expression):
+        assert isinstance(expression, ast.DictComp)
+        computed = _materialize_dictcomp(state, expression)
         _wire(state, instance=instance, port=path, value=computed, given=given)
         return
     if _is_comprehension(expression):

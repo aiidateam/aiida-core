@@ -221,3 +221,25 @@ def augassign_unknown(value: int) -> int:
     """Update a name with no earlier binding; assign it first instead."""
     missing += 1
     return add(x=value, y=1)
+
+
+@graph
+def inline_temp_in_loop(value: int, condition: bool) -> int:
+    """Bind a fresh inline temporary per iteration; it checkpoints on the iteration child."""
+    while condition:
+        step = value - 1
+        value = decrement(value=step)
+        condition = is_positive(value=value)
+    return value
+
+
+# rejected at lowering: loop state comes from enclosing names.
+@graph
+def alias_in_loop(value: int, condition: bool) -> int:
+    """Alias a wire fresh in the loop; bind the name before the loop instead."""
+    total = add(x=value, y=1)
+    while condition:
+        step = total
+        total = add(x=step, y=1)
+        condition = is_positive(value=total)
+    return total

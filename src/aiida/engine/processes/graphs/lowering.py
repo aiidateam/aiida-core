@@ -3432,6 +3432,64 @@ def _body_state_names(body: list[ast.stmt]) -> set[str]:
     return assigned
 
 
+def _is_inline_binding(value: ast.expr) -> bool:
+    """Return whether a loop-fresh name binds a value computed inline.
+
+    Inline expressions evaluate inside the iteration's child process and surface
+    as stored nodes on its nested outputs, so a fresh temporary never dangles as
+    an orphan scalar. Task calls and plain aliases instead need an enclosing
+    binding: calls record new work against existing state, and aliases only
+    re-key a wire the region must receive as an input.
+    """
+    if isinstance(value, ast.Call):
+        return (
+            _is_lower_call(value)
+            or _is_startswith_call(value)
+            or _is_len_call(value)
+            or _is_abs_call(value)
+            or _is_sum_call(value)
+            or _is_bytes_call(value)
+        )
+    return (
+        _is_arithmetic(value)
+        or _is_bool_expr(value)
+        or _is_ifexp(value)
+        or _is_dictcomp(value)
+        or _is_comprehension(value)
+        or _is_fstring(value)
+    )
+
+
+def _scope_bindings(body: list[ast.stmt]) -> dict[str, list[ast.expr]]:
+    """Map each name a loop scope binds to its bound values, without entering nested loops.
+
+    Branch arms share their loop's scope, so they join it; nested loop bodies vet
+    their own fresh names when they lower, so they stay out of the outer scope.
+    """
+    bindings: dict[str, list[ast.expr]] = {}
+
+    def visit(statements: list[ast.stmt]) -> None:
+        for node in statements:
+            if isinstance(node, (ast.While, ast.For, ast.AsyncFor)):
+                continue
+            if isinstance(node, ast.If):
+                visit(node.body)
+                visit(node.orelse)
+            elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+                bindings.setdefault(node.target.id, []).append(node.value)
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        bindings.setdefault(target.id, []).append(node.value)
+                    elif isinstance(target, ast.Tuple):
+                        for elt in target.elts:
+                            if isinstance(elt, ast.Name):
+                                bindings.setdefault(elt.id, []).append(node.value)
+
+    visit(body)
+    return bindings
+
+
 def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
     """Lower a while statement to a resumable loop control task."""
     body: list[ast.stmt] = list(statement.body)
@@ -3472,18 +3530,25 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
     child = _collect_region_inputs(state, statements=body)
     # Loop state is read from the previous iteration, including values rebound in the body.
     # Branches in the body assign loop state through their arms, and nested loops through
-    # their own state, so both join it; every name still starts from an enclosing binding.
+    # their own state, so both join it; every name still starts from an enclosing binding,
+    # except a fresh temporary computed inline: it evaluates inside the iteration's child
+    # process and surfaces as a stored node on its nested outputs, so the first iteration
+    # already binds it before any read, in textual order.
     assigned = _body_state_names(body)
+    bindings = _scope_bindings(body)
     for name in assigned:
-        if name not in state.names:
-            msg = (
-                'loop state comes from enclosing names, so unknown names have nothing to start from; '
-                + f'set {name!r} before the loop instead'
-            )
-            _reject(state, node=statement, reason=msg)
-        child.inputs.setdefault(name, [])
-        child.input_shapes[name] = state.names[name].shape
-        child.names[name] = _Reference(None, port=name, shape=state.names[name].shape)
+        if name in state.names:
+            child.inputs.setdefault(name, [])
+            child.input_shapes[name] = state.names[name].shape
+            child.names[name] = _Reference(None, port=name, shape=state.names[name].shape)
+            continue
+        if bindings.get(name) and all(_is_inline_binding(value) for value in bindings[name]):
+            continue
+        msg = (
+            'loop state comes from enclosing names, so unknown names have nothing to start from; '
+            + f'set {name!r} before the loop instead'
+        )
+        _reject(state, node=statement, reason=msg)
     if condition not in assigned:
         msg = 'without an update the loop never ends; ' + 'update the check inside the loop body instead'
         _reject(state, node=statement, reason=msg)

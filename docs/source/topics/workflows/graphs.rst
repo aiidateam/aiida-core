@@ -555,6 +555,7 @@ The branch reserves the name ``condition`` for its test, so the arms cannot read
 
 A ``while`` tests a bound name or a task call before every iteration.
 The body rebinds names bound before the loop, with task calls, ``if`` branches, or nested ``while`` loops.
+A body may also bind a fresh name to a value computed inline (arithmetic, comparisons, and the other inline forms above): the temporary evaluates inside the iteration's child process and checkpoints as a stored node on its nested outputs, so it never dangles as an orphan scalar. Fresh task calls and fresh aliases still need a binding before the loop.
 A tested name must be rebound in the body; a tested call runs again after every iteration:
 
 .. code:: python
@@ -577,6 +578,7 @@ A tested name must be rebound in the body; a tested call runs again after every 
 ``while`` takes no ``else``.
 Each iteration runs as a numbered child graph process.
 A loop that never runs leaves its names at their values from before the loop, as in Python.
+A name first bound inside the loop has no such value, so later code must not read it after a loop that may never run.
 A loop still running after 1000 iterations fails the graph process.
 
 Explicit ordering

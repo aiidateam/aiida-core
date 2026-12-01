@@ -215,6 +215,7 @@ def test_defaulted_none_falls_back_to_default() -> None:
         pytest.param(loops.augassign_power, 'not supported inline', id='augassign-power'),
         pytest.param(loops.augassign_member, 'rebinds a whole wire', id='augassign-member'),
         pytest.param(loops.augassign_unknown, 'is not known here', id='augassign-unbound'),
+        pytest.param(loops.alias_in_loop, 'before the loop instead', id='loop-fresh-alias'),
         pytest.param(loops.fanout, 'for loops are not supported', id='fanout'),
         pytest.param(loops.list_comprehension, 'write out one call per value', id='listcomp'),
         pytest.param(loops.fresh_name_in_loop, 'before the loop instead', id='loop-fresh-name'),

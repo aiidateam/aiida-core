@@ -661,6 +661,14 @@ def test_augassign_branch_runs(flag: bool) -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
+def test_inline_temp_in_loop_runs() -> None:
+    """A fresh inline temporary per iteration checkpoints on the iteration child."""
+    outputs, node = run_get_node(loops.inline_temp_in_loop, value=5, condition=True)
+    assert node.is_finished_ok
+    assert outputs['result'].value == -1
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
 def test_zero_iteration_loop_returns_initial_state() -> None:
     """A never-entered loop returns its initial state like the equivalent Python loop."""
     outputs, node = run_get_node(loops.countdown, value=3, condition=False)

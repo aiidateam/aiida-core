@@ -76,9 +76,9 @@ class BinaryOperation:
 
 @dataclass(frozen=True, kw_only=True)
 class Comparison:
-    """A numeric ordering `<`, `<=`, `>`, or `>=` computing a `bool`."""
+    """A numeric ordering or equality comparison computing a `bool`."""
 
-    op: t.Literal['lt', 'le', 'gt', 'ge']
+    op: t.Literal['lt', 'le', 'gt', 'ge', 'eq', 'ne']
     left: Expression
     right: Expression
 
@@ -174,7 +174,7 @@ def load_expression(data: Mapping[str, t.Any]) -> Expression:
             raise GraphTypeCheckError(msg)
         return BinaryOperation(op=data['op'], left=load_expression(left), right=load_expression(right))
     if kind == 'comparison':
-        if data.get('op') not in ('lt', 'le', 'gt', 'ge') or 'left' not in data or 'right' not in data:
+        if data.get('op') not in ('lt', 'le', 'gt', 'ge', 'eq', 'ne') or 'left' not in data or 'right' not in data:
             msg = 'malformed comparison expression declaration.'
             raise GraphTypeCheckError(msg)
         left, right = data['left'], data['right']
@@ -229,6 +229,42 @@ def _check_finite(value: int | float) -> int | float:
     return value
 
 
+def _unwrap_bool(value: t.Any) -> bool:
+    """Return a stored boolean binding as a plain Python `bool`."""
+    from aiida.orm import Bool
+
+    if isinstance(value, Bool):
+        value = value.value
+    if type(value) is not bool:
+        msg = f'inline boolean operations need `bool`, not `{type(value).__name__}`.'
+        raise GraphRuntimeError(msg)
+    return value
+
+
+def _unwrap_comparison_operand(value: t.Any) -> int | float | bool:
+    """Unwrap one comparison operand, keeping `bool` apart from numbers."""
+    from aiida.orm import Bool, Float, Int
+
+    if isinstance(value, (Int, Float)):
+        value = value.value
+    elif isinstance(value, Bool):
+        value = value.value
+    if type(value) is bool:
+        return value
+    if type(value) is int:
+        return value
+    if type(value) is float:
+        if not math.isfinite(value):
+            msg = 'inline comparisons need finite numbers; compute non-finite values in a task instead.'
+            raise GraphRuntimeError(msg)
+        return value
+    if value is None:
+        msg = 'use `is None` or `is not None` to test for `None`, not `==` or `!=`.'
+        raise GraphRuntimeError(msg)
+    msg = f'inline comparisons need `int`, `float`, or `bool`, not `{type(value).__name__}`.'
+    raise GraphRuntimeError(msg)
+
+
 def _unwrap_list(value: t.Any) -> list[t.Any]:
     """Return a stored list binding as a plain Python list."""
     from aiida.orm.nodes.data.list import List
@@ -257,8 +293,17 @@ def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t
         operand = _unwrap_number(evaluate_expression(expression.operand, scope))
         return _check_finite(-operand if expression.op == 'neg' else +operand)
     if isinstance(expression, Comparison):
-        left = _unwrap_number(evaluate_expression(expression.left, scope))
-        right = _unwrap_number(evaluate_expression(expression.right, scope))
+        left = _unwrap_comparison_operand(evaluate_expression(expression.left, scope))
+        right = _unwrap_comparison_operand(evaluate_expression(expression.right, scope))
+        if expression.op in ('eq', 'ne'):
+            if (type(left) is bool) != (type(right) is bool):
+                msg = 'inline `==` and `!=` compare numbers with numbers or `bool` with `bool`.'
+                raise GraphRuntimeError(msg)
+            return bool((left == right) if expression.op == 'eq' else (left != right))
+        if type(left) is bool or type(right) is bool:
+            msg = '`bool` values do not support inline ordering; put this calculation in a task instead.'
+            raise GraphRuntimeError(msg)
+        assert type(left) in (int, float) and type(right) in (int, float)
         comparator = {
             'lt': _operator.lt,
             'le': _operator.le,

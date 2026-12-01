@@ -114,3 +114,53 @@ def reject_chained(x: int, y: int, z: int) -> bool:
 def reject_direct(x: int) -> bool:
     """Computed values are not stored nodes, so graphs cannot return them directly."""
     return x > 0  # type: ignore[return-value]
+
+
+@graph
+def eq_flag(x: int, y: int) -> bool:
+    """Inline `==` over numbers passed to an explicit task."""
+    return echo_bool(value=x == y)
+
+
+@graph
+def ne_flag(x: int, y: int) -> bool:
+    """Inline `!=` over numbers passed to an explicit task."""
+    flag = x != y
+    return echo_bool(value=flag)
+
+
+@graph
+def eq_bool_flag(a: bool, b: bool) -> bool:
+    """Inline `==` over booleans passed to an explicit task."""
+    return echo_bool(value=a == b)
+
+
+@graph
+def eq_mixed_promotes(x: int, y: float) -> bool:
+    """Inline `==` mixing `int` and `float` operands."""
+    return echo_bool(value=x == y)
+
+
+@graph
+def choose_by_equality(x: int, y: int) -> int:
+    """Branch directly on an inline equality."""
+    if x == y:
+        chosen = add(x=x, y=1)
+    else:
+        chosen = add(x=x, y=2)
+    return chosen
+
+
+# Rejected at build time for equality: the message after the colon is matched by the suite.
+
+
+@graph
+def reject_mixed_eq(x: int, flag: bool) -> bool:
+    """Numbers and booleans never compare equal inline."""
+    return echo_bool(value=x == flag)  # type: ignore[operator]
+
+
+@graph
+def reject_eq_none(x: int) -> bool:
+    """`== None` never runs; test presence with `is None` instead."""
+    return echo_bool(value=x == None)  # type: ignore[operator]  # noqa: E711 - the rejected form is the test

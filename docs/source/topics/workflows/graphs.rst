@@ -55,7 +55,7 @@ The graph body supports:
 * ``name = task(...)`` assignments, with keyword or positional arguments; positional arguments follow the declared input order. Calling another graph works the same way.
 * Graph inputs and names bound on an earlier line, such as ``product`` in ``add(x=product, y=z)``, as arguments.
 * Literal numbers, strings, booleans, and ``None`` as arguments, such as ``y=1``.
-* Inline arithmetic (``+``, ``-``, ``*``, ``//``, ``%``, unary ``+``/``-``) over numbers, numeric ordering (``<``, ``<=``, ``>``, ``>=``) producing booleans, and ``[element for item in values]`` maps over lists, as arguments or assigned names.
+* Inline arithmetic (``+``, ``-``, ``*``, ``//``, ``%``, unary ``+``/``-``) over numbers, numeric ordering (``<``, ``<=``, ``>``, ``>=``) and equality (``==``, ``!=``) producing booleans, and ``[element for item in values]`` maps over lists, as arguments or assigned names.
 * ``if``, with or without ``elif`` and ``else``, and ``while``, see :ref:`topics:workflows:graphs:control_flow`.
 * One final ``return`` of a name, a field, or a call, or of a ``dict`` of those, possibly nested, with literal string keys.
 * ``.key`` or ``['key']`` to select an output of a multi-output call or a field of a namespace input; ``.result`` on a single-output call is optional.
@@ -82,9 +82,9 @@ For example, an inline ordering comparison in an ``if`` condition just runs:
         return chosen
 
 Small numeric calculations, ordering comparisons, and list maps run inline, without a separately recorded compute step: they evaluate to plain serialized values wired into an explicit task argument or branch test.
-The supported subset is unary ``+``/``-`` and binary ``+``, ``-``, ``*``, ``//``, ``%`` over known ``int``/``float`` (or ``Int``/``Float``) operands with finite results, numeric ordering ``<``, ``<=``, ``>``, ``>=`` over known numbers (excluding ``bool``) producing a ``bool``, and ``[element for item in values]`` over a ``list[int]``/``list[float]`` graph input or an earlier map, with the element using the same literal, reference, and arithmetic syntax.
+The supported subset is unary ``+``/``-`` and binary ``+``, ``-``, ``*``, ``//``, ``%`` over known ``int``/``float`` (or ``Int``/``Float``) operands with finite results, numeric ordering ``<``, ``<=``, ``>``, ``>=`` over known numbers (excluding ``bool``) and equality ``==``, ``!=`` over numbers with numbers or ``bool`` with ``bool`` producing a ``bool``, and ``[element for item in values]`` over a ``list[int]``/``list[float]`` graph input or an earlier map, with the element using the same literal, reference, and arithmetic syntax.
 The loop variable may shadow an outer name, the input may be empty, and the element may read captured outer wires.
-Equality, boolean combinations, and other checks still belong in tasks: only the supported arithmetic, ordering, and maps run inline.
+Boolean combinations and other checks still belong in tasks: only the supported arithmetic, comparisons, and maps run inline.
 
 A graph cannot return a computed value directly or pass it as input to a subgraph, branch, or loop.
 Put the calculation in a task if provenance needs to record which inputs produced the value.

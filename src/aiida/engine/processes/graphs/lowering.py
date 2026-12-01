@@ -623,7 +623,7 @@ def _lower_return(state: _LoweringState, expression: ast.expr) -> dict[str, _Ref
 
 def _lower_return_leaf(state: _LoweringState, expression: ast.expr) -> _Reference:
     """Lower one returned leaf, rejecting computed inline values with one message."""
-    if _is_arithmetic(expression) or _is_comprehension(expression) or _is_ordering(expression):
+    if _is_arithmetic(expression) or _is_comprehension(expression) or _is_comparison(expression):
         _reject(state, node=expression, reason=_COMPUTED_RETURN_MESSAGE)
     reference = _lower_value(state, expression, allow_call=True)
     if not isinstance(reference, _Reference) or (
@@ -733,6 +733,17 @@ _ORDERING_OPS: dict[type[ast.cmpop], t.Literal['lt', 'le', 'gt', 'ge']] = {
 }
 
 
+_EQUALITY_OPS: dict[type[ast.cmpop], t.Literal['eq', 'ne']] = {
+    ast.Eq: 'eq',
+    ast.NotEq: 'ne',
+}
+
+_COMPARISON_OPS: dict[type[ast.cmpop], t.Literal['lt', 'le', 'gt', 'ge', 'eq', 'ne']] = {
+    **_ORDERING_OPS,
+    **_EQUALITY_OPS,  # type: ignore[dict-item]
+}
+
+
 def _is_ordering(node: ast.expr) -> bool:
     """Return whether a value node uses a numeric ordering comparison.
 
@@ -742,32 +753,110 @@ def _is_ordering(node: ast.expr) -> bool:
     return isinstance(node, ast.Compare) and any(type(op) in _ORDERING_OPS for op in node.ops)
 
 
+def _is_equality(node: ast.expr) -> bool:
+    """Return whether a value node uses `==` or `!=`."""
+    return isinstance(node, ast.Compare) and any(type(op) in _EQUALITY_OPS for op in node.ops)
+
+
+def _is_comparison(node: ast.expr) -> bool:
+    """Return whether a value node uses an ordering or equality comparison."""
+    return _is_ordering(node) or _is_equality(node)
+
+
+def _bool_kind(state: _LoweringState, node: ast.AST, shape: Shape) -> type[bool]:
+    """Return the boolean kind of a leaf contract, rejecting the rest with a diagnostic."""
+    if not isinstance(shape, LeafShape):
+        msg = 'inline boolean operations read scalar `bool` leaves, not collections.'
+        _reject(state, node=node, reason=msg)
+    types = shape.types
+    if types is None or not types:
+        msg = 'inline boolean operations need a known `bool` type; annotate the value instead.'
+        _reject(state, node=node, reason=msg)
+    assert types is not None
+    if not shape.required or type(None) in types:
+        msg = 'inline boolean operations cannot use a nullable value that may be absent.'
+        _reject(state, node=node, reason=msg)
+    for kind in types:
+        if kind is not bool and kind is not Bool:
+            name = getattr(kind, '__name__', repr(kind))
+            msg = f'inline `==` and `!=` compare numbers with numbers or `bool` with `bool`, not `{name}`.'
+            _reject(state, node=node, reason=msg)
+    return bool
+
+
 def _lower_ordering(
     state: _LoweringState,
     node: ast.Compare,
     item: _InlineItem | None = None,
     captures: dict[str, _Reference] | None = None,
 ) -> tuple[Expression, type[bool]]:
-    """Lower one `<`, `<=`, `>`, or `>=` comparison to a typed boolean expression."""
+    """Lower one comparison to a typed boolean expression, keeping `bool` apart from numbers."""
     if captures is None:
         captures = {}
-    if len(node.ops) != 1 or len(node.comparators) != 1 or type(node.ops[0]) not in _ORDERING_OPS:
+    if len(node.ops) != 1 or len(node.comparators) != 1 or type(node.ops[0]) not in _COMPARISON_OPS:
         msg = 'only one comparison per line runs inline; compare two values per line instead.'
         _reject(state, node=node, reason=msg)
+    op = _COMPARISON_OPS[type(node.ops[0])]
+    if op in ('eq', 'ne'):
+        left_expr, left_kind = _lower_comparison_operand(state, node.left, item, captures)
+        right_expr, right_kind = _lower_comparison_operand(state, node.comparators[0], item, captures)
+        if (left_kind is bool) != (right_kind is bool):
+            msg = 'inline `==` and `!=` compare numbers with numbers or `bool` with `bool`.'
+            _reject(state, node=node, reason=msg)
+        return Comparison(op=op, left=left_expr, right=right_expr), bool
     left, _ = _lower_inline_expression(state, node.left, item, captures)
     right, _ = _lower_inline_expression(state, node.comparators[0], item, captures)
-    return Comparison(op=_ORDERING_OPS[type(node.ops[0])], left=left, right=right), bool
+    return Comparison(op=op, left=left, right=right), bool
+
+
+def _lower_comparison_operand(
+    state: _LoweringState,
+    node: ast.expr,
+    item: _InlineItem | None,
+    captures: dict[str, _Reference],
+) -> tuple[Expression, type[int] | type[float] | type[bool]]:
+    """Lower one equality operand, accepting numbers or booleans but never mixing them."""
+    if isinstance(node, ast.Constant):
+        value = node.value
+        if isinstance(value, bool):
+            try:
+                return literal(value), bool
+            except GraphTypeCheckError:
+                msg = 'inline boolean literals must be finite JSON values.'
+                _reject(state, node=node, reason=msg)
+        if value is None or not isinstance(value, (int, float)):
+            name = type(value).__name__
+            msg = f'inline comparisons need `int`, `float`, or `bool` literals, not `{name}`.'
+            _reject(state, node=node, reason=msg)
+        try:
+            expression = literal(value)
+        except GraphTypeCheckError:
+            msg = 'inline numbers must be finite; compute non-finite values in tasks instead.'
+            _reject(state, node=node, reason=msg)
+        return expression, int if isinstance(value, int) else float
+    if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
+        if item is not None and _names_base(node) == item[0]:
+            msg = 'attributes on the iteration variable are not supported; use the variable directly instead.'
+            _reject(state, node=node, reason=msg)
+        reference = _lower_value(state, node)
+        assert isinstance(reference, _Reference)
+        try:
+            return ref(_capture_wire(captures, reference)), _numeric_kind(state, node, reference.shape)
+        except GraphLanguageError:
+            pass
+        return ref(_capture_wire(captures, reference)), _bool_kind(state, node, reference.shape)
+    return _lower_inline_expression(state, node, item, captures)
 
 
 def _materialize_ordering(state: _LoweringState, node: ast.Compare) -> _Reference:
-    """Evaluate one ordering comparison inline as an expression step."""
+    """Evaluate one comparison inline as an expression step."""
     captures: dict[str, _Reference] = {}
     expression, kind = _lower_ordering(state, node, captures=captures)
     return _place_expression(state, expression=expression, captures=captures, kind=kind)
 
 
 def _bind_ordering_condition(state: _LoweringState, test: ast.Compare) -> ast.Name:
-    """Lower an ordering test to a fresh boolean binding."""
+    """Lower a comparison test to a fresh boolean binding."""
     name = 'condition'
     count = 2
     while name in state.names:
@@ -1007,7 +1096,7 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
         ref = _lower_call(state, expression=statement.value)
     elif _is_arithmetic(statement.value):
         ref = _materialize_inline_expression(state, statement.value)
-    elif _is_ordering(statement.value):
+    elif _is_comparison(statement.value):
         assert isinstance(statement.value, ast.Compare)
         ref = _materialize_ordering(state, statement.value)
     elif _is_comprehension(statement.value):
@@ -1197,7 +1286,7 @@ def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
     test: ast.expr = statement.test
     if isinstance(test, ast.Call):
         test = _bind_call_condition(state, test=test)
-    elif _is_ordering(test):
+    elif _is_comparison(test):
         assert isinstance(test, ast.Compare)
         test = _bind_ordering_condition(state, test=test)
     condition_test: t.Literal['truthy', 'is_none', 'is_not_none', 'is_member', 'is_not_member'] = 'truthy'
@@ -1430,7 +1519,7 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
         ast.copy_location(update, statement.test)
         ast.copy_location(update.targets[0], statement.test)
         body.append(update)
-    elif _is_ordering(test):
+    elif _is_comparison(test):
         assert isinstance(test, ast.Compare)
         test = _bind_ordering_condition(state, test=test)
         update = ast.Assign(targets=[ast.Name(id=test.id, ctx=ast.Store())], value=copy.deepcopy(statement.test))
@@ -1792,7 +1881,7 @@ def _solved_spec(
         if _is_arithmetic(keyword.value):
             _, arithmetic_kind = _lower_inline_expression(state, keyword.value)
             kind = _node_type(arithmetic_kind)
-        elif _is_ordering(keyword.value):
+        elif _is_comparison(keyword.value):
             kind = _node_type(bool)
         elif _is_comprehension(keyword.value):
             kind = _node_type(list)
@@ -2089,7 +2178,7 @@ def _lower_input(
         computed = _materialize_inline_expression(state, expression)
         _wire(state, instance=instance, port=path, value=computed, given=given)
         return
-    if _is_ordering(expression):
+    if _is_comparison(expression):
         assert isinstance(expression, ast.Compare)
         computed = _materialize_ordering(state, expression)
         _wire(state, instance=instance, port=path, value=computed, given=given)

@@ -87,6 +87,45 @@ def test_ordering_json_roundtrip() -> None:
     assert len(_expressions(rebuilt)) == 1
 
 
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'declaration, inputs, expected',
+    [
+        pytest.param(scalar_batch1.eq_flag, {'x': 2, 'y': 2}, True, id='eq-true'),
+        pytest.param(scalar_batch1.eq_flag, {'x': 2, 'y': 3}, False, id='eq-false'),
+        pytest.param(scalar_batch1.ne_flag, {'x': 2, 'y': 3}, True, id='ne'),
+        pytest.param(scalar_batch1.eq_bool_flag, {'a': True, 'b': False}, False, id='eq-bool'),
+        pytest.param(scalar_batch1.eq_mixed_promotes, {'x': 2, 'y': 2.0}, True, id='eq-mixed'),
+    ],
+)
+def test_equality_runs(declaration, inputs, expected) -> None:
+    """Each equality lowers to one expression step and runs through one task."""
+    template = declaration.build()
+    assert len(_expressions(template)) == 1
+    outputs, node = run_get_node(declaration, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value is expected
+    assert len(node.called) == 1
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_branch_on_equality() -> None:
+    """An `if` tests an inline equality directly, running only the taken side."""
+    outputs, node = run_get_node(scalar_batch1.choose_by_equality, x=2, y=2)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 3
+    outputs, node = run_get_node(scalar_batch1.choose_by_equality, x=2, y=3)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 4
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_equality_rejects_mixed_bool_number() -> None:
+    """The runtime keeps `bool` apart from numbers instead of using Python truthiness."""
+    with pytest.raises(GraphLanguageError, match='numbers or `bool` with `bool`'):
+        scalar_batch1.reject_mixed_eq.build()
+
+
 @pytest.mark.parametrize(
     'declaration, message',
     [
@@ -95,6 +134,7 @@ def test_ordering_json_roundtrip() -> None:
         pytest.param(scalar_batch1.reject_nullable_ordering, 'nullable', id='nullable'),
         pytest.param(scalar_batch1.reject_chained, 'one comparison per line', id='chained'),
         pytest.param(scalar_batch1.reject_direct, 'cannot return them directly', id='direct-return'),
+        pytest.param(scalar_batch1.reject_eq_none, 'not `NoneType`', id='eq-none'),
     ],
 )
 def test_ordering_rejection(declaration, message) -> None:

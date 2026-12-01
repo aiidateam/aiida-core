@@ -215,8 +215,10 @@ def get_node_info(node: orm.Node, include_summary: bool = True) -> str:
 
     nodes_caller = node.base.links.get_incoming(link_type=CALL_LINK_TYPES)
     nodes_called = node.base.links.get_outgoing(link_type=CALL_LINK_TYPES)
-    nodes_input = node.base.links.get_incoming(link_type=INPUT_LINK_TYPES)
-    nodes_output = node.base.links.get_outgoing(link_type=(LinkType.CREATE, LinkType.RETURN))
+    nodes_input = node.base.links.get_incoming(link_type=INPUT_LINK_TYPES, include_container_members=False)
+    nodes_output = node.base.links.get_outgoing(
+        link_type=(LinkType.CREATE, LinkType.RETURN), include_container_members=False
+    )
 
     if nodes_input:
         result += f'\n{format_nested_links(nodes_input.nested(), headers=["Inputs", "PK", "Type"])}'

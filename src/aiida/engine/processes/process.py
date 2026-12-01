@@ -764,7 +764,9 @@ class Process(ProcessBase):
                 self.node.store_all()
                 if self.node.is_finished_ok:
                     self._state = Finished(self, None, True)
-                    for entry in self.node.base.links.get_outgoing(link_type=LinkType.RETURN):
+                    for entry in self.node.base.links.get_outgoing(
+                        link_type=LinkType.RETURN, include_container_members=False
+                    ):
                         if entry.link_label.endswith(f'_{entry.node.pk}'):
                             continue
                         label = entry.link_label.replace(PORT_NAMESPACE_SEPARATOR, self.spec().namespace_separator)

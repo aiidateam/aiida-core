@@ -67,7 +67,9 @@ At store time, the ORM rejects cycles, repeated identities in the proposed tree,
 Use ``clone()`` explicitly to create an independent node or subtree.
 There is no persistent record of which source a clone came from.
 
-Passing a container to a calculation records the root as a port input and writes additional ``INPUT_CALC`` links from its descendants and references in the transaction that stores the calculation.
+Passing a container to a process records the root as a port input and writes additional links from its descendants and references in the transaction that stores the process.
+The link type is ``INPUT`` for tasks and graphs, ``INPUT_CALC`` for other calculations, and ``INPUT_WORK`` for other workflows.
+Returning a stored container from a workflow writes ``RETURN`` links to its members in the same transaction as the root link.
 The additional links use reserved labels and are not separate ports.
 Passing an owned member directly as a process input links that member to the port without linking its owner or changing ownership.
 Processes still reject owned members as direct outputs.

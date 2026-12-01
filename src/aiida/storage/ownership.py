@@ -63,6 +63,7 @@ __all__ = (
     'merge_membership',
     'prepare_membership_deletion',
     'store_container_input_links',
+    'store_container_return_links',
     'store_container_subtree',
     'validate_bulk_node_insert',
     'validate_bulk_node_update',
@@ -531,8 +532,8 @@ def validate_provenance_link_type(value: object) -> None:
 def validate_link_rows(session, node_model, rows: list[dict]) -> None:
     """Reject non-provenance links and disallowed links involving owned nodes.
 
-    Input links may originate at an owned member. Only creation links with reserved
-    member labels may target one.
+    Input links may originate at an owned member. Only creation and return links
+    with reserved member labels may target one.
 
     :raises IntegrityError: on any violation.
     """
@@ -544,7 +545,7 @@ def validate_link_rows(session, node_model, rows: list[dict]) -> None:
         member_link = row.get('label', '').startswith(CONTAINER_MEMBER_LINK_PREFIX)
         if link_type not in input_types:
             endpoints.add(row['input_id'])
-        if not (member_link and link_type == LinkType.CREATE.value):
+        if not (member_link and link_type in (LinkType.CREATE.value, LinkType.RETURN.value)):
             endpoints.add(row['output_id'])
     for endpoint_id in endpoints:
         assert_no_provenance_link_to_owned(session, node_model, endpoint_id=endpoint_id)
@@ -732,12 +733,13 @@ def _members_to_merge(session, node_model, membership_model, link_model, owner, 
                 _create_smarter_in_clause(session, link_model.output_id, owned_ids),
             )
         )
+        input_types = {kind.value for kind in INPUT_LINK_TYPES}
         for source_id, target_id, link_type, label in links:
             # A partial archive may keep a member's provenance without its owner.
             member_id = None
-            if link_type == LinkType.CREATE.value and source_id not in owned:
+            if link_type in (LinkType.CREATE.value, LinkType.RETURN.value) and source_id not in owned:
                 member_id = target_id
-            elif link_type in (LinkType.INPUT_CALC.value, LinkType.INPUT.value) and target_id not in owned:
+            elif link_type in input_types and target_id not in owned:
                 member_id = source_id
             child_uuid = member_uuids.get(member_id)
             if child_uuid is not None and label == _member_link_label(owner.uuid, child_uuid):
@@ -832,21 +834,56 @@ def store_container_subtree(
 
 
 def store_container_input_links(
-    backend: t.Any, *, calculation_id: int, link_type: LinkType, container_ids: set[int], direct_input_ids: set[int]
+    backend: WritableOwnershipBackend,
+    *,
+    process_id: int,
+    container_ids: set[int],
+    direct_input_ids: set[int],
+    link_type: LinkType,
 ) -> None:
-    """Record member dependencies within the transaction storing the calculation's port links.
+    """Record member dependencies in the transaction that stores the process inputs."""
+    _store_container_member_links(
+        backend, process_id=process_id, container_ids=container_ids, linked_ids=direct_input_ids, link_type=link_type
+    )
 
-    Walk membership from each container input, including references. The same member needs only
-    one dependency link, even if its container is passed to several ports. A member already
-    linked through a declared port does not need an extra link.
-    """
+
+def store_container_return_links(backend: WritableOwnershipBackend, *, workflow_id: int, container_id: int) -> None:
+    """Record member returns in the transaction that links the container to the workflow."""
+    # Port links do not replace member links: outputs can be emitted in separate steps.
+    models = backend.get_ownership_write_models()
+    linked_ids = {
+        node_id
+        for (node_id,) in backend.get_session()
+        .query(models.link.output_id)
+        .filter_by(input_id=workflow_id, type=LinkType.RETURN.value)
+        .filter(models.link.label.startswith(CONTAINER_MEMBER_LINK_PREFIX, autoescape=True))
+    }
+    _store_container_member_links(
+        backend,
+        process_id=workflow_id,
+        container_ids={container_id},
+        linked_ids=linked_ids,
+        link_type=LinkType.RETURN,
+    )
+
+
+def _store_container_member_links(
+    backend: WritableOwnershipBackend,
+    *,
+    process_id: int,
+    container_ids: set[int],
+    linked_ids: set[int],
+    link_type: LinkType,
+) -> None:
+    """Walk nested membership, including references, without duplicating existing links."""
     from sqlalchemy.orm import aliased
 
     session = backend.get_session()
-    node_model, membership_model = backend._ownership_models()
+    node_model, membership_model, _ = backend.get_ownership_write_models()
     owner = aliased(node_model)
     frontier = container_ids
-    seen = set(direct_input_ids)
+    expanded = set(container_ids)
+    seen = set(linked_ids)
     rows = []
 
     while frontier:
@@ -859,19 +896,21 @@ def store_container_input_links(
         )
         frontier = set()
         for owner_uuid, member_id, member_uuid, member_type in members:
+            if member_id not in expanded and is_container_node_type(member_type):
+                expanded.add(member_id)
+                frontier.add(member_id)
             if member_id in seen:
                 continue
             seen.add(member_id)
+            source, target = (process_id, member_id) if link_type is LinkType.RETURN else (member_id, process_id)
             rows.append(
                 {
-                    'input_id': member_id,
-                    'output_id': calculation_id,
+                    'input_id': source,
+                    'output_id': target,
                     'type': link_type.value,
                     'label': _member_link_label(owner_uuid, member_uuid),
                 }
             )
-            if is_container_node_type(member_type):
-                frontier.add(member_id)
 
     if rows:
         backend.bulk_insert(EntityTypes.LINK, rows)

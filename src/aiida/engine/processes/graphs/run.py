@@ -94,7 +94,8 @@ def _mistyped_declared_outputs(declared: NamespaceShape, node: Node) -> list[str
 
 def _returned(node: Node) -> dict[str, t.Any]:
     """Read the returned outputs of one loop iteration."""
-    return {entry.link_label: entry.node for entry in node.base.links.get_outgoing(link_type=LinkType.RETURN).all()}
+    links = node.base.links.get_outgoing(link_type=LinkType.RETURN, include_container_members=False)
+    return {entry.link_label: entry.node for entry in links}
 
 
 def _regroup_returned_outputs(body: GraphIR, returned: dict[str, t.Any]) -> dict[str, t.Any]:

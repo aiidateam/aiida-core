@@ -15,12 +15,13 @@ its entries before acting and assert diffs, with premises pinning the snapshot.
 import asyncio
 import contextlib
 import hashlib
+import logging
 import os
 import pathlib
 import subprocess
 import sys
 import typing as t
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from uuid import uuid4
 
 import pytest
@@ -47,6 +48,12 @@ from aiida.manage import get_manager
 from aiida.manage.configuration import Profile
 from aiida.orm.implementation import StorageBackend
 from tests.utils.processes import DummyProcess
+
+TransitionSnapshot: t.TypeAlias = tuple[ProcessState | None, str | None, list[str]]
+CHECKPOINT_FAILURE_MESSAGE: t.Final = (
+    'Exception trying to save checkpoint, this means you will '
+    'not be able to restart in case of a crash until the next successful checkpoint.'
+)
 
 
 class MetadataCheckpointSerializable(CheckpointSerializable):
@@ -1261,3 +1268,86 @@ def test_checkpoint_resumes_under_another_hash_seed(
 
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.splitlines()[-1] == 'finished 0', completed.stderr
+
+
+@pytest.fixture
+def transition_observer(
+    make_process: Callable[..., Process], persister: AiidaCheckpointPersister
+) -> Iterator[tuple[Process, Callable[[], TransitionSnapshot]]]:
+    """Observe committed state on a separate connection during a checkpoint transition."""
+    live = make_process()
+    persister.save_checkpoint(live)
+    storage = live.node.backend
+    observer = type(storage)(profile=storage.profile)
+
+    def snapshot() -> TransitionSnapshot:
+        node = orm.ProcessNode.get_collection(backend=observer).get(pk=live.pid)
+        result = (node.process_state, node.checkpoint, node.base.links.get_outgoing().all_link_labels())
+        observer.get_session().rollback()
+        return result
+
+    try:
+        yield live, snapshot
+    finally:
+        observer.close()
+
+
+def test_failed_creation_checkpoint_finalizes_node(aiida_profile: Profile, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed first checkpoint reraises while leaving the stored node sealed and excepted."""
+    from aiida.engine.processes.exceptions import PersistenceError
+    from aiida.orm.implementation.checkpoint_store import CheckpointStore
+
+    seen: dict[str, str] = {}
+
+    def fail(store: CheckpointStore, *, node_uuid: str, data: t.Any) -> None:
+        seen['uuid'] = node_uuid
+        raise OSError('no disk')
+
+    monkeypatch.setattr(CheckpointStore, 'write', fail)
+    with pytest.raises(PersistenceError, match='no disk'):
+        PaddedWorkChain(inputs={'x': orm.Int(1)})
+
+    node = orm.load_node(seen['uuid'])
+    assert node.process_state == ProcessState.EXCEPTED
+    assert node.exception is not None
+    assert node.is_sealed
+    assert node.checkpoint is None
+
+
+def test_missing_persister_still_allows_pause(
+    transition_observer: tuple[Process, Callable[[], TransitionSnapshot]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pause retains its historical log-and-continue behavior when checkpointing fails."""
+    live, snapshot = transition_observer
+    old = snapshot()
+    monkeypatch.setattr(live.runner, '_persister', None)
+    assert live.pause() is True
+    assert live.paused
+    assert live.node.paused
+    assert snapshot() == old
+
+
+def test_failed_checkpoint_still_allows_pause(
+    transition_observer: tuple[Process, Callable[[], TransitionSnapshot]],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Pausing in the `CREATED` state logs a failed checkpoint save and still pauses."""
+    from aiida.engine.processes.exceptions import PersistenceError
+    from aiida.orm.implementation.checkpoint_store import CheckpointStore
+
+    live, snapshot = transition_observer
+    old = snapshot()
+    assert live.state == ProcessState.CREATED, 'premise: a failed save in this state raises'
+
+    def fail(store: CheckpointStore, **kwargs: t.Any) -> None:
+        raise OSError('publication failed')
+
+    monkeypatch.setattr(CheckpointStore, 'write', fail)
+    assert live.pause() is True
+    assert live.paused
+    assert live.node.paused
+    assert snapshot() == old
+    errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert [record.getMessage() for record in errors] == [CHECKPOINT_FAILURE_MESSAGE]
+    assert isinstance(errors[0].exc_info[1], PersistenceError)

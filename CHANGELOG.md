@@ -125,6 +125,8 @@ Backups must include this directory.
 
 ### Fixes
 
+A failed first checkpoint of a new process now raises to the caller of `run()` or `submit()` and seals the node as excepted, instead of leaving it unsealed in `CREATED`.
+
 ### Deprecations
 
 ## v2.9.1 - 2026-08-27

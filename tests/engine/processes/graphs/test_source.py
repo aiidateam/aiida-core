@@ -225,6 +225,8 @@ def test_defaulted_none_falls_back_to_default() -> None:
         pytest.param(loops.range_float, 'is an integer, not', id='range-float'),
         pytest.param(loops.range_shadow, 'overwrite the wire it shadows', id='range-shadow'),
         pytest.param(loops.range_rebind, 'advances itself', id='range-rebind'),
+        pytest.param(loops.break_else_arm, 'taken arm', id='break-else'),
+        pytest.param(loops.while_else, 'no else', id='while-else'),
         pytest.param(loops.fanout, 'before the loop instead', id='fanout'),
         pytest.param(loops.list_comprehension, 'write out one call per value', id='listcomp'),
         pytest.param(loops.fresh_name_in_loop, 'before the loop instead', id='loop-fresh-name'),

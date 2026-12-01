@@ -410,3 +410,114 @@ def range_rebind() -> int:
         i = add(x=total, y=1)
         total = add(x=total, y=i)
     return total
+
+
+@graph
+def break_on_flag(value: int, flag: bool) -> int:
+    """Exit the loop from a nested branch; the flag checkpoints as loop state."""
+    total = add(x=value, y=1)
+    while is_positive(value=total):
+        if flag:
+            break
+        total = decrement(value=total)
+    return total
+
+
+@graph
+def continue_past_even(value: int) -> int:
+    """Skip even positions; the continue flag resets every pass."""
+    total = add(x=0, y=0)
+    for i in range(0, value):
+        if i % 2 == 0:
+            continue
+        total = add(x=total, y=i)
+    return total
+
+
+@graph
+def nested_break_inner(value: int, rounds: int) -> int:
+    """A break targets the nearest loop; the outer loop keeps running."""
+    total = add(x=0, y=0)
+    count = add(x=rounds, y=0)
+    while is_positive(value=count):
+        for i in range(0, value):
+            if i > 1:
+                break
+            total = add(x=total, y=1)
+        count = decrement(value=count)
+    return total
+
+
+@graph
+def break_never_entered(value: int, running: bool) -> int:
+    """A loop that never runs ignores the jumps in its body."""
+    total = add(x=value, y=0)
+    while running:
+        if is_positive(value=total):
+            break
+        total = decrement(value=total)
+    return total
+
+
+@graph
+def break_countdown(value: int, flag: bool) -> int:
+    """Break out of a plain-name loop; the wrapped test re-checks the flag first."""
+    total = add(x=value, y=1)
+    running = is_positive(value=total)
+    while running:
+        if flag:
+            break
+        total = decrement(value=total)
+        running = is_positive(value=total)
+    return total
+
+
+@graph
+def sum_until(values: list[int], limit: int) -> int:
+    """Add items until the running total passes the limit."""
+    total = add(x=0, y=0)
+    for item in values:
+        total += item
+        if total > limit:
+            break
+    return total
+
+
+@graph
+def break_after_passes(value: int) -> int:
+    """Break once the running total turns positive; earlier passes checkpoint normally."""
+    total = add(x=0, y=0)
+    count = add(x=value, y=0)
+    while is_positive(value=count):
+        count = decrement(value=count)
+        total = add(x=total, y=1)
+        if is_positive(value=total - 1):
+            break
+    return total
+
+
+# rejected at lowering: only the taken arm of an `if` can break or continue.
+@graph
+def break_else_arm(value: int, flag: bool) -> int:
+    """Break from the `else` arm; test the exit first instead."""
+    total = add(x=value, y=1)
+    while is_positive(value=total):
+        if flag:
+            total = decrement(value=total)
+        else:
+            break
+        total = decrement(value=total)
+    return total
+
+
+# rejected at lowering: while loops need a named check and no else.
+@graph
+def while_else(value: int, condition: bool) -> int:
+    """Run an `else` after the loop; loops take no else."""
+    total = add(x=value, y=0)
+    while condition:
+        total = decrement(value=total)
+        condition = is_positive(value=total)
+    else:
+        total = add(x=total, y=1)
+    return total

@@ -56,7 +56,7 @@ The graph body supports:
 * Graph inputs and names bound on an earlier line, such as ``product`` in ``add(x=product, y=z)``, as arguments.
 * Literal numbers, strings, booleans, and ``None`` as arguments, such as ``y=1``.
 * Inline arithmetic (``+``, ``-``, ``*``, ``//``, ``%``, ``/``, unary ``+``/``-``) over numbers, numeric ordering (``<``, ``<=``, ``>``, ``>=``) and equality (``==``, ``!=``) producing booleans, and ``[element for item in values]`` maps over lists, as arguments or assigned names.
-* ``if``, with or without ``elif`` and ``else``, ``while``, and ``for ... in ...`` over a ``list`` wire or ``range(...)``, see :ref:`topics:workflows:graphs:control_flow`.
+* ``if``, with or without ``elif`` and ``else``, ``while``, and ``for ... in ...`` over a ``list`` wire or ``range(...)``, with ``break`` and ``continue`` targeting the nearest enclosing loop, see :ref:`topics:workflows:graphs:control_flow`.
 * One final ``return`` of a name, a field, or a call, or of a ``dict`` of those, possibly nested, with literal string keys.
 * ``.key`` or ``['key']`` to select an output of a multi-output call or a field of a namespace input; ``.result`` on a single-output call is optional.
 * ``a, b = task(...)`` to bind every output of a multi-output call, in declaration order, outside branches; ``while`` and ``for`` bodies rebind unpacked names the same way.
@@ -609,6 +609,23 @@ A ``for`` over ``range(...)`` counts integer positions with one to three bounds,
 Bounds are integer literals, ``int`` wires, or inline integer expressions evaluated once before the loop; a ``range`` object never becomes a graph port, and no eager list of positions ever materializes.
 Negative bounds and steps follow Python semantics, an empty range never enters the body, and a zero step fails the graph like ``range()`` raising ``ValueError``.
 The range position takes a fresh name in each loop and the body must not rebind it, and the bounds stay fixed while the loop runs.
+
+A ``break`` exits the nearest enclosing ``while`` or ``for`` with the state bound so far, and a ``continue`` skips to the next pass; both checkpoint as ordinary boolean loop state, so a restart resumes behind them:
+
+.. code:: python
+
+    @graph
+    def countdown(value: int, stop: bool) -> int:
+        total = add(x=value, y=1)
+        while is_positive(value=total):
+            if stop:
+                break
+            total = decrement(value=total)
+        return total
+
+Code after a jump in the same block runs only when the jump was not taken, so fresh temporaries must be bound before the jump, and unpacked outputs must be bound before it too.
+A lone ``break`` or ``continue`` in the taken arm may guard the work that follows it, but a lone jump in the ``else`` arm asks the author to test the exit first instead.
+A jump with no enclosing ``while`` or ``for`` is a Python syntax error, and loops take no ``else``.
 
 Explicit ordering
 -----------------

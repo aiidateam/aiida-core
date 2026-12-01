@@ -3543,19 +3543,38 @@ def _scope_bindings(body: list[ast.stmt]) -> dict[str, list[ast.expr]]:
     return bindings
 
 
-def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
+def _lower_loop(state: _LoweringState, statement: ast.While, *, jump_flags: tuple[str | None, str | None] | None = None) -> None:
     """Lower a while statement to a resumable loop control task."""
     body: list[ast.stmt] = list(statement.body)
     test: ast.expr = statement.test
+    brk: str | None
+    cont: str | None
+    if jump_flags is None:
+        body, brk, cont = _rewrite_loop_jumps(state, body)
+    else:
+        brk, cont = jump_flags
+    if brk is not None:
+        assert cont is not None
+        # The `continue` flag resets at the end of every pass, after all guarded code;
+        # the test wrapper below re-checks `break` before re-testing the condition, so a
+        # break exits without re-running a task-call test either.
+        body.append(_store_flag(cont, False, statement))
+        not_brk = ast.UnaryOp(op=ast.Not(), operand=ast.Name(id=brk, ctx=ast.Load()))
+        test = ast.BoolOp(op=ast.And(), values=[not_brk, test])
+        ast.copy_location(test, statement)
+        ast.fix_missing_locations(test)
+    # The per-iteration update re-tests the wrapped condition, so a break keeps
+    # clearing the check on every pass; without jumps this is the original test.
+    test_source = test
     if isinstance(test, ast.Call):
         test = _bind_call_condition(state, test=test)
-        update = ast.Assign(targets=[ast.Name(id=test.id, ctx=ast.Store())], value=copy.deepcopy(statement.test))
+        update = ast.Assign(targets=[ast.Name(id=test.id, ctx=ast.Store())], value=copy.deepcopy(test_source))
         ast.copy_location(update, statement.test)
         ast.copy_location(update.targets[0], statement.test)
         body.append(update)
     elif _is_computed_bool(test):
         test = _bind_bool_condition(state, test=test)
-        update = ast.Assign(targets=[ast.Name(id=test.id, ctx=ast.Store())], value=copy.deepcopy(statement.test))
+        update = ast.Assign(targets=[ast.Name(id=test.id, ctx=ast.Store())], value=copy.deepcopy(test_source))
         ast.copy_location(update, statement.test)
         ast.copy_location(update.targets[0], statement.test)
         body.append(update)
@@ -3569,7 +3588,7 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
             msg = 'loop tests decide between two sides, so they must be true or false.'
             _reject(state, node=test, reason=msg)
         test = ast.Name(id=cond, ctx=ast.Load())
-        update = ast.Assign(targets=[ast.Name(id=test.id, ctx=ast.Store())], value=copy.deepcopy(statement.test))
+        update = ast.Assign(targets=[ast.Name(id=test.id, ctx=ast.Store())], value=copy.deepcopy(test_source))
         ast.copy_location(update, statement.test)
         ast.copy_location(update.targets[0], statement.test)
         body.append(update)
@@ -3734,6 +3753,7 @@ def _lower_for(state: _LoweringState, statement: ast.For | ast.AsyncFor) -> None
     index = _fresh_wire(state, 'for_index')
     condition = _fresh_wire(state, 'for_condition')
     state.names[index] = _place_expression(state, expression=literal(0), captures={}, kind=int)
+    user_body, brk, cont = _rewrite_loop_jumps(state, list(statement.body))
     first = _for_condition(index=index, condition=condition, source=statement.iter, location=statement)
     _lower_assignment(state, first)
     selected = ast.Subscript(
@@ -3749,13 +3769,13 @@ def _lower_for(state: _LoweringState, statement: ast.For | ast.AsyncFor) -> None
     refresh = _for_condition(index=index, condition=condition, source=statement.iter, location=statement)
     loop = ast.While(
         test=ast.Name(id=condition, ctx=ast.Load()),
-        body=[item_binding, *statement.body, advance, refresh],
+        body=[item_binding, *user_body, advance, refresh],
         orelse=[],
     )
     ast.copy_location(loop, statement)
     ast.copy_location(loop.test, statement)
     ast.fix_missing_locations(loop)
-    _lower_loop(state, loop)
+    _lower_loop(state, loop, jump_flags=(brk, cont))
 
 
 def _range_int_kind(state: _LoweringState, node: ast.AST, shape: Shape) -> None:
@@ -3922,19 +3942,181 @@ def _lower_for_range(state: _LoweringState, statement: ast.For) -> None:
     index = target
     condition = _fresh_wire(state, 'range_condition')
     state.names[index] = start
+    user_body, brk, cont = _rewrite_loop_jumps(state, list(statement.body))
     first = _range_condition(index=index, condition=condition, stop=stop_name, step=step_name, location=statement)
     _lower_assignment(state, first)
     advance = _range_advance(index=index, step=step_name, location=statement)
     refresh = _range_condition(index=index, condition=condition, stop=stop_name, step=step_name, location=statement)
     loop = ast.While(
         test=ast.Name(id=condition, ctx=ast.Load()),
-        body=[*statement.body, advance, refresh],
+        body=[*user_body, advance, refresh],
         orelse=[],
     )
     ast.copy_location(loop, statement)
     ast.copy_location(loop.test, statement)
     ast.fix_missing_locations(loop)
-    _lower_loop(state, loop)
+    _lower_loop(state, loop, jump_flags=(brk, cont))
+
+
+def _store_flag(name: str, value: bool, location: ast.AST) -> ast.Assign:
+    """Build one loop-flag rebinding for a rewritten jump."""
+    binding = ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=ast.Constant(value=value))
+    ast.copy_location(binding, location)
+    ast.fix_missing_locations(binding)
+    return binding
+
+
+def _guard_stmt(
+    statement: ast.stmt, *, brk: str, cont: str, armed_brk: bool, armed_cont: bool, location: ast.AST
+) -> ast.If:
+    """Guard one statement after a jump, skipping it once the flag is set."""
+
+    def load(name: str) -> ast.expr:
+        flag = ast.Name(id=name, ctx=ast.Load())
+        return ast.UnaryOp(op=ast.Not(), operand=flag)
+
+    parts = [load(brk)] if armed_brk else []
+    parts += [load(cont)] if armed_cont else []
+    assert parts
+    test: ast.expr = parts[0] if len(parts) == 1 else ast.BoolOp(op=ast.And(), values=parts)
+    guard = ast.If(test=test, body=[statement], orelse=[])
+    ast.copy_location(guard, location)
+    ast.fix_missing_locations(guard)
+    return guard
+
+
+def _block_may_jump(body: list[ast.stmt]) -> bool:
+    """Return whether a loop-level block holds a jump to its nearest loop.
+
+    Nested loops vet their own jumps when they lower, so they stay out of this scope;
+    branch arms share it, so they join the walk.
+    """
+    for node in body:
+        if isinstance(node, (ast.Break, ast.Continue)):
+            return True
+        if isinstance(node, ast.If) and (_block_may_jump(node.body) or _block_may_jump(node.orelse)):
+            return True
+    return False
+
+
+def _is_flag_set(statements: list[ast.stmt], brk: str, cont: str) -> str | None:
+    """Return the loop flag a rewritten arm sets alone, or `None` for other shapes."""
+    if len(statements) != 1:
+        return None
+    (only,) = statements
+    if (
+        isinstance(only, ast.Assign)
+        and len(only.targets) == 1
+        and isinstance(only.targets[0], ast.Name)
+        and only.targets[0].id in (brk, cont)
+        and isinstance(only.value, ast.Constant)
+        and only.value.value is True
+    ):
+        return only.targets[0].id
+    return None
+
+
+def _xform_block(
+    state: _LoweringState, statements: list[ast.stmt], *, brk: str, cont: str
+) -> tuple[list[ast.stmt], bool, bool]:
+    """Rewrite one loop-level block, replacing jumps with flag sets.
+
+    Statements after a jump run only when the flag is still clear; a jump inside a
+    branch arm arms the flag for the statements after the whole `if`. Returns the
+    rewritten block and whether it may set each flag.
+    """
+    out: list[ast.stmt] = []
+    armed_brk = armed_cont = False
+    may_brk = may_cont = False
+    for statement in statements:
+        if isinstance(statement, (ast.Break, ast.Continue)):
+            flag = brk if isinstance(statement, ast.Break) else cont
+            out.append(_store_flag(flag, True, statement))
+            if flag == brk:
+                armed_brk = may_brk = True
+            else:
+                armed_cont = may_cont = True
+            continue
+        produced: list[ast.stmt] = [statement]
+        stmt_brk = stmt_cont = False
+        if isinstance(statement, ast.If):
+            produced, stmt_brk, stmt_cont = _xform_if(state, statement, brk=brk, cont=cont)
+            if armed_brk or armed_cont:
+                produced = [
+                    _guard_stmt(item, brk=brk, cont=cont, armed_brk=armed_brk, armed_cont=armed_cont, location=item)
+                    for item in produced
+                ]
+        elif armed_brk or armed_cont:
+            produced = [
+                _guard_stmt(statement, brk=brk, cont=cont, armed_brk=armed_brk, armed_cont=armed_cont, location=statement)
+            ]
+        out.extend(produced)
+        if stmt_brk:
+            armed_brk = may_brk = True
+        if stmt_cont:
+            armed_cont = may_cont = True
+    return out, may_brk, may_cont
+
+
+def _xform_if(state: _LoweringState, statement: ast.If, *, brk: str, cont: str) -> tuple[list[ast.stmt], bool, bool]:
+    """Rewrite one loop-level branch, hoisting a lone jump arm out as guarded siblings.
+
+    `if done: break` with work in the `else` becomes the flag set plus the work
+    guarded by the still-clear flag; a lone jump in the `else` instead asks the
+    author to test the exit first. Returns the replacement statements and whether
+    they may set each flag.
+    """
+    body, body_brk, body_cont = _xform_block(state, statement.body, brk=brk, cont=cont)
+    orelse, else_brk, else_cont = _xform_block(state, statement.orelse, brk=brk, cont=cont)
+    taken = _is_flag_set(body, brk, cont)
+    skipped = _is_flag_set(orelse, brk, cont)
+    if taken is not None and skipped is not None:
+        if taken != skipped:
+            msg = (
+                'an `if` cannot break on one side and continue on the other, so the loop keeps one exit test; '
+                + 'collect the exits before the `if` instead'
+            )
+            _reject(state, node=statement, reason=msg)
+        # Both arms set the same flag, so the branch agrees like any other.
+    elif taken is not None and statement.orelse:
+        head = ast.If(test=statement.test, body=body, orelse=[])
+        ast.copy_location(head, statement)
+        ast.fix_missing_locations(head)
+        guarded = [
+            _guard_stmt(item, brk=brk, cont=cont, armed_brk=taken == brk, armed_cont=taken == cont, location=item)
+            for item in orelse
+        ]
+        return [head, *guarded], True, body_cont or else_cont
+    elif skipped is not None:
+        msg = (
+            'only the taken arm of an `if` can break or continue, so the loop keeps one exit test; '
+            + 'test the exit first instead, like `if done: break`, with the work after the `if`'
+        )
+        _reject(state, node=statement, reason=msg)
+    kept = ast.If(test=statement.test, body=body, orelse=orelse)
+    ast.copy_location(kept, statement)
+    ast.fix_missing_locations(kept)
+    return [kept], body_brk or else_brk, body_cont or else_cont
+
+
+def _rewrite_loop_jumps(
+    state: _LoweringState, body: list[ast.stmt]
+) -> tuple[list[ast.stmt], str | None, str | None]:
+    """Rewrite `break`/`continue` at one loop level to flag sets with guarded siblings.
+
+    The flags start clear before the loop and checkpoint as ordinary boolean loop
+    state; the caller wraps the loop test with `not break` and resets `continue`
+    at the end of each pass. Returns the rewritten body and the flag names, or the
+    body unchanged with no flags when it holds no jump to this loop.
+    """
+    if not _block_may_jump(body):
+        return body, None, None
+    brk = _fresh_wire(state, 'loop_break')
+    cont = _fresh_wire(state, 'loop_continue')
+    state.names[brk] = _place_expression(state, expression=literal(False), captures={}, kind=bool)
+    state.names[cont] = _place_expression(state, expression=literal(False), captures={}, kind=bool)
+    rewritten, _, _ = _xform_block(state, body, brk=brk, cont=cont)
+    return rewritten, brk, cont
 
 
 def _walk_region(statements: list[ast.stmt]) -> Iterator[ast.AST]:

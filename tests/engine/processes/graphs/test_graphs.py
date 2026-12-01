@@ -662,6 +662,141 @@ def test_augassign_branch_runs(flag: bool) -> None:
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 @pytest.mark.parametrize(
+    'limit, expected',
+    [
+        pytest.param(5, 6, id='midway'),
+        pytest.param(100, 10, id='full-scan'),
+        pytest.param(0, 1, id='first-pass'),
+    ],
+)
+def test_sum_until_breaks(limit: int, expected: int) -> None:
+    """An augmented update plus `break` carries the total bound so far."""
+    outputs, node = run_get_node(loops.sum_until, values=[1, 2, 3, 4], limit=limit)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize('flag, expected', [pytest.param(True, 6, id='break'), pytest.param(False, 0, id='drain')])
+def test_break_exits_loop(flag: bool, expected: int) -> None:
+    """A `break` in a nested branch exits with the state bound so far."""
+    outputs, node = run_get_node(loops.break_on_flag, value=5, flag=flag)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_continue_skips_passes() -> None:
+    """A `continue` skips the rest of its pass and resets for the next one."""
+    outputs, node = run_get_node(loops.continue_past_even, value=5)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 4
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_break_targets_nearest_loop() -> None:
+    """A `break` in a nested loop leaves the outer loop running."""
+    outputs, node = run_get_node(loops.nested_break_inner, value=5, rounds=3)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 6
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_jump_in_never_entered_loop() -> None:
+    """A loop that never runs ignores the jumps in its body."""
+    outputs, node = run_get_node(loops.break_never_entered, value=5, running=False)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 5
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_break_after_passes_runs() -> None:
+    """A `break` after two passes returns the state carried that far."""
+    outputs, node = run_get_node(loops.break_after_passes, value=5)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 2
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize('flag, expected', [pytest.param(True, 6, id='break'), pytest.param(False, 0, id='drain')])
+def test_break_plain_condition(flag: bool, expected: int) -> None:
+    """A `break` in a plain-name loop exits with the state bound so far."""
+    outputs, node = run_get_node(loops.break_countdown, value=5, flag=flag)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_break_resumes_from_checkpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A rebuilt run continues past a stored pass and honors a later `break`."""
+    import aiida.engine.processes.graphs.run as run_module
+    from aiida.engine.processes.graphs.ir import BranchControl, LoopControl
+    from aiida.engine.processes.graphs.shapes import LeafShape, NamespaceShape
+
+    class _Base:
+        attributes: dict[str, t.Any] = {}
+
+    spec = loops.break_countdown.build()
+    [loop] = [task for task in spec.tasks if isinstance(task, LoopControl)]
+    [condition] = [task for task in spec.tasks if isinstance(task, BranchControl)]
+    shapes = dict(loop.body.input_shape.fields)
+    go = loop.condition_port
+
+    def sample(name: str) -> t.Any:
+        shape = shapes[name]
+        if isinstance(shape, NamespaceShape):
+            return name in (go, 'running')
+        assert isinstance(shape, LeafShape)
+        if (shape.types or ()) and all(issubclass(kind, (bool, Bool)) for kind in shape.types or ()):
+            return name in (go, 'running')
+        return 1
+
+    state = GraphRun(spec, given={'value': 5, 'flag': False})
+    assert [start.instance for start in state.step().starts] == ['add']
+
+    class _FinishedCall:
+        is_finished_ok = True
+        is_failed = False
+        pk = 111
+        outputs = {'result': Int(6).store()}
+
+    monkeypatch.setattr(run_module, 'load_node', lambda _pk: _FinishedCall())
+    state.completed('add', 111)
+    assert [start.instance for start in state.step().starts] == ['is_positive']
+
+    class _FinishedCheck:
+        is_finished_ok = True
+        is_failed = False
+        pk = 113
+        base = _Base()
+        outputs = {'result': Bool(True).store()}
+
+    monkeypatch.setattr(run_module, 'load_node', lambda _pk: _FinishedCheck())
+    state.completed('is_positive', 113)
+    assert [start.instance for start in state.step().starts] == [condition.name]
+    state.completed(condition.name, 114)
+    monkeypatch.setattr(run_module, '_returned', lambda _node: {'result': True})
+    [iteration] = [start.instance for start in state.step().starts]
+    assert iteration == f'{loop.name}_iteration_0'
+    finished = orm.GraphNode().store()
+    finished.set_process_state('finished')
+    finished.set_exit_status(0)
+    monkeypatch.setattr(run_module, '_returned', lambda _node: {name: sample(name) for name in shapes})
+    state.completed(iteration, 115)
+    resumed = GraphRun.from_dict(spec, given={'value': 5, 'flag': False}, data=state.to_dict())
+    [next_iteration] = [start.instance for start in resumed.step().starts]
+    assert next_iteration == f'{loop.name}_iteration_1'
+    monkeypatch.setattr(
+        run_module, '_returned', lambda _node: {name: (False if name == go else sample(name)) for name in shapes}
+    )
+    resumed.completed(next_iteration, 116)
+    finished_run = GraphRun.from_dict(spec, given={'value': 5, 'flag': False}, data=resumed.to_dict())
+    assert finished_run.step().starts == []
+    assert loop.name in finished_run.finished
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
     'declaration, expected',
     [
         pytest.param(loops.repeat_three, 3, id='count'),

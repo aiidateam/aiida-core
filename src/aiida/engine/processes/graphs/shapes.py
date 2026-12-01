@@ -49,9 +49,10 @@ class _ValueShape:
 
 @dataclass(frozen=True, kw_only=True)
 class LeafShape(_ValueShape):
-    """One value with optional valid types."""
+    """One value with optional valid types and an optional member contract."""
 
     types: tuple[type, ...] | None = None
+    element: Shape | None = None
     mutable: bool = False
 
 
@@ -193,6 +194,18 @@ def _forwarded_shape(
     return _without_excluded(shape, exclude)
 
 
+def _element_shape(annotation: t.Any) -> Shape | None:
+    """Return the member contract of a `list[T]` or `dict[str, T]` declaration, if any."""
+    bare = _without_marks(annotation)
+    origin = t.get_origin(bare)
+    arguments = t.get_args(bare)
+    if origin is list and len(arguments) == 1:
+        return shape_for_annotation(arguments[0])
+    if origin is dict and len(arguments) == 2 and arguments[0] is str:
+        return shape_for_annotation(arguments[1])
+    return None
+
+
 def shape_for_annotation(
     annotation: object,
     *,
@@ -221,6 +234,7 @@ def shape_for_annotation(
     if fields is None:
         return LeafShape(
             types=_infer_runtime_types(annotation) or None,
+            element=_element_shape(annotation),
             required=required,
             default=default,
             help=resolved_help,
@@ -291,6 +305,8 @@ def dump_shape(shape: Shape, *, defaults: bool = True) -> dict[str, t.Any]:
         )
         if shape.mutable:
             result['mutable'] = True
+        if shape.element is not None:
+            result['element'] = dump_shape(shape.element, defaults=defaults)
     elif isinstance(shape, NamespaceShape):
         result.update(
             kind='namespace', fields={name: dump_shape(field, defaults=defaults) for name, field in shape.fields}
@@ -315,11 +331,13 @@ def load_shape(data: Mapping[str, t.Any]) -> Shape:
         if not isinstance(mutable, bool):
             msg = 'shape declarations require a boolean mutable flag.'
             raise GraphTypeCheckError(msg)
+        element_data = data.get('element')
         return LeafShape(
             mutable=mutable,
             types=None
             if types is None
             else tuple(type(None) if kind is None else get_object_loader().load_object(kind) for kind in types),
+            element=load_shape(element_data) if element_data is not None else None,
             required=required,
             help=help,
             default=default,

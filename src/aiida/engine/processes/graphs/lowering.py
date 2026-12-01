@@ -1991,6 +1991,8 @@ def _sum_source_kind(state: _LoweringState, node: ast.expr, reference: _Referenc
             + 'pass any other collection through a task instead'
         )
         _reject(state, node=node, reason=msg)
+    if isinstance(reference.shape, LeafShape) and (_kind := _scalar_element_kind(reference.shape)) is not None:
+        return _kind
     annotation = state.definition.hints.get(reference.port)
     if t.get_origin(annotation) is list:
         args = t.get_args(annotation)
@@ -2199,6 +2201,27 @@ def _is_comprehension(node: ast.expr) -> bool:
     return isinstance(node, ast.ListComp)
 
 
+def _scalar_element_kind(shape: Shape) -> type[int] | type[float] | None:
+    """Return the `int`/`float` member kind of a `list[T]` element contract, if it names one."""
+    if not isinstance(shape, LeafShape) or not isinstance(shape.element, LeafShape):
+        return None
+    types = shape.element.types
+    if not types:
+        return None
+    from aiida.orm import Float as _Float
+    from aiida.orm import Int as _Int
+
+    kinds: set[type[int] | type[float]] = set()
+    for option in types:
+        if option is int or (inspect.isclass(option) and issubclass(option, _Int)):
+            kinds.add(int)
+        elif option is float or (inspect.isclass(option) and issubclass(option, _Float)):
+            kinds.add(float)
+        else:
+            return None
+    return next(iter(kinds)) if len(kinds) == 1 else None
+
+
 def _comprehension_source_kind(state: _LoweringState, node: ast.expr, reference: _Reference) -> type[int] | type[float]:
     """Return the element kind of a comprehension source: a `list[T]` graph input or an earlier map."""
     if reference.task is not None:
@@ -2214,6 +2237,8 @@ def _comprehension_source_kind(state: _LoweringState, node: ast.expr, reference:
             + 'pass any other collection through a task instead'
         )
         _reject(state, node=node, reason=msg)
+    if isinstance(reference.shape, LeafShape) and (_kind := _scalar_element_kind(reference.shape)) is not None:
+        return _kind
     annotation = state.definition.hints.get(reference.port)
     if t.get_origin(annotation) is list:
         args = t.get_args(annotation)

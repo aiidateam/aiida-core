@@ -26,6 +26,12 @@ def echo_bool(value: bool) -> bool:
     return value
 
 
+@task
+def echo_float(value: float) -> float:
+    """Return one float, recording an inline division as task provenance."""
+    return value
+
+
 @graph
 def gt_flag(x: int, y: int) -> bool:
     """Inline `>` passed to an explicit task."""
@@ -418,3 +424,22 @@ def loop_conditional(value: int, flag: bool) -> int:
     while is_positive(value=total) if flag else False:
         total = decrement(value=total)
     return total
+
+
+@graph
+def truediv_op(x: int, y: int) -> float:
+    """Inline `/` promoting `int` operands to `float` for an explicit task."""
+    return echo_float(value=x / y)
+
+
+@graph
+def truediv_mixed(x: int, y: float) -> float:
+    """Inline `/` mixing `int` and `float` operands."""
+    total = x / y
+    return echo_float(value=total)
+
+
+@graph
+def div_by_zero(x: int) -> float:
+    """Division by zero builds but fails at runtime with a task hint."""
+    return echo_float(value=x / 0)

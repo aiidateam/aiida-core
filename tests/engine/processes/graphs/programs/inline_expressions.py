@@ -130,7 +130,7 @@ def reject_mixed_types(x: int, name: str) -> int:
 
 @graph
 def reject_div(x: int) -> int:
-    """True division stays in tasks."""
+    """True division promotes to `float`, which cannot feed an `int` port."""
     return add(x=x / 2, y=0)
 
 

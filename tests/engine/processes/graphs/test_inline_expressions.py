@@ -92,7 +92,7 @@ def test_nesting_and_mixed_types_run(declaration, inputs, expected) -> None:
         pytest.param(inline_expressions.reject_nullable, 'nullable', id='nullable'),
         pytest.param(inline_expressions.reject_unknown, 'known `int` or `float`', id='unknown'),
         pytest.param(inline_expressions.reject_mixed_types, 'not `str`', id='incompatible'),
-        pytest.param(inline_expressions.reject_div, 'true division `/`', id='div'),
+        pytest.param(inline_expressions.reject_div, 'cannot feed', id='div'),
         pytest.param(inline_expressions.reject_pow, 'powers', id='pow'),
         pytest.param(inline_expressions.reject_nested_call, 'on its own line first', id='nested-call'),
         pytest.param(inline_expressions.reject_direct, 'cannot return them directly', id='direct-return'),
@@ -101,7 +101,7 @@ def test_nesting_and_mixed_types_run(declaration, inputs, expected) -> None:
 )
 def test_static_rejection(declaration, message) -> None:
     """Unsupported operators and operands fail at build time with a source diagnostic."""
-    with pytest.raises(GraphLanguageError, match=message):
+    with pytest.raises((GraphLanguageError, GraphTypeCheckError), match=message):
         declaration.build()
 
 

@@ -362,6 +362,33 @@ def test_loop_conditional() -> None:
     assert outputs['result'].value == 2
 
 
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'declaration, inputs, expected',
+    [
+        pytest.param(scalar_batch1.truediv_op, {'x': 7, 'y': 2}, 3.5, id='int-promotes'),
+        pytest.param(scalar_batch1.truediv_mixed, {'x': 7, 'y': 2.0}, 3.5, id='mixed'),
+    ],
+)
+def test_truediv_runs(declaration, inputs, expected) -> None:
+    """True division lowers to one expression step with float promotion and finite results."""
+    template = declaration.build()
+    assert len(_expressions(template)) == 1
+    outputs, node = run_get_node(declaration, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+    assert len(node.called) == 1
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_truediv_zero_fails() -> None:
+    """Division by zero fails at runtime with a task hint, preserving finite semantics."""
+    from aiida.common.exceptions import GraphRuntimeError
+
+    with pytest.raises(GraphRuntimeError, match='put this calculation in a task'):
+        run_get_node(scalar_batch1.div_by_zero, x=1)
+
+
 @pytest.mark.parametrize(
     'declaration, message',
     [

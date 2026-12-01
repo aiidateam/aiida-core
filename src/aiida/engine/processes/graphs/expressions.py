@@ -69,9 +69,9 @@ class UnaryOperation:
 
 @dataclass(frozen=True, kw_only=True)
 class BinaryOperation:
-    """A binary `+`, `-`, `*`, `//`, or `%` over two numeric operands."""
+    """A binary `+`, `-`, `*`, `//`, `%`, or `/` over two numeric operands."""
 
-    op: t.Literal['add', 'sub', 'mul', 'floordiv', 'mod']
+    op: t.Literal['add', 'sub', 'mul', 'floordiv', 'mod', 'truediv']
     left: Expression
     right: Expression
 
@@ -198,7 +198,10 @@ def load_expression(data: Mapping[str, t.Any]) -> Expression:
             raise GraphTypeCheckError(msg)
         return UnaryOperation(op=data['op'], operand=load_expression(operand))
     if kind == 'binary':
-        if data.get('op') not in ('add', 'sub', 'mul', 'floordiv', 'mod') or 'left' not in data or 'right' not in data:
+        if data.get('op') not in ('add', 'sub', 'mul', 'floordiv', 'mod', 'truediv'):
+            msg = 'malformed binary expression declaration.'
+            raise GraphTypeCheckError(msg)
+        if 'left' not in data or 'right' not in data:
             msg = 'malformed binary expression declaration.'
             raise GraphTypeCheckError(msg)
         left, right = data['left'], data['right']
@@ -398,6 +401,8 @@ def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t
                 return _check_finite(left * right)
             if expression.op == 'floordiv':
                 return _check_finite(left // right)
+            if expression.op == 'truediv':
+                return _check_finite(left / right)
             return _check_finite(left % right)
         except (ZeroDivisionError, OverflowError) as exception:
             msg = f'inline arithmetic failed: {exception}; put this calculation in a task instead.'

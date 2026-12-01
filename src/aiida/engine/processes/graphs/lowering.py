@@ -688,12 +688,13 @@ def _lower_return_value(state: _LoweringState, expression: ast.expr) -> _Referen
     return _lower_return_leaf(state, expression)
 
 
-_ARITHMETIC_BINOPS: dict[type[ast.operator], t.Literal['add', 'sub', 'mul', 'floordiv', 'mod']] = {
+_ARITHMETIC_BINOPS: dict[type[ast.operator], t.Literal['add', 'sub', 'mul', 'floordiv', 'mod', 'truediv']] = {
     ast.Add: 'add',
     ast.Sub: 'sub',
     ast.Mult: 'mul',
     ast.FloorDiv: 'floordiv',
     ast.Mod: 'mod',
+    ast.Div: 'truediv',
 }
 
 
@@ -1365,16 +1366,16 @@ def _lower_inline_expression(
         return UnaryOperation(op='pos' if isinstance(node.op, ast.UAdd) else 'neg', operand=operand), kind
     if isinstance(node, ast.BinOp):
         if type(node.op) not in _ARITHMETIC_BINOPS:
-            if isinstance(node.op, ast.Div):
-                msg = 'true division `/` is not supported inline; put this calculation in a task instead.'
-            elif isinstance(node.op, ast.Pow):
+            if isinstance(node.op, ast.Pow):
                 msg = 'powers `**` are not supported inline; put this calculation in a task instead.'
             else:
-                msg = 'only `+`, `-`, `*`, `//`, and `%` run inline; put this calculation in a task instead.'
+                msg = 'only `+`, `-`, `*`, `//`, `%`, and `/` run inline; put this calculation in a task instead.'
             _reject(state, node=node, reason=msg)
         left, left_kind = _lower_inline_expression(state, node.left, item, captures)
         right, right_kind = _lower_inline_expression(state, node.right, item, captures)
         op = _ARITHMETIC_BINOPS[type(node.op)]
+        if op == 'truediv':
+            return BinaryOperation(op=op, left=left, right=right), float
         return BinaryOperation(op=op, left=left, right=right), (
             int if left_kind is int and right_kind is int else float
         )

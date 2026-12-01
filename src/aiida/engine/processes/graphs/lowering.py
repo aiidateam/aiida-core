@@ -60,12 +60,14 @@ from aiida.engine.processes.graphs.ir import (
     ExpressionTask,
     GraphIR,
     LoopControl,
+    MapControl,
     OutputTree,
     ProcessTask,
     Route,
     SubgraphTask,
     TaskIR,
 )
+from aiida.engine.processes.graphs.par_map import par_map
 from aiida.engine.processes.graphs.process import GraphProcess
 from aiida.engine.processes.graphs.shapes import (
     Forward,
@@ -88,7 +90,7 @@ from aiida.engine.processes.ports import _node_type
 from aiida.engine.processes.workchains.workchain import WorkChain
 from aiida.orm import Bool, Float, Int
 
-__all__ = ('Forward', 'GraphHandle', 'dataflow', 'graph', 'task')
+__all__ = ('Forward', 'GraphHandle', 'dataflow', 'graph', 'par_map', 'task')
 
 P = t.ParamSpec('P')
 R = t.TypeVar('R')
@@ -267,7 +269,9 @@ class _LoweringState:
 
     definition: _SourceDefinition
     stack: tuple[str, ...]
-    tasks: list[ProcessTask | SubgraphTask | BranchControl | LoopControl | ExpressionTask] = field(default_factory=list)
+    tasks: list[ProcessTask | SubgraphTask | BranchControl | LoopControl | ExpressionTask | MapControl] = field(
+        default_factory=list
+    )
     dependencies: list[Dependency] = field(default_factory=list)
     inputs: dict[str, list[Route]] = field(default_factory=dict)
     input_shapes: dict[str, Shape] = field(default_factory=dict)
@@ -3078,13 +3082,10 @@ def _lower_augassign(state: _LoweringState, statement: ast.AugAssign, *, rebind:
             )
             _reject(state, node=statement, reason=msg)
         msg = (
-            'a name cannot be reassigned at the graph level; '
-            + 'assign each result a new name instead of reusing one'
+            'a name cannot be reassigned at the graph level; ' + 'assign each result a new name instead of reusing one'
         )
         _reject(state, node=statement, reason=msg)
-    combined = ast.BinOp(
-        left=ast.Name(id=name, ctx=ast.Load()), op=statement.op, right=statement.value
-    )
+    combined = ast.BinOp(left=ast.Name(id=name, ctx=ast.Load()), op=statement.op, right=statement.value)
     ast.copy_location(combined, statement)
     ast.copy_location(combined.left, statement.target)
     ast.fix_missing_locations(combined)
@@ -3648,11 +3649,7 @@ def _peek_shape(state: _LoweringState, node: ast.expr) -> Shape | None:
             except KeyError:
                 return None
         return None
-    if (
-        isinstance(node, ast.Subscript)
-        and isinstance(node.slice, ast.Constant)
-        and isinstance(node.slice.value, str)
-    ):
+    if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
         base = _peek_shape(state, node.value)
         if isinstance(base, NamespaceShape):
             try:
@@ -3731,7 +3728,9 @@ def _scope_bindings(body: list[ast.stmt]) -> dict[str, list[ast.expr]]:
     return bindings
 
 
-def _lower_loop(state: _LoweringState, statement: ast.While, *, jump_flags: tuple[str | None, str | None] | None = None) -> None:
+def _lower_loop(
+    state: _LoweringState, statement: ast.While, *, jump_flags: tuple[str | None, str | None] | None = None
+) -> None:
     """Lower a while statement to a resumable loop control task."""
     body: list[ast.stmt] = list(statement.body)
     test: ast.expr = statement.test
@@ -3880,9 +3879,7 @@ def _for_element_shape(state: _LoweringState, node: ast.AST, reference: _Referen
 def _for_condition(*, index: str, condition: str, source: ast.expr, location: ast.AST) -> ast.Assign:
     """Build one `condition = index < len(source)` rebinding for a for-loop condition."""
     length = ast.Call(func=ast.Name(id='len', ctx=ast.Load()), args=[copy.deepcopy(source)], keywords=[])
-    test = ast.Compare(
-        left=ast.Name(id=index, ctx=ast.Load()), ops=[ast.Lt()], comparators=[length]
-    )
+    test = ast.Compare(left=ast.Name(id=index, ctx=ast.Load()), ops=[ast.Lt()], comparators=[length])
     binding = ast.Assign(targets=[ast.Name(id=condition, ctx=ast.Store())], value=test)
     ast.copy_location(length, location)
     ast.copy_location(test, location)
@@ -3958,9 +3955,7 @@ def _lower_for(state: _LoweringState, statement: ast.For | ast.AsyncFor) -> None
     item_binding = ast.Assign(targets=[ast.Name(id=target, ctx=ast.Store())], value=selected)
     advance = ast.Assign(
         targets=[ast.Name(id=index, ctx=ast.Store())],
-        value=ast.BinOp(
-            left=ast.Name(id=index, ctx=ast.Load()), op=ast.Add(), right=ast.Constant(value=1)
-        ),
+        value=ast.BinOp(left=ast.Name(id=index, ctx=ast.Load()), op=ast.Add(), right=ast.Constant(value=1)),
     )
     refresh = _for_condition(index=index, condition=condition, source=statement.iter, location=statement)
     loop = ast.While(
@@ -4257,7 +4252,9 @@ def _xform_block(
                 ]
         elif armed_brk or armed_cont:
             produced = [
-                _guard_stmt(statement, brk=brk, cont=cont, armed_brk=armed_brk, armed_cont=armed_cont, location=statement)
+                _guard_stmt(
+                    statement, brk=brk, cont=cont, armed_brk=armed_brk, armed_cont=armed_cont, location=statement
+                )
             ]
         out.extend(produced)
         if stmt_brk:
@@ -4308,9 +4305,7 @@ def _xform_if(state: _LoweringState, statement: ast.If, *, brk: str, cont: str) 
     return [kept], body_brk or else_brk, body_cont or else_cont
 
 
-def _rewrite_loop_jumps(
-    state: _LoweringState, body: list[ast.stmt]
-) -> tuple[list[ast.stmt], str | None, str | None]:
+def _rewrite_loop_jumps(state: _LoweringState, body: list[ast.stmt]) -> tuple[list[ast.stmt], str | None, str | None]:
     """Rewrite `break`/`continue` at one loop level to flag sets with guarded siblings.
 
     The flags start clear before the loop and checkpoint as ordinary boolean loop
@@ -4539,13 +4534,46 @@ def _assigned_names(statements: list[ast.stmt]) -> set[str]:
     }
 
 
+def _is_par_map_call(state: _LoweringState, node: ast.Call) -> bool:
+    """Return whether a region call targets the `par_map` authoring operation, without rejecting."""
+    from aiida.engine.processes.graphs.par_map import par_map as _par_map
+
+    try:
+        if isinstance(node.func, ast.Attribute):
+            target, _ = _resolve_dotted(state, expression=node)
+            return target is _par_map
+        if isinstance(node.func, ast.Name):
+            return state.definition.function.__globals__.get(node.func.id) is _par_map
+    except GraphLanguageError:
+        return False
+    return False
+
+
+def _par_map_callable_expr(node: ast.Call) -> ast.expr | None:
+    """Return the mapped callable expression of a `par_map` call, without validating the collection."""
+    if node.args:
+        return node.args[0]
+    for keyword in node.keywords:
+        if keyword.arg == 'func':
+            return keyword.value
+    return None
+
+
 def _callee_ids(state: _LoweringState, statements: list[ast.stmt], enclosing: Mapping[str, _Reference]) -> set[int]:
-    """Return the identities of called expressions and unshadowed module bases."""
+    """Return the identities of called expressions, unshadowed module bases, and mapped callables."""
     callees: set[int] = set()
     for node in _walk_region(statements):
         if not isinstance(node, ast.Call):
             continue
         callees.add(id(node.func))
+        if _is_par_map_call(state, node):
+            callable_expr = _par_map_callable_expr(node)
+            if isinstance(callable_expr, ast.Name):
+                callees.add(id(callable_expr))
+            elif isinstance(callable_expr, ast.Attribute):
+                for inner in ast.walk(callable_expr):
+                    if isinstance(inner, ast.Name) and isinstance(inner.ctx, ast.Load) and inner.id not in enclosing:
+                        callees.add(id(inner))
         if _is_partial_call(state, node):
             # Only the bound target resolves as a declaration; fixed values are
             # ordinary wires and stay readable as region inputs.
@@ -4985,9 +5013,7 @@ def _resolve_partial_target(
         if target is None and label in vars(builtins):
             msg = f'only registered declarations carry provenance; built-in {label!r}: wrap it in a task instead'
         elif target is None and label not in namespace:
-            msg = (
-                'calls must name an importable declaration; ' + f'unknown name {label!r}; check the spelling instead'
-            )
+            msg = 'calls must name an importable declaration; ' + f'unknown name {label!r}; check the spelling instead'
         else:
             msg = (
                 'only registered declarations carry port contracts; '
@@ -5029,10 +5055,7 @@ def _resolve_partial_base(state: _LoweringState, expression: ast.expr) -> tuple[
         dotted = '.'.join([node.id, *reversed(parts)])
         target = namespace.get(node.id)
         if target is None:
-            msg = (
-                'calls must name an importable declaration; '
-                + f'unknown name {dotted!r}; check the spelling instead'
-            )
+            msg = 'calls must name an importable declaration; ' + f'unknown name {dotted!r}; check the spelling instead'
             _reject(state, node=expression, reason=msg)
         if not inspect.ismodule(target):
             msg = (
@@ -5397,6 +5420,169 @@ def _solved_spec(
     return replace(spec, declared_outputs=narrowed)
 
 
+def _resolves_to_par_map(state: _LoweringState, expression: ast.Call, name: str) -> bool:
+    """Return whether a call targets the `par_map` authoring operation."""
+    from aiida.engine.processes.graphs.par_map import par_map as _par_map
+
+    if isinstance(expression.func, ast.Attribute):
+        target, _ = _resolve_dotted(state, expression=expression)
+        return target is _par_map
+    return state.definition.function.__globals__.get(name) is _par_map
+
+
+def _lower_par_map(state: _LoweringState, expression: ast.Call) -> _Reference:
+    """Place a fan-out map over an owned container."""
+    from aiida.orm.nodes.data.container import DataDict as _DataDict
+    from aiida.orm.nodes.data.container import DataList as _DataList
+
+    func_expr, collection_expr, after_keyword = _bind_par_map_arguments(state, expression=expression)
+    target = _resolve_par_map_callable(state, expression=func_expr)
+    if isinstance(func_expr, ast.Attribute):
+        call_name = func_expr.attr
+    else:
+        assert isinstance(func_expr, ast.Name)
+        call_name = func_expr.id
+    if isinstance(target, CalcJobTaskHandle):
+        msg = (
+            'maps dispatch one child per element with shared inputs, so per-item launch metadata has no placement '
+            f'to key by; `CalcJob` task `{call_name}` cannot run under `par_map`; map a task function, '
+            'a `WorkChain`, or a nested graph instead'
+        )
+        _reject(state, node=func_expr, reason=msg)
+    if isinstance(target, GraphHandle):
+        mapped_body: GraphIR | None = _lower_graph(target, stack=state.stack)
+        mapped_spec: TaskIR | None = None
+    else:
+        mapped_body = None
+        mapped_spec = target._task_spec
+    _check_par_map_callable(state, node=func_expr, label=call_name, spec=mapped_spec, body=mapped_body)
+    collection = _lower_value(state, collection_expr)
+    container = _check_par_map_collection(state, node=collection_expr, value=collection)
+    instance = _claim_name(state, f'map_{call_name}')
+    given: dict[str, _CapturedValue] = {}
+    _wire(state, instance=instance, port='collection', value=collection, given=given)
+    state.tasks.append(MapControl(name=instance, inputs=given, spec=mapped_spec, body=mapped_body, container=container))
+    if after_keyword is not None:
+        _wire_after(state, instance=instance, keyword=after_keyword)
+    collected = _DataList if container == 'list' else _DataDict
+    return _Reference(instance, port='result', shape=LeafShape(types=(collected,)))
+
+
+def _bind_par_map_arguments(
+    state: _LoweringState, expression: ast.Call
+) -> tuple[ast.expr, ast.expr, ast.keyword | None]:
+    """Bind `par_map(func, values)` positionally or by keyword, separating `after` ordering."""
+    after: ast.keyword | None = None
+    positional: list[ast.expr] = list(expression.args)
+    named: dict[str, ast.expr] = {}
+    for keyword in expression.keywords:
+        if keyword.arg is None:
+            msg = 'inputs wire by name, so spreading hides which is which; pass `func` and `values` explicitly instead.'
+            _reject(state, node=keyword, reason=msg)
+        if keyword.arg == 'after':
+            if after is not None:
+                msg = 'one port takes one value; duplicate input `after`; pass it once.'
+                _reject(state, node=keyword, reason=msg)
+            after = keyword
+            continue
+        named[keyword.arg] = keyword.value
+    for key in ('func', 'values'):
+        if key in named and positional:
+            msg = f'`{key}` is given twice, positionally and by keyword; pass it once instead.'
+            _reject(state, node=expression, reason=msg)
+    if positional and named:
+        msg = 'pass the callable and the collection positionally as `par_map(func, values)`, or by keyword instead.'
+        _reject(state, node=expression, reason=msg)
+    if len(positional) == 2:
+        return positional[0], positional[1], after
+    if len(positional) == 1 or len(positional) > 2 or set(named) != {'func', 'values'}:
+        msg = 'maps apply one callable to one collection; call `par_map(func, values)` with both instead.'
+        _reject(state, node=expression, reason=msg)
+    return named['func'], named['values'], after
+
+
+def _resolve_par_map_callable(
+    state: _LoweringState, expression: ast.expr
+) -> FunctionTaskHandle[t.Any, t.Any] | CalcJobTaskHandle | WorkChainTaskHandle | GraphHandle:
+    """Resolve the mapped callable to its task handle or graph, rejecting anything else."""
+    if isinstance(expression, ast.Name):
+        name = expression.id
+        if name in state.names:
+            msg = (
+                'a name cannot be both a wire and a declaration; '
+                f'{name!r} is also used as a result name; pass the task or graph by its declared name instead'
+            )
+            _reject(state, node=expression, reason=msg)
+        target = state.definition.function.__globals__.get(name)
+        label: str = name
+    elif isinstance(expression, ast.Attribute):
+        as_call = ast.Call(func=expression, args=[], keywords=[])
+        ast.copy_location(as_call, expression)
+        target, label = _resolve_dotted(state, expression=as_call)
+    else:
+        msg = 'maps apply a registered declaration per element; pass a `@task` or `@graph` by name instead.'
+        _reject(state, node=expression, reason=msg)
+    if isinstance(target, (FunctionTaskHandle, CalcJobTaskHandle, WorkChainTaskHandle, GraphHandle)):
+        return target
+    if target is None and label not in vars(builtins):
+        msg = 'calls must name an importable declaration; ' + f'unknown name {label!r}; check the spelling instead'
+        _reject(state, node=expression, reason=msg)
+    msg = (
+        'only registered declarations carry input and output contracts; '
+        + f'unregistered call {label!r}; add `@task` or `@graph` above it instead'
+    )
+    _reject(state, node=expression, reason=msg)
+
+
+def _check_par_map_callable(
+    state: _LoweringState, node: ast.AST, label: str, spec: TaskIR | None, body: GraphIR | None
+) -> None:
+    """Reject mapped callables that are not unary with exactly one leaf output."""
+    shape = spec.input_shape if spec is not None else body.input_shape  # type: ignore[union-attr]
+    assert isinstance(shape, NamespaceShape)
+    if len(shape.fields) != 1:
+        msg = (
+            'maps wire one element into one input, so the callable takes exactly one input; '
+            + f'`{label}` declares {len(shape.fields)} inputs; map a unary task or graph instead'
+        )
+        _reject(state, node=node, reason=msg)
+    result_port = spec.result_port if spec is not None else body.result_port  # type: ignore[union-attr]
+    result_shape = spec.result_shape if spec is not None else body.result_shape  # type: ignore[union-attr]
+    if not result_port or not isinstance(result_shape, LeafShape):
+        msg = (
+            'maps collect one output per element into the result container, so the callable returns exactly one value; '
+            + f'`{label}` must declare a single output; map a unary task or graph with one output instead'
+        )
+        _reject(state, node=node, reason=msg)
+
+
+def _check_par_map_collection(
+    state: _LoweringState,
+    node: ast.AST,
+    value: _Reference | int | float | str | bool | dict[str, _CapturedValue] | None,
+) -> t.Literal['list', 'dict']:
+    """Reject collections that are not a `DataList`/`DataDict` wire, returning the container kind."""
+    from aiida.orm.nodes.data.container import DataDict as _DataDict
+    from aiida.orm.nodes.data.container import DataList as _DataList
+
+    if not isinstance(value, _Reference) or not isinstance(value.shape, LeafShape):
+        msg = (
+            'maps iterate a stored collection, so literals and namespaces cannot drive them; '
+            + 'pass a `DataList` or `DataDict` input or task output instead'
+        )
+        _reject(state, node=node, reason=msg)
+    kinds = value.shape.types
+    if kinds is not None and len(kinds) == 1 and issubclass(kinds[0], _DataList):
+        return 'list'
+    if kinds is not None and len(kinds) == 1 and issubclass(kinds[0], _DataDict):
+        return 'dict'
+    msg = (
+        'maps iterate owned containers element by element, so the collection contract must name its kind; '
+        + 'annotate the collection as `DataList` or `DataDict` instead'
+    )
+    _reject(state, node=node, reason=msg)
+
+
 def _lower_call(state: _LoweringState, expression: ast.expr, *, unpack: bool = False) -> _Reference:
     """Place a task or graph call with wired graph inputs."""
     assert isinstance(expression, ast.Call)
@@ -5410,6 +5596,19 @@ def _lower_call(state: _LoweringState, expression: ast.expr, *, unpack: bool = F
     if catch and not unpack:
         msg = '`.catch()` captures the failure arm, so it unpacks into exactly two names; unpack both arms instead'
         _reject(state, node=expression, reason=msg)
+    if explicit is not None or catch:
+        pass
+    else:
+        try:
+            probe = _call_target_name(state, expression=core)
+        except GraphLanguageError:
+            probe = ''
+        else:
+            if _resolves_to_par_map(state, core, probe):
+                if unpack:
+                    msg = 'maps return one container, so they assign to one name; unpack a task with `.catch()` instead'
+                    _reject(state, node=expression, reason=msg)
+                return _lower_par_map(state, core)
     binding = _partial_use_binding(state, core)
     if binding is not None:
         target = binding.target

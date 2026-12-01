@@ -168,9 +168,13 @@ class _StaticBindings:
         return self.results[name]
 
     def _step_outputs(self, task: GraphTask, inputs: dict[str, BindingMutability]) -> BindingMutability:
-        if isinstance(task, (ProcessTask, SubgraphTask)):
+        from aiida.engine.processes.graphs.ir import MapControl as _MapControl
+
+        if isinstance(task, (ProcessTask, SubgraphTask, _MapControl)):
             for ports in task.input_ports():
                 check_write_permissions(ports, inputs, task.name)
+        if isinstance(task, _MapControl):
+            return True
         if isinstance(task, ProcessTask):
             return process_output_mutability(task)
         if isinstance(task, ExpressionTask):

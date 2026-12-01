@@ -20,6 +20,7 @@ from aiida.engine.processes.graphs.ir import (
     Endpoint,
     ExpressionTask,
     LoopControl,
+    MapControl,
     OutputTree,
     ProcessTask,
     _input_ports_at,
@@ -151,6 +152,31 @@ def _validate_edge(graph: GraphIR, edge: Dependency) -> None:
         _check_types(origin, port, f'dependency `{edge.source}` to `{edge.target}`')
 
 
+def _validate_map(task: MapControl) -> None:
+    """Check that a map carries one unary callable with a single leaf output."""
+    if (task.spec is None) == (task.body is None):
+        msg = f'map `{task.name}` carries exactly one mapped callable: a task `spec` or a nested graph `body`.'
+        raise GraphTypeCheckError(msg)
+    if task.spec is not None:
+        pass
+    else:
+        assert task.body is not None
+        validate_graph(task.body)
+    fields = task.mapped_inputs.fields
+    if len(fields) != 1:
+        msg = (
+            f'map `{task.name}` wires one element into one input, so the callable takes exactly one input; '
+            'map a unary task or graph instead.'
+        )
+        raise GraphTypeCheckError(msg)
+    if not task.mapped_result_port:
+        msg = (
+            f'map `{task.name}` collects one output per element, so the callable returns exactly one value; '
+            'map a unary task or graph with one output instead.'
+        )
+        raise GraphTypeCheckError(msg)
+
+
 def _validate_region(task: GraphTask) -> None:
     """Check that control-flow bodies agree on their condition and outputs."""
     if isinstance(task, BranchControl):
@@ -179,6 +205,8 @@ def _validate_region(task: GraphTask) -> None:
             'allowing at least one iteration.'
         )
         raise GraphTypeCheckError(msg)
+    if isinstance(task, MapControl):
+        _validate_map(task)
 
 
 def _validate_outputs(graph: GraphIR, boundary: PortNamespace) -> None:

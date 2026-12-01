@@ -14,6 +14,12 @@ Graph bodies accept `with dataflow():` to mark an explicit parallel region: plac
 The block changes no scheduling outside the region; it validates its shape instead (no `return` inside, exact form only, usable at top level and in loop bodies).
 `dataflow` is imported from `aiida.engine` and reserved like `partial`.
 
+### Graph parallel maps over owned containers
+
+`aiida.engine.par_map(task_or_graph, values)` maps a unary task or graph over an `orm.DataList` or the values of an `orm.DataDict` inside a `@graph` body.
+Items run independently, results preserve list order or dictionary keys, and a collector calculation creates the output container with full provenance.
+Empty collections, checkpoint restarts, and serialized graph declarations are supported.
+
 ### Graph partial input bindings
 
 Graph bodies accept `partial` bindings that fix some inputs of a task or graph once and reuse them for ordinary calls: `configured = partial(add, y=y)` followed by `first = configured(x=x)` places one ordinary `add` task with both inputs wired.

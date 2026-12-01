@@ -44,6 +44,7 @@ from aiida.engine.processes.graphs.expressions import (
     IsNone,
     ListComprehension,
     Reference,
+    Slice,
     UnaryOperation,
     literal,
     ref,
@@ -668,6 +669,7 @@ def _lower_return_leaf(state: _LoweringState, expression: ast.expr) -> _Referenc
         or _is_list_index(expression)
         or _is_dict_index(expression)
         or _is_collection_index(expression)
+        or _is_slice(expression)
         or _is_comprehension(expression)
         or _is_bool_expr(expression)
         or _is_lower_call(expression)
@@ -2560,13 +2562,121 @@ def _materialize_comprehension(state: _LoweringState, node: ast.ListComp) -> _Re
     return _place_expression(state, expression=expression, captures=captures, kind=list)
 
 
+def _is_slice(node: ast.expr) -> bool:
+    """Return whether a subscript spells a `lower:upper:step` slice."""
+    return isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice)
+
+
+def _slice_target_shape(state: _LoweringState, node: ast.AST, shape: Shape) -> tuple[type, LeafShape | None]:
+    """Return the result container and preserved member of a slice target."""
+    from aiida.orm import Str as _Str
+    from aiida.orm.nodes.data.container import DataList as _DataList
+    from aiida.orm.nodes.data.list import List as _List
+
+    if not isinstance(shape, LeafShape):
+        msg = 'slicing needs a `list[T]` or `str` collection; pick a sliceable wire instead.'
+        _reject(state, node=node, reason=msg)
+    kinds = {kind for kind in shape.types or () if kind is not type(None)}
+    is_sequence = any(
+        kind is list or (inspect.isclass(kind) and issubclass(kind, (_List, _DataList))) for kind in kinds
+    )
+    is_text = any(kind is str or (inspect.isclass(kind) and issubclass(kind, _Str)) for kind in kinds)
+    if is_sequence and not is_text:
+        element = shape.element
+        if element is None or not isinstance(element, LeafShape):
+            msg = 'slicing a list needs a declared member type; annotate it as `list[T]` instead.'
+            _reject(state, node=node, reason=msg)
+        return list, element
+    if is_text and not is_sequence:
+        return str, None
+    if not kinds:
+        msg = 'slicing needs a known `list[T]` or `str` type; annotate the value instead.'
+        _reject(state, node=node, reason=msg)
+    names = ', '.join(f'`{kind.__name__}`' for kind in kinds) if kinds else 'an unknown type'
+    msg = f'slicing reads `list` and `str` collections, not {names}.'
+    _reject(state, node=node, reason=msg)
+
+
+def _lower_slice_bound(
+    state: _LoweringState,
+    node: ast.expr | None,
+    captures: dict[str, _Reference],
+) -> Expression:
+    """Lower one optional slice bound: omitted reads as `None`, otherwise a present `int`."""
+    if node is None:
+        return literal(None)
+    if isinstance(node, ast.Constant) and node.value is None:
+        return literal(None)
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return literal(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        try:
+            position = ast.literal_eval(node)
+        except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+            msg = 'slicing needs optional `int` bounds and step.'
+            _reject(state, node=node, reason=msg)
+        if type(position) is not int:
+            msg = 'slicing needs optional `int` bounds and step.'
+            _reject(state, node=node, reason=msg)
+        return literal(position)
+    if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
+        bound_ref = _lower_value(state, node)
+        assert isinstance(bound_ref, _Reference)
+        from aiida.orm import Int as _BoundInt
+
+        shape = bound_ref.shape
+        if not isinstance(shape, LeafShape) or not shape.required or type(None) in (shape.types or ()):
+            msg = 'slicing needs optional `int` bounds and step.'
+            _reject(state, node=node, reason=msg)
+        assert isinstance(shape, LeafShape) and shape.types is not None
+        for kind in shape.types:
+            if kind is not int and not (inspect.isclass(kind) and issubclass(kind, _BoundInt)):
+                msg = 'slicing needs optional `int` bounds and step.'
+                _reject(state, node=node, reason=msg)
+        return ref(_capture_wire(captures, bound_ref))
+    inline, kind = _lower_inline_expression(state, node, None, captures)
+    if kind is not int:
+        msg = 'slicing needs optional `int` bounds and step.'
+        _reject(state, node=node, reason=msg)
+    return inline
+
+
+def _lower_slice(
+    state: _LoweringState,
+    node: ast.Subscript,
+    captures: dict[str, _Reference],
+) -> tuple[Slice, type[list] | type[str], LeafShape | None]:
+    """Lower one slice over a typed list (keeping `T`) or a `str`."""
+    assert isinstance(node.slice, ast.Slice)
+    target_ref = _lower_value(state, node.value)
+    assert isinstance(target_ref, _Reference)
+    kind, element = _slice_target_shape(state, node.value, target_ref.shape)
+    target_expr = ref(_capture_wire(captures, target_ref))
+    lower = _lower_slice_bound(state, node.slice.lower, captures)
+    upper = _lower_slice_bound(state, node.slice.upper, captures)
+    step = _lower_slice_bound(state, node.slice.step, captures)
+    return Slice(target=target_expr, lower=lower, upper=upper, step=step), kind, element
+
+
+def _materialize_slice(state: _LoweringState, node: ast.Subscript) -> _Reference:
+    """Evaluate one slice over a typed list or string inline as an expression step."""
+    captures: dict[str, _Reference] = {}
+    expression, kind, element = _lower_slice(state, node, captures)
+    return _place_expression(state, expression=expression, captures=captures, kind=kind, element=element)
+
+
 def _place_expression(
-    state: _LoweringState, *, expression: Expression, captures: Mapping[str, _Reference], kind: type
+    state: _LoweringState,
+    *,
+    expression: Expression,
+    captures: Mapping[str, _Reference],
+    kind: type,
+    element: Shape | None = None,
 ) -> _Reference:
     """Place a completed expression tree and wire its captured graph values."""
     instance = _claim_name(state, 'expression')
     input_shape = NamespaceShape(fields=tuple((name, origin.shape) for name, origin in captures.items()))
-    result_shape = LeafShape(types=(kind,))
+    result_shape = LeafShape(types=(kind,), element=element)
     task = ExpressionTask(name=instance, expression=expression, input_shape=input_shape, result_shape=result_shape)
     for name, origin in captures.items():
         _wire(state, instance=instance, port=name, value=origin, given=task.inputs)
@@ -3871,6 +3981,8 @@ def _lower_value(
         return _materialize_dict_index(state, expression)
     if isinstance(expression, ast.Subscript) and _is_collection_index(expression):
         return _materialize_collection_index(state, expression)
+    if isinstance(expression, ast.Subscript) and _is_slice(expression):
+        return _materialize_slice(state, expression)
     _reject(state, node=expression, reason=_unsupported_reason(expression))
 
 

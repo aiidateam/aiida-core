@@ -40,6 +40,7 @@ __all__ = (
     'ListComprehension',
     'Literal',
     'Reference',
+    'Slice',
     'UnaryOperation',
     'dump_expression',
     'evaluate_expression',
@@ -69,6 +70,16 @@ class Index:
 
     target: Expression
     index: Expression
+
+
+@dataclass(frozen=True, kw_only=True)
+class Slice:
+    """A `lower:upper:step` view over a `list[T]` (keeping `T`) or a `str`."""
+
+    target: Expression
+    lower: Expression
+    upper: Expression
+    step: Expression
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -164,7 +175,7 @@ class FormattedString:
 
 
 Expression: t.TypeAlias = (
-    'Literal | Reference | Index | UnaryOperation | BinaryOperation | Comparison | IsNone | IsMember | '
+    'Literal | Reference | Index | Slice | UnaryOperation | BinaryOperation | Comparison | IsNone | IsMember | '
     'ListComprehension | BuiltinCall | FormattedString'
 )
 """An inline expression: a literal, alias, arithmetic, comparison, predicate, map, builtin, or f-string."""
@@ -194,6 +205,14 @@ def dump_expression(expression: Expression) -> dict[str, t.Any]:
             'kind': 'index',
             'target': dump_expression(expression.target),
             'index': dump_expression(expression.index),
+        }
+    if isinstance(expression, Slice):
+        return {
+            'kind': 'slice',
+            'target': dump_expression(expression.target),
+            'lower': dump_expression(expression.lower),
+            'upper': dump_expression(expression.upper),
+            'step': dump_expression(expression.step),
         }
     if isinstance(expression, UnaryOperation):
         return {'kind': 'unary', 'op': expression.op, 'operand': dump_expression(expression.operand)}
@@ -258,6 +277,19 @@ def load_expression(data: Mapping[str, t.Any]) -> Expression:
             msg = 'malformed index expression declaration.'
             raise GraphTypeCheckError(msg)
         return Index(target=load_expression(target), index=load_expression(index))
+    if kind == 'slice':
+        target, lower, upper, step = (data.get(name) for name in ('target', 'lower', 'upper', 'step'))
+        if not all(isinstance(part, Mapping) for part in (target, lower, upper, step)):
+            msg = 'malformed slice expression declaration.'
+            raise GraphTypeCheckError(msg)
+        assert isinstance(target, Mapping) and isinstance(lower, Mapping)
+        assert isinstance(upper, Mapping) and isinstance(step, Mapping)
+        return Slice(
+            target=load_expression(target),
+            lower=load_expression(lower),
+            upper=load_expression(upper),
+            step=load_expression(step),
+        )
     if kind == 'unary':
         if data.get('op') not in ('pos', 'neg', 'not') or 'operand' not in data:
             msg = 'malformed unary expression declaration.'
@@ -525,6 +557,41 @@ def _index_mapping(target: t.Any, key: t.Any) -> t.Any:
     raise GraphRuntimeError(msg)
 
 
+def _slice_bound(value: t.Any) -> int | None:
+    """Return one optional slice bound as a plain `int`, with `None` meaning omitted."""
+    if value is None:
+        return None
+    from aiida.orm import Int
+
+    if isinstance(value, Int):
+        value = value.value
+    if type(value) is bool or type(value) is not int:
+        msg = f'slicing needs optional `int` bounds and step, not `{type(value).__name__}`.'
+        raise GraphRuntimeError(msg)
+    return value
+
+
+def _evaluate_slice(target: t.Any, lower: t.Any, upper: t.Any, step: t.Any) -> t.Any:
+    """Slice one list-like binding or string, preserving members for lists."""
+    from aiida.orm import Str
+    from aiida.orm.nodes.data.container import DataList
+    from aiida.orm.nodes.data.list import List
+
+    lower, upper, step = _slice_bound(lower), _slice_bound(upper), _slice_bound(step)
+    if type(target) is str:
+        return target[lower:upper:step]
+    if isinstance(target, Str):
+        return target.value[lower:upper:step]
+    if isinstance(target, DataList):
+        return list(target)[lower:upper:step]
+    if isinstance(target, List):
+        return target.get_list()[lower:upper:step]
+    if type(target) is list:
+        return target[lower:upper:step]
+    msg = f'slicing reads `list` and `str` collections, not `{type(target).__name__}`.'
+    raise GraphRuntimeError(msg)
+
+
 def _unwrap_index_position(value: t.Any) -> int:
     """Return a stored index binding as a plain `int`, rejecting `bool` and `float`."""
     from aiida.orm import Int
@@ -593,6 +660,13 @@ def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t
             return _index_mapping(target, _unwrap_index_key(raw_index))
         msg = f'indexing needs an `int` index or a `str` key, not `{type(raw_index).__name__}`.'
         raise GraphRuntimeError(msg)
+    if isinstance(expression, Slice):
+        return _evaluate_slice(
+            evaluate_expression(expression.target, scope),
+            evaluate_expression(expression.lower, scope),
+            evaluate_expression(expression.upper, scope),
+            evaluate_expression(expression.step, scope),
+        )
     if isinstance(expression, UnaryOperation):
         if expression.op == 'not':
             return not _unwrap_bool(evaluate_expression(expression.operand, scope))

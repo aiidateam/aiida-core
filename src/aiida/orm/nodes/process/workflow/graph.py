@@ -19,3 +19,6 @@ class GraphNode(WorkflowNode):
     Graphs share one process class with the executed graph carried in inputs, so the node records which workflow
     ran where `process_type` alone cannot.
     """
+
+    OUTPUT_MUTABILITY_KEY = 'output_binding_permissions'
+    _updatable_attributes = (*WorkflowNode._updatable_attributes, OUTPUT_MUTABILITY_KEY)

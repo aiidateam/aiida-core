@@ -13,6 +13,7 @@ from __future__ import annotations
 import typing as t
 
 from aiida.common.exceptions import GraphTypeCheckError
+from aiida.engine.processes.graphs.bindings import validate_binding_mutability
 from aiida.engine.processes.graphs.ir import BranchControl, Endpoint, LoopControl, OutputTree, _input_ports_at, _port_at
 from aiida.engine.processes.ports import OutputPort, PortNamespace, _infer_node_types
 from aiida.orm.nodes.data.data import Data
@@ -40,6 +41,7 @@ def validate_graph(graph: GraphIR) -> None:
         _validate_region(task)
     _validate_outputs(graph, boundary)
     _validate_acyclic(graph)
+    validate_binding_mutability(graph, boundary)
 
 
 def _validate_inputs(graph: GraphIR, boundary: PortNamespace) -> None:

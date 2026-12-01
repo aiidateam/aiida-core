@@ -18,6 +18,15 @@ from aiida.common.exceptions import GraphMaxIterationsError, GraphRuntimeError
 from aiida.common.links import LinkType
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.exit_code import ExitCode
+from aiida.engine.processes.graphs.bindings import (
+    BindingMutability,
+    check_write_permissions,
+    declared_input_mutability,
+    output_mutability,
+    process_output_mutability,
+    select_mutability,
+    set_binding_mutability,
+)
 from aiida.engine.processes.graphs.inputs import _at, _drops_none_value, _place
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
@@ -33,7 +42,7 @@ from aiida.engine.processes.graphs.ir import (
 )
 from aiida.engine.processes.graphs.shapes import LeafShape, NamespaceShape
 from aiida.engine.processes.ports import PORT_NAMESPACE_SEPARATOR
-from aiida.orm import EnumData, Node, from_aiida_type, load_node, to_aiida_type
+from aiida.orm import EnumData, GraphNode, Node, from_aiida_type, load_node, to_aiida_type
 from aiida.orm.nodes.data.bool import Bool
 
 __all__ = ('GraphRun',)
@@ -154,6 +163,7 @@ class _Start:
     task: GraphTask
     inputs: dict[str, t.Any]
     body: GraphIR | None = None
+    mutability: dict[str, BindingMutability] | None = None
 
 
 def _drops_none(task: GraphTask, path: str) -> bool:
@@ -168,9 +178,17 @@ class _Step:
 
     starts: list[_Start] = field(default_factory=list)
 
-    def begin(self, instance: str, task: GraphTask, inputs: dict[str, t.Any], body: GraphIR | None = None) -> None:
+    def begin(
+        self,
+        instance: str,
+        task: GraphTask,
+        inputs: dict[str, t.Any],
+        body: GraphIR | None = None,
+        *,
+        mutability: dict[str, BindingMutability] | None = None,
+    ) -> None:
         """Record the dispatch of one task instance within this step."""
-        self.starts.append(_Start(instance=instance, task=task, inputs=inputs, body=body))
+        self.starts.append(_Start(instance=instance, task=task, inputs=inputs, body=body, mutability=mutability))
 
 
 class _GraphRunState(t.TypedDict, total=False):
@@ -189,6 +207,7 @@ class GraphRun:
 
     graph: GraphIR
     given: dict[str, t.Any] = field(default_factory=dict)
+    mutability: dict[str, BindingMutability] = field(default_factory=dict)
     instances: dict[str, list[str]] = field(default_factory=dict)
     dispatched: dict[str, int] = field(default_factory=dict)
     done: dict[str, int] = field(default_factory=dict)
@@ -324,6 +343,25 @@ class GraphRun:
         """Collect the graph outputs from passthrough inputs and task results."""
         return self._resolve_output_tree(self.graph.outputs)
 
+    def output_mutability(self) -> BindingMutability:
+        """Collect permissions for the outputs as they were actually bound."""
+        return output_mutability(
+            self.graph.outputs,
+            lambda end: select_mutability(
+                self.mutability if end.task is None else self._placement_output_mutability(end.task), end.port
+            ),
+        )
+
+    def _placement_output_mutability(self, name: str) -> BindingMutability:
+        task = self.graph.task(name)
+        if isinstance(task, ProcessTask):
+            return process_output_mutability(task)
+        if name in self.passed:
+            _, mutability = self._bindings_for(task)
+            return mutability
+        node = self._produced_by(name)
+        return node.base.attributes.get(GraphNode.OUTPUT_MUTABILITY_KEY, False)
+
     def _resolve_output_tree(self, tree: OutputTree) -> t.Any:
         """Resolve one output leaf or nested mapping to its stored nodes.
 
@@ -355,12 +393,24 @@ class GraphRun:
         }
 
     @classmethod
-    def from_dict(cls, graph: GraphIR, given: dict[str, t.Any], data: Mapping[str, t.Any]) -> GraphRun:
+    def from_dict(
+        cls,
+        graph: GraphIR,
+        given: dict[str, t.Any],
+        data: Mapping[str, t.Any],
+        *,
+        inherited_mutability: dict[str, BindingMutability] | None = None,
+    ) -> GraphRun:
         """Rebuild the scheduling progress from a checkpoint."""
         _require_version(data.get('version', _STATE_VERSION), _STATE_VERSION, 'graph run')
         return cls(
             graph=graph,
             given=given,
+            mutability=(
+                declared_input_mutability(graph.build_input_namespace())
+                if graph.identifier is not None
+                else inherited_mutability or {}
+            ),
             instances={name: list(runs) for name, runs in data.get('instances', {}).items()},
             dispatched=dict(data.get('dispatched', {})),
             done=dict(data.get('done', {})),
@@ -370,16 +420,20 @@ class GraphRun:
     def _begin(self, name: str, step: _Step) -> None:
         """Dispatch one ready task."""
         task = self.graph.task(name)
-        inputs = self._inputs_for(task)
+        inputs, mutability = self._bindings_for(task)
         if isinstance(task, BranchControl):
-            self._begin_branch(task, inputs, step)
+            self._begin_branch(task, inputs, mutability, step)
         elif isinstance(task, LoopControl):
-            self._begin_loop(task, inputs, step)
+            self._begin_loop(task, inputs, mutability, step)
         else:
+            for ports in task.input_ports():
+                check_write_permissions(ports, mutability, name, values=inputs)
             self.instances[name] = [name]
             step.begin(name, task, inputs, task.body if isinstance(task, SubgraphTask) else None)
 
-    def _begin_branch(self, task: BranchControl, inputs: dict[str, t.Any], step: _Step) -> None:
+    def _begin_branch(
+        self, task: BranchControl, inputs: dict[str, t.Any], mutability: dict[str, BindingMutability], step: _Step
+    ) -> None:
         """Dispatch the taken side of a branch, testing presence without truthiness coercion."""
         condition = inputs.pop(task.condition_port, None)
         if task.condition_test == 'is_none':
@@ -394,9 +448,17 @@ class GraphRun:
         taken = task.body if selected else task.otherwise
         self.instances[task.name] = [task.name]
         # Each side may consume a different subset of the enclosing inputs.
-        step.begin(task.name, task, {key: value for key, value in inputs.items() if key in taken.inputs}, taken)
+        step.begin(
+            task.name,
+            task,
+            {key: value for key, value in inputs.items() if key in taken.inputs},
+            taken,
+            mutability=mutability,
+        )
 
-    def _begin_loop(self, task: LoopControl, inputs: dict[str, t.Any], step: _Step) -> None:
+    def _begin_loop(
+        self, task: LoopControl, inputs: dict[str, t.Any], mutability: dict[str, BindingMutability], step: _Step
+    ) -> None:
         """Start iterating a loop, or pass through never-entered initial state."""
         if task.condition_port not in inputs:
             msg = f'loop `{task.name}` is missing its condition port `{task.condition_port}`.'
@@ -405,7 +467,7 @@ class GraphRun:
             self._pass_initial_state(task, inputs)
             return
         self.instances[task.name] = []
-        self._begin_iteration(task, inputs, step)
+        self._begin_iteration(task, inputs, mutability, step)
 
     def _pass_initial_state(self, task: LoopControl, inputs: dict[str, t.Any]) -> None:
         """Complete a never-entered loop with its initial state, like Python would."""
@@ -434,24 +496,34 @@ class GraphRun:
         # and regroup nested outputs from their flat iteration labels.
         carried = _regroup_returned_outputs(task.body, outputs)
         absent = {name: None for name in task.body.outputs if name not in outputs and name not in carried}
-        self._begin_iteration(task, {**self._inputs_for(task), **absent, **outputs, **carried}, step)
+        inputs, mutability = self._bindings_for(task)
+        updated = last.base.attributes.get(GraphNode.OUTPUT_MUTABILITY_KEY, False)
+        mutability.update({name: select_mutability(updated, name) for name in task.body.outputs})
+        self._begin_iteration(task, {**inputs, **absent, **outputs, **carried}, mutability, step)
 
-    def _begin_iteration(self, task: LoopControl, inputs: dict[str, t.Any], step: _Step) -> None:
+    def _begin_iteration(
+        self, task: LoopControl, inputs: dict[str, t.Any], mutability: dict[str, BindingMutability], step: _Step
+    ) -> None:
         """Dispatch one numbered loop iteration over the loop body."""
         instance = f'{task.name}_iteration_{len(self.instances[task.name])}'
         self.instances[task.name].append(instance)
         step.begin(
-            instance, task, {name: value for name, value in inputs.items() if name in task.body.inputs}, task.body
+            instance,
+            task,
+            {name: value for name, value in inputs.items() if name in task.body.inputs},
+            task.body,
+            mutability=mutability,
         )
 
-    def _inputs_for(self, task: GraphTask) -> dict[str, t.Any]:
-        """Wire graph inputs and dependency outputs into one task's declared inputs."""
+    def _bindings_for(self, task: GraphTask) -> tuple[dict[str, t.Any], dict[str, BindingMutability]]:
+        """Wire values and their permissions into the declared task inputs."""
 
         # Namespace dictionaries are mutable during wiring; never mutate the saved declaration.
         def copy(value: t.Any) -> t.Any:
             return {name: copy(item) for name, item in value.items()} if isinstance(value, dict) else value
 
         inputs = copy(task.inputs)
+        mutability: dict[str, BindingMutability] = {}
         for name, targets in self.graph.inputs.items():
             try:
                 value = _at(self.given, name)
@@ -463,6 +535,7 @@ class GraphRun:
                         # An explicit `None` on an optional input leaves the input unwired.
                         continue
                     _place(inputs, port, value)
+                    set_binding_mutability(mutability, port, select_mutability(self.mutability, name))
         for edge in self.graph.dependencies:
             if edge.target == task.name and edge.carried_between is not None:
                 source, target = edge.carried_between
@@ -474,7 +547,10 @@ class GraphRun:
                     # An absent arm on an optional input means the input is unwired.
                     continue
                 _place(inputs, target, value)
-        return inputs
+                set_binding_mutability(
+                    mutability, target, select_mutability(self._placement_output_mutability(edge.source), source)
+                )
+        return inputs, mutability
 
     def _produced_value(self, name: str, path: str) -> t.Any:
         """Return the value one task produced at a path, or `None` for an omitted output.

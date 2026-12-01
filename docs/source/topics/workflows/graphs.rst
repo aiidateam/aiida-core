@@ -305,6 +305,20 @@ An alias reuses one declaration across graphs:
     def forwarded_z(bundle: MultiplyAddInputs) -> int:
         return multiply_add(**bundle, z=1)
 
+Writable task inputs
+--------------------
+
+Function tasks receive stored ORM inputs by default, so editing scientific data in place raises an error.
+Use ``Annotated[NodeType, PortField(mutable=True)]`` on an input leaf to give a task an unstored copy while recording the original as its input.
+Import ``PortField`` from ``aiida.engine`` and ``Annotated`` from ``typing``.
+Each writable port receives its own copy, even if two ports share the same original.
+A task can return the edited copy as a new output; otherwise the engine does not store it.
+The annotation does not change how Python scalar arguments are passed.
+
+Every declared graph input on the way to a writable task input must also opt in.
+A graph does not copy data on entry, and forwarding a read-only binding through a graph or control-flow block does not make it writable.
+A fresh calculation output can feed a writable input directly.
+
 Outputs
 -------
 

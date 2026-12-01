@@ -196,6 +196,9 @@ def _forwarded_shape(
 
 def _element_shape(annotation: t.Any) -> Shape | None:
     """Return the member contract of a `list[T]` or `dict[str, T]` declaration, if any."""
+    from aiida.orm.nodes.data.container import DataDict as _DataDict
+    from aiida.orm.nodes.data.container import DataList as _DataList
+
     bare = _without_marks(annotation)
     origin = t.get_origin(bare)
     arguments = t.get_args(bare)
@@ -203,6 +206,29 @@ def _element_shape(annotation: t.Any) -> Shape | None:
         return shape_for_annotation(arguments[0])
     if origin is dict and len(arguments) == 2 and arguments[0] is str:
         return shape_for_annotation(arguments[1])
+    if origin in (_DataList, _DataDict) and len(arguments) == 1:
+        return shape_for_annotation(arguments[0])
+    if origin is _DataDict and len(arguments) == 2 and arguments[0] is str:
+        # Tolerate a two-argument spelling; the container holds one member kind.
+        return shape_for_annotation(arguments[1])
+    return None
+
+
+def _container_types(annotation: t.Any) -> tuple[type, ...] | None:
+    """Return the container kind for typed collections, including `DataList`/`DataDict`."""
+    from aiida.orm.nodes.data.container import DataDict as _DataDict
+    from aiida.orm.nodes.data.container import DataList as _DataList
+
+    bare = _without_marks(annotation)
+    origin = t.get_origin(bare)
+    if origin is list:
+        return (list,)
+    if origin is dict:
+        return (dict,)
+    if origin is _DataList:
+        return (_DataList,)
+    if origin is _DataDict:
+        return (_DataDict,)
     return None
 
 
@@ -232,8 +258,9 @@ def shape_for_annotation(
     annotation = _expanded_annotation(annotation)
     fields = _fields_of(annotation)
     if fields is None:
+        inferred = _infer_runtime_types(annotation) or _container_types(annotation)
         return LeafShape(
-            types=_infer_runtime_types(annotation) or None,
+            types=inferred or None,
             element=_element_shape(annotation),
             required=required,
             default=default,

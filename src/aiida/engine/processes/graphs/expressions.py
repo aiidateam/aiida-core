@@ -28,6 +28,7 @@ from aiida.engine.processes.graphs.inputs import _at
 from aiida.engine.processes.graphs.shapes import json_default
 
 __all__ = (
+    'Attribute',
     'BinaryOperation',
     'BuiltinCall',
     'Comparison',
@@ -63,6 +64,14 @@ class Reference:
     """A dotted path into the step inputs, read as an alias."""
 
     path: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class Attribute:
+    """A safe `.value` read unwrapping one scalar node to its plain value."""
+
+    target: Expression
+    attr: str
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -191,8 +200,8 @@ class FormattedString:
 
 
 Expression: t.TypeAlias = (
-    'Literal | Reference | Index | Slice | UnaryOperation | BinaryOperation | Comparison | IsNone | IsMember | '
-    'ListComprehension | DictComprehension | BuiltinCall | FormattedString'
+    'Literal | Reference | Attribute | Index | Slice | UnaryOperation | BinaryOperation | Comparison | '
+    'IsNone | IsMember | ListComprehension | DictComprehension | BuiltinCall | FormattedString'
 )
 """An inline expression: a literal, alias, arithmetic, comparison, predicate, map, builtin, or f-string."""
 
@@ -216,6 +225,8 @@ def dump_expression(expression: Expression) -> dict[str, t.Any]:
         return {'kind': 'literal', 'value': json_default(expression.value)}
     if isinstance(expression, Reference):
         return {'kind': 'ref', 'path': ref(expression.path).path}
+    if isinstance(expression, Attribute):
+        return {'kind': 'attribute', 'target': dump_expression(expression.target), 'attr': expression.attr}
     if isinstance(expression, Index):
         return {
             'kind': 'index',
@@ -300,6 +311,12 @@ def load_expression(data: Mapping[str, t.Any]) -> Expression:
         return literal(data['value'])
     if kind == 'ref':
         return ref(data.get('path'))
+    if kind == 'attribute':
+        target, attr = data.get('target'), data.get('attr')
+        if not isinstance(target, Mapping) or attr != 'value':
+            msg = 'malformed attribute expression declaration.'
+            raise GraphTypeCheckError(msg)
+        return Attribute(target=load_expression(target), attr=attr)
     if kind == 'index':
         target, index = data.get('target'), data.get('index')
         if not isinstance(target, Mapping) or not isinstance(index, Mapping):
@@ -656,6 +673,27 @@ def _evaluate_slice(target: t.Any, lower: t.Any, upper: t.Any, step: t.Any) -> t
     raise GraphRuntimeError(msg)
 
 
+def _unwrap_scalar_value(value: t.Any) -> t.Any:
+    """Unwrap one scalar node `.value` to its plain finite value."""
+    from aiida.orm import Bool, Float, Int, Str
+
+    if isinstance(value, (Int, Float)):
+        value = value.value
+    elif isinstance(value, Bool):
+        value = value.value
+    elif isinstance(value, Str):
+        value = value.value
+    if type(value) is bool or type(value) is int or type(value) is str:
+        return value
+    if type(value) is float:
+        if not math.isfinite(value):
+            msg = 'inline `.value` needs finite numbers; compute non-finite values in a task instead.'
+            raise GraphRuntimeError(msg)
+        return value
+    msg = f'`.value` reads scalar nodes, not `{type(value).__name__}`.'
+    raise GraphRuntimeError(msg)
+
+
 def _unwrap_index_position(value: t.Any) -> int:
     """Return a stored index binding as a plain `int`, rejecting `bool` and `float`."""
     from aiida.orm import Int
@@ -731,6 +769,11 @@ def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t
             evaluate_expression(expression.upper, scope),
             evaluate_expression(expression.step, scope),
         )
+    if isinstance(expression, Attribute):
+        if expression.attr != 'value':
+            msg = f'attribute reads expose `.value` only, not `{expression.attr}`.'
+            raise GraphRuntimeError(msg)
+        return _unwrap_scalar_value(evaluate_expression(expression.target, scope))
     if isinstance(expression, UnaryOperation):
         if expression.op == 'not':
             return not _unwrap_bool(evaluate_expression(expression.operand, scope))
@@ -811,7 +854,11 @@ def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t
         local = dict(scope)
         result = []
         for index, item in enumerate(items):
-            if type(item) is not expression.source_kind or (isinstance(item, float) and not math.isfinite(item)):
+            from aiida.orm import Float as _CompFloat
+            from aiida.orm import Int as _CompInt
+
+            plain = item.value if isinstance(item, (_CompInt, _CompFloat)) else item
+            if type(plain) is not expression.source_kind or (isinstance(plain, float) and not math.isfinite(plain)):
                 kind = expression.source_kind.__name__
                 msg = f'inline comprehension item {index} must be a finite `{kind}`.'
                 raise GraphRuntimeError(msg)
@@ -852,8 +899,12 @@ def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t
             if type(map_key) is not str:
                 msg = 'inline dict comprehension keys must be `str`.'
                 raise GraphRuntimeError(msg)
-            if type(map_value) is not expression.source_kind or (
-                isinstance(map_value, float) and not math.isfinite(map_value)
+            from aiida.orm import Float as _MapFloat
+            from aiida.orm import Int as _MapInt
+
+            plain_value = map_value.value if isinstance(map_value, (_MapInt, _MapFloat)) else map_value
+            if type(plain_value) is not expression.source_kind or (
+                isinstance(plain_value, float) and not math.isfinite(plain_value)
             ):
                 kind = expression.source_kind.__name__
                 msg = f'inline comprehension item `{map_key}` must be a finite `{kind}`.'

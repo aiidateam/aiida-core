@@ -33,6 +33,7 @@ from aiida.engine.processes.calcjobs import CalcJob
 from aiida.engine.processes.exit_code import ExitCodeEnum
 from aiida.engine.processes.graphs.expressions import (
     _BYTES_ENCODINGS,
+    Attribute,
     BinaryOperation,
     BuiltinCall,
     Comparison,
@@ -671,6 +672,7 @@ def _lower_return_leaf(state: _LoweringState, expression: ast.expr) -> _Referenc
         or _is_dict_index(expression)
         or _is_collection_index(expression)
         or _is_slice(expression)
+        or _is_value_read(expression)
         or _is_comprehension(expression)
         or _is_bool_expr(expression)
         or _is_lower_call(expression)
@@ -1008,6 +1010,8 @@ def _lower_format_field_value(
         return _lower_lower_call(state, node, item, captures)
     if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
         if item is not None and _names_base(node) == item[0]:
+            if (looped := _loop_value_read(state, node, item)) is not None:
+                return looped
             msg = 'attributes on the iteration variable are not supported; use the variable directly instead.'
             _reject(state, node=node, reason=msg)
         reference = _lower_value(state, node)
@@ -1136,6 +1140,8 @@ def _lower_add_operand(
         return BinaryOperation(op='add', left=left, right=right), _join_add_kinds(state, node, left_kind, right_kind)
     if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
         if item is not None and _names_base(node) == item[0]:
+            if (looped := _loop_value_read(state, node, item)) is not None:
+                return looped
             msg = 'attributes on the iteration variable are not supported; use the variable directly instead.'
             _reject(state, node=node, reason=msg)
         reference = _lower_value(state, node)
@@ -1749,6 +1755,8 @@ def _lower_comparison_operand(
         return expression, int if isinstance(value, int) else float
     if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
         if item is not None and _names_base(node) == item[0]:
+            if (looped := _loop_value_read(state, node, item)) is not None:
+                return looped
             msg = 'attributes on the iteration variable are not supported; use the variable directly instead.'
             _reject(state, node=node, reason=msg)
         reference = _lower_value(state, node)
@@ -1792,6 +1800,50 @@ _COMPREHENSION_ITEM = '__item'
 
 _COMPREHENSION_KEY = '__key'
 """The placeholder a dict comprehension binds per key, never colliding with `argN` captures."""
+
+
+def _is_value_read(node: ast.expr) -> bool:
+    """Return whether a value node reads `.value` off a scalar."""
+    return isinstance(node, ast.Attribute) and node.attr == 'value'
+
+
+def _primitive_of_scalar(shape: Shape) -> type[int] | type[float] | type[str] | type[bool] | None:
+    """Return the plain kind behind one scalar node contract, if it names a single one."""
+    from aiida.orm import Bool as _Bool
+    from aiida.orm import Float as _Float
+    from aiida.orm import Int as _Int
+    from aiida.orm import Str as _Str
+
+    if not isinstance(shape, LeafShape):
+        return None
+    kinds = {kind for kind in shape.types or () if kind is not type(None)}
+    if not kinds:
+        return None
+    mapped: set[type[int] | type[float] | type[str] | type[bool]] = set()
+    for kind in kinds:
+        if kind is bool or kind is _Bool:
+            mapped.add(bool)
+        elif kind is int or (inspect.isclass(kind) and issubclass(kind, _Int)):
+            mapped.add(int)
+        elif kind is float or (inspect.isclass(kind) and issubclass(kind, _Float)):
+            mapped.add(float)
+        elif kind is str or (inspect.isclass(kind) and issubclass(kind, _Str)):
+            mapped.add(str)
+        else:
+            return None
+    return next(iter(mapped)) if len(mapped) == 1 else None
+
+
+def _loop_value_read(
+    state: _LoweringState, node: ast.expr, item: _InlineItem
+) -> tuple[Expression, type[int] | type[float] | type[str] | type[bool]] | None:
+    """Lower `item.value` over the bound element, or return `None` when it is no `.value` read."""
+    if not (isinstance(node, ast.Attribute) and node.attr == 'value'):
+        return None
+    base = node.value
+    if not (isinstance(base, ast.Name) and base.id == item[0]):
+        return None
+    return Attribute(target=ref(item[1]), attr='value'), item[2]
 
 
 def _lower_inline_expression(
@@ -1840,6 +1892,8 @@ def _lower_inline_expression(
         return ref(item[1]), item[2]
     if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
         if item is not None and _names_base(node) == item[0]:
+            if (looped := _loop_value_read(state, node, item)) is not None:
+                return looped
             msg = 'attributes on the iteration variable are not supported; use the variable directly instead.'
             _reject(state, node=node, reason=msg)
         reference = _lower_value(state, node)
@@ -3720,6 +3774,16 @@ def _solved_spec(
             kind = _node_type(dict)
         elif _is_comprehension(keyword.value):
             kind = _node_type(list)
+        elif (
+            _is_list_index(keyword.value)
+            or _is_dict_index(keyword.value)
+            or _is_collection_index(keyword.value)
+            or _is_slice(keyword.value)
+            or _is_value_read(keyword.value)
+        ):
+            # Indexing, slicing, and `.value` place expression steps; keep the generic contract instead.
+            tainted = True
+            continue
         else:
             kind = _wired_type(_lower_value(state, keyword.value))
         if kind is None:
@@ -4069,6 +4133,22 @@ def _lower_input(
     _wire(state, instance=instance, port=path, value=_lower_value(state, expression), given=given)
 
 
+def _materialize_value_read(state: _LoweringState, node: ast.Attribute) -> _Reference:
+    """Evaluate one `.value` unwrap of a scalar wire or indexed member inline."""
+    assert node.attr == 'value'
+    target_ref = _lower_value(state, node.value)
+    assert isinstance(target_ref, _Reference)
+    kind = _primitive_of_scalar(target_ref.shape)
+    if kind is None:
+        types = target_ref.shape.types if isinstance(target_ref.shape, LeafShape) else None
+        names = ', '.join(f'`{t.__name__}`' for t in types) if types else 'an unknown type'
+        msg = f'`.value` reads scalar nodes, not {names}; check the spelling instead.'
+        _reject(state, node=node, reason=msg)
+    captures: dict[str, _Reference] = {}
+    expression = Attribute(target=ref(_capture_wire(captures, target_ref)), attr='value')
+    return _place_expression(state, expression=expression, captures=captures, kind=kind)
+
+
 def _lower_value(
     state: _LoweringState, expression: ast.expr, *, allow_call: bool = False
 ) -> _Reference | int | float | str | bool | None:
@@ -4084,6 +4164,8 @@ def _lower_value(
             _reject(state, node=expression, reason=msg)
         return state.names[expression.id]
     if isinstance(expression, ast.Attribute):
+        if expression.attr == 'value' and not allow_call:
+            return _materialize_value_read(state, expression)
         return _select_field(state, expression.value, expression.attr, expression, allow_call=allow_call)
     if (
         isinstance(expression, ast.Subscript)

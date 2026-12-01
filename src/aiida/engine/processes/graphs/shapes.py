@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from aiida.common.exceptions import GraphLanguageError, GraphTypeCheckError
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.generic.ports import UNSPECIFIED
-from aiida.engine.processes.port_model import _fields_of, _namespace_value, _port_help, _without_marks
+from aiida.engine.processes.port_model import _fields_of, _namespace_value, _port_field, _without_marks
 from aiida.engine.processes.ports import _infer_runtime_types
 
 if t.TYPE_CHECKING:
@@ -52,6 +52,7 @@ class LeafShape(_ValueShape):
     """One value with optional valid types."""
 
     types: tuple[type, ...] | None = None
+    mutable: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -193,7 +194,12 @@ def _forwarded_shape(
 
 
 def shape_for_annotation(
-    annotation: object, *, required: bool = True, default: object = UNSPECIFIED, help: str | None = None
+    annotation: object,
+    *,
+    required: bool = True,
+    default: object = UNSPECIFIED,
+    help: str | None = None,
+    mutable: bool = False,
 ) -> Shape:
     """Capture a Python declaration without constructing engine input or output ports."""
     if default is not UNSPECIFIED:
@@ -204,7 +210,8 @@ def shape_for_annotation(
                 msg = 'a default factory failed; declare a plain value or a working factory instead.'
                 raise GraphTypeCheckError(msg) from exception
         default = json_default(default)
-    resolved_help = help or _port_help(annotation)
+    contract = _port_field(annotation)
+    resolved_help = help or contract.help
     marker = _forward_marker(annotation)
     if marker is not None:
         return _forwarded_shape(marker.task, marker.exclude)
@@ -213,13 +220,23 @@ def shape_for_annotation(
     fields = _fields_of(annotation)
     if fields is None:
         return LeafShape(
-            types=_infer_runtime_types(annotation) or None, required=required, default=default, help=resolved_help
+            types=_infer_runtime_types(annotation) or None,
+            required=required,
+            default=default,
+            help=resolved_help,
+            mutable=mutable or contract.mutable,
         )
     return NamespaceShape(
         fields=tuple(
             (
                 field.name,
-                shape_for_annotation(field.annotation, required=field.required, default=field.default, help=field.help),
+                shape_for_annotation(
+                    field.annotation,
+                    required=field.required,
+                    default=field.default,
+                    help=field.help,
+                    mutable=field.mutable,
+                ),
             )
             for field in fields
         ),
@@ -272,6 +289,8 @@ def dump_shape(shape: Shape, *, defaults: bool = True) -> dict[str, t.Any]:
             if shape.types is None
             else [None if kind is type(None) else get_object_loader().identify_object(kind) for kind in shape.types],
         )
+        if shape.mutable:
+            result['mutable'] = True
     elif isinstance(shape, NamespaceShape):
         result.update(
             kind='namespace', fields={name: dump_shape(field, defaults=defaults) for name, field in shape.fields}
@@ -292,7 +311,12 @@ def load_shape(data: Mapping[str, t.Any]) -> Shape:
     default = json_default(data['default']) if 'default' in data else UNSPECIFIED
     if data['kind'] == 'leaf':
         types = data.get('types')
+        mutable = data.get('mutable', False)
+        if not isinstance(mutable, bool):
+            msg = 'shape declarations require a boolean mutable flag.'
+            raise GraphTypeCheckError(msg)
         return LeafShape(
+            mutable=mutable,
             types=None
             if types is None
             else tuple(type(None) if kind is None else get_object_loader().load_object(kind) for kind in types),

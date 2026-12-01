@@ -14,11 +14,13 @@ import functools
 import inspect
 import typing as t
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from types import UnionType
 
 from typing_extensions import is_typeddict
 
 from aiida.common.exceptions import GraphError, GraphTypeCheckError, GraphValidationError
+from aiida.common.extendeddicts import AttributesFrozendict
 from aiida.common.lang import override
 from aiida.common.links import validate_link_label
 from aiida.common.loaders import get_object_loader
@@ -42,7 +44,7 @@ from aiida.engine.processes.port_model import (
     _namespace_value,
     _without_marks,
 )
-from aiida.engine.processes.ports import PortNamespace, _infer_node_types
+from aiida.engine.processes.ports import InputPort, PortNamespace, _infer_node_types
 from aiida.engine.processes.process import Process
 from aiida.engine.processes.process_spec import GraphProcessSpec, ProcessSpec
 from aiida.engine.processes.workchains.workchain import WorkChain
@@ -158,6 +160,15 @@ def _declare_output_ports(return_annotation: t.Any, spec: ProcessSpec) -> None:
     )
 
 
+def _task_argument(port: Port | PortNamespace, value: object) -> object:
+    """Copy writable leaves for the invocation, not for input links or caching."""
+    if isinstance(port, PortNamespace) and isinstance(value, Mapping):
+        return AttributesFrozendict({name: _task_argument(port[name], child) for name, child in value.items()})
+    if isinstance(port, InputPort) and port.mutable and isinstance(value, Data):
+        return value.clone()
+    return value
+
+
 class TaskProcess(FunctionProcessBase):
     """Task process with plain Python inputs and static outputs."""
 
@@ -180,16 +191,13 @@ class TaskProcess(FunctionProcessBase):
         if not isinstance(spec, GraphProcessSpec):
             msg = f'task inputs need a graph spec, not `{type(spec).__name__}`.'
             raise TypeError(msg)
-        annotation = _expanded_annotation(annotations.get(parameter.name))
-        spec.input_from_field(
+        field = _field_from_annotation(
             parameter.name,
-            _field_from_annotation(
-                parameter.name,
-                annotation,
-                parameter.default if parameter.default is not parameter.empty else UNSPECIFIED,
-                param_help_string.get(parameter.name),
-            ),
+            annotations.get(parameter.name),
+            parameter.default if parameter.default is not parameter.empty else UNSPECIFIED,
+            param_help_string.get(parameter.name),
         )
+        spec.input_from_field(parameter.name, replace(field, annotation=_expanded_annotation(field.annotation)))
 
     @classmethod
     @override
@@ -216,6 +224,15 @@ class TaskProcess(FunctionProcessBase):
         _declare_output_ports(return_annotation, spec)
         spec.outputs.dynamic = False
         cls._named_outputs = is_typeddict(return_annotation) or _is_structured(return_annotation)
+
+    @override
+    def _function_arguments(self) -> tuple[list[t.Any], dict[str, t.Any]]:
+        args, kwargs = super()._function_arguments()
+        bound = inspect.signature(self._func).bind(*args, **kwargs)
+        for name, value in bound.arguments.items():
+            if (port := self.spec().inputs.get(name)) is not None:
+                bound.arguments[name] = _task_argument(port, value)
+        return list(bound.args), bound.kwargs
 
     @override
     def _prepare_result(self, result: t.Any) -> t.Any:

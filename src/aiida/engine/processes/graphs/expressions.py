@@ -34,6 +34,7 @@ __all__ = (
     'Expression',
     'FormatField',
     'FormattedString',
+    'Index',
     'IsMember',
     'IsNone',
     'ListComprehension',
@@ -60,6 +61,14 @@ class Reference:
     """A dotted path into the step inputs, read as an alias."""
 
     path: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class Index:
+    """An integer position into a `list[T]` collection, evaluated inline."""
+
+    target: Expression
+    index: Expression
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -155,7 +164,7 @@ class FormattedString:
 
 
 Expression: t.TypeAlias = (
-    'Literal | Reference | UnaryOperation | BinaryOperation | Comparison | IsNone | IsMember | '
+    'Literal | Reference | Index | UnaryOperation | BinaryOperation | Comparison | IsNone | IsMember | '
     'ListComprehension | BuiltinCall | FormattedString'
 )
 """An inline expression: a literal, alias, arithmetic, comparison, predicate, map, builtin, or f-string."""
@@ -180,6 +189,12 @@ def dump_expression(expression: Expression) -> dict[str, t.Any]:
         return {'kind': 'literal', 'value': json_default(expression.value)}
     if isinstance(expression, Reference):
         return {'kind': 'ref', 'path': ref(expression.path).path}
+    if isinstance(expression, Index):
+        return {
+            'kind': 'index',
+            'target': dump_expression(expression.target),
+            'index': dump_expression(expression.index),
+        }
     if isinstance(expression, UnaryOperation):
         return {'kind': 'unary', 'op': expression.op, 'operand': dump_expression(expression.operand)}
 
@@ -237,6 +252,12 @@ def load_expression(data: Mapping[str, t.Any]) -> Expression:
         return literal(data['value'])
     if kind == 'ref':
         return ref(data.get('path'))
+    if kind == 'index':
+        target, index = data.get('target'), data.get('index')
+        if not isinstance(target, Mapping) or not isinstance(index, Mapping):
+            msg = 'malformed index expression declaration.'
+            raise GraphTypeCheckError(msg)
+        return Index(target=load_expression(target), index=load_expression(index))
     if kind == 'unary':
         if data.get('op') not in ('pos', 'neg', 'not') or 'operand' not in data:
             msg = 'malformed unary expression declaration.'
@@ -448,13 +469,60 @@ def _unwrap_comparison_operand(value: t.Any) -> int | float | bool:
 
 def _unwrap_list(value: t.Any) -> list[t.Any]:
     """Return a stored list binding as a plain Python list."""
+    from aiida.orm.nodes.data.container import DataList
     from aiida.orm.nodes.data.list import List
 
+    if isinstance(value, DataList):
+        return list(value)
     if isinstance(value, List):
         return value.get_list()
     if type(value) is list:
         return value
     msg = f'inline comprehensions need a `list`, not `{type(value).__name__}`.'
+    raise GraphRuntimeError(msg)
+
+
+def _unwrap_index_position(value: t.Any) -> int:
+    """Return a stored index binding as a plain `int`, rejecting `bool` and `float`."""
+    from aiida.orm import Int
+
+    if isinstance(value, Int):
+        value = value.value
+    if type(value) is bool or type(value) is not int:
+        msg = f'indexing a list needs an `int` index, not `{type(value).__name__}`.'
+        raise GraphRuntimeError(msg)
+    return value
+
+
+def _index_list(target: t.Any, position: t.Any) -> t.Any:
+    """Index one list-like binding by integer, with negatives and bounds checked."""
+    from aiida.orm.nodes.data.container import DataList
+    from aiida.orm.nodes.data.list import List
+
+    if type(position) is bool or type(position) is not int:
+        msg = f'indexing a list needs an `int` index, not `{type(position).__name__}`.'
+        raise GraphRuntimeError(msg)
+    if isinstance(target, DataList):
+        members = list(target)
+        try:
+            return members[position]
+        except IndexError:
+            msg = f'indexing is out of range for index `{position}`.'
+            raise GraphRuntimeError(msg) from None
+    if isinstance(target, List):
+        members = target.get_list()
+        try:
+            return members[position]
+        except IndexError:
+            msg = f'indexing is out of range for index `{position}`.'
+            raise GraphRuntimeError(msg) from None
+    if type(target) is list:
+        try:
+            return target[position]
+        except IndexError:
+            msg = f'indexing is out of range for index `{position}`.'
+            raise GraphRuntimeError(msg) from None
+    msg = f'indexing reads `list` collections, not `{type(target).__name__}`.'
     raise GraphRuntimeError(msg)
 
 
@@ -470,6 +538,10 @@ def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t
         except KeyError:
             # An absent optional input simply binds nothing, so the reference reads as absent.
             return None
+    if isinstance(expression, Index):
+        target = evaluate_expression(expression.target, scope)
+        position = _unwrap_index_position(evaluate_expression(expression.index, scope))
+        return _index_list(target, position)
     if isinstance(expression, UnaryOperation):
         if expression.op == 'not':
             return not _unwrap_bool(evaluate_expression(expression.operand, scope))

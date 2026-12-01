@@ -39,6 +39,7 @@ from aiida.engine.processes.graphs.expressions import (
     Expression,
     FormatField,
     FormattedString,
+    Index,
     IsMember,
     IsNone,
     ListComprehension,
@@ -664,6 +665,7 @@ def _lower_return_leaf(state: _LoweringState, expression: ast.expr) -> _Referenc
     """Lower one returned leaf, rejecting computed inline values with one message."""
     if (
         _is_arithmetic(expression)
+        or _is_list_index(expression)
         or _is_comprehension(expression)
         or _is_bool_expr(expression)
         or _is_lower_call(expression)
@@ -2250,6 +2252,126 @@ def _comprehension_source_kind(state: _LoweringState, node: ast.expr, reference:
     _reject(state, node=node, reason=msg)
 
 
+def _is_list_index(node: ast.expr) -> bool:
+    """Return whether a subscript reads a list element by integer position."""
+    if not isinstance(node, ast.Subscript) or isinstance(node.slice, ast.Slice):
+        return False
+    target = node.slice
+    if isinstance(target, ast.Constant):
+        return type(target.value) is int
+    if isinstance(target, ast.UnaryOp) and isinstance(target.op, (ast.UAdd, ast.USub)):
+        return isinstance(target.operand, ast.Constant) and type(target.operand.value) is int
+    return isinstance(target, (ast.Name, ast.Attribute, ast.Subscript, ast.BinOp, ast.Call))
+
+
+def _list_element_shape(state: _LoweringState, node: ast.AST, shape: Shape) -> LeafShape:
+    """Return the member contract of a `list[T]` target, rejecting anything else statically."""
+    if not isinstance(shape, LeafShape):
+        msg = 'indexing a list needs a `list[T]` collection with a declared member type; pick a list instead.'
+        _reject(state, node=node, reason=msg)
+    element = shape.element
+    if element is None or not isinstance(element, LeafShape):
+        msg = 'indexing needs a declared member type; annotate the collection as `list[T]` instead.'
+        _reject(state, node=node, reason=msg)
+    from aiida.orm.nodes.data.container import DataList as _DataList
+    from aiida.orm.nodes.data.list import List as _List
+
+    kinds = {kind for kind in shape.types or () if kind is not type(None)}
+    if not kinds or any(
+        not (kind is list or (inspect.isclass(kind) and issubclass(kind, (_List, _DataList)))) for kind in kinds
+    ):
+        names = ', '.join(f'`{kind.__name__}`' for kind in kinds) if kinds else 'an unknown type'
+        msg = f'indexing a list reads `list` collections, not {names}.'
+        _reject(state, node=node, reason=msg)
+    return element
+
+
+def _index_position_kind(state: _LoweringState, node: ast.AST, shape: Shape) -> None:
+    """Reject a list position whose static type is not a present `int`."""
+    from aiida.orm import Int as _Int
+
+    if not isinstance(shape, LeafShape):
+        msg = 'indexing a list needs an `int` index.'
+        _reject(state, node=node, reason=msg)
+    types = shape.types
+    if not types or not shape.required or type(None) in types:
+        msg = 'indexing a list needs a present `int` index.'
+        _reject(state, node=node, reason=msg)
+    assert types is not None
+    for kind in types:
+        if kind is not int and not (inspect.isclass(kind) and issubclass(kind, _Int)):
+            name = getattr(kind, '__name__', repr(kind))
+            msg = f'indexing a list needs an `int` index, not `{name}`.'
+            _reject(state, node=node, reason=msg)
+
+
+def _lower_list_index(
+    state: _LoweringState,
+    node: ast.Subscript,
+    captures: dict[str, _Reference],
+) -> tuple[Index, type[int] | type[float] | type[str] | type[bool]]:
+    """Lower one integer subscript over a typed list to an `Index` expression."""
+    target_ref = _lower_value(state, node.value)
+    assert isinstance(target_ref, _Reference)
+    element = _list_element_shape(state, node.value, target_ref.shape)
+    index_node = node.slice
+    if isinstance(index_node, ast.Constant) and type(index_node.value) is int:
+        index_expr: Expression = literal(index_node.value)
+    elif isinstance(index_node, ast.UnaryOp) and isinstance(index_node.op, (ast.UAdd, ast.USub)):
+        try:
+            position = ast.literal_eval(index_node)
+        except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+            msg = 'indexing a list needs an `int` index.'
+            _reject(state, node=index_node, reason=msg)
+        if type(position) is not int:
+            msg = 'indexing a list needs an `int` index.'
+            _reject(state, node=index_node, reason=msg)
+        index_expr = literal(position)
+    elif isinstance(index_node, (ast.Name, ast.Attribute, ast.Subscript)):
+        index_ref = _lower_value(state, index_node)
+        assert isinstance(index_ref, _Reference)
+        _index_position_kind(state, index_node, index_ref.shape)
+        index_expr = ref(_capture_wire(captures, index_ref))
+    else:
+        inline, kind = _lower_inline_expression(state, index_node, None, captures)
+        if kind is not int:
+            msg = 'indexing a list needs an `int` index.'
+            _reject(state, node=index_node, reason=msg)
+        index_expr = inline
+    target_expr = ref(_capture_wire(captures, target_ref))
+    element_types = element.types or ()
+    from aiida.orm import Bool as _Bool
+    from aiida.orm import Float as _Float
+    from aiida.orm import Int as _Int
+    from aiida.orm import Str as _Str
+
+    kinds: set[type[int] | type[float] | type[str] | type[bool]] = set()
+    for option in element_types:
+        if option is bool or option is _Bool:
+            kinds.add(bool)
+        elif option is int or (inspect.isclass(option) and issubclass(option, _Int)):
+            kinds.add(int)
+        elif option is float or (inspect.isclass(option) and issubclass(option, _Float)):
+            kinds.add(float)
+        elif option is str or (inspect.isclass(option) and issubclass(option, _Str)):
+            kinds.add(str)
+        else:
+            name = getattr(option, '__name__', repr(option))
+            msg = f'inline list elements are `int`, `float`, `str`, or `bool`, not `{name}`.'
+            _reject(state, node=node.value, reason=msg)
+    if len(kinds) != 1:
+        msg = 'indexing needs one known member type; annotate a single `list[T]` instead.'
+        _reject(state, node=node.value, reason=msg)
+    return Index(target=target_expr, index=index_expr), next(iter(kinds))
+
+
+def _materialize_list_index(state: _LoweringState, node: ast.Subscript) -> _Reference:
+    """Evaluate one integer subscript over a typed list inline as an expression step."""
+    captures: dict[str, _Reference] = {}
+    expression, kind = _lower_list_index(state, node, captures)
+    return _place_expression(state, expression=expression, captures=captures, kind=kind)
+
+
 def _materialize_comprehension(state: _LoweringState, node: ast.ListComp) -> _Reference:
     """Evaluate one `[element for item in values]` map inline as an expression step."""
     if len(node.generators) != 1:
@@ -3608,6 +3730,8 @@ def _lower_value(
                 )
                 _reject(state, node=expression, reason=msg)
             return value
+    if isinstance(expression, ast.Subscript) and _is_list_index(expression):
+        return _materialize_list_index(state, expression)
     _reject(state, node=expression, reason=_unsupported_reason(expression))
 
 

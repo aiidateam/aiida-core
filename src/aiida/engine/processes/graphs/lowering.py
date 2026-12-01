@@ -38,6 +38,7 @@ from aiida.engine.processes.graphs.expressions import (
     IsMember,
     IsNone,
     ListComprehension,
+    Reference,
     UnaryOperation,
     literal,
     ref,
@@ -623,10 +624,40 @@ def _lower_return(state: _LoweringState, expression: ast.expr) -> dict[str, _Ref
     return {port: reference}
 
 
+def _branch_contains_computed(task: BranchControl) -> bool:
+    """Return whether a branch selection computes inline values instead of wiring task outputs."""
+    from aiida.engine.processes.graphs.ir import ExpressionTask as _ExpressionTask
+
+    def _contains_computed(tasks: tuple) -> bool:
+        for child in tasks:
+            if isinstance(child, _ExpressionTask) and not isinstance(child.expression, Reference):
+                return True
+            if isinstance(child, BranchControl) and _branch_contains_computed(child):
+                return True
+            body = getattr(child, 'body', None)
+            if body is not None and _contains_computed(getattr(body, 'tasks', ())):
+                return True
+            otherwise = getattr(child, 'otherwise', None)
+            if otherwise is not None and _contains_computed(getattr(otherwise, 'tasks', ())):
+                return True
+        return False
+
+    return _contains_computed(task.body.tasks) or _contains_computed(task.otherwise.tasks)
+
+
 def _lower_return_leaf(state: _LoweringState, expression: ast.expr) -> _Reference:
     """Lower one returned leaf, rejecting computed inline values with one message."""
     if _is_arithmetic(expression) or _is_comprehension(expression) or _is_bool_expr(expression):
         _reject(state, node=expression, reason=_COMPUTED_RETURN_MESSAGE)
+    if _is_ifexp(expression):
+        assert isinstance(expression, ast.IfExp)
+        reference = _lower_ifexp(state, expression)
+        task = state.tasks[-1]
+        assert isinstance(task, BranchControl)
+        if _branch_contains_computed(task):
+            _reject(state, node=expression, reason=_COMPUTED_RETURN_MESSAGE)
+        _reject_computed_output(state, expression, reference)
+        return reference
     reference = _lower_value(state, expression, allow_call=True)
     if not isinstance(reference, _Reference) or (
         not reference.port and not isinstance(reference.shape, NamespaceShape)
@@ -844,6 +875,29 @@ def _is_bool_expr(node: ast.expr) -> bool:
     )
 
 
+def _is_ifexp(node: ast.expr) -> bool:
+    """Return whether a value node selects one value with a conditional expression."""
+    return isinstance(node, ast.IfExp)
+
+
+def _lower_ifexp(state: _LoweringState, node: ast.IfExp) -> _Reference:
+    """Lower a conditional expression to a branch selecting one arm, returning the joined wire.
+
+    Only the taken arm ever runs: each arm lowers inside its own region, so task calls there
+    become placements of the taken side alone, keeping task-call visibility and node identity.
+    """
+    armed = _fresh_wire(state, 'conditional')
+    statement = ast.If(
+        test=node.test,
+        body=[ast.Assign(targets=[ast.Name(id=armed, ctx=ast.Store())], value=node.body)],
+        orelse=[ast.Assign(targets=[ast.Name(id=armed, ctx=ast.Store())], value=node.orelse)],
+    )
+    ast.copy_location(statement, node)
+    ast.fix_missing_locations(statement)
+    _lower_branch(state, statement=statement)
+    return state.names[armed]
+
+
 def _fresh_wire(state: _LoweringState, base: str) -> str:
     """Return a wire name unused by any enclosing binding."""
     name = base
@@ -1035,6 +1089,9 @@ def _lower_bool_operand(
     """Lower one boolean operand to a typed expression, accepting names and comparisons."""
     if captures is None:
         captures = {}
+    if isinstance(node, ast.IfExp):
+        reference = _lower_ifexp(state, node)
+        return ref(_capture_wire(captures, reference)), _bool_kind(state, node, reference.shape)
     if isinstance(node, ast.BoolOp):
         if item is not None:
             msg = 'boolean combinations run in straight-line code; compute the combination before mapping instead.'
@@ -1092,6 +1149,14 @@ def _lower_not(
 
 def _materialize_bool_expr(state: _LoweringState, node: ast.expr) -> _Reference:
     """Evaluate one inline boolean as an expression step or a short-circuit branch."""
+    if isinstance(node, ast.IfExp):
+        reference = _lower_ifexp(state, node)
+        try:
+            _bool_kind(state, node, reference.shape)
+        except GraphLanguageError:
+            msg = 'boolean `not` combines true/false values; compare values or call a task returning a boolean instead.'
+            _reject(state, node=node, reason=msg)
+        return reference
     if isinstance(node, ast.BoolOp):
         return _lower_boolop(state, node)
     captures: dict[str, _Reference] = {}
@@ -1158,6 +1223,13 @@ def _lower_comparison_operand(
     captures: dict[str, _Reference],
 ) -> tuple[Expression, type[int] | type[float] | type[bool]]:
     """Lower one equality operand, accepting numbers or booleans but never mixing them."""
+    if isinstance(node, ast.IfExp):
+        reference = _lower_ifexp(state, node)
+        try:
+            return ref(_capture_wire(captures, reference)), _numeric_kind(state, node, reference.shape)
+        except GraphLanguageError:
+            pass
+        return ref(_capture_wire(captures, reference)), _bool_kind(state, node, reference.shape)
     if isinstance(node, ast.BoolOp):
         if item is not None:
             msg = 'boolean combinations run in straight-line code; compute the combination before mapping instead.'
@@ -1468,6 +1540,9 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
         ref = _materialize_inline_expression(state, statement.value)
     elif _is_bool_expr(statement.value):
         ref = _materialize_bool_expr(state, statement.value)
+    elif _is_ifexp(statement.value):
+        assert isinstance(statement.value, ast.IfExp)
+        ref = _lower_ifexp(state, statement.value)
     elif _is_comprehension(statement.value):
         assert isinstance(statement.value, ast.ListComp)
         ref = _materialize_comprehension(state, statement.value)
@@ -1657,6 +1732,16 @@ def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
         test = _bind_call_condition(state, test=test)
     elif _is_bool_expr(test):
         test = _bind_bool_condition(state, test=test)
+    elif _is_ifexp(test):
+        assert isinstance(test, ast.IfExp)
+        cond = _fresh_wire(state, 'condition')
+        state.names[cond] = _lower_ifexp(state, test)
+        try:
+            _bool_kind(state, test, state.names[cond].shape)
+        except GraphLanguageError:
+            msg = 'loop tests decide between two sides, so they must be true or false.'
+            _reject(state, node=test, reason=msg)
+        test = ast.Name(id=cond, ctx=ast.Load())
     condition_test: t.Literal['truthy', 'is_none', 'is_not_none', 'is_member', 'is_not_member'] = 'truthy'
     condition_member: tuple[str, str] | None = None
     if (none_test := _match_none_test(test)) is not None:
@@ -1889,6 +1974,20 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
         body.append(update)
     elif _is_bool_expr(test):
         test = _bind_bool_condition(state, test=test)
+        update = ast.Assign(targets=[ast.Name(id=test.id, ctx=ast.Store())], value=copy.deepcopy(statement.test))
+        ast.copy_location(update, statement.test)
+        ast.copy_location(update.targets[0], statement.test)
+        body.append(update)
+    elif _is_ifexp(test):
+        assert isinstance(test, ast.IfExp)
+        cond = _fresh_wire(state, 'condition')
+        state.names[cond] = _lower_ifexp(state, test)
+        try:
+            _bool_kind(state, test, state.names[cond].shape)
+        except GraphLanguageError:
+            msg = 'loop tests decide between two sides, so they must be true or false.'
+            _reject(state, node=test, reason=msg)
+        test = ast.Name(id=cond, ctx=ast.Load())
         update = ast.Assign(targets=[ast.Name(id=test.id, ctx=ast.Store())], value=copy.deepcopy(statement.test))
         ast.copy_location(update, statement.test)
         ast.copy_location(update.targets[0], statement.test)
@@ -2250,6 +2349,10 @@ def _solved_spec(
             kind = _node_type(arithmetic_kind)
         elif _is_bool_expr(keyword.value):
             kind = _node_type(bool)
+        elif _is_ifexp(keyword.value):
+            # Selections create branches as a side effect; keep the generic contract instead.
+            tainted = True
+            continue
         elif _is_comprehension(keyword.value):
             kind = _node_type(list)
         else:
@@ -2547,6 +2650,11 @@ def _lower_input(
         return
     if _is_bool_expr(expression):
         computed = _materialize_bool_expr(state, expression)
+        _wire(state, instance=instance, port=path, value=computed, given=given)
+        return
+    if _is_ifexp(expression):
+        assert isinstance(expression, ast.IfExp)
+        computed = _lower_ifexp(state, expression)
         _wire(state, instance=instance, port=path, value=computed, given=given)
         return
     if _is_comprehension(expression):

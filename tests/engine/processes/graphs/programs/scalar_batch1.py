@@ -363,3 +363,58 @@ def reject_int_operands(value: int, flag: bool) -> int:
     else:
         chosen = add(x=value, y=2)
     return chosen
+
+
+@graph
+def choose_value(value: int, flag: bool) -> int:
+    """Select between two task calls; only the taken call runs."""
+    chosen = add(x=value, y=1) if flag else add(x=value, y=2)
+    return chosen
+
+
+@graph
+def const_arms(value: int, flag: bool) -> int:
+    """Select between two scalar constants feeding one task."""
+    # Constants cannot bind directly, so route them through tasks: use inline arithmetic
+    # producing the constants (`value*0+1` is `1`) to keep the arms task-free yet traceable.
+    # Simpler: select between two existing wires computed inline from the flag.
+    one = value * 0 + 1
+    two = value * 0 + 2
+    chosen = one if flag else two
+    return add(x=value, y=chosen)
+
+
+@graph
+def ref_arms(value: int, other: int, flag: bool) -> int:
+    """Select between two existing wires without running any task in the arms."""
+    chosen = value if flag else other
+    return add(x=chosen, y=1)
+
+
+@graph
+def expr_arms(value: int, flag: bool) -> int:
+    """Select between two inline expressions computed in the taken arm."""
+    chosen = (value + 1) if flag else (value - 1)
+    return add(x=chosen, y=0)
+
+
+@graph
+def arg_conditional(value: int, other: int, flag: bool) -> int:
+    """Select one task argument inline; the arm decision feeds the call."""
+    return add(x=value if flag else other, y=1)
+
+
+@graph
+def nested_conditional(value: int, flag: bool, flip: bool) -> int:
+    """Nest one selection inside another; each level selects its own side."""
+    chosen = (add(x=value, y=1) if flip else add(x=value, y=2)) if flag else add(x=value, y=3)
+    return chosen
+
+
+@graph
+def loop_conditional(value: int, flag: bool) -> int:
+    """Re-evaluate one task-checked selection before every iteration."""
+    total = add(x=value, y=0)
+    while is_positive(value=total) if flag else False:
+        total = decrement(value=total)
+    return total

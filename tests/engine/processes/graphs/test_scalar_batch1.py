@@ -310,6 +310,58 @@ def test_int_operands_rejected() -> None:
         scalar_batch1.reject_int_operands.build()
 
 
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'declaration, inputs, expected',
+    [
+        pytest.param(scalar_batch1.choose_value, {'value': 5, 'flag': True}, 6, id='choose-true'),
+        pytest.param(scalar_batch1.choose_value, {'value': 5, 'flag': False}, 7, id='choose-false'),
+        pytest.param(scalar_batch1.ref_arms, {'value': 5, 'other': 10, 'flag': True}, 6, id='ref-true'),
+        pytest.param(scalar_batch1.ref_arms, {'value': 5, 'other': 10, 'flag': False}, 11, id='ref-false'),
+        pytest.param(scalar_batch1.expr_arms, {'value': 5, 'flag': True}, 6, id='expr-true'),
+        pytest.param(scalar_batch1.expr_arms, {'value': 5, 'flag': False}, 4, id='expr-false'),
+        pytest.param(scalar_batch1.arg_conditional, {'value': 5, 'other': 0, 'flag': True}, 6, id='arg-true'),
+        pytest.param(scalar_batch1.arg_conditional, {'value': 5, 'other': 0, 'flag': False}, 1, id='arg-false'),
+        pytest.param(
+            scalar_batch1.nested_conditional, {'value': 5, 'flag': True, 'flip': True}, 6, id='nested-true-true'
+        ),
+        pytest.param(
+            scalar_batch1.nested_conditional, {'value': 5, 'flag': True, 'flip': False}, 7, id='nested-true-false'
+        ),
+        pytest.param(
+            scalar_batch1.nested_conditional, {'value': 5, 'flag': False, 'flip': True}, 8, id='nested-false'
+        ),
+    ],
+)
+def test_conditional_runs(declaration, inputs, expected) -> None:
+    """Each selection lowers to a branch holding both arms, so only the taken arm ever runs."""
+    outputs, node = run_get_node(declaration, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_const_arms_run() -> None:
+    """Selections between inline constants feed one task without extra calls."""
+    outputs, node = run_get_node(scalar_batch1.const_arms, value=5, flag=True)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 6
+    outputs, node = run_get_node(scalar_batch1.const_arms, value=5, flag=False)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 7
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_loop_conditional() -> None:
+    """A task-checked selection re-evaluates before every iteration."""
+    outputs, node = run_get_node(scalar_batch1.loop_conditional, value=2, flag=True)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 0
+    outputs, node = run_get_node(scalar_batch1.loop_conditional, value=2, flag=False)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 2
+
+
 @pytest.mark.parametrize(
     'declaration, message',
     [

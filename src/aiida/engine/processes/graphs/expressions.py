@@ -894,7 +894,7 @@ def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t
             msg = f'inline dict comprehensions need a `dict`, not `{type(raw).__name__}`.'
             raise GraphRuntimeError(msg)
         local = dict(scope)
-        result: dict[str, t.Any] = {}
+        mapped: dict[str, t.Any] = {}
         for map_key, map_value in mapping.items():
             if type(map_key) is not str:
                 msg = 'inline dict comprehension keys must be `str`.'
@@ -930,8 +930,8 @@ def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t
             if type(evaluated_key) is not str:
                 msg = 'dict comprehensions key on strings.'
                 raise GraphRuntimeError(msg)
-            result[evaluated_key] = evaluate_expression(expression.value, local)
-        return result
+            mapped[evaluated_key] = evaluate_expression(expression.value, local)
+        return mapped
     if isinstance(expression, BuiltinCall):
         return _evaluate_builtin(expression, scope)
     if isinstance(expression, FormattedString):

@@ -743,15 +743,13 @@ def _lower_return_leaf(state: _LoweringState, expression: ast.expr) -> _Referenc
             _reject(state, node=expression, reason=_COMPUTED_RETURN_MESSAGE)
         _reject_computed_output(state, expression, reference)
         return reference
-    reference = _lower_value(state, expression, allow_call=True)
-    if not isinstance(reference, _Reference) or (
-        not reference.port and not isinstance(reference.shape, NamespaceShape)
-    ):
+    loaded = _lower_value(state, expression, allow_call=True)
+    if not isinstance(loaded, _Reference) or (not loaded.port and not isinstance(loaded.shape, NamespaceShape)):
         msg = 'graphs return existing nodes rather than creating data; ' + 'return a task output or graph input instead'
         _reject(state, node=expression, reason=msg)
-    assert isinstance(reference, _Reference)
-    _reject_computed_output(state, expression, reference)
-    return reference
+    assert isinstance(loaded, _Reference)
+    _reject_computed_output(state, expression, loaded)
+    return loaded
 
 
 def _lower_return_value(state: _LoweringState, expression: ast.expr) -> _ReferenceTree:
@@ -1247,7 +1245,7 @@ _EQUALITY_OPS: dict[type[ast.cmpop], t.Literal['eq', 'ne']] = {
 
 _COMPARISON_OPS: dict[type[ast.cmpop], t.Literal['lt', 'le', 'gt', 'ge', 'eq', 'ne']] = {
     **_ORDERING_OPS,
-    **_EQUALITY_OPS,  # type: ignore[dict-item]
+    **_EQUALITY_OPS,
 }
 
 
@@ -1432,12 +1430,6 @@ def _lower_boolop_operand(state: _LoweringState, expression: ast.expr, *, op: st
             state.tasks.append(task)
             return _Reference(instance, port='result', shape=LeafShape(types=(bool,)))
         reference = lowered
-    if not isinstance(reference, _Reference):
-        msg = (
-            f'boolean `{op}` combines true/false values, so operands must be boolean; '
-            + 'compare values or call a task returning a boolean instead'
-        )
-        _reject(state, node=expression, reason=msg)
     try:
         _bool_kind(state, expression, reference.shape)
     except GraphLanguageError:
@@ -1640,9 +1632,9 @@ def _lower_bool_operand(
         if item is not None and _names_base(node) == item[0]:
             msg = 'attributes on the iteration variable are not supported; use the variable directly instead.'
             _reject(state, node=node, reason=msg)
-        reference = _lower_value(state, node)
-        assert isinstance(reference, _Reference)
-        return ref(_capture_wire(captures, reference)), _bool_kind(state, node, reference.shape)
+        read = _lower_value(state, node)
+        assert isinstance(read, _Reference)
+        return ref(_capture_wire(captures, read)), _bool_kind(state, node, read.shape)
     msg = 'boolean `not` combines true/false values; compare values or call a task returning a boolean instead.'
     _reject(state, node=node, reason=msg)
 
@@ -1806,16 +1798,19 @@ def _lower_comparison_operand(
     if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
         if item is not None and _names_base(node) == item[0]:
             if (looped := _loop_value_read(state, node, item)) is not None:
-                return looped
+                if looped[1] is str:
+                    msg = 'inline comparisons need `int`, `float`, or `bool`, not `str`.'
+                    _reject(state, node=node, reason=msg)
+                return looped[0], t.cast('type[int] | type[float] | type[bool]', looped[1])
             msg = 'attributes on the iteration variable are not supported; use the variable directly instead.'
             _reject(state, node=node, reason=msg)
-        reference = _lower_value(state, node)
-        assert isinstance(reference, _Reference)
+        read = _lower_value(state, node)
+        assert isinstance(read, _Reference)
         try:
-            return ref(_capture_wire(captures, reference)), _numeric_kind(state, node, reference.shape)
+            return ref(_capture_wire(captures, read)), _numeric_kind(state, node, read.shape)
         except GraphLanguageError:
             pass
-        return ref(_capture_wire(captures, reference)), _bool_kind(state, node, reference.shape)
+        return ref(_capture_wire(captures, read)), _bool_kind(state, node, read.shape)
     inline_expression, inline_kind = _lower_inline_expression(state, node, item, captures)
     if inline_kind is str:
         msg = 'inline comparisons need `int`, `float`, or `bool`, not `str`.'
@@ -2867,7 +2862,7 @@ def _lower_slice_bound(
         if not isinstance(shape, LeafShape) or not shape.required or type(None) in (shape.types or ()):
             msg = 'slicing needs optional `int` bounds and step.'
             _reject(state, node=node, reason=msg)
-        assert isinstance(shape, LeafShape) and shape.types is not None
+        assert shape.types is not None
         for kind in shape.types:
             if kind is not int and not (inspect.isclass(kind) and issubclass(kind, _BoundInt)):
                 msg = 'slicing needs optional `int` bounds and step.'
@@ -3237,9 +3232,9 @@ def _lower_arm(state: _LoweringState, statements: list[ast.stmt]) -> _Arm:
         return _Arm(name, child=child, body=_lower_region_body(child, {reference.port: reference}), alias=True)
     elif isinstance(statement, ast.AugAssign):
         _lower_augassign(child, statement, rebind=True)
-        name = _single_assign_target(statement)
-        assert name is not None
-        reference = child.names[name]
+        target = _single_assign_target(statement)
+        assert target is not None
+        reference = child.names[target]
     else:
         name = _lower_assignment(child, statement=statement, rebind=True)
         if name in child.partials:
@@ -4499,15 +4494,16 @@ def _desugar_early_returns(state: _LoweringState, statements: list[ast.stmt], re
                 + 'move the rest into an `else` arm that returns too'
             )
             _reject(state, node=trailer[0] if trailer else statement, reason=msg)
-        assert len(trailer) == 1 and isinstance(trailer[0], ast.Return)
+        assert isinstance(trailer[0], ast.Return)
         (following,) = trailer
+        assert isinstance(following, ast.Return)
         if following.value is None or isinstance(following.value, ast.Dict):
             msg = (
                 'graphs only pass along existing nodes, so a bare return with no value names nothing; '
                 + 'return must use task outputs, graph inputs, or mappings of them'
             )
             _reject(state, node=following, reason=msg)
-        assert following.value is not None and not isinstance(following.value, ast.Dict)
+        assert not isinstance(following.value, ast.Dict)
         other = ast.Assign(targets=[ast.Name(id=ret, ctx=ast.Store())], value=following.value)
         ast.copy_location(other, following)
         ast.fix_missing_locations(other)
@@ -4519,6 +4515,7 @@ def _desugar_early_returns(state: _LoweringState, statements: list[ast.stmt], re
         ast.copy_location(final, statement)
         out.append(final)
         return out
+    return out
 
 
 def _walk_region(statements: list[ast.stmt]) -> Iterator[ast.AST]:
@@ -6063,7 +6060,7 @@ def _lower_value(
                 return _select_field(state, expression.value, expression.attr, expression, allow_call=allow_call)
             kind = _primitive_of_scalar(parent.shape)
             if kind is None:
-                types = parent.shape.types if isinstance(parent.shape, LeafShape) else None
+                types = parent.shape.types
                 names = ', '.join(f'`{t.__name__}`' for t in types) if types else 'an unknown type'
                 msg = f'`.value` reads scalar nodes, not {names}; check the spelling instead.'
                 _reject(state, node=expression, reason=msg)

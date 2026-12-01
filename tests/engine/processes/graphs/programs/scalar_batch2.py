@@ -412,3 +412,55 @@ def reject_sum_start_type(values: list[int], start: float) -> int:
 def reject_sum_direct(values: list[int]) -> int:
     """Computed numbers are not stored nodes, so graphs cannot return them directly."""
     return sum(values)  # type: ignore[return-value]
+
+
+@task
+def byte_length(value: bytes) -> int:
+    """Return the length of checkpointed bytes, recording the bytes as task provenance."""
+    return len(value)
+
+
+@graph
+def encode_utf8(text: str) -> int:
+    """Inline `bytes(text, 'utf-8')` passed to a checkpoint-only task input."""
+    return byte_length(value=bytes(text, 'utf-8'))
+
+
+@graph
+def encode_ascii(text: str) -> int:
+    """Inline `bytes()` with the `ascii` encoding."""
+    encoded = bytes(text, 'ascii')
+    return byte_length(value=encoded)
+
+
+@graph
+def encode_lowered(name: str) -> int:
+    """Inline `bytes()` over a `lower()` result."""
+    return byte_length(value=bytes(name.lower(), 'utf8'))
+
+
+# Rejected at build time for `bytes`: the message after the colon is matched by the suite.
+
+
+@graph
+def reject_bytes_encoding(text: str) -> int:
+    """Only allowlisted encodings run inline."""
+    return byte_length(value=bytes(text, 'utf-16'))
+
+
+@graph
+def reject_bytes_wire(text: str, encoding: str) -> int:
+    """The encoding is known at build time, so it cannot be a wire."""
+    return byte_length(value=bytes(text, encoding))
+
+
+@graph
+def reject_bytes_int(count: int) -> int:
+    """`bytes()` encodes strings, not numbers."""
+    return byte_length(value=bytes(count, 'utf-8'))  # type: ignore[arg-type]
+
+
+@graph
+def reject_bytes_direct(text: str) -> bytes:
+    """Checkpointed bytes are not stored nodes, so graphs cannot return them directly."""
+    return bytes(text, 'utf-8')  # type: ignore[return-value]

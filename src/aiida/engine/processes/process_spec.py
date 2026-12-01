@@ -358,13 +358,18 @@ class GraphProcessSpec(ProcessSpec):
             )
             return
         _reject_optional_structured(field.annotation, name=name)
+        # `bytes` has no node type, so it never reaches provenance storage: it travels
+        # as a checkpointed value, like metadata, for the task invocation alone. The
+        # serializer stays off so provenance flattening never tries to store it.
+        checkpoint_only = bytes in valid_type
         self.input(
             name,
             valid_type=valid_type,
             default=_lazily(field.default) if field.default is not UNSPECIFIED else UNSPECIFIED,
-            serializer=to_aiida_type,
+            serializer=None if checkpoint_only else to_aiida_type,
             help=field.help,
             mutable=field.mutable,
+            non_db=checkpoint_only,
         )
 
 

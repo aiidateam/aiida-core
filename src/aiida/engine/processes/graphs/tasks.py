@@ -44,7 +44,7 @@ from aiida.engine.processes.port_model import (
     _namespace_value,
     _without_marks,
 )
-from aiida.engine.processes.ports import InputPort, PortNamespace, _infer_node_types
+from aiida.engine.processes.ports import InputPort, PortNamespace, _infer_node_types, _infer_runtime_types
 from aiida.engine.processes.process import Process
 from aiida.engine.processes.process_spec import GraphProcessSpec, ProcessSpec
 from aiida.engine.processes.workchains.workchain import WorkChain
@@ -154,6 +154,13 @@ def _declare_output_ports(return_annotation: t.Any, spec: ProcessSpec) -> None:
         origin = t.get_origin(return_annotation)
     else:
         origin = return_annotation
+    runtime = _infer_runtime_types(origin)
+    if bytes in runtime:
+        msg = (
+            '`bytes` has no stored node type, so tasks cannot return it; '
+            'return a stored node such as `SinglefileData` instead.'
+        )
+        raise GraphTypeCheckError(msg)
     spec.output(
         Process.SINGLE_OUTPUT_LINKNAME,
         valid_type=_infer_node_types(origin) or (Data,),

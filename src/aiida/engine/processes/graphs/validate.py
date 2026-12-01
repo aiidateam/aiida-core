@@ -39,6 +39,7 @@ def validate_graph(graph: GraphIR) -> None:
         msg = f'task names must be unique; duplicated: {", ".join(duplicates)}.'
         raise GraphTypeCheckError(msg)
     boundary = graph.build_input_namespace()
+    _reject_bytes_inputs(boundary)
     _validate_inputs(graph, boundary)
     _validate_dependencies(graph)
     for task in graph.tasks:
@@ -52,6 +53,20 @@ def validate_graph(graph: GraphIR) -> None:
     _validate_outputs(graph, boundary)
     _validate_acyclic(graph)
     validate_binding_mutability(graph, boundary)
+
+
+def _reject_bytes_inputs(boundary: PortNamespace, path: str = '') -> None:
+    """Reject `bytes` graph inputs: only checkpointed task inputs carry `bytes`."""
+    for name, port in boundary.items():
+        location = f'{path}.{name}' if path else name
+        if isinstance(port, PortNamespace):
+            _reject_bytes_inputs(port, location)
+        elif _has_bytes(port) is True:
+            msg = (
+                f'graph input `{location}` cannot be `bytes`; `bytes` travels checkpointed between tasks only, '
+                'pass text and encode it inline instead.'
+            )
+            raise GraphTypeCheckError(msg)
 
 
 def _validate_inputs(graph: GraphIR, boundary: PortNamespace) -> None:
@@ -126,6 +141,12 @@ def _validate_edge(graph: GraphIR, edge: Dependency) -> None:
     if not ports and not _accepts_condition(target, edge.target_port):
         msg = f'dependency refers to unknown input `{edge.target}.{edge.target_port}`.'
         raise GraphTypeCheckError(msg)
+    if _has_bytes(origin) is True and not isinstance(target, ProcessTask):
+        msg = (
+            f'inline `bytes` `{edge.source}` cannot cross into graph step `{edge.target}`; '
+            'wire it to a task with a `bytes` input instead.'
+        )
+        raise GraphTypeCheckError(msg)
     for port in ports:
         _check_types(origin, port, f'dependency `{edge.source}` to `{edge.target}`')
 
@@ -188,6 +209,12 @@ def _validate_output_tree(
         # the lowering of root returns already rejects computed values with one message.
         source = graph.task(tree.task)
         origin = _port_at(source.output_ports(), tree.port)
+    if origin is not None and _has_bytes(origin) is True:
+        msg = (
+            f'{context} cannot return `bytes`; `bytes` travels checkpointed between tasks only, '
+            'return a stored node such as `SinglefileData` from a task instead.'
+        )
+        raise GraphTypeCheckError(msg)
     _check_types(origin, port, context)
 
 
@@ -203,6 +230,18 @@ def _validate_acyclic(graph: GraphIR) -> None:
             del remaining[name]
 
 
+def _has_bytes(port: t.Any) -> bool | None:
+    """Return whether a port contract carries `bytes`, or `None` when it declares nothing."""
+    kinds = getattr(port, 'valid_type', None)
+    if kinds is None:
+        return None
+    kinds = (kinds,) if isinstance(kinds, type) else kinds
+    kinds = tuple(kind for kind in kinds if kind is not type(None))
+    if not kinds:
+        return None
+    return bytes in kinds
+
+
 def _check_types(source: t.Any, target: t.Any, context: str) -> None:
     """Check that a produced value fits the accepting port, descending into namespaces."""
     if isinstance(source, PortNamespace) or isinstance(target, PortNamespace):
@@ -211,6 +250,19 @@ def _check_types(source: t.Any, target: t.Any, context: str) -> None:
             raise GraphTypeCheckError(msg)
         _check_namespaces(source, target, context)
         return
+    source_bytes, target_bytes = _has_bytes(source), _has_bytes(target)
+    if source_bytes is not None and target_bytes is not None and source_bytes != target_bytes:
+        if source_bytes:
+            msg = (
+                f'{context} has incompatible types: `bytes` cannot feed {_type_names(_stored_types(target)) or "`str`"}; '
+                'wire `bytes` to a `bytes` input instead.'
+            )
+        else:
+            msg = (
+                f'{context} has incompatible types: {_type_names(_stored_types(source))} cannot feed `bytes`; '
+                'wire `bytes` to a `bytes` input instead.'
+            )
+        raise GraphTypeCheckError(msg)
 
     produced, accepted = _stored_types(source), _stored_types(target)
     if (

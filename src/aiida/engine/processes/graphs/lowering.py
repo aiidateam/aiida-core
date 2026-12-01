@@ -32,6 +32,7 @@ from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.calcjobs import CalcJob
 from aiida.engine.processes.exit_code import ExitCodeEnum
 from aiida.engine.processes.graphs.expressions import (
+    _BYTES_ENCODINGS,
     BinaryOperation,
     BuiltinCall,
     Comparison,
@@ -671,6 +672,7 @@ def _lower_return_leaf(state: _LoweringState, expression: ast.expr) -> _Referenc
         or _is_len_call(expression)
         or _is_abs_call(expression)
         or _is_sum_call(expression)
+        or _is_bytes_call(expression)
     ):
         _reject(state, node=expression, reason=_COMPUTED_RETURN_MESSAGE)
     if _is_ifexp(expression):
@@ -1537,6 +1539,9 @@ def _lower_bool_operand(
         if _is_sum_call(node):
             msg = 'inline `sum()` reads numbers, not `bool`; compare values or call a task instead.'
             _reject(state, node=node, reason=msg)
+        if _is_bytes_call(node):
+            msg = 'inline `bytes()` reads `bytes`, not `bool`; compare values or call a task instead.'
+            _reject(state, node=node, reason=msg)
         reference = _lower_call(state, expression=node)
         return ref(_capture_wire(captures, reference)), _bool_kind(state, node, reference.shape)
     if _is_startswith_call(node):
@@ -1692,6 +1697,9 @@ def _lower_comparison_operand(
             return _lower_abs_call(state, node, item, captures)
         if _is_sum_call(node):
             return _lower_sum_call(state, node, item, captures)
+        if _is_bytes_call(node):
+            msg = 'inline `bytes()` feeds a `bytes` task input; bind it on its own line first.'
+            _reject(state, node=node, reason=msg)
         reference = _lower_call(state, expression=node)
         try:
             return ref(_capture_wire(captures, reference)), _numeric_kind(state, node, reference.shape)
@@ -2062,6 +2070,35 @@ def _lower_sum_call(
     return BuiltinCall(func='sum', args=tuple(args)), kind
 
 
+def _is_bytes_call(node: ast.expr) -> bool:
+    """Return whether a value node calls the `bytes()` constructor."""
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'bytes'
+
+
+def _lower_bytes_call(
+    state: _LoweringState,
+    node: ast.Call,
+    item: _InlineItem | None,
+    captures: dict[str, _Reference],
+) -> tuple[Expression, type[bytes]]:
+    """Lower one `bytes(str, encoding)` call with an allowlisted literal encoding."""
+    if len(node.args) != 2 or node.keywords:
+        msg = '`bytes()` takes a string and an encoding; pass `bytes(text, encoding)` instead.'
+        _reject(state, node=node, reason=msg)
+    if item is not None and (_names_base(node.args[0]) == item[0]):
+        msg = 'attributes on the iteration variable are not supported; use the variable directly instead.'
+        _reject(state, node=node, reason=msg)
+    text = _lower_str_operand(state, node.args[0], item, captures)
+    encoding_node = node.args[1]
+    if not isinstance(encoding_node, ast.Constant) or not isinstance(encoding_node.value, str):
+        msg = f'`bytes()` encoding is known at build time; use one of {sorted(_BYTES_ENCODINGS)} instead.'
+        _reject(state, node=encoding_node, reason=msg)
+    if encoding_node.value not in _BYTES_ENCODINGS:
+        msg = f"unsupported encoding `{encoding_node.value}`; use one of {sorted(_BYTES_ENCODINGS)} instead."
+        _reject(state, node=encoding_node, reason=msg)
+    return BuiltinCall(func='bytes', args=(text, literal(encoding_node.value))), bytes
+
+
 def _is_len_call(node: ast.expr) -> bool:
     """Return whether a value node calls the `len()` builtin."""
     return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'len'
@@ -2289,6 +2326,11 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
         captures_sum: dict[str, _Reference] = {}
         expression_sum, kind_sum = _lower_sum_call(state, statement.value, None, captures_sum)
         ref = _place_expression(state, expression=expression_sum, captures=captures_sum, kind=kind_sum)
+    elif _is_bytes_call(statement.value):
+        assert isinstance(statement.value, ast.Call)
+        captures_bytes: dict[str, _Reference] = {}
+        expression_bytes, _ = _lower_bytes_call(state, statement.value, None, captures_bytes)
+        ref = _place_expression(state, expression=expression_bytes, captures=captures_bytes, kind=bytes)
     elif isinstance(statement.value, ast.Call):
         ref = _lower_call(state, expression=statement.value)
     elif _is_arithmetic(statement.value):
@@ -3123,6 +3165,9 @@ def _solved_spec(
                 tainted = True
                 continue
             kind = _node_type(sum_kind)
+        elif _is_bytes_call(keyword.value):
+            tainted = True
+            continue
         elif _is_bool_expr(keyword.value):
             kind = _node_type(bool)
         elif _is_ifexp(keyword.value):
@@ -3453,6 +3498,13 @@ def _lower_input(
         captures_sum_arg: dict[str, _Reference] = {}
         expression_sum_arg, kind_sum_arg = _lower_sum_call(state, expression, None, captures_sum_arg)
         computed = _place_expression(state, expression=expression_sum_arg, captures=captures_sum_arg, kind=kind_sum_arg)
+        _wire(state, instance=instance, port=path, value=computed, given=given)
+        return
+    if _is_bytes_call(expression):
+        assert isinstance(expression, ast.Call)
+        captures_bytes_arg: dict[str, _Reference] = {}
+        expression_bytes_arg, _ = _lower_bytes_call(state, expression, None, captures_bytes_arg)
+        computed = _place_expression(state, expression=expression_bytes_arg, captures=captures_bytes_arg, kind=bytes)
         _wire(state, instance=instance, port=path, value=computed, given=given)
         return
     if _is_comprehension(expression):

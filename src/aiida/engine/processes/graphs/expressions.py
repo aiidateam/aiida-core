@@ -128,7 +128,7 @@ class BuiltinCall:
     below instead of adding one dataclass per call.
     """
 
-    func: t.Literal['lower', 'startswith', 'len', 'abs', 'sum']
+    func: t.Literal['lower', 'startswith', 'len', 'abs', 'sum', 'bytes']
     args: tuple[Expression, ...]
 
 
@@ -312,13 +312,13 @@ def load_expression(data: Mapping[str, t.Any]) -> Expression:
         )
     if kind == 'builtin':
         func, args = data.get('func'), data.get('args')
-        if func not in ('lower', 'startswith', 'len', 'abs', 'sum') or not isinstance(args, list):
+        if func not in ('lower', 'startswith', 'len', 'abs', 'sum', 'bytes') or not isinstance(args, list):
             msg = 'malformed builtin expression declaration.'
             raise GraphTypeCheckError(msg)
         if any(not isinstance(arg, Mapping) for arg in args):
             msg = 'malformed builtin expression declaration.'
             raise GraphTypeCheckError(msg)
-        expected = {'lower': 1, 'startswith': 2, 'len': 1, 'abs': 1}.get(func)
+        expected = {'lower': 1, 'startswith': 2, 'len': 1, 'abs': 1, 'bytes': 2}.get(func)
         if expected is None:
             if func != 'sum' or len(args) not in (1, 2):
                 msg = 'malformed builtin expression declaration.'
@@ -600,6 +600,10 @@ def _check_bool_spec(spec: str) -> None:
     raise GraphRuntimeError(msg)
 
 
+_BYTES_ENCODINGS: t.Final = frozenset({'utf-8', 'utf8', 'ascii'})
+"""Allowlisted encodings for the inline `bytes()` constructor."""
+
+
 def _unwrap_abs_int(value: t.Any) -> int:
     """Return a stored integer binding for `abs`, rejecting `bool` and `float`."""
     from aiida.orm import Int
@@ -697,6 +701,18 @@ def _evaluate_builtin(expression: BuiltinCall, scope: Mapping[str, t.Any]) -> t.
     if expression.func == 'abs':
         (operand,) = expression.args
         return _unwrap_abs_int(evaluate_expression(operand, scope))
+    if expression.func == 'bytes':
+        raw_text, raw_encoding = (evaluate_expression(arg, scope) for arg in expression.args)
+        plain_text, plain_encoding = _as_plain_str(raw_text), _as_plain_str(raw_encoding)
+        if plain_text is None or plain_encoding is None:
+            bad = raw_text if plain_text is None else raw_encoding
+            name = type(bad).__name__
+            msg = f'`bytes()` reads `str`, not `{name}`; put this calculation in a task instead.'
+            raise GraphRuntimeError(msg)
+        if plain_encoding not in _BYTES_ENCODINGS:
+            msg = f'unsupported encoding `{plain_encoding}`; use one of {sorted(_BYTES_ENCODINGS)} instead.'
+            raise GraphRuntimeError(msg)
+        return plain_text.encode(plain_encoding)
     if expression.func == 'sum':
         raw_values = evaluate_expression(expression.args[0], scope)
         try:

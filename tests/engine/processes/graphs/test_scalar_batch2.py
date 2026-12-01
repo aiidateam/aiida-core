@@ -406,3 +406,58 @@ def test_sum_rejection(declaration, message) -> None:
     """Unsupported `sum()` forms fail at build time with a source diagnostic."""
     with pytest.raises(GraphLanguageError, match=message):
         declaration.build()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'declaration, inputs, expected',
+    [
+        pytest.param(scalar_batch2.encode_utf8, {'text': 'hello'}, 5, id='utf8'),
+        pytest.param(scalar_batch2.encode_utf8, {'text': 'héllo'}, 6, id='multibyte'),
+        pytest.param(scalar_batch2.encode_ascii, {'text': 'abc'}, 3, id='ascii'),
+        pytest.param(scalar_batch2.encode_lowered, {'name': 'ABC'}, 3, id='lowered'),
+    ],
+)
+def test_bytes_runs(declaration, inputs, expected) -> None:
+    """Each `bytes()` lowers to one builtin step and runs through one task."""
+    template = declaration.build()
+    assert len(_expressions(template)) == 1
+    outputs, node = run_get_node(declaration, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+    assert len(node.called) == 1
+
+
+def test_bytes_json_roundtrip() -> None:
+    """Stored `bytes()` declarations rebuild the same typed expression tree."""
+    template = scalar_batch2.encode_utf8.build()
+    rebuilt = GraphIR.from_dict(json.loads(json.dumps(template.to_dict())))
+    assert rebuilt == template
+    assert len(_expressions(rebuilt)) == 1
+
+
+def test_bytes_checkpoint_only() -> None:
+    """A `bytes` task input is checkpoint-only, so no provenance link stores it."""
+    from aiida.common.links import LinkType
+
+    outputs, node = run_get_node(scalar_batch2.encode_utf8, text='hello')
+    assert node.is_finished_ok
+    assert outputs['result'].value == 5
+    assert len(node.called) == 1
+    child = node.called[0]
+    assert child.base.links.get_incoming(link_type=LinkType.INPUT_CALC).all() == []
+
+
+@pytest.mark.parametrize(
+    'declaration, message',
+    [
+        pytest.param(scalar_batch2.reject_bytes_encoding, 'unsupported encoding', id='encoding'),
+        pytest.param(scalar_batch2.reject_bytes_wire, 'known at build time', id='wire'),
+        pytest.param(scalar_batch2.reject_bytes_int, 'read `str`', id='int'),
+        pytest.param(scalar_batch2.reject_bytes_direct, 'cannot return them directly', id='direct'),
+    ],
+)
+def test_bytes_rejection(declaration, message) -> None:
+    """Unsupported `bytes()` forms fail at build time with a source diagnostic."""
+    with pytest.raises(GraphLanguageError, match=message):
+        declaration.build()

@@ -644,6 +644,23 @@ def test_task_after_kwarg_rejected_outside_graphs() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
+def test_augassign_loop_runs() -> None:
+    """A `-=` step in a loop body carries the counter like a rebinding assignment."""
+    outputs, node = run_get_node(loops.countdown_augassign, value=3, condition=True)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 0
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize('flag', [pytest.param(True, id='true'), pytest.param(False, id='false')])
+def test_augassign_branch_runs(flag: bool) -> None:
+    """`+=` and `*=` arms rebind the carried name like plain assignment."""
+    outputs, node = run_get_node(loops.bump_augassign, value=2, flag=flag)
+    assert node.is_finished_ok
+    assert outputs['result'].value == (13 if flag else 6)
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
 def test_zero_iteration_loop_returns_initial_state() -> None:
     """A never-entered loop returns its initial state like the equivalent Python loop."""
     outputs, node = run_get_node(loops.countdown, value=3, condition=False)

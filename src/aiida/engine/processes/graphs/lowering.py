@@ -535,6 +535,8 @@ def _lower_function(state: _LoweringState) -> GraphIR:
             and isinstance(statement.targets[0], ast.Tuple)
         ):
             _lower_unpack(state, statement=statement)
+        elif isinstance(statement, ast.AugAssign):
+            _lower_augassign(state, statement=statement)
         else:
             _lower_assignment(state, statement=statement)
     result: ast.expr | None = statements[-1].value
@@ -2949,6 +2951,69 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
     return names[0]
 
 
+_AUGASSIGN_OPS: dict[type[ast.operator], str] = {
+    ast.Add: 'add',
+    ast.Sub: 'sub',
+    ast.Mult: 'mul',
+    ast.FloorDiv: 'floordiv',
+    ast.Mod: 'mod',
+    ast.Div: 'truediv',
+}
+
+
+def _lower_augassign(state: _LoweringState, statement: ast.AugAssign, *, rebind: bool = False) -> str:
+    """Rebind an existing wire through one supported inline operator.
+
+    Augmented assignment never mutates a collection in place: only a plain name
+    rebinds, through the same inline arithmetic (or string `+`) the plain
+    assignment form would use. A task call on the right-hand side stays on its
+    own line, as with plain inline arithmetic.
+    """
+    if not isinstance(statement.target, ast.Name):
+        msg = (
+            'augmented assignment rebinds a whole wire instead of mutating it; '
+            + 'assign the collection member through a task or rebind a plain name instead'
+        )
+        _reject(state, node=statement, reason=msg)
+    assert isinstance(statement.target, ast.Name)
+    name = statement.target.id
+    if name not in state.names:
+        msg = (
+            'names only exist after a call or an input introduces them; '
+            + f'{name!r} is not known here; assign it on an earlier line instead'
+        )
+        _reject(state, node=statement, reason=msg)
+    if type(statement.op) not in _AUGASSIGN_OPS:
+        if isinstance(statement.op, ast.Pow):
+            msg = 'powers `**` are not supported inline; put this calculation in a task instead.'
+        else:
+            msg = 'only `+=`, `-=`, `*=`, `//=`, `%=`, and `/=` run inline; put this calculation in a task instead.'
+        _reject(state, node=statement, reason=msg)
+    if not rebind:
+        if name in state.input_shapes:
+            msg = (
+                'graph inputs are recorded once at launch and cannot be reassigned; '
+                + 'bind the result to a new name instead'
+            )
+            _reject(state, node=statement, reason=msg)
+        msg = (
+            'a name cannot be reassigned at the graph level; '
+            + 'assign each result a new name instead of reusing one'
+        )
+        _reject(state, node=statement, reason=msg)
+    combined = ast.BinOp(
+        left=ast.Name(id=name, ctx=ast.Load()), op=statement.op, right=statement.value
+    )
+    ast.copy_location(combined, statement)
+    ast.copy_location(combined.left, statement.target)
+    ast.fix_missing_locations(combined)
+    synthetic = ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=combined)
+    ast.copy_location(synthetic, statement)
+    ast.copy_location(synthetic.targets[0], statement.target)
+    ast.fix_missing_locations(synthetic)
+    return _lower_assignment(state, synthetic, rebind=True)
+
+
 def _lower_alias(state: _LoweringState, statement: ast.Assign) -> _Reference:
     """Lower a non-call assignment to its wire, rejecting plain values."""
     reference = _lower_value(state, statement.value)
@@ -3052,6 +3117,11 @@ def _lower_arm(state: _LoweringState, statements: list[ast.stmt]) -> _Arm:
         # A nested branch only forwards its exposed wire, so the enclosing
         # branch may rekey it like an alias arm when the other arm calls.
         return _Arm(name, child=child, body=_lower_region_body(child, {reference.port: reference}), alias=True)
+    elif isinstance(statement, ast.AugAssign):
+        _lower_augassign(child, statement, rebind=True)
+        name = _single_assign_target(statement)
+        assert name is not None
+        reference = child.names[name]
     else:
         name = _lower_assignment(child, statement=statement, rebind=True)
         reference = child.names[name]
@@ -3077,6 +3147,8 @@ def _is_namespace_arm(arm: _Arm) -> bool:
 
 def _single_assign_target(statement: ast.stmt) -> str | None:
     """Return the assigned plain name, or `None` for other statements."""
+    if isinstance(statement, ast.AugAssign) and isinstance(statement.target, ast.Name):
+        return statement.target.id
     if isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
         return statement.targets[0].id
     return None
@@ -3346,7 +3418,9 @@ def _body_state_names(body: list[ast.stmt]) -> set[str]:
     """Return the state names a loop body assigns, at any nesting depth."""
     assigned: set[str] = set()
     for node in body:
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            assigned.add(node.target.id)
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             assigned.add(node.targets[0].id)
         elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Tuple):
             # A `_` element discards its arm, so it never carries across iterations.
@@ -3419,6 +3493,9 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
             continue
         if isinstance(node, ast.While):
             _lower_loop(child, statement=node)
+            continue
+        if isinstance(node, ast.AugAssign):
+            _lower_augassign(child, node, rebind=True)
             continue
         if not isinstance(node, ast.Assign):
             msg = 'loop bodies only record task calls, branches, and loops; ' + 'move anything else into a task instead'

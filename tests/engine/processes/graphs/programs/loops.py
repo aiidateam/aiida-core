@@ -164,3 +164,60 @@ def loop_nullable_namespace(first: Settings, second: Settings, rounds: int) -> i
             first = second
         count = decrement(value=count)
     return first.count
+
+
+@graph
+def countdown_augassign(value: int, condition: bool) -> int:
+    """Step a loop counter with `-=` instead of rebinding through a task."""
+    while condition:
+        value -= 1
+        condition = is_positive(value=value)
+    return value
+
+
+@graph
+def bump_augassign(value: int, flag: bool) -> int:
+    """Rebind branch arms with `+=` and `*=` instead of plain assignment."""
+    total = add(x=value, y=1)
+    if flag:
+        total += 10
+    else:
+        total *= 2
+    return total
+
+
+# rejected at lowering: a name cannot be reassigned at the graph level.
+@graph
+def augassign_top(value: int) -> int:
+    """Rebind at the graph level; each straight-line name binds once."""
+    total = add(x=value, y=1)
+    total += 1
+    return total
+
+
+# rejected at lowering: powers `**` are not supported inline.
+@graph
+def augassign_power(value: int) -> int:
+    """Square a loop counter in place; powers belong in a task."""
+    total = add(x=value, y=1)
+    while is_positive(value=total):
+        total **= 2
+        total = decrement(value=total)
+    return total
+
+
+# rejected at lowering: augmented assignment rebinds a whole wire instead of mutating it.
+@graph
+def augassign_member(value: int) -> int:
+    """Bump a namespace field in place; rebind a plain name instead."""
+    pair = arithmetic_pair(x=value, y=0)
+    pair.sum += 1
+    return pair.sum
+
+
+# rejected at lowering: names only exist after a call or an input introduces them.
+@graph
+def augassign_unknown(value: int) -> int:
+    """Update a name with no earlier binding; assign it first instead."""
+    missing += 1
+    return add(x=value, y=1)

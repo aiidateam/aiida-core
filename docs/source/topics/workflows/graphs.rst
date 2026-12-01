@@ -60,6 +60,7 @@ The graph body supports:
 * One final ``return`` of a name, a field, or a call, or of a ``dict`` of those, possibly nested, with literal string keys.
 * ``.key`` or ``['key']`` to select an output of a multi-output call or a field of a namespace input; ``.result`` on a single-output call is optional.
 * ``a, b = task(...)`` to bind every output of a multi-output call, in declaration order, outside branches; loop bodies rebind unpacked names the same way.
+* ``x += 1`` (and ``-=``, ``*=``, ``//=``, ``%=``, ``/=``) to rebind a name bound before an ``if`` arm or ``while`` body through the supported inline arithmetic; straight-line names still bind once, and collection members never mutate in place.
 * Calls through an imported module, such as ``my_module.add(...)``.
 * ``dict`` literals with string keys as arguments: for namespace ports, such as ``nodes={'text': text}``, and for ``dict`` ports when every value is a literal.
 * ``**bundle`` to spread a namespace-typed name across the ports of a call, see :ref:`topics:workflows:graphs:spreading`.
@@ -67,7 +68,7 @@ The graph body supports:
 * A docstring as the first statement.
 
 Every call is assigned to a name, including calls to tasks without outputs; ``return`` and the tests of ``if`` and ``while`` also take inline arithmetic, ordering comparisons, and calls directly.
-Each name is bound once; only ``if`` arms and ``while`` bodies rebind names bound before them.
+Each name is bound once; only ``if`` arms and ``while`` bodies rebind names bound before them, with plain or augmented (``+=`` and friends) assignment.
 Any other construct raises a ``GraphLanguageError`` naming its source line when the intermediate representation is built.
 For example, an inline ordering comparison in an ``if`` condition just runs:
 

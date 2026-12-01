@@ -101,3 +101,49 @@ def reject_str_int(name: str, x: int) -> str:
 def reject_str_sub(first: str, second: str) -> str:
     """Only `+` concatenates strings."""
     return echo_str(value=first - second)  # type: ignore[operator]
+
+
+@graph
+def lower_wire(name: str) -> str:
+    """Inline `str.lower()` passed to an explicit task."""
+    lowered = name.lower()
+    return echo_str(value=lowered)
+
+
+@graph
+def lower_literal() -> str:
+    """Inline `str.lower()` over a literal."""
+    return echo_str(value='HeLLo'.lower())
+
+
+@graph
+def lower_concat(first: str, second: str) -> str:
+    """Inline `lower()` results concatenating without extra steps."""
+    return echo_str(value=first.lower() + second.lower())
+
+
+@graph
+def lower_orm(name: Str) -> str:
+    """Inline `lower()` over a `Str` wire."""
+    return echo_str(value=name.lower())
+
+
+# Rejected at build time for `lower`: the message after the colon is matched by the suite.
+
+
+@graph
+def reject_lower_args(name: str) -> str:
+    """`lower()` takes no arguments."""
+    return echo_str(value=name.lower('x'))  # type: ignore[arg-type]
+
+
+@graph
+def reject_lower_int(x: int) -> str:
+    """`lower()` reads strings, not numbers."""
+    return echo_str(value=x.lower())  # type: ignore[attr-defined]
+
+
+@graph
+def reject_lower_direct(name: str) -> str:
+    """Computed strings are not stored nodes, so graphs cannot return them directly."""
+    return name.lower()  # type: ignore[return-value]

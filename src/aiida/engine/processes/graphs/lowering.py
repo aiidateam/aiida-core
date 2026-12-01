@@ -33,6 +33,7 @@ from aiida.engine.processes.calcjobs import CalcJob
 from aiida.engine.processes.exit_code import ExitCodeEnum
 from aiida.engine.processes.graphs.expressions import (
     BinaryOperation,
+    BuiltinCall,
     Comparison,
     Expression,
     IsMember,
@@ -645,9 +646,26 @@ def _branch_contains_computed(task: BranchControl) -> bool:
     return _contains_computed(task.body.tasks) or _contains_computed(task.otherwise.tasks)
 
 
+def _is_computed_str(expression: ast.expr) -> bool:
+    """Return whether a value node computes an inline string (`lower` or `+` on strings)."""
+    if _is_lower_call(expression):
+        return True
+    if isinstance(expression, ast.BinOp) and isinstance(expression.op, ast.Add):
+        return _is_computed_str(expression.left) or _is_computed_str(expression.right)
+    if isinstance(expression, ast.Constant) and isinstance(expression.value, str):
+        return False
+    return False
+
+
 def _lower_return_leaf(state: _LoweringState, expression: ast.expr) -> _Reference:
     """Lower one returned leaf, rejecting computed inline values with one message."""
-    if _is_arithmetic(expression) or _is_comprehension(expression) or _is_bool_expr(expression):
+    if (
+        _is_arithmetic(expression)
+        or _is_comprehension(expression)
+        or _is_bool_expr(expression)
+        or _is_lower_call(expression)
+        or _is_computed_str(expression)
+    ):
         _reject(state, node=expression, reason=_COMPUTED_RETURN_MESSAGE)
     if _is_ifexp(expression):
         assert isinstance(expression, ast.IfExp)
@@ -831,6 +849,58 @@ def _str_kind(state: _LoweringState, node: ast.AST, shape: Shape) -> type[str]:
     return str
 
 
+def _is_lower_call(node: ast.expr) -> bool:
+    """Return whether a value node calls `str.lower(...)`; arity is checked when lowering."""
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'lower'
+
+
+def _lower_str_operand(
+    state: _LoweringState,
+    node: ast.expr,
+    item: _InlineItem | None,
+    captures: dict[str, _Reference],
+) -> Expression:
+    """Lower one `str` operand: a literal, a wire, or a nested `lower()` call."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str) and not isinstance(node.value, bool):
+        try:
+            return literal(node.value)
+        except GraphTypeCheckError:
+            msg = 'inline strings must be JSON values; build longer text in a task instead.'
+            _reject(state, node=node, reason=msg)
+    if _is_lower_call(node):
+        assert isinstance(node, ast.Call)
+        expression, _ = _lower_lower_call(state, node, item, captures)
+        return expression
+    if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
+        if item is not None and _names_base(node) == item[0]:
+            msg = 'attributes on the iteration variable are not supported; use the variable directly instead.'
+            _reject(state, node=node, reason=msg)
+        reference = _lower_value(state, node)
+        assert isinstance(reference, _Reference)
+        _str_kind(state, node, reference.shape)
+        return ref(_capture_wire(captures, reference))
+    msg = 'only `str` wires, literals, and `str.lower()` run inline here; put this calculation in a task instead.'
+    _reject(state, node=node, reason=msg)
+
+
+def _lower_lower_call(
+    state: _LoweringState,
+    node: ast.Call,
+    item: _InlineItem | None,
+    captures: dict[str, _Reference],
+) -> tuple[Expression, type[str]]:
+    """Lower one `str.lower()` call to a builtin expression."""
+    assert isinstance(node.func, ast.Attribute)
+    if node.args or node.keywords:
+        msg = '`str.lower()` takes no arguments; put this calculation in a task instead.'
+        _reject(state, node=node, reason=msg)
+    if item is not None and _names_base(node.func.value) == item[0]:
+        msg = 'attributes on the iteration variable are not supported; use the variable directly instead.'
+        _reject(state, node=node, reason=msg)
+    operand = _lower_str_operand(state, node.func.value, item, captures)
+    return BuiltinCall(func='lower', args=(operand,)), str
+
+
 def _lower_add_operand(
     state: _LoweringState,
     node: ast.expr,
@@ -864,6 +934,9 @@ def _lower_add_operand(
             )
             _reject(state, node=node, reason=msg)
         return expression, int if isinstance(value, int) else float
+    if _is_lower_call(node):
+        assert isinstance(node, ast.Call)
+        return _lower_lower_call(state, node, item, captures)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         left, left_kind = _lower_add_operand(state, node.left, item, captures)
         right, right_kind = _lower_add_operand(state, node.right, item, captures)
@@ -1554,6 +1627,9 @@ def _lower_inline_expression(
             int if left_kind is int and right_kind is int else float
         )
     if isinstance(node, ast.Call):
+        if _is_lower_call(node):
+            msg = 'only `str` concatenation takes `str.lower()` inline here; bind it on its own line first.'
+            _reject(state, node=node, reason=msg)
         msg = 'nested calls hide a call site; put the inner call on its own line first.'
         _reject(state, node=node, reason=msg)
     _reject(state, node=node, reason=_unsupported_reason(node))
@@ -1571,6 +1647,16 @@ def _materialize_inline_expression(state: _LoweringState, node: ast.expr) -> _Re
     captures: dict[str, _Reference] = {}
     expression, kind = _lower_inline_expression(state, node, captures=captures)
     return _place_expression(state, expression=expression, captures=captures, kind=kind)
+
+
+def _materialize_builtin(state: _LoweringState, node: ast.Call, *, kind: type) -> _Reference:
+    """Evaluate one allowlisted builtin or method call inline as an expression step."""
+    captures: dict[str, _Reference] = {}
+    if _is_lower_call(node):
+        expression, _ = _lower_lower_call(state, node, None, captures)
+        return _place_expression(state, expression=expression, captures=captures, kind=kind)
+    msg = 'only allowlisted builtins run inline; put this calculation in a task instead.'
+    _reject(state, node=node, reason=msg)
 
 
 def _is_comprehension(node: ast.expr) -> bool:
@@ -1709,7 +1795,10 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
                 + 'assign each result a new name instead of reusing one'
             )
             _reject(state, node=statement, reason=msg)
-    if isinstance(statement.value, ast.Call):
+    if _is_lower_call(statement.value):
+        assert isinstance(statement.value, ast.Call)
+        ref = _materialize_builtin(state, statement.value, kind=str)
+    elif isinstance(statement.value, ast.Call):
         ref = _lower_call(state, expression=statement.value)
     elif _is_arithmetic(statement.value):
         ref = _materialize_inline_expression(state, statement.value)
@@ -2522,6 +2611,8 @@ def _solved_spec(
         if _is_arithmetic(keyword.value):
             _, arithmetic_kind = _lower_inline_expression(state, keyword.value)
             kind = _node_type(arithmetic_kind)
+        elif _is_lower_call(keyword.value):
+            kind = _node_type(str)
         elif _is_bool_expr(keyword.value):
             kind = _node_type(bool)
         elif _is_ifexp(keyword.value):
@@ -2821,6 +2912,11 @@ def _lower_input(
         return
     if _is_arithmetic(expression):
         computed = _materialize_inline_expression(state, expression)
+        _wire(state, instance=instance, port=path, value=computed, given=given)
+        return
+    if _is_lower_call(expression):
+        assert isinstance(expression, ast.Call)
+        computed = _materialize_builtin(state, expression, kind=str)
         _wire(state, instance=instance, port=path, value=computed, given=given)
         return
     if _is_bool_expr(expression):

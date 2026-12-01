@@ -29,6 +29,7 @@ from aiida.engine.processes.graphs.shapes import json_default
 
 __all__ = (
     'BinaryOperation',
+    'BuiltinCall',
     'Comparison',
     'Expression',
     'IsMember',
@@ -114,10 +115,25 @@ class ListComprehension:
     source_kind: type[int] | type[float]
 
 
+@dataclass(frozen=True, kw_only=True)
+class BuiltinCall:
+    """A selected builtin or method call over inline values, evaluated without user dispatch.
+
+    Only the listed `func` names run inline, each with a fixed arity and explicit
+    operand contracts checked at build time; evaluation unwraps exact runtime types
+    (`type(value) is str`, never `isinstance` on user classes) before applying the
+    corresponding builtin. New builtins extend `func`, `args`, and the evaluators
+    below instead of adding one dataclass per call.
+    """
+
+    func: t.Literal['lower']
+    args: tuple[Expression, ...]
+
+
 Expression: t.TypeAlias = (
-    'Literal | Reference | UnaryOperation | BinaryOperation | Comparison | IsNone | IsMember | ListComprehension'
+    'Literal | Reference | UnaryOperation | BinaryOperation | Comparison | IsNone | IsMember | ListComprehension | BuiltinCall'
 )
-"""A serializable inline expression: a literal, an alias, arithmetic, a comparison, a predicate, or a map."""
+"""A serializable inline expression: a literal, an alias, arithmetic, a comparison, a predicate, a map, or a builtin."""
 
 
 def literal(value: t.Any) -> Literal:
@@ -175,6 +191,8 @@ def dump_expression(expression: Expression) -> dict[str, t.Any]:
             'element_type': expression.kind.__name__,
             'source_element_type': expression.source_kind.__name__,
         }
+    if isinstance(expression, BuiltinCall):
+        return {'kind': 'builtin', 'func': expression.func, 'args': [dump_expression(arg) for arg in expression.args]}
     assert_never(expression)
 
 
@@ -260,6 +278,15 @@ def load_expression(data: Mapping[str, t.Any]) -> Expression:
             kind=int if element_type == 'int' else float,
             source_kind=int if source_element_type == 'int' else float,
         )
+    if kind == 'builtin':
+        func, args = data.get('func'), data.get('args')
+        if func not in ('lower',) or not isinstance(args, list):
+            msg = 'malformed builtin expression declaration.'
+            raise GraphTypeCheckError(msg)
+        if any(not isinstance(arg, Mapping) for arg in args):
+            msg = 'malformed builtin expression declaration.'
+            raise GraphTypeCheckError(msg)
+        return BuiltinCall(func=func, args=tuple(load_expression(arg) for arg in args))
     msg = f'unsupported expression kind `{kind}`.'
     raise GraphTypeCheckError(msg)
 
@@ -467,4 +494,21 @@ def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t
             local[expression.item] = item
             result.append(evaluate_expression(expression.element, local))
         return result
+    if isinstance(expression, BuiltinCall):
+        return _evaluate_builtin(expression, scope)
     assert_never(expression)
+
+
+def _evaluate_builtin(expression: BuiltinCall, scope: Mapping[str, t.Any]) -> t.Any:
+    """Evaluate one allowlisted builtin without dispatching on user classes."""
+    if expression.func == 'lower':
+        (operand,) = expression.args
+        value = evaluate_expression(operand, scope)
+        plain = _as_plain_str(value)
+        if plain is None:
+            name = type(value).__name__
+            msg = f'`str.lower()` reads `str`, not `{name}`; put this calculation in a task instead.'
+            raise GraphRuntimeError(msg)
+        return str.lower(plain)
+    msg = f'unsupported builtin `{expression.func}`.'
+    raise GraphRuntimeError(msg)

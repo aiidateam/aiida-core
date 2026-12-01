@@ -112,3 +112,45 @@ def test_concat_rejection(declaration, message) -> None:
     """Unsupported string mixes fail at build time with a source diagnostic."""
     with pytest.raises(GraphLanguageError, match=message):
         declaration.build()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'declaration, inputs, expected',
+    [
+        pytest.param(scalar_batch2.lower_wire, {'name': 'HeLLo'}, 'hello', id='wire'),
+        pytest.param(scalar_batch2.lower_literal, {}, 'hello', id='literal'),
+        pytest.param(scalar_batch2.lower_concat, {'first': 'AA', 'second': 'BB'}, 'aabb', id='concat'),
+        pytest.param(scalar_batch2.lower_orm, {'name': 'MiXeD'}, 'mixed', id='orm'),
+    ],
+)
+def test_lower_runs(declaration, inputs, expected) -> None:
+    """Each `lower()` lowers to one builtin step and runs through one task."""
+    template = declaration.build()
+    assert len(_expressions(template)) >= 1
+    outputs, node = run_get_node(declaration, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+    assert len(node.called) == 1
+
+
+def test_lower_json_roundtrip() -> None:
+    """Stored `lower()` declarations rebuild the same typed expression tree."""
+    template = scalar_batch2.lower_wire.build()
+    rebuilt = GraphIR.from_dict(json.loads(json.dumps(template.to_dict())))
+    assert rebuilt == template
+    assert len(_expressions(rebuilt)) == 1
+
+
+@pytest.mark.parametrize(
+    'declaration, message',
+    [
+        pytest.param(scalar_batch2.reject_lower_args, 'takes no arguments', id='args'),
+        pytest.param(scalar_batch2.reject_lower_int, 'read `str`', id='int'),
+        pytest.param(scalar_batch2.reject_lower_direct, 'cannot return them directly', id='direct'),
+    ],
+)
+def test_lower_rejection(declaration, message) -> None:
+    """Unsupported `lower()` forms fail at build time with a source diagnostic."""
+    with pytest.raises(GraphLanguageError, match=message):
+        declaration.build()

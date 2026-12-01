@@ -59,9 +59,9 @@ class Reference:
 
 @dataclass(frozen=True, kw_only=True)
 class UnaryOperation:
-    """A unary `+`/`-` over one numeric operand."""
+    """A unary `+`/`-` over one numeric operand, or `not` over one boolean."""
 
-    op: t.Literal['pos', 'neg']
+    op: t.Literal['pos', 'neg', 'not']
     operand: Expression
 
 
@@ -119,6 +119,7 @@ def dump_expression(expression: Expression) -> dict[str, t.Any]:
         return {'kind': 'ref', 'path': ref(expression.path).path}
     if isinstance(expression, UnaryOperation):
         return {'kind': 'unary', 'op': expression.op, 'operand': dump_expression(expression.operand)}
+
     if isinstance(expression, BinaryOperation):
         return {
             'kind': 'binary',
@@ -156,7 +157,7 @@ def load_expression(data: Mapping[str, t.Any]) -> Expression:
     if kind == 'ref':
         return ref(data.get('path'))
     if kind == 'unary':
-        if data.get('op') not in ('pos', 'neg') or 'operand' not in data:
+        if data.get('op') not in ('pos', 'neg', 'not') or 'operand' not in data:
             msg = 'malformed unary expression declaration.'
             raise GraphTypeCheckError(msg)
         operand = data['operand']
@@ -290,6 +291,8 @@ def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t
             # An absent optional input simply binds nothing, so the reference reads as absent.
             return None
     if isinstance(expression, UnaryOperation):
+        if expression.op == 'not':
+            return not _unwrap_bool(evaluate_expression(expression.operand, scope))
         operand = _unwrap_number(evaluate_expression(expression.operand, scope))
         return _check_finite(-operand if expression.op == 'neg' else +operand)
     if isinstance(expression, Comparison):

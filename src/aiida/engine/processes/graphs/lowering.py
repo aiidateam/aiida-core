@@ -623,7 +623,7 @@ def _lower_return(state: _LoweringState, expression: ast.expr) -> dict[str, _Ref
 
 def _lower_return_leaf(state: _LoweringState, expression: ast.expr) -> _Reference:
     """Lower one returned leaf, rejecting computed inline values with one message."""
-    if _is_arithmetic(expression) or _is_comprehension(expression) or _is_comparison(expression):
+    if _is_arithmetic(expression) or _is_comprehension(expression) or _is_bool_expr(expression):
         _reject(state, node=expression, reason=_COMPUTED_RETURN_MESSAGE)
     reference = _lower_value(state, expression, allow_call=True)
     if not isinstance(reference, _Reference) or (
@@ -779,9 +779,90 @@ def _bool_kind(state: _LoweringState, node: ast.AST, shape: Shape) -> type[bool]
     for kind in types:
         if kind is not bool and kind is not Bool:
             name = getattr(kind, '__name__', repr(kind))
-            msg = f'inline `==` and `!=` compare numbers with numbers or `bool` with `bool`, not `{name}`.'
+            msg = f'inline boolean operations read `bool`, not `{name}`.'
             _reject(state, node=node, reason=msg)
     return bool
+
+
+def _is_not(node: ast.expr) -> bool:
+    """Return whether a value node is a `not` negation."""
+    return isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not)
+
+
+def _is_bool_expr(node: ast.expr) -> bool:
+    """Return whether a value node computes an inline boolean (comparison or negation)."""
+    return _is_comparison(node) or _is_not(node)
+
+
+def _lower_bool_operand(
+    state: _LoweringState,
+    node: ast.expr,
+    item: _InlineItem | None = None,
+    captures: dict[str, _Reference] | None = None,
+) -> tuple[Expression, type[bool]]:
+    """Lower one boolean operand to a typed expression, accepting names and comparisons."""
+    if captures is None:
+        captures = {}
+    if _is_comparison(node):
+        assert isinstance(node, ast.Compare)
+        return _lower_ordering(state, node, item, captures)
+    if _is_not(node):
+        assert isinstance(node, ast.UnaryOp)
+        return _lower_not(state, node, item, captures)
+    if isinstance(node, ast.Constant):
+        value = node.value
+        if not isinstance(value, bool):
+            name = type(value).__name__
+            msg = f'inline `not` reads `bool`, not `{name}`; compare values or call a task instead.'
+            _reject(state, node=node, reason=msg)
+        return literal(value), bool
+    if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
+        if item is not None and _names_base(node) == item[0]:
+            msg = 'attributes on the iteration variable are not supported; use the variable directly instead.'
+            _reject(state, node=node, reason=msg)
+        reference = _lower_value(state, node)
+        assert isinstance(reference, _Reference)
+        return ref(_capture_wire(captures, reference)), _bool_kind(state, node, reference.shape)
+    msg = 'boolean `not` combines true/false values; compare values or call a task returning a boolean instead.'
+    _reject(state, node=node, reason=msg)
+
+
+def _lower_not(
+    state: _LoweringState,
+    node: ast.UnaryOp,
+    item: _InlineItem | None = None,
+    captures: dict[str, _Reference] | None = None,
+) -> tuple[Expression, type[bool]]:
+    """Lower one `not` negation to a typed boolean expression."""
+    if captures is None:
+        captures = {}
+    operand, _ = _lower_bool_operand(state, node.operand, item, captures)
+    return UnaryOperation(op='not', operand=operand), bool
+
+
+def _materialize_bool_expr(state: _LoweringState, node: ast.expr) -> _Reference:
+    """Evaluate one inline boolean (comparison or negation) as an expression step."""
+    captures: dict[str, _Reference] = {}
+    if isinstance(node, ast.Compare):
+        expression, kind = _lower_ordering(state, node, captures=captures)
+    elif _is_not(node):
+        assert isinstance(node, ast.UnaryOp)
+        expression, kind = _lower_not(state, node, captures=captures)
+    else:
+        msg = 'boolean `not` combines true/false values; compare values or call a task returning a boolean instead.'
+        _reject(state, node=node, reason=msg)
+    return _place_expression(state, expression=expression, captures=captures, kind=kind)
+
+
+def _bind_bool_condition(state: _LoweringState, test: ast.expr) -> ast.Name:
+    """Lower an inline boolean test to a fresh binding."""
+    name = 'condition'
+    count = 2
+    while name in state.names:
+        name = f'condition_{count}'
+        count += 1
+    state.names[name] = _materialize_bool_expr(state, test)
+    return ast.Name(id=name, ctx=ast.Load())
 
 
 def _lower_ordering(
@@ -816,6 +897,12 @@ def _lower_comparison_operand(
     captures: dict[str, _Reference],
 ) -> tuple[Expression, type[int] | type[float] | type[bool]]:
     """Lower one equality operand, accepting numbers or booleans but never mixing them."""
+    if _is_not(node):
+        assert isinstance(node, ast.UnaryOp)
+        return _lower_not(state, node, item, captures)
+    if _is_comparison(node):
+        assert isinstance(node, ast.Compare)
+        return _lower_ordering(state, node, item, captures)
     if isinstance(node, ast.Constant):
         value = node.value
         if isinstance(value, bool):
@@ -1096,9 +1183,8 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
         ref = _lower_call(state, expression=statement.value)
     elif _is_arithmetic(statement.value):
         ref = _materialize_inline_expression(state, statement.value)
-    elif _is_comparison(statement.value):
-        assert isinstance(statement.value, ast.Compare)
-        ref = _materialize_ordering(state, statement.value)
+    elif _is_bool_expr(statement.value):
+        ref = _materialize_bool_expr(state, statement.value)
     elif _is_comprehension(statement.value):
         assert isinstance(statement.value, ast.ListComp)
         ref = _materialize_comprehension(state, statement.value)
@@ -1286,9 +1372,8 @@ def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
     test: ast.expr = statement.test
     if isinstance(test, ast.Call):
         test = _bind_call_condition(state, test=test)
-    elif _is_comparison(test):
-        assert isinstance(test, ast.Compare)
-        test = _bind_ordering_condition(state, test=test)
+    elif _is_bool_expr(test):
+        test = _bind_bool_condition(state, test=test)
     condition_test: t.Literal['truthy', 'is_none', 'is_not_none', 'is_member', 'is_not_member'] = 'truthy'
     condition_member: tuple[str, str] | None = None
     if (none_test := _match_none_test(test)) is not None:
@@ -1519,9 +1604,8 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
         ast.copy_location(update, statement.test)
         ast.copy_location(update.targets[0], statement.test)
         body.append(update)
-    elif _is_comparison(test):
-        assert isinstance(test, ast.Compare)
-        test = _bind_ordering_condition(state, test=test)
+    elif _is_bool_expr(test):
+        test = _bind_bool_condition(state, test=test)
         update = ast.Assign(targets=[ast.Name(id=test.id, ctx=ast.Store())], value=copy.deepcopy(statement.test))
         ast.copy_location(update, statement.test)
         ast.copy_location(update.targets[0], statement.test)
@@ -1881,7 +1965,7 @@ def _solved_spec(
         if _is_arithmetic(keyword.value):
             _, arithmetic_kind = _lower_inline_expression(state, keyword.value)
             kind = _node_type(arithmetic_kind)
-        elif _is_comparison(keyword.value):
+        elif _is_bool_expr(keyword.value):
             kind = _node_type(bool)
         elif _is_comprehension(keyword.value):
             kind = _node_type(list)
@@ -2178,9 +2262,8 @@ def _lower_input(
         computed = _materialize_inline_expression(state, expression)
         _wire(state, instance=instance, port=path, value=computed, given=given)
         return
-    if _is_comparison(expression):
-        assert isinstance(expression, ast.Compare)
-        computed = _materialize_ordering(state, expression)
+    if _is_bool_expr(expression):
+        computed = _materialize_bool_expr(state, expression)
         _wire(state, instance=instance, port=path, value=computed, given=given)
         return
     if _is_comprehension(expression):

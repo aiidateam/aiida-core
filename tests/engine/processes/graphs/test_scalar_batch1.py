@@ -126,6 +126,43 @@ def test_equality_rejects_mixed_bool_number() -> None:
         scalar_batch1.reject_mixed_eq.build()
 
 
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'declaration, inputs, expected',
+    [
+        pytest.param(scalar_batch1.not_flag, {'flag': True}, False, id='not-true'),
+        pytest.param(scalar_batch1.not_flag, {'flag': False}, True, id='not-false'),
+        pytest.param(scalar_batch1.not_comparison, {'x': 3, 'y': 2}, False, id='not-comparison'),
+        pytest.param(scalar_batch1.double_negation, {'flag': True}, True, id='double-negation'),
+    ],
+)
+def test_not_runs(declaration, inputs, expected) -> None:
+    """Each negation lowers to one expression step and runs through one task."""
+    template = declaration.build()
+    assert len(_expressions(template)) >= 1
+    outputs, node = run_get_node(declaration, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value is expected
+    assert len(node.called) == 1
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_branch_on_negation() -> None:
+    """An `if` tests an inline negation directly, running only the taken side."""
+    outputs, node = run_get_node(scalar_batch1.choose_by_negation, x=-1)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 0
+    outputs, node = run_get_node(scalar_batch1.choose_by_negation, x=2)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 4
+
+
+def test_not_rejects_numbers() -> None:
+    """`not` over a number fails at build time with a source diagnostic."""
+    with pytest.raises(GraphLanguageError, match='read `bool`'):
+        scalar_batch1.reject_not_int.build()
+
+
 @pytest.mark.parametrize(
     'declaration, message',
     [

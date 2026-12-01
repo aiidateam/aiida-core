@@ -164,3 +164,41 @@ def reject_mixed_eq(x: int, flag: bool) -> bool:
 def reject_eq_none(x: int) -> bool:
     """`== None` never runs; test presence with `is None` instead."""
     return echo_bool(value=x == None)  # type: ignore[operator]  # noqa: E711 - the rejected form is the test
+
+
+@graph
+def not_flag(flag: bool) -> bool:
+    """Inline `not` over a boolean wire."""
+    return echo_bool(value=not flag)
+
+
+@graph
+def not_comparison(x: int, y: int) -> bool:
+    """Inline `not` over a comparison."""
+    return echo_bool(value=not (x > y))
+
+
+@graph
+def double_negation(flag: bool) -> bool:
+    """Nested `not` still reads as a boolean."""
+    negated = not flag
+    return echo_bool(value=not negated)
+
+
+@graph
+def choose_by_negation(x: int) -> int:
+    """Branch directly on an inline negation."""
+    if not (x > 0):
+        chosen = add(x=x, y=1)
+    else:
+        chosen = add(x=x, y=2)
+    return chosen
+
+
+# Rejected at build time for `not`: the message after the colon is matched by the suite.
+
+
+@graph
+def reject_not_int(x: int) -> bool:
+    """`not` reads booleans, not numbers."""
+    return echo_bool(value=not x)  # type: ignore[operator]

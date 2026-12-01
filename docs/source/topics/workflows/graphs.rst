@@ -56,10 +56,10 @@ The graph body supports:
 * Graph inputs and names bound on an earlier line, such as ``product`` in ``add(x=product, y=z)``, as arguments.
 * Literal numbers, strings, booleans, and ``None`` as arguments, such as ``y=1``.
 * Inline arithmetic (``+``, ``-``, ``*``, ``//``, ``%``, ``/``, unary ``+``/``-``) over numbers, numeric ordering (``<``, ``<=``, ``>``, ``>=``) and equality (``==``, ``!=``) producing booleans, and ``[element for item in values]`` maps over lists, as arguments or assigned names.
-* ``if``, with or without ``elif`` and ``else``, and ``while``, see :ref:`topics:workflows:graphs:control_flow`.
+* ``if``, with or without ``elif`` and ``else``, ``while``, and ``for ... in ...`` over a ``list`` wire, see :ref:`topics:workflows:graphs:control_flow`.
 * One final ``return`` of a name, a field, or a call, or of a ``dict`` of those, possibly nested, with literal string keys.
 * ``.key`` or ``['key']`` to select an output of a multi-output call or a field of a namespace input; ``.result`` on a single-output call is optional.
-* ``a, b = task(...)`` to bind every output of a multi-output call, in declaration order, outside branches; loop bodies rebind unpacked names the same way.
+* ``a, b = task(...)`` to bind every output of a multi-output call, in declaration order, outside branches; ``while`` and ``for`` bodies rebind unpacked names the same way.
 * ``x += 1`` (and ``-=``, ``*=``, ``//=``, ``%=``, ``/=``) to rebind a name bound before an ``if`` arm or ``while`` body through the supported inline arithmetic; straight-line names still bind once, and collection members never mutate in place.
 * Calls through an imported module, such as ``my_module.add(...)``.
 * ``dict`` literals with string keys as arguments: for namespace ports, such as ``nodes={'text': text}``, and for ``dict`` ports when every value is a literal.
@@ -68,7 +68,7 @@ The graph body supports:
 * A docstring as the first statement.
 
 Every call is assigned to a name, including calls to tasks without outputs; ``return`` and the tests of ``if`` and ``while`` also take inline arithmetic, ordering comparisons, and calls directly.
-Each name is bound once; only ``if`` arms and ``while`` bodies rebind names bound before them, with plain or augmented (``+=`` and friends) assignment.
+Each name is bound once; only ``if`` arms and ``while``/``for`` bodies rebind names bound before them, with plain or augmented (``+=`` and friends) assignment.
 Any other construct raises a ``GraphLanguageError`` naming its source line when the intermediate representation is built.
 For example, an inline ordering comparison in an ``if`` condition just runs:
 
@@ -89,7 +89,7 @@ Other checks still belong in tasks: only the supported arithmetic, comparisons, 
 
 A graph cannot return a computed value directly or pass it as input to a subgraph, branch, or loop.
 Put the calculation in a task if provenance needs to record which inputs produced the value.
-Comprehensions can be defined in straight-line code, not inside ``if`` or ``while`` bodies.
+Comprehensions can be defined in straight-line code, not inside ``if``, ``while``, or ``for`` bodies.
 ``bytes`` travels checkpointed between tasks only: wire it to a ``bytes`` task input, which keeps no provenance link, and never as a graph output or into a subgraph, branch, or loop.
 Durable binary data needs a node such as ``SinglefileData`` returned from a task instead.
 
@@ -580,6 +580,20 @@ Each iteration runs as a numbered child graph process.
 A loop that never runs leaves its names at their values from before the loop, as in Python.
 A name first bound inside the loop has no such value, so later code must not read it after a loop that may never run.
 A loop still running after 1000 iterations fails the graph process.
+
+A ``for`` iterates a ``list`` graph input or an earlier comprehension, one item per pass, with the same static-state rules as ``while``:
+
+.. code:: python
+
+    @graph
+    def total(values: list[int]) -> int:
+        total = add(x=0, y=0)
+        for item in values:
+            total = add(x=total, y=item)
+        return total
+
+The loop carries an integer position and re-tests it against the length every pass, so an empty collection simply never enters the body, and each pass still runs as a numbered child graph process that checkpoints the position with the carried state.
+The item needs its own name, the iterated collection stays fixed while the loop runs, and a ``for`` takes no ``else``, like ``while``.
 
 Explicit ordering
 -----------------

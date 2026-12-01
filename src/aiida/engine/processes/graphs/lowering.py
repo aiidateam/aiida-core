@@ -511,12 +511,7 @@ def _lower_function(state: _LoweringState) -> GraphIR:
         elif isinstance(statement, ast.While):
             _lower_loop(state, statement=statement)
         elif isinstance(statement, (ast.For, ast.AsyncFor)):
-            msg = (
-                'the list of steps is fixed before anything runs, '
-                + 'while a collection holds its length only when it runs; '
-                + 'for loops are not supported; write out one call per value, or use a while loop'
-            )
-            _reject(state, node=statement, reason=msg)
+            _lower_for(state, statement=statement)
         elif isinstance(statement, (ast.Import, ast.ImportFrom)):
             msg = (
                 'the body declares a template and never executes, so imports there would do nothing; '
@@ -2649,7 +2644,11 @@ def _materialize_comprehension(state: _LoweringState, node: ast.ListComp) -> _Re
         source_kind=source_kind,
         filters=filters,
     )
-    return _place_expression(state, expression=expression, captures=captures, kind=list)
+    # The member contract travels on the result shape, so later indexing and
+    # `for` loops read the same element type without re-solving the expression.
+    return _place_expression(
+        state, expression=expression, captures=captures, kind=list, element=LeafShape(types=(element_kind,))
+    )
 
 
 def _dictcomp_source_kind(state: _LoweringState, node: ast.expr, reference: _Reference) -> type[int] | type[float]:
@@ -3109,6 +3108,17 @@ def _lower_arm(state: _LoweringState, statements: list[ast.stmt]) -> _Arm:
             _reject(state, node=statement, reason=msg)
         name = rebound[0]
         reference = child.names[name]
+    elif isinstance(statement, (ast.For, ast.AsyncFor)):
+        _lower_for(child, statement=statement)
+        rebound = [name for name in _body_state_names(statement.body) if name in state.names]
+        if len(rebound) != 1:
+            msg = (
+                'a loop arm exposes one wire, so it must rebind exactly one outer name; '
+                + 'rebind one name in the loop instead'
+            )
+            _reject(state, node=statement, reason=msg)
+        name = rebound[0]
+        reference = child.names[name]
     elif isinstance(statement, ast.If):
         name = _lower_branch(child, statement=statement)
         reference = child.names[name]
@@ -3429,17 +3439,54 @@ def _body_state_names(body: list[ast.stmt]) -> set[str]:
             assigned.update(_body_state_names([*node.body, *node.orelse]))
         elif isinstance(node, ast.While):
             assigned.update(_body_state_names(node.body))
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            assigned.update(_body_state_names(node.body))
     return assigned
 
 
-def _is_inline_binding(value: ast.expr) -> bool:
+def _peek_shape(state: _LoweringState, node: ast.expr) -> Shape | None:
+    """Return the contract of a wire read without lowering anything.
+
+    Field selections walk their namespace contract; anything else resolves only
+    from a plain name. Unknown names and leaf selections read as `None`, so the
+    lowering itself still reports them with its precise diagnostics.
+    """
+    if isinstance(node, ast.Name):
+        reference = state.names.get(node.id)
+        return reference.shape if isinstance(reference, _Reference) else None
+    if isinstance(node, ast.Attribute) and node.attr != 'value':
+        base = _peek_shape(state, node.value)
+        if isinstance(base, NamespaceShape):
+            try:
+                return base.select(node.attr)
+            except KeyError:
+                return None
+        return None
+    if (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.slice, ast.Constant)
+        and isinstance(node.slice.value, str)
+    ):
+        base = _peek_shape(state, node.value)
+        if isinstance(base, NamespaceShape):
+            try:
+                return base.select(node.slice.value)
+            except KeyError:
+                return None
+        return None
+    return None
+
+
+def _is_inline_binding(state: _LoweringState, value: ast.expr) -> bool:
     """Return whether a loop-fresh name binds a value computed inline.
 
     Inline expressions evaluate inside the iteration's child process and surface
     as stored nodes on its nested outputs, so a fresh temporary never dangles as
     an orphan scalar. Task calls and plain aliases instead need an enclosing
     binding: calls record new work against existing state, and aliases only
-    re-key a wire the region must receive as an input.
+    re-key a wire the region must receive as an input. Index, slice, and `.value`
+    selections compute inline only off scalar collections, so a namespace target
+    still counts as an alias here.
     """
     if isinstance(value, ast.Call):
         return (
@@ -3450,6 +3497,12 @@ def _is_inline_binding(value: ast.expr) -> bool:
             or _is_sum_call(value)
             or _is_bytes_call(value)
         )
+    if isinstance(value, ast.Attribute):
+        if value.attr != 'value':
+            return False
+        return not isinstance(_peek_shape(state, value.value), NamespaceShape)
+    if isinstance(value, ast.Subscript):
+        return not isinstance(_peek_shape(state, value.value), NamespaceShape)
     return (
         _is_arithmetic(value)
         or _is_bool_expr(value)
@@ -3542,7 +3595,10 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
             child.input_shapes[name] = state.names[name].shape
             child.names[name] = _Reference(None, port=name, shape=state.names[name].shape)
             continue
-        if bindings.get(name) and all(_is_inline_binding(value) for value in bindings[name]):
+        if bindings.get(name) and all(_is_inline_binding(state, value) for value in bindings[name]):
+            continue
+        if name not in bindings:
+            # Bound only inside a nested loop, which vets its own fresh names when it lowers.
             continue
         msg = (
             'loop state comes from enclosing names, so unknown names have nothing to start from; '
@@ -3558,6 +3614,9 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
             continue
         if isinstance(node, ast.While):
             _lower_loop(child, statement=node)
+            continue
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            _lower_for(child, node)
             continue
         if isinstance(node, ast.AugAssign):
             _lower_augassign(child, node, rebind=True)
@@ -3577,6 +3636,123 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
     state.tasks.append(LoopControl(name=instance, inputs=given, body=body_spec, condition_port=condition))
     for name in assigned:
         state.names[name] = _Reference(instance, port=name, shape=child.names[name].shape)
+
+
+def _is_range_call(node: ast.expr) -> bool:
+    """Return whether a value node calls the `range()` builtin; arity is checked when lowering."""
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'range'
+
+
+def _for_element_shape(state: _LoweringState, node: ast.AST, reference: _Reference) -> LeafShape:
+    """Return the member contract of a for-loop source: a `list` graph input or an earlier map."""
+    if reference.task is not None:
+        for task in state.tasks:
+            if (
+                isinstance(task, ExpressionTask)
+                and task.name == reference.task
+                and isinstance(task.expression, ListComprehension)
+            ):
+                return LeafShape(types=(task.expression.kind,))
+        msg = (
+            'for loops iterate a `list` graph input or an earlier comprehension; '
+            + 'pass any other collection through a task instead'
+        )
+        _reject(state, node=node, reason=msg)
+    assert isinstance(reference, _Reference)
+    return _list_element_shape(state, node, reference.shape)
+
+
+def _for_condition(*, index: str, condition: str, source: ast.expr, location: ast.AST) -> ast.Assign:
+    """Build one `condition = index < len(source)` rebinding for a for-loop condition."""
+    length = ast.Call(func=ast.Name(id='len', ctx=ast.Load()), args=[copy.deepcopy(source)], keywords=[])
+    test = ast.Compare(
+        left=ast.Name(id=index, ctx=ast.Load()), ops=[ast.Lt()], comparators=[length]
+    )
+    binding = ast.Assign(targets=[ast.Name(id=condition, ctx=ast.Store())], value=test)
+    ast.copy_location(length, location)
+    ast.copy_location(test, location)
+    ast.copy_location(binding, location)
+    ast.fix_missing_locations(binding)
+    return binding
+
+
+def _lower_for(state: _LoweringState, statement: ast.For | ast.AsyncFor) -> None:
+    """Lower a for statement to a resumable index loop over a typed list.
+
+    The loop carries an integer position and re-tests `index < len(values)` every
+    pass, so the length is known only at runtime, just like the iteration count of
+    `while`. The position, the condition, and the carried state checkpoint through
+    the loop control task; no eager copy of the collection ever materializes. An
+    empty collection fails the first test, so the body never runs and the carried
+    state keeps its values from before the loop, as in Python.
+    """
+    if isinstance(statement, ast.AsyncFor):
+        msg = (
+            'tasks run to completion without waiting, so only synchronous `for` runs inline; '
+            + 'write out one call per value instead'
+        )
+        _reject(state, node=statement, reason=msg)
+    assert isinstance(statement, ast.For)
+    if statement.orelse:
+        msg = 'a `for` runs its body once per item with no other exit; ' + 'for loops take no else'
+        _reject(state, node=statement, reason=msg)
+    if not isinstance(statement.target, ast.Name):
+        msg = (
+            'each pass binds the item to one name, so unpacking would hide which is which; '
+            + 'for loops bind one item name; unpack or match elements in a task instead'
+        )
+        _reject(state, node=statement, reason=msg)
+    target: str = statement.target.id
+    if isinstance(statement.iter, ast.Call):
+        msg = (
+            'calls hide a call site, so the loop cannot see the collection it would run over; '
+            + 'for loops iterate a `list` wire by name or `range(...)`; pass the collection by name instead'
+        )
+        _reject(state, node=statement.iter, reason=msg)
+    source = _lower_value(state, statement.iter)
+    if not isinstance(source, _Reference):
+        msg = 'for loops iterate a `list` wire by name or `range(...)`; pass the collection by name instead'
+        _reject(state, node=statement.iter, reason=msg)
+    assert isinstance(source, _Reference)
+    _for_element_shape(state, statement.iter, source)
+    base = _names_base(statement.iter)
+    if base is not None and target == base:
+        msg = (
+            'the item needs its own name, or the first pass would overwrite the collection it reads; '
+            + 'bind the item to a new name instead'
+        )
+        _reject(state, node=statement.target, reason=msg)
+    if base is not None and base in _body_state_names(statement.body):
+        msg = (
+            'the loop reads its collection every pass, so rebinding it would change the run; '
+            + 'the iterated collection stays fixed while the loop runs; rebind a copy instead'
+        )
+        _reject(state, node=statement, reason=msg)
+    index = _fresh_wire(state, 'for_index')
+    condition = _fresh_wire(state, 'for_condition')
+    state.names[index] = _place_expression(state, expression=literal(0), captures={}, kind=int)
+    first = _for_condition(index=index, condition=condition, source=statement.iter, location=statement)
+    _lower_assignment(state, first)
+    selected = ast.Subscript(
+        value=copy.deepcopy(statement.iter), slice=ast.Name(id=index, ctx=ast.Load()), ctx=ast.Load()
+    )
+    item_binding = ast.Assign(targets=[ast.Name(id=target, ctx=ast.Store())], value=selected)
+    advance = ast.Assign(
+        targets=[ast.Name(id=index, ctx=ast.Store())],
+        value=ast.BinOp(
+            left=ast.Name(id=index, ctx=ast.Load()), op=ast.Add(), right=ast.Constant(value=1)
+        ),
+    )
+    refresh = _for_condition(index=index, condition=condition, source=statement.iter, location=statement)
+    loop = ast.While(
+        test=ast.Name(id=condition, ctx=ast.Load()),
+        body=[item_binding, *statement.body, advance, refresh],
+        orelse=[],
+    )
+    ast.copy_location(loop, statement)
+    ast.copy_location(loop.test, statement)
+    ast.fix_missing_locations(loop)
+    _lower_loop(state, loop)
 
 
 def _walk_region(statements: list[ast.stmt]) -> Iterator[ast.AST]:

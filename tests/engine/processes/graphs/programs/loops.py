@@ -78,10 +78,10 @@ def nested_condition_update(value: int, running: bool) -> int:
     return value
 
 
-# rejected at lowering: cannot loop over a list of unknown length.
+# rejected at lowering: loop state comes from enclosing names.
 @graph
 def fanout(values: list[int]) -> int:
-    """Loop over inputs of unknown length; the step list cannot grow at runtime."""
+    """Bind a fresh task result per pass; bind the name before the loop instead."""
     for value in values:
         result = add(x=value, y=1)
     return result
@@ -242,4 +242,66 @@ def alias_in_loop(value: int, condition: bool) -> int:
         step = total
         total = add(x=step, y=1)
         condition = is_positive(value=total)
+    return total
+
+
+@graph
+def sum_values(values: list[int]) -> int:
+    """Add every item of a typed list; restarts resume from the stored position."""
+    total = add(x=0, y=0)
+    for item in values:
+        total = add(x=total, y=item)
+    return total
+
+
+@graph
+def sum_doubled(values: list[int]) -> int:
+    """Iterate an earlier inline map; the member contract travels on the map."""
+    doubled = [item * 2 for item in values]
+    total = add(x=0, y=0)
+    for item in doubled:
+        total = add(x=total, y=item)
+    return total
+
+
+# rejected at lowering: for loops take no else.
+@graph
+def for_else(values: list[int]) -> int:
+    """Run an else after the items; for loops take no else."""
+    total = add(x=0, y=0)
+    for item in values:
+        total = add(x=total, y=item)
+    else:
+        total = add(x=total, y=1)
+    return total
+
+
+# rejected at lowering: for loops bind one item name.
+@graph
+def for_unpack(values: list[int]) -> int:
+    """Unpack each element in the target; name one item instead."""
+    total = add(x=0, y=0)
+    for first, second in values:
+        total = add(x=total, y=first)
+    return total
+
+
+# rejected at lowering: for loops iterate a `list` wire by name or `range(...)`.
+@graph
+def for_call(values: list[int]) -> int:
+    """Iterate a call result directly; pass the collection by name instead."""
+    total = add(x=0, y=0)
+    for item in sorted(values):
+        total = add(x=total, y=item)
+    return total
+
+
+# rejected at lowering: the iterated collection stays fixed while the loop runs.
+@graph
+def for_rebind(values: list[int]) -> int:
+    """Rebind the iterated collection; rebind a copy instead."""
+    total = add(x=0, y=0)
+    for item in values:
+        values = values
+        total = add(x=total, y=item)
     return total

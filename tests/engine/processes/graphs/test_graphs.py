@@ -661,6 +661,78 @@ def test_augassign_branch_runs(flag: bool) -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
+def test_for_sums_items() -> None:
+    """A `for` over a typed list carries the running total like a `while`."""
+    outputs, node = run_get_node(loops.sum_values, values=[1, 2, 3])
+    assert node.is_finished_ok
+    assert outputs['result'].value == 6
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_for_empty_list_skips_body() -> None:
+    """An empty collection never enters the body and keeps the initial state."""
+    outputs, node = run_get_node(loops.sum_values, values=[])
+    assert node.is_finished_ok
+    assert outputs['result'].value == 0
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_for_iterates_earlier_map() -> None:
+    """A `for` over an inline map reads the map's member contract."""
+    outputs, node = run_get_node(loops.sum_doubled, values=[1, 2])
+    assert node.is_finished_ok
+    assert outputs['result'].value == 6
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_for_iterations_share_one_body_node() -> None:
+    """Every `for` pass dispatches the same stored body like `while` iterations."""
+    outputs, node = run_get_node(loops.sum_values, values=[1, 2, 3])
+    assert node.is_finished_ok
+    assert outputs['result'].value == 6
+    children: dict[str, ProcessNode] = node.base.links.get_outgoing(link_type=LinkType.CALL).nested()
+    iterations = {name: child for name, child in children.items() if name.startswith('loop')}
+    assert len(iterations) == 3
+    pks = {
+        child.base.links.get_incoming(link_type=LinkType.INPUT).get_node_by_label('graph').pk
+        for child in iterations.values()
+    }
+    assert len(pks) == 1
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_for_resumes_from_checkpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A rebuilt run continues a `for` from its stored position, as a restart would."""
+    import aiida.engine.processes.graphs.run as run_module
+    from aiida.engine.processes.graphs.ir import LoopControl
+
+    spec = loops.sum_values.build()
+    [loop] = [task for task in spec.tasks if isinstance(task, LoopControl)]
+    state = GraphRun(spec, given={'values': [1, 2, 3]})
+    assert [start.instance for start in state.step().starts] == ['add']
+
+    class _FinishedCall:
+        is_finished_ok = True
+        is_failed = False
+        pk = 111
+        outputs = {'result': Int(0).store()}
+
+    monkeypatch.setattr(run_module, 'load_node', lambda _pk: _FinishedCall())
+    state.completed('add', 111)
+    assert [start.instance for start in state.step().starts] == [f'{loop.name}_iteration_0']
+    iteration = orm.GraphNode().store()
+    iteration.set_process_state('finished')
+    iteration.set_exit_status(0)
+    monkeypatch.setattr(run_module, 'load_node', lambda _pk: iteration)
+    monkeypatch.setattr(
+        run_module, '_returned', lambda _node: {'total': 1, 'for_index': 1, 'for_condition': True}
+    )
+    state.completed(f'{loop.name}_iteration_0', 112)
+    resumed = GraphRun.from_dict(spec, given={'values': [1, 2, 3]}, data=state.to_dict())
+    assert [start.instance for start in resumed.step().starts] == [f'{loop.name}_iteration_1']
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
 def test_inline_temp_in_loop_runs() -> None:
     """A fresh inline temporary per iteration checkpoints on the iteration child."""
     outputs, node = run_get_node(loops.inline_temp_in_loop, value=5, condition=True)

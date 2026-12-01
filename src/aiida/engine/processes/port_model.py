@@ -37,9 +37,11 @@ class PortField:
     """Metadata for a port, written as ``Annotated[T, PortField(help='...')]``.
 
     :param help: the help displayed for the generated port or namespace.
+    :param mutable: allow a function task to edit a private copy of this data input.
     """
 
     help: str | None = None
+    mutable: bool = False
 
 
 @dataclass_transform(frozen_default=True, kw_only_default=True, field_specifiers=(dataclasses.field,))
@@ -103,6 +105,7 @@ class _Field:
     annotation: t.Any
     default: t.Any = UNSPECIFIED
     help: str | None = None
+    mutable: bool = False
 
     @property
     def required(self) -> bool:
@@ -209,10 +212,8 @@ def _cached_namedtuple_model(model: type) -> type[PortModel]:
         adapted = _as_port_model(bare)
         if adapted is bare:
             _reject_non_json_leaf(name, bare, kind='NamedTuple')
-        annotations[name] = adapted
-        help_text = _port_help(hint)
-        if help_text is not None:
-            annotations[name] = t.Annotated[adapted, PortField(help=help_text)]
+        contract = _port_field(hint)
+        annotations[name] = t.Annotated[adapted, contract] if contract != PortField() else adapted
         default = named._field_defaults.get(name, UNSPECIFIED)
         if default is not UNSPECIFIED:
             if adapted is not bare and _is_structured(adapted):
@@ -243,11 +244,13 @@ def _field_from_annotation(
     :param default: the declared default, or ``UNSPECIFIED`` when required.
     :param help: fallback help text when the annotation carries none.
     """
+    contract = _port_field(annotation)
     return _Field(
         name=name,
         annotation=_as_port_model(_without_marks(annotation)),
         default=default,
-        help=_port_help(annotation) or help,
+        help=contract.help or help,
+        mutable=contract.mutable,
     )
 
 
@@ -311,7 +314,12 @@ def _port_model_fields(annotation: t.Any) -> tuple[_Field, ...]:
             default = declared.default_factory
         else:
             default = UNSPECIFIED
-        fields.append(_Field(name=declared.name, annotation=adapted, default=default, help=_port_help(hint)))
+        contract = _port_field(hint)
+        fields.append(
+            _Field(
+                name=declared.name, annotation=adapted, default=default, help=contract.help, mutable=contract.mutable
+            )
+        )
     return tuple(fields)
 
 
@@ -360,10 +368,8 @@ def _port_model_from_pydantic(annotation: t.Any) -> type[PortModel]:
             default = UNSPECIFIED
         if adapted is not bare and _is_structured(adapted) and default is not UNSPECIFIED:
             default = _adapted_default(default, bare, adapted, call_factory=info.default_factory is not None)
-        annotations[name] = adapted
-        help_text = _pydantic_help(hint, info)
-        if help_text is not None:
-            annotations[name] = t.Annotated[adapted, PortField(help=help_text)]
+        contract = _pydantic_port_field(hint, info)
+        annotations[name] = t.Annotated[adapted, contract] if contract != PortField() else adapted
         if default is not UNSPECIFIED:
             defaults[name] = default
     return _synthesize_model(annotation.__name__, annotations, defaults)
@@ -408,12 +414,13 @@ def _reject_non_json_leaf(name: str, annotation: t.Any, *, kind: str) -> None:
         raise TypeError(msg)
 
 
-def _pydantic_help(annotation: t.Any, info: t.Any) -> str | None:
-    """Return the help text of a pydantic field, preferring ``PortField`` over ``description``."""
+def _pydantic_port_field(annotation: t.Any, info: t.Any) -> PortField:
+    """Read the field contract, using the Pydantic description as fallback help."""
     for mark in info.metadata:
         if isinstance(mark, PortField):
-            return mark.help
-    return _port_help(annotation) or info.description
+            return mark
+    contract = _port_field(annotation)
+    return dataclasses.replace(contract, help=contract.help or info.description)
 
 
 def _namespace_value(value: t.Any) -> t.Any:
@@ -444,10 +451,12 @@ def _marks(annotation: t.Any) -> t.Iterator[t.Any]:
 
 def _port_help(annotation: t.Any) -> str | None:
     """Return the help text of a `PortField` mark."""
-    for mark in _marks(annotation):
-        if isinstance(mark, PortField):
-            return mark.help
-    return None
+    return _port_field(annotation).help
+
+
+def _port_field(annotation: t.Any) -> PortField:
+    """Return the port contract, or the default when the annotation has none."""
+    return next((mark for mark in _marks(annotation) if isinstance(mark, PortField)), PortField())
 
 
 def _without_marks(annotation: t.Any) -> t.Any:

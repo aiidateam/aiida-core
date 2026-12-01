@@ -822,9 +822,141 @@ def _is_member(node: ast.expr, state: _LoweringState | None = None) -> bool:
     return _match_member_test(state, node) is not None
 
 
+def _is_bool_literal(node: ast.expr) -> bool:
+    """Return whether a value node is a `True` or `False` literal."""
+    return isinstance(node, ast.Constant) and isinstance(node.value, bool)
+
+
+def _is_boolop(node: ast.expr) -> bool:
+    """Return whether a value node combines booleans with `and` or `or`."""
+    return isinstance(node, ast.BoolOp)
+
+
 def _is_bool_expr(node: ast.expr) -> bool:
     """Return whether a value node computes an inline boolean."""
-    return _is_comparison(node) or _is_not(node) or _is_presence(node) or _is_member(node)
+    return (
+        _is_comparison(node)
+        or _is_not(node)
+        or _is_presence(node)
+        or _is_member(node)
+        or _is_boolop(node)
+        or _is_bool_literal(node)
+    )
+
+
+def _fresh_wire(state: _LoweringState, base: str) -> str:
+    """Return a wire name unused by any enclosing binding."""
+    name = base
+    count = 2
+    while name in state.names:
+        name = f'{base}_{count}'
+        count += 1
+    return name
+
+
+def _lower_boolop_operand(state: _LoweringState, expression: ast.expr, *, op: str) -> _Reference:
+    """Lower one `and`/`or` operand to a boolean reference, rejecting non-booleans.
+
+    Python returns the operand itself (`1 and 2` gives `2`); graphs have no such values, so
+    every operand must statically read as a boolean instead.
+    """
+    if isinstance(expression, ast.BoolOp):
+        return _lower_boolop(state, node=expression)
+    if isinstance(expression, ast.Call):
+        reference = _lower_call(state, expression=expression)
+    elif _is_bool_expr(expression):
+        return _materialize_bool_expr(state, expression)
+    else:
+        lowered = _lower_value(state, expression)
+        if not isinstance(lowered, _Reference):
+            if not isinstance(lowered, bool):
+                msg = (
+                    f'boolean `{op}` combines true/false values, so operands must be boolean; '
+                    + 'compare values or call a task returning a boolean instead'
+                )
+                _reject(state, node=expression, reason=msg)
+            instance = _claim_name(state, 'expression')
+            task = ExpressionTask(
+                name=instance,
+                expression=literal(lowered),
+                input_shape=NamespaceShape(fields=()),
+                result_shape=LeafShape(types=(bool,)),
+            )
+            state.tasks.append(task)
+            return _Reference(instance, port='result', shape=LeafShape(types=(bool,)))
+        reference = lowered
+    if not isinstance(reference, _Reference):
+        msg = (
+            f'boolean `{op}` combines true/false values, so operands must be boolean; '
+            + 'compare values or call a task returning a boolean instead'
+        )
+        _reject(state, node=expression, reason=msg)
+    try:
+        _bool_kind(state, expression, reference.shape)
+    except GraphLanguageError:
+        msg = (
+            f'boolean `{op}` combines true/false values, so operands must be boolean; '
+            + 'compare values or call a task returning a boolean instead'
+        )
+        _reject(state, node=expression, reason=msg)
+    return reference
+
+
+def _combine_bool(state: _LoweringState, op: str, left: ast.expr, right: ast.expr, node: ast.BoolOp) -> _Reference:
+    """Lower one `and`/`or` pair to a branch selecting the joined boolean.
+
+    The right side lowers inside the taken arm, so it never runs when skipped: `and` evaluates
+    it only when the left side holds, `or` only when it does not. Presence and member tests on
+    the left stay branch tests instead of values, reusing the same selection machinery.
+    """
+    armed = _fresh_wire(state, 'conjunction')
+    if _match_none_test(left) is None and _match_member_test(state, left) is None:
+        state.names[armed] = _lower_boolop_operand(state, left, op=op)
+        test: ast.expr = ast.Name(id=armed, ctx=ast.Load())
+        ast.copy_location(test, left)
+    else:
+        test = left
+    taken: ast.expr = right
+    skipped: ast.expr = ast.Constant(value=op == 'or')
+    ast.copy_location(skipped, node)
+    if op == 'and':
+        body, orelse = taken, skipped
+    else:
+        body, orelse = skipped, taken
+    statement = ast.If(
+        test=test,
+        body=[ast.Assign(targets=[ast.Name(id=armed, ctx=ast.Store())], value=body)],
+        orelse=[ast.Assign(targets=[ast.Name(id=armed, ctx=ast.Store())], value=orelse)],
+    )
+    ast.copy_location(statement, node)
+    ast.fix_missing_locations(statement)
+    _lower_branch(state, statement=statement)
+    joined = state.names[armed]
+    try:
+        _bool_kind(state, node, joined.shape)
+    except GraphLanguageError:
+        msg = (
+            f'boolean `{op}` combines true/false values, so operands must be boolean; '
+            + 'compare values or call a task returning a boolean instead'
+        )
+        _reject(state, node=node, reason=msg)
+    return joined
+
+
+def _lower_boolop(state: _LoweringState, node: ast.BoolOp) -> _Reference:
+    """Lower an `and`/`or` chain to left-folded branch selections, returning the joined boolean."""
+    op = 'and' if isinstance(node.op, ast.And) else 'or'
+    if not isinstance(node.op, (ast.And, ast.Or)):
+        msg = f'boolean `{op}` combines true/false values; only `and` and `or` run inline.'
+        _reject(state, node=node, reason=msg)
+    combined = _combine_bool(state, op, node.values[0], node.values[1], node)
+    for extra in node.values[2:]:
+        alias = _fresh_wire(state, 'conjunction')
+        state.names[alias] = combined
+        name = ast.Name(id=alias, ctx=ast.Load())
+        ast.copy_location(name, node)
+        combined = _combine_bool(state, op, name, extra, node)
+    return combined
 
 
 def _lower_member(
@@ -852,9 +984,7 @@ def _lower_member(
     enum_id, member_name = member
     op: t.Literal['is_member', 'is_not_member'] = kind
     return (
-        IsMember(
-            op=op, operand=ref(_capture_wire(captures, reference)), enum_id=enum_id, member=member_name
-        ),
+        IsMember(op=op, operand=ref(_capture_wire(captures, reference)), enum_id=enum_id, member=member_name),
         bool,
     )
 
@@ -905,6 +1035,18 @@ def _lower_bool_operand(
     """Lower one boolean operand to a typed expression, accepting names and comparisons."""
     if captures is None:
         captures = {}
+    if isinstance(node, ast.BoolOp):
+        if item is not None:
+            msg = 'boolean combinations run in straight-line code; compute the combination before mapping instead.'
+            _reject(state, node=node, reason=msg)
+        reference = _lower_boolop(state, node)
+        return ref(_capture_wire(captures, reference)), bool
+    if isinstance(node, ast.Call):
+        if item is not None:
+            msg = 'calls run once per line; put the collection on its own line before mapping instead.'
+            _reject(state, node=node, reason=msg)
+        reference = _lower_call(state, expression=node)
+        return ref(_capture_wire(captures, reference)), _bool_kind(state, node, reference.shape)
     if _is_presence(node):
         assert isinstance(node, ast.Compare)
         return _lower_presence(state, node, item, captures)
@@ -949,7 +1091,9 @@ def _lower_not(
 
 
 def _materialize_bool_expr(state: _LoweringState, node: ast.expr) -> _Reference:
-    """Evaluate one inline boolean as an expression step."""
+    """Evaluate one inline boolean as an expression step or a short-circuit branch."""
+    if isinstance(node, ast.BoolOp):
+        return _lower_boolop(state, node)
     captures: dict[str, _Reference] = {}
     if _is_presence(node):
         assert isinstance(node, ast.Compare)
@@ -962,6 +1106,9 @@ def _materialize_bool_expr(state: _LoweringState, node: ast.expr) -> _Reference:
     elif _is_not(node):
         assert isinstance(node, ast.UnaryOp)
         expression, kind = _lower_not(state, node, captures=captures)
+    elif _is_bool_literal(node):
+        assert isinstance(node, ast.Constant)
+        expression, kind = literal(node.value), bool
     else:
         msg = 'boolean `not` combines true/false values; compare values or call a task returning a boolean instead.'
         _reject(state, node=node, reason=msg)
@@ -1011,6 +1158,22 @@ def _lower_comparison_operand(
     captures: dict[str, _Reference],
 ) -> tuple[Expression, type[int] | type[float] | type[bool]]:
     """Lower one equality operand, accepting numbers or booleans but never mixing them."""
+    if isinstance(node, ast.BoolOp):
+        if item is not None:
+            msg = 'boolean combinations run in straight-line code; compute the combination before mapping instead.'
+            _reject(state, node=node, reason=msg)
+        reference = _lower_boolop(state, node)
+        return ref(_capture_wire(captures, reference)), bool
+    if isinstance(node, ast.Call):
+        if item is not None:
+            msg = 'calls run once per line; put the collection on its own line before mapping instead.'
+            _reject(state, node=node, reason=msg)
+        reference = _lower_call(state, expression=node)
+        try:
+            return ref(_capture_wire(captures, reference)), _numeric_kind(state, node, reference.shape)
+        except GraphLanguageError:
+            pass
+        return ref(_capture_wire(captures, reference)), _bool_kind(state, node, reference.shape)
     if _is_presence(node):
         assert isinstance(node, ast.Compare)
         return _lower_presence(state, node, item, captures)

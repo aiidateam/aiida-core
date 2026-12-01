@@ -248,6 +248,68 @@ def test_arbitrary_identity_rejected() -> None:
         scalar_batch1.reject_arbitrary_identity.build()
 
 
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'inputs, expected',
+    [
+        pytest.param({'value': 4, 'divisor': 2}, 5, id='divides'),
+        pytest.param({'value': 5, 'divisor': 2}, 7, id='not-divides'),
+        # Zero divisor would raise `ZeroDivisionError` if the right side evaluated;
+        # passing here proves the guarded side never runs when skipped (dead branch).
+        pytest.param({'value': 5, 'divisor': 0}, 7, id='guarded-zero'),
+    ],
+)
+def test_guarded_divisor(inputs, expected) -> None:
+    """Guarded operations never evaluate when skipped, even for zero divisors."""
+    outputs, node = run_get_node(scalar_batch1.guarded_divisor, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_lazy_rhs_skips_task() -> None:
+    """The right-hand task never runs when the left-hand flag already decides."""
+    # `flag=False` selects the `else` side without running `is_positive`; the guarded
+    # divisor test above already proves dead branches never evaluate by avoiding a
+    # `ZeroDivisionError`, so here outputs alone confirm the taken side.
+    outputs, node = run_get_node(scalar_batch1.lazy_rhs, value=2, flag=False)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 4
+    outputs, node = run_get_node(scalar_batch1.lazy_rhs, value=2, flag=True)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 3
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_lazy_or_skips_task() -> None:
+    """`or` skips the right-hand task when the left-hand flag already selects the side."""
+    outputs, node = run_get_node(scalar_batch1.lazy_or, value=-1, flag=True)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 0
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_chained_guards() -> None:
+    """Three operands fold left to right, skipping every unselected task."""
+    outputs, node = run_get_node(scalar_batch1.chained_guards, value=2, flag=True, other=True)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 3
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_bounded_loop_with_joined_test() -> None:
+    """A joined `and` test re-evaluates each pass and checkpoints loop state."""
+    outputs, node = run_get_node(scalar_batch1.bounded_count, value=5, target=3, max_steps=10)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 5
+
+
+def test_int_operands_rejected() -> None:
+    """Python operand tricks fail at build time with boolean guidance."""
+    with pytest.raises(GraphLanguageError, match='must be boolean'):
+        scalar_batch1.reject_int_operands.build()
+
+
 @pytest.mark.parametrize(
     'declaration, message',
     [

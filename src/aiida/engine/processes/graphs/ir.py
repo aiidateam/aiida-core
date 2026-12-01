@@ -789,10 +789,11 @@ class ExpressionTask(GraphTask):
     @override
     def output_ports(self) -> PortNamespace:
         """Return the single ``result`` leaf produced by the expression."""
+        from aiida.engine.processes.ports import _node_type
+
         outputs = PortNamespace('outputs')
-        outputs['result'] = OutputPort(
-            'result', valid_type=self.result_shape.types, required=self.result_shape.required
-        )
+        valid_type = tuple(_node_type(kind) or kind for kind in self.result_shape.types or ())
+        outputs['result'] = OutputPort('result', valid_type=valid_type, required=self.result_shape.required)
         return outputs
 
     @override

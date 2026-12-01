@@ -300,3 +300,66 @@ def choose_by_member(value: int, fallback: int) -> int:
 def reject_arbitrary_identity(x: int, y: int) -> bool:
     """Arbitrary `is` identities never run."""
     return echo_bool(value=x is y)  # type: ignore[operator]
+
+
+@graph
+def guarded_divisor(value: int, divisor: int) -> int:
+    """Skip a zero divisor before dividing; the guarded side never runs when skipped."""
+    if divisor != 0 and value % divisor == 0:
+        chosen = add(x=value, y=1)
+    else:
+        chosen = add(x=value, y=2)
+    return chosen
+
+
+@graph
+def lazy_rhs(value: int, flag: bool) -> int:
+    """Evaluate the right-hand task only when the left-hand flag selects it."""
+    if flag and is_positive(value=value):
+        chosen = add(x=value, y=1)
+    else:
+        chosen = add(x=value, y=2)
+    return chosen
+
+
+@graph
+def lazy_or(value: int, flag: bool) -> int:
+    """Skip the right-hand task when the left-hand flag already selects the side."""
+    if flag or is_positive(value=value):
+        chosen = add(x=value, y=1)
+    else:
+        chosen = add(x=value, y=2)
+    return chosen
+
+
+@graph
+def chained_guards(value: int, flag: bool, other: bool) -> int:
+    """Fold three operands left to right, skipping every unselected task."""
+    if flag and other and is_positive(value=value):
+        chosen = add(x=value, y=1)
+    else:
+        chosen = add(x=value, y=2)
+    return chosen
+
+
+@graph
+def bounded_count(value: int, target: int, max_steps: int) -> int:
+    """Step toward a target until it matches or the attempt budget runs out."""
+    attempts = add(x=0, y=0)
+    while value != target and attempts < max_steps:
+        value = add(x=value, y=-1)
+        attempts = add(x=attempts, y=1)
+    return add(x=value, y=attempts)
+
+
+# Rejected at build time for boolean combinations.
+
+
+@graph
+def reject_int_operands(value: int, flag: bool) -> int:
+    """Combine an integer with a flag; operands must read as booleans."""
+    if value and flag:
+        chosen = add(x=value, y=1)
+    else:
+        chosen = add(x=value, y=2)
+    return chosen

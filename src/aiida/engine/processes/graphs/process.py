@@ -27,7 +27,7 @@ from aiida.engine.processes.ports import PortNamespace
 from aiida.engine.processes.process import Process
 from aiida.engine.processes.process_spec import GraphProcessSpec, ProcessSpec
 from aiida.engine.processes.states import Wait
-from aiida.orm import Dict, GraphNode
+from aiida.orm import Dict, GraphNode, Node, to_aiida_type
 
 __all__ = ('GraphProcess',)
 
@@ -260,8 +260,16 @@ class GraphProcess(Process):
                 self.report(f'task `{failed}` {message}')
             return self.exit_codes.ERROR_TASK_FAILED.format(task=failed)
         self.node.base.attributes.set(GraphNode.OUTPUT_MUTABILITY_KEY, state.output_mutability())
-        for name, value in state.outputs().items():
-            self.out(name, value)
+        for name, produced in state.outputs().items():
+            # Nested branch bodies may output inline control constants (e.g. `True`/`False` for
+            # `and`/`or` selections) as plain values; store them so the parent can read them
+            # through the child outputs. Root graphs never reach here with plain values because
+            # lowering rejects computed returns with one message.
+            outgoing = produced
+            if not isinstance(outgoing, Node):
+                stored = to_aiida_type(outgoing)
+                outgoing = stored.store() if not stored.is_stored else stored
+            self.out(name, outgoing)
         return None
 
     @override

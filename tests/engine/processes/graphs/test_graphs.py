@@ -940,6 +940,26 @@ def test_run_state_versions_its_checkpoints() -> None:
         GraphRun.from_dict(state.graph, state.given, {**saved, 'version': '0.0'})
 
 
+def test_task_node_archive_round_trip(aiida_profile_clean, tmp_path) -> None:
+    """New task runs are queryable and retain their type and creator links in an archive."""
+    from aiida.tools.archive import create_archive, import_archive
+
+    result, node = run_get_node(tasks.add, x=2, y=3)
+    assert orm.QueryBuilder().append(orm.TaskNode).all(flat=True) == [node]
+    assert orm.QueryBuilder().append(orm.CalcFunctionNode).count() == 0
+
+    task_uuid, result_uuid = node.uuid, result.uuid
+    path = tmp_path / 'task.aiida'
+    create_archive([node], filename=path)
+    aiida_profile_clean.reset_storage()
+    import_archive(path)
+
+    restored = orm.load_node(task_uuid)
+    assert isinstance(restored, orm.TaskNode)
+    assert restored.outputs.result.uuid == result_uuid
+    assert restored.outputs.result.creator.uuid == task_uuid
+
+
 def test_task_handle_call_raises() -> None:
     """A task handle declares work; a direct call raises and points at `run` and `run_get_node`."""
     with pytest.raises(GraphError, match='declares a task'):

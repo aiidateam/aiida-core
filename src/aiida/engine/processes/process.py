@@ -839,7 +839,10 @@ class Process(ProcessBase):
             if isinstance(parent_calc, orm.CalculationNode):
                 raise exceptions.InvalidOperation('calling processes from a calculation type process is forbidden.')
 
-            if isinstance(self.node, orm.CalculationNode):
+            if isinstance(parent_calc, orm.GraphNode) or isinstance(self.node, (orm.TaskNode, orm.GraphNode)):
+                self.node.base.links.add_incoming(parent_calc, LinkType.CALL, self.metadata.call_link_label)
+
+            elif isinstance(self.node, orm.CalculationNode):
                 self.node.base.links.add_incoming(parent_calc, LinkType.CALL_CALC, self.metadata.call_link_label)
 
             elif isinstance(self.node, orm.WorkflowNode):
@@ -918,7 +921,10 @@ class Process(ProcessBase):
                 continue
 
             # Need this special case for tests that use ProcessNodes as classes
-            if isinstance(self.node, orm.CalculationNode):
+            if isinstance(self.node, (orm.TaskNode, orm.GraphNode)):
+                self.node.base.links.add_incoming(node, LinkType.INPUT, name)
+
+            elif isinstance(self.node, orm.CalculationNode):
                 self.node.base.links.add_incoming(node, LinkType.INPUT_CALC, name)
 
             elif isinstance(self.node, orm.WorkflowNode):

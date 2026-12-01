@@ -141,6 +141,10 @@ __all__ = (
 )
 
 TRAVERSAL_RULE_HELP_STRING = {
+    'call_backward': 'CALL links involving tasks or graphs backwards',
+    'call_forward': 'CALL links involving tasks or graphs forwards',
+    'input_backward': 'INPUT links to tasks or graphs backwards',
+    'input_forward': 'INPUT links to tasks or graphs forwards',
     'call_calc_backward': 'CALL links to calculations backwards',
     'call_calc_forward': 'CALL links to calculations forwards',
     'call_work_backward': 'CALL links to workflows backwards',

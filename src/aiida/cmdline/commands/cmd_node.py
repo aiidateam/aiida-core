@@ -544,8 +544,8 @@ def verdi_graph():
     '--link-types',
     help=(
         'The link types to include: '
-        "'data' includes only 'input_calc' and 'create' links (data provenance only), "
-        "'logic' includes only 'input_work' and 'return' links (logical provenance only)."
+        "'data' includes 'input', 'input_calc' and 'create' links, "
+        "'logic' includes 'input', 'input_work' and 'return' links."
     ),
     default='all',
     type=click.Choice(['all', 'data', 'logic']),
@@ -622,7 +622,9 @@ def graph_generate(
 
     echo.echo_info(f'Initiating graphviz engine: {engine}')
     graph = Graph(engine=engine, node_id_type=identifiers)
-    link_types = {'all': (), 'logic': ('input_work', 'return'), 'data': ('input_calc', 'create')}[link_types]
+    link_types = {'all': (), 'logic': ('input', 'input_work', 'return'), 'data': ('input', 'input_calc', 'create')}[
+        link_types
+    ]
 
     for root_node in root_nodes:
         echo.echo_info(f'Recursing ancestors of <{root_node}>, max depth={ancestor_depth}')

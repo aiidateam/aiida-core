@@ -39,11 +39,11 @@ def calc_info(node: orm.ProcessNode, call_link_label: bool = False) -> str:
     exit_status = node.exit_status
 
     if call_link_label and (caller := node.caller):
-        from aiida.common.links import LinkType
+        from aiida.common.links import CALL_LINK_TYPES
 
         call_link = next(
             triple.link_label
-            for triple in caller.base.links.get_outgoing(link_type=(LinkType.CALL_CALC, LinkType.CALL_WORK)).all()
+            for triple in caller.base.links.get_outgoing(link_type=CALL_LINK_TYPES).all()
             if triple.node.pk == node.pk
         )
     else:

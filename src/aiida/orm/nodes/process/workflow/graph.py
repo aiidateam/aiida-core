@@ -8,7 +8,10 @@
 ###########################################################################
 """Module with `Node` sub class for the execution of a graph of tasks."""
 
+from aiida.common.lang import override
+from aiida.common.links import LinkType
 from aiida.orm.nodes.process.workflow.workflow import WorkflowNode
+from aiida.orm.utils.managers import NodeLinksManager
 
 __all__ = ('GraphNode',)
 
@@ -22,3 +25,9 @@ class GraphNode(WorkflowNode):
 
     OUTPUT_MUTABILITY_KEY = 'output_binding_permissions'
     _updatable_attributes = (*WorkflowNode._updatable_attributes, OUTPUT_MUTABILITY_KEY)
+
+    @property
+    @override
+    def inputs(self) -> NodeLinksManager:
+        """Return the graph's input ports."""
+        return NodeLinksManager(node=self, link_type=LinkType.INPUT, incoming=True)

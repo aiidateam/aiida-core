@@ -673,10 +673,10 @@ def test_loop_iterations_share_one_body_node() -> None:
     outputs, node = run_get_node(loops.countdown, value=3, condition=True)
     assert node.is_finished_ok
     assert outputs['result'].value == 0
-    children: dict[str, ProcessNode] = node.base.links.get_outgoing(link_type=LinkType.CALL_WORK).nested()
+    children: dict[str, ProcessNode] = node.base.links.get_outgoing(link_type=LinkType.CALL).nested()
     assert len(children) == 3
     pks = {
-        child.base.links.get_incoming(link_type=LinkType.INPUT_WORK).get_node_by_label('graph').pk
+        child.base.links.get_incoming(link_type=LinkType.INPUT).get_node_by_label('graph').pk
         for child in children.values()
     }
     assert len(pks) == 1
@@ -756,14 +756,14 @@ def test_nested_graph_has_child_workflow_provenance() -> None:
     outputs, node = run_get_node(call_programs.nested_multiply_add, x=2, y=3, z=4)
     assert node.is_finished_ok
     assert outputs['result'].value == 11
-    calls: dict[str, ProcessNode] = node.base.links.get_outgoing(link_type=LinkType.CALL_WORK).nested()
-    assert set(calls) == {'multiply_add'}
+    calls: dict[str, ProcessNode] = node.base.links.get_outgoing(link_type=LinkType.CALL).nested()
+    assert set(calls) == {'add', 'multiply_add'}
     child = calls['multiply_add']
     assert isinstance(child, GraphNode)
     assert child.process_label == 'tests.engine.processes.graphs.programs.calls:multiply_add'
     assert child.is_finished_ok
     assert child.outputs.result.value == 10
-    children: dict[str, ProcessNode] = child.base.links.get_outgoing(link_type=LinkType.CALL_CALC).nested()
+    children: dict[str, ProcessNode] = child.base.links.get_outgoing(link_type=LinkType.CALL).nested()
     assert set(children) == {'multiply', 'add'}
 
 
@@ -772,7 +772,7 @@ def test_branch_children_carry_step_labels() -> None:
     """Branch control children show their step name instead of a bare class name."""
     _, node = run_get_node(branches.external_choice, value=2, condition=True)
     assert node.is_finished_ok
-    calls: dict[str, ProcessNode] = node.base.links.get_outgoing(link_type=LinkType.CALL_WORK).nested()
+    calls: dict[str, ProcessNode] = node.base.links.get_outgoing(link_type=LinkType.CALL).nested()
     assert set(calls) == {'branch_1'}
     assert calls['branch_1'].process_label == 'branch_1'
 
@@ -782,7 +782,7 @@ def test_loop_children_carry_step_labels() -> None:
     """Loop iterations show their step name instead of a bare class name."""
     _, node = run_get_node(loops.countdown, value=2, condition=True)
     assert node.is_finished_ok
-    calls: dict[str, ProcessNode] = node.base.links.get_outgoing(link_type=LinkType.CALL_WORK).nested()
+    calls: dict[str, ProcessNode] = node.base.links.get_outgoing(link_type=LinkType.CALL).nested()
     assert set(calls) == {'loop_1_iteration_0', 'loop_1_iteration_1'}
     assert all(label == child.process_label for label, child in calls.items())
 
@@ -806,10 +806,17 @@ def test_multiply_add_preserves_named_outputs_and_original_input() -> None:
     assert node.is_finished_ok
     assert set(outputs) == {'result'}
     assert outputs['result'].value == 10
-    calls: dict[str, ProcessNode] = node.base.links.get_outgoing(link_type=LinkType.CALL_CALC).nested()
+    calls: dict[str, ProcessNode] = node.base.links.get_outgoing(link_type=LinkType.CALL).nested()
     assert set(calls) == {'multiply', 'add'}
     assert node.inputs.graph_inputs.x.uuid == original.uuid
     assert calls['multiply'].inputs.x.uuid == original.uuid
+    assert calls['multiply'].caller == node
+    assert set(node.called) == set(calls.values())
+    assert node.base.links.get_outgoing(link_type=(LinkType.CALL_CALC, LinkType.CALL_WORK)).all() == []
+    assert {link.link_type for link in node.base.links.get_incoming()} == {LinkType.INPUT}
+    assert {link.link_type for link in calls['multiply'].base.links.get_incoming()} == {LinkType.INPUT, LinkType.CALL}
+    assert {link.link_type for link in node.base.links.get_outgoing()} == {LinkType.CALL, LinkType.RETURN}
+    assert {link.link_type for link in calls['multiply'].base.links.get_outgoing()} == {LinkType.CREATE}
     assert calls['multiply'].outputs.result.value == 6
     assert calls['add'].inputs.x.uuid == calls['multiply'].outputs.result.uuid
     assert outputs['result'].uuid == calls['add'].outputs.result.uuid
@@ -829,7 +836,7 @@ def test_dictionary_leaf_is_a_single_node() -> None:
     """Dictionary leaves store as one node shared by caller and task."""
     outputs, node = run_get_node(ports.dictionary_input, values={'answer': 42})
     assert outputs['result'].value == 42
-    linked = node.base.links.get_incoming(link_type=LinkType.INPUT_WORK).get_node_by_label('graph_inputs__values')
+    linked = node.base.links.get_incoming(link_type=LinkType.INPUT).get_node_by_label('graph_inputs__values')
     assert isinstance(linked, Dict)
     child = node.called[0]
     assert child.inputs.values.uuid == linked.uuid
@@ -849,7 +856,7 @@ def test_dynamic_leaf_stores_as_node() -> None:
     """A dynamic extra leaf arrives in provenance as a node."""
     _outputs, node = run_get_node(ports.input_passthrough, value=4)
     assert node.is_finished_ok
-    linked = node.base.links.get_incoming(link_type=LinkType.INPUT_WORK).get_node_by_label('graph_inputs__value')
+    linked = node.base.links.get_incoming(link_type=LinkType.INPUT).get_node_by_label('graph_inputs__value')
     assert isinstance(linked, Int)
 
 
@@ -958,6 +965,50 @@ def test_task_node_archive_round_trip(aiida_profile_clean, tmp_path) -> None:
     assert isinstance(restored, orm.TaskNode)
     assert restored.outputs.result.uuid == result_uuid
     assert restored.outputs.result.creator.uuid == task_uuid
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_task_container_member_dependencies_use_input_links() -> None:
+    """Member dependencies are traversable without appearing as named input ports."""
+    member = Int(2)
+    values = orm.DataList([member]).store()
+    task_node = orm.TaskNode()
+    task_node.base.links.add_incoming(values, LinkType.INPUT, 'values')
+    task_node.store()
+
+    assert set(task_node.inputs) == {'values'}
+    inputs = task_node.base.links.get_incoming(link_type=LinkType.INPUT)
+    assert {node.pk for node in inputs.all_nodes()} == {values.pk, member.pk}
+    descendants = (
+        orm.QueryBuilder()
+        .append(orm.Int, filters={'id': member.pk}, tag='member')
+        .append(orm.TaskNode, with_ancestors='member', project='id')
+        .all(flat=True)
+    )
+    assert descendants == [task_node.pk]
+
+
+def test_graph_link_archive_round_trip(aiida_profile_clean, tmp_path) -> None:
+    """Exporting a graph follows its INPUT and CALL links and restores their types."""
+    from aiida.tools.archive import create_archive, import_archive
+
+    original = Int(2)
+    outputs, graph = run_get_node(call_programs.multiply_add, x=original, y=3, z=4)
+    graph_uuid, input_uuid, output_uuid = graph.uuid, original.uuid, outputs['result'].uuid
+    path = tmp_path / 'graph.aiida'
+    create_archive([graph], filename=path)
+    aiida_profile_clean.reset_storage()
+    import_archive(path)
+
+    restored = orm.load_node(graph_uuid)
+    assert isinstance(restored, GraphNode)
+    assert restored.inputs.graph_inputs.x.uuid == input_uuid
+    assert restored.outputs.result.uuid == output_uuid
+    calls = restored.base.links.get_outgoing(link_type=LinkType.CALL).nested()
+    assert set(calls) == {'add', 'multiply'}
+    assert all(task_node.caller == restored for task_node in calls.values())
+    assert calls['multiply'].inputs.x.uuid == input_uuid
+    assert restored.outputs.result.creator == calls['add']
 
 
 def test_task_handle_call_raises() -> None:
@@ -1157,7 +1208,7 @@ def test_calcjob_task_chains_values(aiida_code_installed) -> None:
     )
     assert node.is_finished_ok
     assert outputs['result'].value == 8
-    assert {link.link_label for link in node.base.links.get_outgoing(link_type=LinkType.CALL_CALC).all()} == {
+    assert {link.link_label for link in node.base.links.get_outgoing(link_type=LinkType.CALL).all()} == {
         'add_calc_2',
         'add_calc',
     }
@@ -1230,7 +1281,7 @@ def test_workchain_task_chains_values() -> None:
     outputs, node = run_get_node(workchains.add_twice, x=Int(2), y=Int(3))
     assert node.is_finished_ok
     assert outputs['result'].value == 8
-    assert {link.link_label for link in node.base.links.get_outgoing(link_type=LinkType.CALL_WORK).all()} == {
+    assert {link.link_label for link in node.base.links.get_outgoing(link_type=LinkType.CALL).all()} == {
         'add_chain',
         'add_chain_2',
     }
@@ -1452,7 +1503,7 @@ def test_shelljob_task_declared_failure_branches(shell_code, text_file, command,
     assert node.exit_status == status
     if expected is None:
         assert outputs == {}
-        assert node.base.links.get_outgoing(link_type=LinkType.CALL_CALC).all_link_labels() == ['fail']
+        assert node.base.links.get_outgoing(link_type=LinkType.CALL).all_link_labels() == ['fail']
     else:
         assert node.is_finished_ok
         assert outputs['result'].value == expected
@@ -1542,7 +1593,7 @@ def test_declared_optional_input_runs(
     )
     assert node.is_finished_ok
     assert outputs['result'].get_content() == 'one two three\n'
-    calls = node.base.links.get_outgoing(link_type=LinkType.CALL_CALC).nested()
+    calls = node.base.links.get_outgoing(link_type=LinkType.CALL).nested()
     incoming = [link.link_label for link in calls['rerun'].base.links.get_incoming().all()]
     assert ('remote_folder' in incoming) == linked
     if linked:
@@ -1561,7 +1612,7 @@ def test_generic_task_breaking_narrowed_type_fails_task(declaration: GraphHandle
     """A generic task breaking its narrowed output fails as a task, and its dependents never start."""
     _, node = run_get_node(declaration, a=2)
     assert node.exit_status == GraphProcess.exit_codes.ERROR_TASK_FAILED.status
-    called = node.base.links.get_outgoing(link_type=LinkType.CALL_CALC).all_link_labels()
+    called = node.base.links.get_outgoing(link_type=LinkType.CALL).all_link_labels()
     assert called == ['to_float']
     reports = [log.message for log in orm.Log.collection.get_logs_for(node)]
     assert any(

@@ -18,7 +18,7 @@ from aiida import orm
 from aiida.common import timezone
 from aiida.common.exceptions import IncompatibleStorageSchema
 from aiida.common.lang import type_check
-from aiida.common.links import LinkType
+from aiida.common.links import CALL_LINK_TYPES, LinkType
 from aiida.common.log import AIIDA_LOGGER
 from aiida.common.progress_reporter import get_progress_reporter
 from aiida.common.utils import DEFAULT_BATCH_SIZE, DEFAULT_FILTER_SIZE, batch_iter
@@ -932,7 +932,10 @@ def _import_links(
     calculation_node_types = 'process.calculation.'
     workflow_node_types = 'process.workflow.'
     data_node_types = 'data.'
+    modern_process_types = (orm.TaskNode.class_node_type, orm.GraphNode.class_node_type)
     allowed_link_nodes = {
+        LinkType.INPUT: (data_node_types, (calculation_node_types, workflow_node_types)),
+        LinkType.CALL: (workflow_node_types, (calculation_node_types, workflow_node_types)),
         LinkType.CALL_CALC: (workflow_node_types, calculation_node_types),
         LinkType.CALL_WORK: (workflow_node_types, workflow_node_types),
         LinkType.CREATE: (calculation_node_types, data_node_types),
@@ -941,6 +944,8 @@ def _import_links(
         LinkType.RETURN: (workflow_node_types, data_node_types),
     }
     link_type_uniqueness = {
+        LinkType.INPUT: ('out_id_label',),
+        LinkType.CALL: ('out_id',),
         LinkType.CALL_CALC: ('out_id',),
         LinkType.CALL_WORK: ('out_id',),
         LinkType.CREATE: (
@@ -990,7 +995,15 @@ def _import_links(
         existing_in_id_label = (
             {(link[0], link[2]) for link in existing_links} if 'in_id_label' in link_uniqueness else set()
         )
-        existing_out_id = {link[1] for link in existing_links} if 'out_id' in link_uniqueness else set()
+        if link_type in CALL_LINK_TYPES:
+            query = QueryBuilder(backend=backend_to).append(
+                entity_type='link',
+                filters={'type': {'in': [kind.value for kind in CALL_LINK_TYPES]}},
+                project=['output_id'],
+            )
+            existing_out_id = {output_id for (output_id,) in query.iterall(batch_size=batch_size)}
+        else:
+            existing_out_id = {link[1] for link in existing_links} if 'out_id' in link_uniqueness else set()
         existing_out_id_label = (
             {(link[1], link[2]) for link in existing_links} if 'out_id_label' in link_uniqueness else set()
         )
@@ -1023,10 +1036,18 @@ def _import_links(
                 if in_id == out_id:
                     msg = f'Cannot add a link to oneself: {in_id}'
                     raise ImportValidationError(msg)
+                modern_target = out_type in modern_process_types
+                modern_caller = in_type == orm.GraphNode.class_node_type
+                if link_type in CALL_LINK_TYPES and ((link_type is LinkType.CALL) != (modern_caller or modern_target)):
+                    msg = f'Cannot add a {link_type.value!r} link from {in_type} to {out_type} (link {link_id})'
+                    raise ImportValidationError(msg)
                 if not in_type.startswith(allowed_in_type):
                     msg = f'Cannot add a {link_type.value!r} link from {in_type} (link {link_id})'
                     raise ImportValidationError(msg)
-                if not out_type.startswith(allowed_out_type):
+                invalid_input = link_type in (LinkType.INPUT, LinkType.INPUT_CALC, LinkType.INPUT_WORK) and (
+                    (link_type is LinkType.INPUT) != modern_target
+                )
+                if invalid_input or not out_type.startswith(allowed_out_type):
                     msg = f'Cannot add a {link_type.value!r} link to {out_type} (link {link_id})'
                     raise ImportValidationError(msg)
                 if 'in_id_label' in link_uniqueness and (in_id, link_label) in existing_in_id_label:

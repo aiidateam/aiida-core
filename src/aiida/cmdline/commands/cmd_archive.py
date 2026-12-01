@@ -153,11 +153,13 @@ def create(
     groups,
     nodes,
     force,
+    input_forward,
     input_calc_forward,
     contains_forward,
     input_work_forward,
     create_backward,
     return_backward,
+    call_backward,
     call_calc_backward,
     call_work_backward,
     include_comments,
@@ -205,11 +207,13 @@ def create(
             entities.extend(nodes)
 
     kwargs = {
+        'input_forward': input_forward,
         'input_calc_forward': input_calc_forward,
         'contains_forward': contains_forward,
         'input_work_forward': input_work_forward,
         'create_backward': create_backward,
         'return_backward': return_backward,
+        'call_backward': call_backward,
         'call_calc_backward': call_calc_backward,
         'call_work_backward': call_work_backward,
         'include_authinfos': include_authinfos,

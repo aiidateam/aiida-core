@@ -30,7 +30,7 @@ from sqlalchemy.orm import Session
 
 from aiida.common import timezone
 from aiida.common.exceptions import IntegrityError
-from aiida.common.links import CONTAINER_MEMBER_LINK_PREFIX, LinkType
+from aiida.common.links import CONTAINER_MEMBER_LINK_PREFIX, INPUT_LINK_TYPES, LinkType
 from aiida.orm.entities import EntityTypes
 from aiida.orm.implementation.storage_backend import MembershipDeletion
 from aiida.storage.utils import _create_smarter_in_clause
@@ -537,11 +537,12 @@ def validate_link_rows(session, node_model, rows: list[dict]) -> None:
     :raises IntegrityError: on any violation.
     """
     endpoints: set[int] = set()
+    input_types = {kind.value for kind in INPUT_LINK_TYPES}
     for row in rows:
         link_type = row.get('type')
         validate_provenance_link_type(link_type)
         member_link = row.get('label', '').startswith(CONTAINER_MEMBER_LINK_PREFIX)
-        if link_type not in (LinkType.INPUT_CALC.value, LinkType.INPUT_WORK.value):
+        if link_type not in input_types:
             endpoints.add(row['input_id'])
         if not (member_link and link_type == LinkType.CREATE.value):
             endpoints.add(row['output_id'])
@@ -736,7 +737,7 @@ def _members_to_merge(session, node_model, membership_model, link_model, owner, 
             member_id = None
             if link_type == LinkType.CREATE.value and source_id not in owned:
                 member_id = target_id
-            elif link_type == LinkType.INPUT_CALC.value and target_id not in owned:
+            elif link_type in (LinkType.INPUT_CALC.value, LinkType.INPUT.value) and target_id not in owned:
                 member_id = source_id
             child_uuid = member_uuids.get(member_id)
             if child_uuid is not None and label == _member_link_label(owner.uuid, child_uuid):
@@ -831,7 +832,7 @@ def store_container_subtree(
 
 
 def store_container_input_links(
-    backend: t.Any, *, calculation_id: int, container_ids: set[int], direct_input_ids: set[int]
+    backend: t.Any, *, calculation_id: int, link_type: LinkType, container_ids: set[int], direct_input_ids: set[int]
 ) -> None:
     """Record member dependencies within the transaction storing the calculation's port links.
 
@@ -865,7 +866,7 @@ def store_container_input_links(
                 {
                     'input_id': member_id,
                     'output_id': calculation_id,
-                    'type': LinkType.INPUT_CALC.value,
+                    'type': link_type.value,
                     'label': _member_link_label(owner_uuid, member_uuid),
                 }
             )

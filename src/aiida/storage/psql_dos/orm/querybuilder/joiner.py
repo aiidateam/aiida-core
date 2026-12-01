@@ -26,6 +26,8 @@ from sqlalchemy.types import Integer
 from aiida.common.links import LinkType
 from aiida.storage.psql_dos.models.base import Model
 
+_ANCESTRY_LINK_TYPES = (LinkType.CREATE.value, LinkType.INPUT_CALC.value, LinkType.INPUT.value)
+
 
 class _EntityMapper(t.Protocol):
     """Mapping of implemented entity types."""
@@ -456,7 +458,7 @@ class SqlaJoiner:
         link2 = aliased(self._entities.Link)
         node1 = aliased(self._entities.Node)
 
-        link_filters = link1.type.in_((LinkType.CREATE.value, LinkType.INPUT_CALC.value))  # follow input / create links
+        link_filters = link1.type.in_(_ANCESTRY_LINK_TYPES)
         in_recursive_filters = self._entities.build_filters(node1, filter_dict)
         if in_recursive_filters is None:
             filters = link_filters
@@ -498,7 +500,7 @@ class SqlaJoiner:
                         link2.input_id == aliased_walk.c.descendant_id,
                     )
                 )
-                .where(link2.type.in_((LinkType.CREATE.value, LinkType.INPUT_CALC.value)))
+                .where(link2.type.in_(_ANCESTRY_LINK_TYPES))
             )
         )  # .alias()
 
@@ -523,7 +525,7 @@ class SqlaJoiner:
         link2 = aliased(self._entities.Link)
         node1 = aliased(self._entities.Node)
 
-        link_filters = link1.type.in_((LinkType.CREATE.value, LinkType.INPUT_CALC.value))  # follow input / create links
+        link_filters = link1.type.in_(_ANCESTRY_LINK_TYPES)
         in_recursive_filters = self._entities.build_filters(node1, filter_dict)
         if in_recursive_filters is None:
             filters = link_filters
@@ -565,7 +567,7 @@ class SqlaJoiner:
                         link2.output_id == aliased_walk.c.ancestor_id,
                     )
                 )
-                .where(link2.type.in_((LinkType.CREATE.value, LinkType.INPUT_CALC.value)))
+                .where(link2.type.in_(_ANCESTRY_LINK_TYPES))
                 # I can't follow RETURN or CALL links
             )
         )

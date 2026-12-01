@@ -19,7 +19,7 @@ from typing_extensions import Self
 
 from aiida.common import exceptions
 from aiida.common.lang import override, type_check
-from aiida.common.links import LinkType
+from aiida.common.links import INPUT_LINK_TYPES, LinkType
 from aiida.orm.implementation import BackendNode, BackendNodeCollection
 from aiida.orm.implementation.utils import clean_value, validate_attribute_extra_key
 from aiida.storage.psql_dos.models import node as models
@@ -212,7 +212,7 @@ class SqlaNode(entities.SqlaModelEntity[models.DbNode], ExtrasMixin, BackendNode
         session = self.backend.get_session()
 
         # Process inputs may use an owned member without changing its ownership.
-        if source_id is not None and link_type not in (LinkType.INPUT_CALC, LinkType.INPUT_WORK):
+        if source_id is not None and link_type not in INPUT_LINK_TYPES:
             ownership_contract.assert_no_provenance_link_to_owned(
                 session, self.MODEL_CLASS, endpoint_id=source_id, role='source'
             )
@@ -266,10 +266,15 @@ class SqlaNode(entities.SqlaModelEntity[models.DbNode], ExtrasMixin, BackendNode
         if clean:
             self.clean_values()
 
+        # Both legacy calculations and tasks record implicit dependencies on container members.
+        input_kind = (
+            LinkType.INPUT
+            if self.node_type.startswith('process.calculation.')
+            and any(kind is LinkType.INPUT for _, kind, _ in links or ())
+            else LinkType.INPUT_CALC
+        )
         calculation_inputs = {
-            pk: source
-            for source, kind, _ in links or ()
-            if kind is LinkType.INPUT_CALC and (pk := source.pk) is not None
+            pk: source for source, kind, _ in links or () if kind is input_kind and (pk := source.pk) is not None
         }
         container_ids = {pk for pk, source in calculation_inputs.items() if _is_container_node_type(source.node_type)}
 
@@ -290,6 +295,7 @@ class SqlaNode(entities.SqlaModelEntity[models.DbNode], ExtrasMixin, BackendNode
                 store_container_input_links(
                     self.backend,
                     calculation_id=calculation_id,
+                    link_type=input_kind,
                     container_ids=container_ids,
                     direct_input_ids=set(calculation_inputs),
                 )

@@ -17,6 +17,10 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 
+import pydantic as pdt
+
+from aiida.cmdline.spec import PydanticCliCreateSpec
+from aiida.common.lang import classproperty
 from aiida.common.log import AIIDA_LOGGER
 from aiida.orm.implementation.checkpoint_class_store import CheckpointClassStore
 
@@ -78,6 +82,8 @@ class StorageBackend(abc.ABC):
 
     _CHECKPOINT_CLASSES_DIRNAME: str = 'checkpoint_classes'
     """Directory name for digest-referenced checkpoint class files."""
+
+    class Model(pdt.BaseModel): ...
 
     @classmethod
     @abc.abstractmethod
@@ -465,6 +471,11 @@ class StorageBackend(abc.ABC):
         :param full: flag to perform operations that require to stop using the profile to be maintained.
         :param dry_run: flag to only print the actions that would be taken without actually executing them.
         """
+
+    @classproperty
+    def cli_spec(cls: type[StorageBackend]) -> PydanticCliCreateSpec:  # noqa: N805
+        """Return the CLI creation specification for this storage backend."""
+        return PydanticCliCreateSpec(cls.Model)
 
     def _backup(
         self,

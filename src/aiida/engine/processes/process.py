@@ -18,7 +18,8 @@ import inspect
 import logging
 import traceback
 import typing as t
-from collections.abc import Iterable, Iterator, Mapping, MutableMapping
+from collections.abc import Hashable, Iterable, Iterator, Mapping, MutableMapping
+from functools import partial
 from types import TracebackType
 from uuid import UUID
 
@@ -283,7 +284,11 @@ class Process(ProcessBase):
     def _save_checkpoint(self) -> None:
         """Save the current state in a chechpoint if persistence is enabled and the process state is not terminal
 
-        If the persistence call excepts with a PersistenceError, it will be caught and a warning will be logged.
+        If the persistence call excepts with a PersistenceError after the `CREATED` state, it will be caught and a
+        warning will be logged.
+
+        :raises ~aiida.engine.processes.exceptions.PersistenceError: If the first checkpoint, saved in
+            the `CREATED` state, fails. The daemon loads a submitted process from that checkpoint.
         """
         if self._enable_persistence and not self._state.is_terminal():
             if self.runner.persister is None:
@@ -295,6 +300,8 @@ class Process(ProcessBase):
             try:
                 self.runner.persister.save_checkpoint(self)
             except process_exceptions.PersistenceError:
+                if self._state.LABEL is ProcessState.CREATED:
+                    raise
                 self.logger.exception(
                     'Exception trying to save checkpoint, this means you will '
                     'not be able to restart in case of a crash until the next successful checkpoint.'
@@ -520,6 +527,30 @@ class Process(ProcessBase):
         self._pid = self._create_and_setup_db_record()
 
     @override
+    def transition_failed(
+        self, initial_state: Hashable, final_state: Hashable, exception: Exception, trace: TracebackType
+    ) -> None:
+        """Finalize a stored node before the base class reraises a failed CREATED entry.
+
+        `on_create` stores the node before the `CREATED` checkpoint commits, so a checkpoint failure
+        would otherwise leave a stored, unsealed, checkpoint-less node. Each finalization write is
+        best-effort and the original error is always reraised.
+        """
+        node: orm.ProcessNode | None = self._node
+        if final_state == ProcessState.CREATED and node is not None and node.is_stored:
+            formatted: str = ''.join(traceback.format_exception(type(exception), exception, trace)).rstrip()
+            for finalize in (
+                partial(node.set_process_state, ProcessState.EXCEPTED),
+                partial(node.set_exception, formatted),
+                node.seal,
+            ):
+                try:
+                    finalize()
+                except Exception:  # Best-effort: a finalization failure must not mask the original error.
+                    self.logger.exception('Failed to finalize process node<%s> after failed creation.', node.pk)
+        super().transition_failed(initial_state, final_state, exception, trace)
+
+    @override
     def on_entered(self, from_state: process_states.State | None) -> None:
         """After entering a new state, save a checkpoint and update the latest process state change timestamp."""
         from aiida.engine.utils import set_process_state_change_timestamp
@@ -612,7 +643,13 @@ class Process(ProcessBase):
 
         """
         super().on_paused(msg)
-        self._save_checkpoint()
+        try:
+            self._save_checkpoint()
+        except process_exceptions.PersistenceError:
+            self.logger.exception(
+                'Exception trying to save checkpoint, this means you will '
+                'not be able to restart in case of a crash until the next successful checkpoint.'
+            )
         self.node.pause()
 
     @override

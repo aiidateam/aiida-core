@@ -261,12 +261,13 @@ class GraphProcess(Process):
             return self.exit_codes.ERROR_TASK_FAILED.format(task=failed)
         self.node.base.attributes.set(GraphNode.OUTPUT_MUTABILITY_KEY, state.output_mutability())
         for name, produced in state.outputs().items():
-            # Nested branch bodies may output inline control constants (e.g. `True`/`False` for
+            # Nested branch bodies may output inline control scalars (e.g. `True`/`False` for
             # `and`/`or` selections) as plain values; store them so the parent can read them
-            # through the child outputs. Root graphs never reach here with plain values because
-            # lowering rejects computed returns with one message.
+            # through the child outputs. Namespace mappings stay mappings: converting a `dict`
+            # to a `Dict` node would break ports expecting a namespace. Root graphs never reach
+            # here with plain values because lowering rejects computed returns with one message.
             outgoing = produced
-            if not isinstance(outgoing, Node):
+            if isinstance(outgoing, (bool, int, float)) and not isinstance(outgoing, Node):
                 stored = to_aiida_type(outgoing)
                 outgoing = stored.store() if not stored.is_stored else stored
             self.out(name, outgoing)

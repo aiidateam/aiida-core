@@ -876,6 +876,23 @@ def _is_bool_expr(node: ast.expr) -> bool:
     )
 
 
+def _is_computed_bool(node: ast.expr) -> bool:
+    """Return whether a branch test needs binding to a fresh boolean wire.
+
+    Presence (`is None`) and member (`is Enum`) tests select a side directly through
+    their own condition kinds, so they never bind first. All other inline booleans
+    (comparisons, negation, combinations, literals, selections) materialize to a wire
+    the branch then tests for truthiness.
+    """
+    return (
+        _is_comparison(node)
+        or _is_not(node)
+        or _is_boolop(node)
+        or _is_bool_literal(node)
+        or _is_ifexp(node)
+    )
+
+
 def _is_ifexp(node: ast.expr) -> bool:
     """Return whether a value node selects one value with a conditional expression."""
     return isinstance(node, ast.IfExp)
@@ -1731,7 +1748,7 @@ def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
     test: ast.expr = statement.test
     if isinstance(test, ast.Call):
         test = _bind_call_condition(state, test=test)
-    elif _is_bool_expr(test):
+    elif _is_computed_bool(test):
         test = _bind_bool_condition(state, test=test)
     elif _is_ifexp(test):
         assert isinstance(test, ast.IfExp)
@@ -1973,7 +1990,7 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
         ast.copy_location(update, statement.test)
         ast.copy_location(update.targets[0], statement.test)
         body.append(update)
-    elif _is_bool_expr(test):
+    elif _is_computed_bool(test):
         test = _bind_bool_condition(state, test=test)
         update = ast.Assign(targets=[ast.Name(id=test.id, ctx=ast.Store())], value=copy.deepcopy(statement.test))
         ast.copy_location(update, statement.test)

@@ -12,10 +12,10 @@ from aiida.engine.processes.graphs.lowering import graph
 from tests.engine.processes.graphs.programs.tasks import add
 
 
-# rejected at lowering: true division stays in tasks.
+# rejected at lowering: true division promotes to `float`, which cannot feed an `int` port.
 @graph
 def arithmetic_expression(value: int) -> int:
-    """True division is not supported inline; put this calculation in a task instead."""
+    """True division promotes to `float`; convert in a task instead."""
     return add(x=value / 1, y=2)
 
 

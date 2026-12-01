@@ -232,10 +232,10 @@ def mismatched_branches(value: int, condition: bool) -> int:
     return selected_branch
 
 
-# rejected at lowering: conditions are calls or names.
+# rejected at lowering: boolean `and`/`or` combine true/false values only.
 @graph
 def boolean_condition(value: int, flag: bool) -> int:
-    """Combine conditions with operators; conditions are calls or names."""
+    """Combine an integer with a flag; operands must read as booleans."""
     if flag and value:
         chosen = add(x=value, y=1)
     else:
@@ -253,10 +253,9 @@ def compare_condition(value: int) -> int:
     return chosen
 
 
-# rejected at lowering: branch explicitly instead.
 @graph
 def inline_conditional(value: int, flag: bool) -> int:
-    """Select inline; branch explicitly instead."""
+    """Select between two calls; the conditional lowers to a branch selecting one side."""
     return add(x=value, y=1) if flag else add(x=value, y=2)
 
 

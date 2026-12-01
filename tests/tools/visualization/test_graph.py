@@ -359,6 +359,11 @@ class TestVisGraph:
         string = '\n'.join(sorted(string.strip().split('\n')))
         file_regression.check(string)
 
+    @pytest.mark.parametrize('style', [graph_mod.default_node_styles, graph_mod.pstate_node_styles])
+    def test_task_node_style_matches_calcfunction(self, style):
+        """Draw tasks as function calculations, not as data nodes."""
+        assert style(orm.TaskNode()) == style(orm.CalcFunctionNode())
+
     def test_default_node_styles_codes(self, bash_path, tmp_path):
         """Test the default node styles for the code data plugins."""
         expected = {

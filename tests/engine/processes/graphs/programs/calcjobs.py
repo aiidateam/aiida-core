@@ -17,27 +17,27 @@ add_calc = task(ArithmeticAddCalculation)
 
 @graph
 def add_single(x: int, y: int, code: Code) -> int | float:
-    """Add two numbers through a single `CalcJob` placement."""
+    """Add two numbers through a single `CalcJob` call."""
     total = add_calc(x=x, y=y, code=code)
     return total.sum
 
 
 @graph
 def add_nested(x: int, y: int, code: Code) -> int | float:
-    """Add two numbers through a nested graph holding the `CalcJob` placement."""
+    """Add two numbers through a nested graph holding the `CalcJob` call."""
     return add_inner(x=x, y=y, code=code)
 
 
 @graph
 def add_inner(x: int, y: int, code: Code) -> int | float:
-    """Add two numbers through a single `CalcJob` placement."""
+    """Add two numbers through a single `CalcJob` call."""
     total = add_calc(x=x, y=y, code=code)
     return total.sum
 
 
 @graph
 def add_twice(x: int, y: int, code: Code) -> int | float:
-    """Add two numbers through two chained `CalcJob` placements."""
+    """Add two numbers through two chained `CalcJob` calls."""
     first = add_calc(x=x, y=y, code=code)
     second = add_calc(x=first.sum, y=y, code=code)
     return second.sum

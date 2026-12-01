@@ -139,26 +139,26 @@ class _StaticBindings:
         self.results: dict[str, BindingMutability] = {}
 
     def outputs(self) -> BindingMutability:
-        """Check all placements, even those not used in the return."""
+        """Check all graph steps, even those not used in the return."""
         for task in self.graph.tasks:
-            self.placement_output_mutability(task.name)
+            self.step_output_mutability(task.name)
         return output_mutability(
             self.graph.outputs,
             lambda end: select_mutability(
-                self.given if end.task is None else self.placement_output_mutability(end.task), end.port
+                self.given if end.task is None else self.step_output_mutability(end.task), end.port
             ),
         )
 
-    def placement_output_mutability(self, name: str) -> BindingMutability:
-        """Return an output's mutability after checking the placement's inputs."""
+    def step_output_mutability(self, name: str) -> BindingMutability:
+        """Return the write permissions for a step's outputs."""
         if name not in self.results:
             task = self.graph.task(name)
-            self.results[name] = self._placement(
-                task, wired_input_mutability(self.graph, task, self.given, self.placement_output_mutability)
+            self.results[name] = self._step_outputs(
+                task, wired_input_mutability(self.graph, task, self.given, self.step_output_mutability)
             )
         return self.results[name]
 
-    def _placement(self, task: GraphTask, inputs: dict[str, BindingMutability]) -> BindingMutability:
+    def _step_outputs(self, task: GraphTask, inputs: dict[str, BindingMutability]) -> BindingMutability:
         if isinstance(task, (ProcessTask, SubgraphTask)):
             for ports in task.input_ports():
                 check_write_permissions(ports, inputs, task.name)
@@ -173,7 +173,7 @@ class _StaticBindings:
             # iteration now and let the scheduler check subsequent ones.
             _StaticBindings(task.body, inputs).outputs()
             return None
-        msg = f'unhandled graph placement: {task!r}'
+        msg = f'unhandled graph step: {task!r}'
         raise AssertionError(msg)
 
 

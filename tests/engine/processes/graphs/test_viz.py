@@ -109,5 +109,5 @@ def test_label_neutralizes_hostile_characters() -> None:
 
 
 def test_node_id_sanitizes_hostile_names() -> None:
-    """Placement names with punctuation collapse to safe Mermaid identifiers."""
+    """Step names with punctuation collapse to safe Mermaid identifiers."""
     assert _node_id('a b', 'c.d-e') == 'a_b__c_d_e'

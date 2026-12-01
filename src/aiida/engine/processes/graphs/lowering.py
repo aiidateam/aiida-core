@@ -91,10 +91,10 @@ _VALUE_REJECTIONS: dict[tuple[type[ast.expr], ...], str] = {
     ),
     (ast.JoinedStr,): 'formatting is computation; build this text in a task instead',
     (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp): (
-        'scatter over runtime data has no fixed placement list; write out one call per value instead'
+        'scatter over runtime data has no fixed list of call sites; write out one call per value instead'
     ),
     (ast.Lambda,): 'anonymous functions carry no importable declaration; write a task instead',
-    (ast.Call,): 'nested calls hide a placement; put the inner call on its own line first',
+    (ast.Call,): 'nested calls hide a call site; put the inner call on its own line first',
     (ast.Dict,): 'outputs stay flat leaves; list each output by name instead of nesting them',
     (ast.List, ast.Tuple, ast.Set): 'collections enter as declared inputs; provide collections as graph inputs instead',
     (ast.Await, ast.Yield, ast.YieldFrom): (
@@ -144,16 +144,16 @@ class GraphHandle(t.Generic[P, R]):
         """Validate graph arguments and prepare the declaration and provenance inputs.
 
         Binds the function signature by name first, so every parameter arrives as a keyword.
-        Per-placement `CalcJob` options ride under `task_metadata`; standard `metadata` passes through.
+        `task_metadata` holds `CalcJob` options for each call site. Standard `metadata` passes through.
         """
-        # `task_metadata` carries per-placement `CalcJob` options, not graph inputs.
+        # `task_metadata` carries `CalcJob` options for each call site, not graph inputs.
         task_metadata = inputs.pop('task_metadata', None)
         metadata = inputs.pop('metadata', None)
         if isinstance(metadata, Mapping) and any(
             key != 'options' and isinstance(value, Mapping) and 'options' in value for key, value in metadata.items()
         ):
             msg = (
-                'per-placement options ride under `task_metadata`, keyed by placement name; '
+                'pass options under `task_metadata`, keyed by call site name; '
                 'standard keys (label, `store_provenance`, ...) go directly under `metadata`'
             )
             raise GraphValidationError(msg)
@@ -223,7 +223,7 @@ _ReferenceTree: t.TypeAlias = '_Reference | dict[str, _ReferenceTree]'
 
 @dataclass
 class _LoweringState:
-    """The placements, wirings, and references collected while lowering one graph body."""
+    """The steps, wiring, and references collected while lowering one graph body."""
 
     definition: _SourceDefinition
     stack: tuple[str, ...]
@@ -489,7 +489,7 @@ def _lower_function(state: _LoweringState) -> GraphIR:
             _lower_loop(state, statement=statement)
         elif isinstance(statement, (ast.For, ast.AsyncFor)):
             msg = (
-                'the list of placements is fixed before anything runs, '
+                'the list of steps is fixed before anything runs, '
                 + 'while a collection holds its length only when it runs; '
                 + 'for loops are not supported; write out one call per value, or use a while loop'
             )
@@ -518,7 +518,7 @@ def _lower_function(state: _LoweringState) -> GraphIR:
     if result is None:
         msg = (
             'graphs only pass along existing nodes, so a bare return with no value names nothing; '
-            + 'return must name a task or graph input; return placements, input leaves, or mappings'
+            + 'return must use task outputs, graph inputs, or mappings of them'
         )
         _reject(state, node=statements[-1], reason=msg)
     outputs, output_typehints = _lower_outputs(state, result=result)
@@ -621,7 +621,7 @@ def _lower_return_value(state: _LoweringState, expression: ast.expr) -> _Referen
 
 
 def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: bool = False) -> str:
-    """Bind a call result to new placement names."""
+    """Bind a call result or an existing reference to assignment targets."""
     if isinstance(statement, ast.AnnAssign):
         msg = 'drop the annotation; types come from the task or input instead'
         _reject(state, node=statement, reason=msg)
@@ -633,10 +633,7 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
         _reject(state, node=statement, reason=msg)
     names: list[str] = [target.id for target in statement.targets if isinstance(target, ast.Name)]
     if len(names) != len(statement.targets):
-        msg = (
-            'each line wires one placement, so targets cannot nest or repeat; '
-            + 'assign to a plain name instead, one per line'
-        )
+        msg = 'assignment targets cannot nest or repeat; ' + 'assign to a plain name instead, one per line'
         _reject(state, node=statement, reason=msg)
     for name in names:
         if name in state.names and not rebind:
@@ -647,7 +644,7 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
                 )
                 _reject(state, node=statement, reason=msg)
             msg = (
-                'each placement is stored once under its name, so names cannot be reused; '
+                'a name cannot be reassigned at the graph level; '
                 + 'assign each result a new name instead of reusing one'
             )
             _reject(state, node=statement, reason=msg)
@@ -1032,7 +1029,7 @@ def _check_arms_agree(state: _LoweringState, statement: ast.If, first: _Arm, sec
 def _wire_branch_inputs(
     state: _LoweringState, instance: str, first: _Arm, second: _Arm, test: ast.expr
 ) -> dict[str, _CapturedValue]:
-    """Wire the condition and the region inputs into a branch placement."""
+    """Wire the condition and the region inputs into a branch step."""
     given: dict[str, _CapturedValue] = {}
     _wire(state, instance=instance, port=_CONDITION_PORT, value=_lower_value(state, test), given=given)
     read = {path.split('.')[0] for side in (first, second) for path in side.child.inputs}
@@ -1253,7 +1250,7 @@ def _lower_region_body(state: _LoweringState, outputs: dict[str, _Reference]) ->
 
 
 def _call_target_name(state: _LoweringState, expression: ast.expr) -> str:
-    """Return the placement name of a direct call, rejecting shadowed or indirect calls."""
+    """Return the name of a direct call site, rejecting shadowed or indirect calls."""
     if not isinstance(expression, ast.Call):
         msg = (
             'calls resolve by module-level name to importable declarations; '
@@ -1364,10 +1361,10 @@ def _resolve_dotted(state: _LoweringState, expression: ast.Call) -> tuple[t.Any,
 
 
 def _claim_name(state: _LoweringState, name: str) -> str:
-    """Return a placement name unused by earlier placements."""
+    """Return a step name unused in this graph body."""
     state.used[name] += 1
     count = state.used[name]
-    taken: set[str] = {placed.name for placed in state.tasks}
+    taken: set[str] = {step.name for step in state.tasks}
     instance = name if count == 1 else f'{name}_{count}'
     while instance in taken:
         count += 1
@@ -1401,7 +1398,7 @@ def _solved_spec(
     """Copy a generic task spec with solved output types, or return it unchanged.
 
     Solving reads the argument expressions because wiring routes references
-    outside the placed inputs, so the placed mapping alone cannot solve.
+    outside the inputs wired at the call site, so those inputs alone cannot resolve the type variable.
     """
     typevars, output_var = _typevar_solution(target)
     if output_var is None or not result_port:
@@ -1549,10 +1546,7 @@ def _wire_after(state: _LoweringState, instance: str, keyword: ast.keyword) -> N
     for predecessor in ordered:
         reference = _lower_value(state, expression=predecessor)
         if not isinstance(reference, _Reference) or reference.task is None:
-            msg = (
-                'ordering edges run between placed tasks, not values; '
-                + 'after needs a task from an earlier line instead'
-            )
+            msg = 'ordering edges connect graph steps, not values; ' + 'after needs a task from an earlier line instead'
             _reject(state, node=predecessor, reason=msg)
         state.dependencies.append(Dependency(reference.task, target=instance))
 
@@ -1624,7 +1618,7 @@ def _wire(
     value: _Reference | int | float | str | bool | None,
     given: dict[str, t.Any],
 ) -> None:
-    """Route a literal, input, or task output into a placement."""
+    """Route a literal, input, or task output into a graph step."""
     if not isinstance(value, _Reference):
         _place(given, port, value)
     elif value.task is None:
@@ -1788,7 +1782,7 @@ def _lower_graph(handle: GraphHandle, stack: tuple[str, ...]) -> GraphIR:
     key = definition.key
     if key in stack:
         msg = (
-            "a call copies the callee's placements into the graph, so self-reference never ends; "
+            "a call copies the callee's steps into the graph, so self-reference never ends; "
             + f'Recursive graph call: {" -> ".join((*stack, key))}; express repetition with a while loop instead'
         )
         raise GraphLanguageError(msg)

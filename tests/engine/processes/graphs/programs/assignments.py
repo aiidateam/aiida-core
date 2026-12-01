@@ -21,12 +21,12 @@ def tuple_assignment(x: int, y: int) -> int:
 
 @graph
 def chained_assignment(value: int) -> int:
-    """Assign two names in one statement to one placement."""
+    """Assign two names in one statement to one call result."""
     first = second = add(x=value, y=1)
     return add(x=first, y=second)
 
 
-# rejected at lowering: each name binds one placement.
+# rejected at lowering: each name binds one result.
 @graph
 def reassigned_name(value: int) -> int:
     """Rebind a name; single-assignment keeps the graph well-defined, not just readable."""
@@ -42,16 +42,16 @@ def unbound(value: int) -> int:
     return add(x=value, y=missing)  # noqa: F821 - unbound names must fail at lowering
 
 
-# rejected at lowering: placements bind new names instead of mutating.
+# rejected at lowering: bind a new name instead of mutating an existing value.
 @graph
 def attribute_assignment(value: int) -> int:
-    """Mutate a placement in place; placements bind new names instead."""
+    """Try to mutate a bound value in place."""
     chosen = add(x=value, y=1)
     chosen.count = add(x=chosen, y=2)
     return chosen
 
 
-# rejected at lowering: each name binds one placement.
+# rejected at lowering: each name binds one result.
 @graph
 def augmented_assignment(value: int) -> int:
     """Update a name in place; single-assignment keeps the graph well-defined."""

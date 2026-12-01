@@ -16,7 +16,7 @@ __all__ = ('to_mermaid',)
 
 
 def _node_id(*path: str) -> str:
-    """Return a Mermaid-safe node id for a placement path."""
+    """Return a Mermaid-safe node id for a step path."""
     return re.sub(r'\W', '_', '__'.join(path))
 
 
@@ -35,7 +35,7 @@ def _edge(source: str, target: str, label: str = '') -> str:
 def to_mermaid(spec: GraphIR) -> str:
     """Return the graph template as a Mermaid flowchart.
 
-    Placements render flat with path-prefixed ids, so nested regions need no
+    Steps render flat with path-prefixed ids, so nested regions need no
     subgraph semantics: region inputs hang off their control task, and nested
     outputs render one node per leaf. Ordering edges without ports render without
     labels; literal task inputs leave no wiring behind, so they do not render.
@@ -56,7 +56,7 @@ def _emit_node(node: str, name: str, lines: list[str], seen: set[str]) -> None:
 
 
 def _render_body(spec: GraphIR, prefix: tuple[str, ...], lines: list[str], seen: set[str]) -> None:
-    """Draw one template level: inputs, placements, wirings, and nested bodies."""
+    """Draw one template level: inputs, steps, wiring, and nested bodies."""
     for name, targets in spec.inputs.items():
         node = _node_id(*prefix, 'in', name)
         _emit_node(node, name, lines, seen)

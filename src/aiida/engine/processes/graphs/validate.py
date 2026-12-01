@@ -224,7 +224,7 @@ def _check_namespaces(source: PortNamespace, target: PortNamespace, context: str
 
 
 def _accepts_region(task: GraphTask, port: str | None) -> bool:
-    """Return whether a placement wires a whole namespace into a control-flow region.
+    """Return whether a graph step wires a whole namespace into a control-flow region.
 
     Branch and loop bodies select fields from region inputs themselves, so the
     enclosing graph routes the whole namespace instead of one leaf.

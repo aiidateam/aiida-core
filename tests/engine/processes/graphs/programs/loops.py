@@ -81,7 +81,7 @@ def nested_condition_update(value: int, running: bool) -> int:
 # rejected at lowering: cannot loop over a list of unknown length.
 @graph
 def fanout(values: list[int]) -> int:
-    """Loop over inputs of unknown length; the placement list cannot grow at runtime."""
+    """Loop over inputs of unknown length; the step list cannot grow at runtime."""
     for value in values:
         result = add(x=value, y=1)
     return result
@@ -92,7 +92,7 @@ def fanout(values: list[int]) -> int:
 def list_comprehension(values: list[int]) -> int:
     """Map over inputs inline; scatter is a runtime control, not syntax.
 
-    Unroll the placements instead.
+    Unroll the calls instead.
     """
     _ = [add(x=value, y=1) for value in values]
     return add(x=1, y=1)

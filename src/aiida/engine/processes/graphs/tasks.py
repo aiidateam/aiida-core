@@ -405,9 +405,9 @@ class FunctionTaskHandle(t.Generic[P, R]):
     def __call__(self: FunctionTaskHandle[P, R], *args: t.Any, after: t.Any = ..., **kwargs: t.Any) -> R: ...
 
     def __call__(self, *args: t.Any, after: t.Any = None, **kwargs: t.Any) -> t.Any:
-        """Reject direct calls; tasks run as `@graph` placements or through `run` and `run_get_node`."""
+        """Reject direct calls; tasks run at `@graph` call sites or through `run` and `run_get_node`."""
         if after is not None:
-            msg = '`after` orders placements in a `@graph` body; it is not a task input.'
+            msg = '`after` orders graph steps in a `@graph` body; it is not a task input.'
             raise GraphError(msg)
         name = getattr(self._function, '__name__', 'task')
         msg = (
@@ -453,7 +453,7 @@ class FunctionTaskHandle(t.Generic[P, R]):
 
 
 class CalcJobTaskHandle:
-    """A `CalcJob` subclass carrying its graph declaration, launched with per-placement metadata."""
+    """A `CalcJob` subclass carrying its graph declaration, launched with metadata for each call site."""
 
     is_process_function: t.ClassVar[bool] = False
 
@@ -480,7 +480,7 @@ class CalcJobTaskHandle:
     def __call__(self, *args: t.Any, after: t.Any = None, **kwargs: t.Any) -> t.Any:
         """Execute the task and return its node."""
         if after is not None:
-            msg = '`after` orders placements in a `@graph` body; it is not a task input.'
+            msg = '`after` orders graph steps in a `@graph` body; it is not a task input.'
             raise GraphError(msg)
         if args:
             msg = 'CalcJob tasks take named inputs only; pass each input by name instead.'
@@ -537,7 +537,7 @@ class WorkChainTaskHandle:
     def __call__(self, *args: t.Any, after: t.Any = None, **kwargs: t.Any) -> t.Any:
         """Execute the task and return its node."""
         if after is not None:
-            msg = '`after` orders placements in a `@graph` body; it is not a task input.'
+            msg = '`after` orders graph steps in a `@graph` body; it is not a task input.'
             raise GraphError(msg)
         if args:
             msg = 'WorkChain tasks take named inputs only; pass each input by name instead.'
@@ -567,7 +567,7 @@ class WorkChainTaskHandle:
 
 
 def _needs_metadata(task: t.Any) -> t.TypeGuard[ProcessTask]:
-    """Return whether a placement dispatches a `CalcJob` directly."""
+    """Return whether a graph step dispatches a `CalcJob` directly."""
     from aiida.engine.processes.graphs.ir import ProcessTask
 
     if not isinstance(task, ProcessTask):
@@ -578,18 +578,18 @@ def _needs_metadata(task: t.Any) -> t.TypeGuard[ProcessTask]:
 def _merge_task_metadata(
     task: ProcessTask, provided: Mapping[str, t.Any], inputs: dict[str, t.Any]
 ) -> dict[str, t.Any]:
-    """Merge the stashed per-placement `CalcJob` metadata, failing loudly when absent."""
-    placement = task.name
+    """Merge the `CalcJob` metadata for this call site, failing loudly when absent."""
+    call_site_name = task.name
     try:
-        metadata = provided[placement]
+        metadata = provided[call_site_name]
     except KeyError:
         msg = (
-            f'task `{placement}` is a `CalcJob` and needs launch metadata; '
-            f"pass it keyed by placement name, e.g. `task_metadata={{'{placement}': {{...}}}}`."
+            f'task `{call_site_name}` is a `CalcJob` and needs launch metadata; '
+            f"pass it keyed by call site name, e.g. `task_metadata={{'{call_site_name}': {{...}}}}`."
         )
         raise GraphValidationError(msg) from None
     if not isinstance(metadata, Mapping):
-        msg = f'task `{placement}` metadata must be a mapping of metadata inputs, not `{type(metadata)}`.'
+        msg = f'task `{call_site_name}` metadata must be a mapping of metadata inputs, not `{type(metadata)}`.'
         raise GraphValidationError(msg)
     # The stash wins: graph-wired inputs never carry `metadata` (it is excluded from the
     # graph contract and popped at launch).

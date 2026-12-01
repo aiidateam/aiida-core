@@ -106,14 +106,14 @@ def select_declared(x: Int, y: Int, flag: bool) -> int:
 
 @graph
 def add_single(x: Int, y: Int) -> int:
-    """Add two numbers through a single `WorkChain` placement."""
+    """Add two numbers through a single `WorkChain` call."""
     total = add_chain(x=x, y=y)
     return total.result
 
 
 @graph
 def add_twice(x: Int, y: Int) -> int:
-    """Add two numbers through two chained `WorkChain` placements."""
+    """Add two numbers through two chained `WorkChain` calls."""
     first = add_chain(x=x, y=y)
     second = add_chain(x=first.result, y=y)
     return second.result

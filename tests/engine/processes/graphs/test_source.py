@@ -76,7 +76,7 @@ def test_region_unknown_name_points_at_use() -> None:
 
 
 def test_reserved_branch_name_builds() -> None:
-    """A task named like generated placements does not collide with branch controls."""
+    """A task named like generated step names does not collide with branch controls."""
     assert 'branch_2_2' in branches.reserved_branch_name.build().task_names
 
 
@@ -386,7 +386,7 @@ def test_mismatched_branch_types_fail_during_build() -> None:
 
 
 def test_ordering_dependency_carries_no_value() -> None:
-    """An `after` dependency orders placements without wiring an output value."""
+    """An `after` dependency orders graph steps without wiring an output value."""
     specification = calls.ordered_named.build()
     assert [(edge.source, edge.target, edge.source_port, edge.target_port) for edge in specification.dependencies] == [
         ('prepare', 'add', None, None)
@@ -478,7 +478,7 @@ def test_cyclic_and_invalid_ordering_dependencies() -> None:
 
 
 def test_duplicate_task_names_name_the_duplicates() -> None:
-    """Duplicate placements fail naming every duplicated name."""
+    """Duplicate step names fail naming every duplicated name."""
     spec = calls.chain.build()
     duplicated = spec.tasks[0].name
     with pytest.raises(GraphTypeCheckError, match=f'duplicated: {duplicated}'):

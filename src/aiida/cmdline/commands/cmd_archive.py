@@ -487,6 +487,7 @@ def _import_archive_and_migrate(
     """
     import urllib.request
 
+    from aiida.cmdline.utils.common import confirm_development_version
     from aiida.common.folders import SandboxFolder
     from aiida.tools.archive.abstract import get_format
     from aiida.tools.archive.exceptions import ImportTestRun
@@ -517,12 +518,10 @@ def _import_archive_and_migrate(
         except IncompatibleStorageSchema as exception:
             if try_migration:
                 echo.echo_report(f'incompatible version detected for {archive}, trying migration')
+                confirm_development_version()
                 try:
                     new_path = str(temp_folder.get_abs_path('migrated_archive.aiida'))
-                    from aiida.storage.sqlite_zip.migrator import migrate as migrate_archive
-
-                    # Import only migrates a temporary copy; the original archive is not modified.
-                    migrate_archive(archive_path, new_path, archive_format.latest_version, compression=0)
+                    archive_format.migrate(archive_path, new_path, archive_format.latest_version, compression=0)
                     archive_path = new_path
                 except Exception as sub_exception:
                     _echo_exception(f'an exception occurred while migrating the archive {archive}', sub_exception)

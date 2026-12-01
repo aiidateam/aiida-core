@@ -901,6 +901,32 @@ def _lower_lower_call(
     return BuiltinCall(func='lower', args=(operand,)), str
 
 
+def _is_startswith_call(node: ast.expr) -> bool:
+    """Return whether a value node calls `str.startswith(...)`; arity is checked when lowering."""
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'startswith'
+
+
+def _lower_startswith_call(
+    state: _LoweringState,
+    node: ast.Call,
+    item: _InlineItem | None,
+    captures: dict[str, _Reference],
+) -> tuple[Expression, type[bool]]:
+    """Lower one `str.startswith(prefix)` call to a builtin boolean expression."""
+    assert isinstance(node.func, ast.Attribute)
+    if len(node.args) != 1 or node.keywords:
+        msg = '`str.startswith()` takes one positional prefix; put this calculation in a task instead.'
+        _reject(state, node=node, reason=msg)
+    if item is not None and (
+        _names_base(node.func.value) == item[0] or _names_base(node.args[0]) == item[0]
+    ):
+        msg = 'attributes on the iteration variable are not supported; use the variable directly instead.'
+        _reject(state, node=node, reason=msg)
+    obj = _lower_str_operand(state, node.func.value, item, captures)
+    prefix = _lower_str_operand(state, node.args[0], item, captures)
+    return BuiltinCall(func='startswith', args=(obj, prefix)), bool
+
+
 def _lower_add_operand(
     state: _LoweringState,
     node: ast.expr,
@@ -1097,6 +1123,7 @@ def _is_bool_expr(node: ast.expr) -> bool:
         or _is_member(node)
         or _is_boolop(node)
         or _is_bool_literal(node)
+        or _is_startswith_call(node)
     )
 
 
@@ -1114,6 +1141,7 @@ def _is_computed_bool(node: ast.expr) -> bool:
         or _is_boolop(node)
         or _is_bool_literal(node)
         or _is_ifexp(node)
+        or _is_startswith_call(node)
     )
 
 
@@ -1344,8 +1372,16 @@ def _lower_bool_operand(
         if item is not None:
             msg = 'calls run once per line; put the collection on its own line before mapping instead.'
             _reject(state, node=node, reason=msg)
+        if _is_startswith_call(node):
+            return _lower_startswith_call(state, node, item, captures)
         reference = _lower_call(state, expression=node)
         return ref(_capture_wire(captures, reference)), _bool_kind(state, node, reference.shape)
+    if _is_startswith_call(node):
+        assert isinstance(node, ast.Call)
+        if item is not None:
+            msg = 'string checks run in straight-line code; compute the check before mapping instead.'
+            _reject(state, node=node, reason=msg)
+        return _lower_startswith_call(state, node, item, captures)
     if _is_presence(node):
         assert isinstance(node, ast.Compare)
         return _lower_presence(state, node, item, captures)
@@ -1416,6 +1452,9 @@ def _materialize_bool_expr(state: _LoweringState, node: ast.expr) -> _Reference:
     elif _is_bool_literal(node):
         assert isinstance(node, ast.Constant)
         expression, kind = literal(node.value), bool
+    elif _is_startswith_call(node):
+        assert isinstance(node, ast.Call)
+        expression, kind = _lower_startswith_call(state, node, None, captures)
     else:
         msg = 'boolean `not` combines true/false values; compare values or call a task returning a boolean instead.'
         _reject(state, node=node, reason=msg)
@@ -1482,6 +1521,8 @@ def _lower_comparison_operand(
         if item is not None:
             msg = 'calls run once per line; put the collection on its own line before mapping instead.'
             _reject(state, node=node, reason=msg)
+        if _is_startswith_call(node):
+            return _lower_startswith_call(state, node, item, captures)
         reference = _lower_call(state, expression=node)
         try:
             return ref(_capture_wire(captures, reference)), _numeric_kind(state, node, reference.shape)
@@ -1630,6 +1671,9 @@ def _lower_inline_expression(
         if _is_lower_call(node):
             msg = 'only `str` concatenation takes `str.lower()` inline here; bind it on its own line first.'
             _reject(state, node=node, reason=msg)
+        if _is_startswith_call(node):
+            msg = '`str.startswith()` reads `bool`, not numbers; compare values or call a task instead.'
+            _reject(state, node=node, reason=msg)
         msg = 'nested calls hide a call site; put the inner call on its own line first.'
         _reject(state, node=node, reason=msg)
     _reject(state, node=node, reason=_unsupported_reason(node))
@@ -1654,6 +1698,9 @@ def _materialize_builtin(state: _LoweringState, node: ast.Call, *, kind: type) -
     captures: dict[str, _Reference] = {}
     if _is_lower_call(node):
         expression, _ = _lower_lower_call(state, node, None, captures)
+        return _place_expression(state, expression=expression, captures=captures, kind=kind)
+    if _is_startswith_call(node):
+        expression, _ = _lower_startswith_call(state, node, None, captures)
         return _place_expression(state, expression=expression, captures=captures, kind=kind)
     msg = 'only allowlisted builtins run inline; put this calculation in a task instead.'
     _reject(state, node=node, reason=msg)
@@ -1798,6 +1845,9 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
     if _is_lower_call(statement.value):
         assert isinstance(statement.value, ast.Call)
         ref = _materialize_builtin(state, statement.value, kind=str)
+    elif _is_startswith_call(statement.value):
+        assert isinstance(statement.value, ast.Call)
+        ref = _materialize_builtin(state, statement.value, kind=bool)
     elif isinstance(statement.value, ast.Call):
         ref = _lower_call(state, expression=statement.value)
     elif _is_arithmetic(statement.value):
@@ -2613,6 +2663,8 @@ def _solved_spec(
             kind = _node_type(arithmetic_kind)
         elif _is_lower_call(keyword.value):
             kind = _node_type(str)
+        elif _is_startswith_call(keyword.value):
+            kind = _node_type(bool)
         elif _is_bool_expr(keyword.value):
             kind = _node_type(bool)
         elif _is_ifexp(keyword.value):

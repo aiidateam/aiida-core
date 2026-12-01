@@ -126,7 +126,7 @@ class BuiltinCall:
     below instead of adding one dataclass per call.
     """
 
-    func: t.Literal['lower']
+    func: t.Literal['lower', 'startswith']
     args: tuple[Expression, ...]
 
 
@@ -280,10 +280,14 @@ def load_expression(data: Mapping[str, t.Any]) -> Expression:
         )
     if kind == 'builtin':
         func, args = data.get('func'), data.get('args')
-        if func not in ('lower',) or not isinstance(args, list):
+        if func not in ('lower', 'startswith') or not isinstance(args, list):
             msg = 'malformed builtin expression declaration.'
             raise GraphTypeCheckError(msg)
         if any(not isinstance(arg, Mapping) for arg in args):
+            msg = 'malformed builtin expression declaration.'
+            raise GraphTypeCheckError(msg)
+        expected = {'lower': 1, 'startswith': 2}[func]
+        if len(args) != expected:
             msg = 'malformed builtin expression declaration.'
             raise GraphTypeCheckError(msg)
         return BuiltinCall(func=func, args=tuple(load_expression(arg) for arg in args))
@@ -510,5 +514,15 @@ def _evaluate_builtin(expression: BuiltinCall, scope: Mapping[str, t.Any]) -> t.
             msg = f'`str.lower()` reads `str`, not `{name}`; put this calculation in a task instead.'
             raise GraphRuntimeError(msg)
         return str.lower(plain)
+    if expression.func == 'startswith':
+        obj_arg, prefix_arg = expression.args
+        obj, prefix = evaluate_expression(obj_arg, scope), evaluate_expression(prefix_arg, scope)
+        plain_obj, plain_prefix = _as_plain_str(obj), _as_plain_str(prefix)
+        if plain_obj is None or plain_prefix is None:
+            bad = obj if plain_obj is None else prefix
+            name = type(bad).__name__
+            msg = f'`str.startswith()` reads `str`, not `{name}`; put this calculation in a task instead.'
+            raise GraphRuntimeError(msg)
+        return str.startswith(plain_obj, plain_prefix)
     msg = f'unsupported builtin `{expression.func}`.'
     raise GraphRuntimeError(msg)

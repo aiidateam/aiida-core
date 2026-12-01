@@ -154,3 +154,61 @@ def test_lower_rejection(declaration, message) -> None:
     """Unsupported `lower()` forms fail at build time with a source diagnostic."""
     with pytest.raises(GraphLanguageError, match=message):
         declaration.build()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'declaration, inputs, expected',
+    [
+        pytest.param(scalar_batch2.startswith_wire, {'name': 'hello', 'prefix': 'he'}, True, id='true'),
+        pytest.param(scalar_batch2.startswith_wire, {'name': 'hello', 'prefix': 'lo'}, False, id='false'),
+        pytest.param(scalar_batch2.startswith_literal, {'name': 'hello world'}, True, id='literal'),
+        pytest.param(scalar_batch2.startswith_lowered, {'name': 'HELLO'}, True, id='lowered'),
+        pytest.param(scalar_batch2.negated_startswith, {'name': 'hello', 'prefix': 'he'}, False, id='negated'),
+    ],
+)
+def test_startswith_runs(declaration, inputs, expected) -> None:
+    """Each `startswith` lowers to one builtin step and runs through one task."""
+    template = declaration.build()
+    assert len(_expressions(template)) >= 1
+    outputs, node = run_get_node(declaration, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value is expected
+    assert len(node.called) == 1
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'inputs, expected',
+    [
+        pytest.param({'name': 'hello', 'prefix': 'he'}, 1, id='match'),
+        pytest.param({'name': 'hello', 'prefix': 'xy'}, 2, id='no-match'),
+    ],
+)
+def test_branch_on_startswith(inputs, expected) -> None:
+    """An `if` tests an inline `startswith` directly, running only the taken side."""
+    outputs, node = run_get_node(scalar_batch2.choose_by_prefix, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+
+
+def test_startswith_json_roundtrip() -> None:
+    """Stored `startswith` declarations rebuild the same typed expression tree."""
+    template = scalar_batch2.startswith_wire.build()
+    rebuilt = GraphIR.from_dict(json.loads(json.dumps(template.to_dict())))
+    assert rebuilt == template
+    assert len(_expressions(rebuilt)) == 1
+
+
+@pytest.mark.parametrize(
+    'declaration, message',
+    [
+        pytest.param(scalar_batch2.reject_startswith_arity, 'one positional prefix', id='arity'),
+        pytest.param(scalar_batch2.reject_startswith_int, 'read `str`', id='int'),
+        pytest.param(scalar_batch2.reject_startswith_direct, 'cannot return them directly', id='direct'),
+    ],
+)
+def test_startswith_rejection(declaration, message) -> None:
+    """Unsupported `startswith()` forms fail at build time with a source diagnostic."""
+    with pytest.raises(GraphLanguageError, match=message):
+        declaration.build()

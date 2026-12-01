@@ -147,3 +147,65 @@ def reject_lower_int(x: int) -> str:
 def reject_lower_direct(name: str) -> str:
     """Computed strings are not stored nodes, so graphs cannot return them directly."""
     return name.lower()  # type: ignore[return-value]
+
+
+@task
+def echo_bool(value: bool) -> bool:
+    """Return one boolean, recording the inline check as task provenance."""
+    return value
+
+
+@graph
+def startswith_wire(name: str, prefix: str) -> bool:
+    """Inline `str.startswith(prefix)` passed to an explicit task."""
+    return echo_bool(value=name.startswith(prefix))
+
+
+@graph
+def startswith_literal(name: str) -> bool:
+    """Inline `startswith` with a literal prefix."""
+    matched = name.startswith('hello')
+    return echo_bool(value=matched)
+
+
+@graph
+def startswith_lowered(name: str) -> bool:
+    """Inline `startswith` over a lowered wire."""
+    return echo_bool(value=name.lower().startswith('hello'))
+
+
+@graph
+def choose_by_prefix(name: str, prefix: str) -> int:
+    """Branch directly on an inline `startswith` check."""
+    if name.startswith(prefix):
+        chosen = echo_int(value=1)
+    else:
+        chosen = echo_int(value=2)
+    return chosen
+
+
+@graph
+def negated_startswith(name: str, prefix: str) -> bool:
+    """Inline `not` over a `startswith` check."""
+    return echo_bool(value=not name.startswith(prefix))
+
+
+# Rejected at build time for `startswith`: the message after the colon is matched by the suite.
+
+
+@graph
+def reject_startswith_arity(name: str) -> bool:
+    """`startswith` takes one prefix."""
+    return echo_bool(value=name.startswith())  # type: ignore[arg-type]
+
+
+@graph
+def reject_startswith_int(name: str, count: int) -> bool:
+    """`startswith` reads strings, not numbers."""
+    return echo_bool(value=name.startswith(count))  # type: ignore[arg-type]
+
+
+@graph
+def reject_startswith_direct(name: str, prefix: str) -> bool:
+    """Computed booleans are not stored nodes, so graphs cannot return them directly."""
+    return name.startswith(prefix)  # type: ignore[return-value]

@@ -104,8 +104,8 @@ _VALUE_REJECTIONS: dict[tuple[type[ast.expr], ...], str] = {
     (ast.IfExp,): 'an inline conditional evaluates Python instead of branching; write this as if and else instead',
     (ast.NamedExpr,): 'bindings must stay visible as wires; give it a name on its own line before the if instead',
     (ast.Subscript,): (
-        'collections travel whole through ports and indexing is computation; '
-        + 'cannot pick elements here; pass the whole collection instead'
+        'untyped subscripts cannot select statically; '
+        + 'index a typed `list[T]`/`dict[str, T]`/`str` wire or slice it inline instead'
     ),
     (ast.Starred,): (
         'each input wires by name, so spreading a sequence hides which is which; '
@@ -668,11 +668,6 @@ def _lower_return_leaf(state: _LoweringState, expression: ast.expr) -> _Referenc
     """Lower one returned leaf, rejecting computed inline values with one message."""
     if (
         _is_arithmetic(expression)
-        or _is_list_index(expression)
-        or _is_dict_index(expression)
-        or _is_collection_index(expression)
-        or _is_slice(expression)
-        or _is_value_read(expression)
         or _is_comprehension(expression)
         or _is_bool_expr(expression)
         or _is_lower_call(expression)
@@ -4170,7 +4165,19 @@ def _lower_value(
         return state.names[expression.id]
     if isinstance(expression, ast.Attribute):
         if expression.attr == 'value' and not allow_call:
-            return _materialize_value_read(state, expression)
+            parent = _lower_value(state, expression.value, allow_call=allow_call)
+            assert isinstance(parent, _Reference)
+            if isinstance(parent.shape, NamespaceShape):
+                return _select_field(state, expression.value, expression.attr, expression, allow_call=allow_call)
+            kind = _primitive_of_scalar(parent.shape)
+            if kind is None:
+                types = parent.shape.types if isinstance(parent.shape, LeafShape) else None
+                names = ', '.join(f'`{t.__name__}`' for t in types) if types else 'an unknown type'
+                msg = f'`.value` reads scalar nodes, not {names}; check the spelling instead.'
+                _reject(state, node=expression, reason=msg)
+            captures: dict[str, _Reference] = {}
+            value_expression = Attribute(target=ref(_capture_wire(captures, parent)), attr='value')
+            return _place_expression(state, expression=value_expression, captures=captures, kind=kind)
         return _select_field(state, expression.value, expression.attr, expression, allow_call=allow_call)
     if (
         isinstance(expression, ast.Subscript)

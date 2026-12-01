@@ -13,6 +13,7 @@ Graphs never return computed values directly: only task outputs carry provenance
 """
 
 from aiida.engine.processes.graphs.lowering import graph, task
+from aiida.orm import Str
 from tests.engine.processes.graphs.programs.scalar_batch2_tasks import echo_float
 
 
@@ -60,3 +61,43 @@ def reject_bool_float(flag: bool, x: float) -> float:
 def reject_bool_sub(flag: bool, x: int) -> int:
     """Only addition mixes `bool` with numbers."""
     return echo_int(value=flag - x)  # type: ignore[operator]
+
+
+@task
+def echo_str(value: str) -> str:
+    """Return one string, recording the inline value as task provenance."""
+    return value
+
+
+@graph
+def concat_wires(first: str, second: str) -> str:
+    """Inline `str + str` passed to an explicit task."""
+    return echo_str(value=first + second)
+
+
+@graph
+def concat_literal(name: str) -> str:
+    """Inline concatenation mixing a literal with a wire."""
+    greeting = 'hello, ' + name
+    return echo_str(value=greeting)
+
+
+@graph
+def concat_orm(first: Str, second: str) -> str:
+    """Inline concatenation mixing `Str` and `str` operands."""
+    return echo_str(value=first + second)
+
+
+# Rejected at build time for concatenation: the message after the colon is matched by the suite.
+
+
+@graph
+def reject_str_int(name: str, x: int) -> str:
+    """`str` concatenates only with `str`."""
+    return echo_str(value=name + x)  # type: ignore[operator]
+
+
+@graph
+def reject_str_sub(first: str, second: str) -> str:
+    """Only `+` concatenates strings."""
+    return echo_str(value=first - second)  # type: ignore[operator]

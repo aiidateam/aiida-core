@@ -72,3 +72,43 @@ def test_bool_add_rejection(declaration, message) -> None:
     """Unsupported boolean mixes fail at build time with a source diagnostic."""
     with pytest.raises(GraphLanguageError, match=message):
         declaration.build()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'declaration, inputs, expected',
+    [
+        pytest.param(scalar_batch2.concat_wires, {'first': 'a', 'second': 'b'}, 'ab', id='wires'),
+        pytest.param(scalar_batch2.concat_literal, {'name': 'world'}, 'hello, world', id='literal'),
+        pytest.param(scalar_batch2.concat_orm, {'first': 'a', 'second': 'b'}, 'ab', id='orm'),
+    ],
+)
+def test_concat_runs(declaration, inputs, expected) -> None:
+    """Each concatenation lowers to one expression step and runs through one task."""
+    template = declaration.build()
+    assert len(_expressions(template)) == 1
+    outputs, node = run_get_node(declaration, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+    assert len(node.called) == 1
+
+
+def test_concat_json_roundtrip() -> None:
+    """Stored concatenations rebuild the same typed expression tree."""
+    template = scalar_batch2.concat_wires.build()
+    rebuilt = GraphIR.from_dict(json.loads(json.dumps(template.to_dict())))
+    assert rebuilt == template
+    assert len(_expressions(rebuilt)) == 1
+
+
+@pytest.mark.parametrize(
+    'declaration, message',
+    [
+        pytest.param(scalar_batch2.reject_str_int, 'only', id='str-int'),
+        pytest.param(scalar_batch2.reject_str_sub, 'not `str`', id='str-sub'),
+    ],
+)
+def test_concat_rejection(declaration, message) -> None:
+    """Unsupported string mixes fail at build time with a source diagnostic."""
+    with pytest.raises(GraphLanguageError, match=message):
+        declaration.build()

@@ -808,21 +808,50 @@ def _add_operand_kind(state: _LoweringState, node: ast.AST, shape: Shape) -> typ
     return next(iter(kinds))
 
 
+def _str_kind(state: _LoweringState, node: ast.AST, shape: Shape) -> type[str]:
+    """Return the string kind of a leaf contract, rejecting the rest with a diagnostic."""
+    from aiida.orm import Str
+
+    if not isinstance(shape, LeafShape):
+        msg = 'inline string operations read scalar `str` leaves, not collections.'
+        _reject(state, node=node, reason=msg)
+    types = shape.types
+    if types is None or not types:
+        msg = 'inline string operations need a known `str` type; annotate the value instead.'
+        _reject(state, node=node, reason=msg)
+    assert types is not None
+    if not shape.required or type(None) in types:
+        msg = 'inline string operations cannot use a nullable value that may be absent.'
+        _reject(state, node=node, reason=msg)
+    for kind in types:
+        if kind is not str and not (inspect.isclass(kind) and issubclass(kind, Str)):
+            name = getattr(kind, '__name__', repr(kind))
+            msg = f'inline string operations read `str`, not `{name}`.'
+            _reject(state, node=node, reason=msg)
+    return str
+
+
 def _lower_add_operand(
     state: _LoweringState,
     node: ast.expr,
     item: _InlineItem | None,
     captures: dict[str, _Reference],
-) -> tuple[Expression, type[int] | type[float] | type[bool]]:
-    """Lower one `+` operand, accepting `bool` wires and literals for mixed addition."""
+) -> tuple[Expression, type[int] | type[float] | type[bool] | type[str]]:
+    """Lower one `+` operand, accepting numbers, `bool`, and `str` wires and literals."""
     if isinstance(node, ast.Constant):
         value = node.value
         if isinstance(value, bool):
             return literal(value), bool
+        if isinstance(value, str):
+            try:
+                return literal(value), str
+            except GraphTypeCheckError:
+                msg = 'inline strings must be JSON values; build longer text in a task instead.'
+                _reject(state, node=node, reason=msg)
         if value is None or not isinstance(value, (int, float)):
             name = type(value).__name__
             msg = (
-                f'inline `+` needs `int`, `float`, or `bool` literals, not `{name}`; '
+                f'inline `+` needs `int`, `float`, `bool`, or `str` literals, not `{name}`; '
                 + 'put this calculation in a task instead'
             )
             _reject(state, node=node, reason=msg)
@@ -845,14 +874,30 @@ def _lower_add_operand(
             _reject(state, node=node, reason=msg)
         reference = _lower_value(state, node)
         assert isinstance(reference, _Reference)
+        if isinstance(reference.shape, LeafShape) and reference.shape.types:
+            from aiida.orm import Str as _Str
+
+            if all(kind is str or (inspect.isclass(kind) and issubclass(kind, _Str)) for kind in reference.shape.types):
+                if not reference.shape.required or type(None) in reference.shape.types:
+                    msg = 'inline string operations cannot use a nullable value that may be absent.'
+                    _reject(state, node=node, reason=msg)
+                return ref(_capture_wire(captures, reference)), str
         return ref(_capture_wire(captures, reference)), _add_operand_kind(state, node, reference.shape)
     return _lower_inline_expression(state, node, item, captures)
 
 
 def _join_add_kinds(
-    state: _LoweringState, node: ast.AST, left: type[int] | type[float] | type[bool], right: type[int] | type[float] | type[bool]
-) -> type[int] | type[float]:
-    """Return the result kind of `+`, allowing `bool` only with `int`."""
+    state: _LoweringState,
+    node: ast.AST,
+    left: type[int] | type[float] | type[bool] | type[str],
+    right: type[int] | type[float] | type[bool] | type[str],
+) -> type[int] | type[float] | type[str]:
+    """Return the result kind of `+`: numbers promote, `bool` mixes only with `int`, `str` only with `str`."""
+    if left is str or right is str:
+        if left is str and right is str:
+            return str
+        msg = 'inline `+` concatenates `str` with `str` only; put this calculation in a task instead.'
+        _reject(state, node=node, reason=msg)
     if left is bool and right is bool:
         return int
     if left is bool or right is bool:
@@ -1444,7 +1489,7 @@ def _lower_inline_expression(
     node: ast.expr,
     item: _InlineItem | None = None,
     captures: dict[str, _Reference] | None = None,
-) -> tuple[Expression, type[int] | type[float]]:
+) -> tuple[Expression, type[int] | type[float] | type[str]]:
     """Lower a whole arithmetic tree to one typed expression.
 
     ``item`` carries a lexically local iteration variable shadowing the graph wires; only a

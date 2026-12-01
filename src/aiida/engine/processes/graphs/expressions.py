@@ -279,6 +279,15 @@ def _unwrap_number(value: t.Any) -> int | float:
     return t.cast('int | float', value)
 
 
+def _as_plain_str(value: t.Any) -> str | None:
+    """Return a stored string binding as a plain Python `str`, or `None` when it is not one."""
+    from aiida.orm import Str
+
+    if isinstance(value, Str):
+        value = value.value
+    return value if type(value) is str else None
+
+
 def _unwrap_add_operand(value: t.Any) -> tuple[int | float, bool]:
     """Return an `add` operand as a number, marking whether it was a boolean.
 
@@ -416,8 +425,13 @@ def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t
         return bool(comparator(left, right))
     if isinstance(expression, BinaryOperation):
         if expression.op == 'add':
-            left, left_bool = _unwrap_add_operand(evaluate_expression(expression.left, scope))
-            right, right_bool = _unwrap_add_operand(evaluate_expression(expression.right, scope))
+            raw_left, raw_right = evaluate_expression(expression.left, scope), evaluate_expression(
+                expression.right, scope
+            )
+            if _as_plain_str(raw_left) is not None and _as_plain_str(raw_right) is not None:
+                return t.cast(str, _as_plain_str(raw_left)) + t.cast(str, _as_plain_str(raw_right))
+            left, left_bool = _unwrap_add_operand(raw_left)
+            right, right_bool = _unwrap_add_operand(raw_right)
             if (left_bool or right_bool) and (isinstance(left, float) or isinstance(right, float)):
                 msg = 'inline `+` mixes `bool` only with `int`, not `float`.'
                 raise GraphRuntimeError(msg)

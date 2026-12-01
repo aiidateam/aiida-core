@@ -212,3 +212,53 @@ def test_startswith_rejection(declaration, message) -> None:
     """Unsupported `startswith()` forms fail at build time with a source diagnostic."""
     with pytest.raises(GraphLanguageError, match=message):
         declaration.build()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'declaration, inputs, expected',
+    [
+        pytest.param(scalar_batch2.format_padded, {'count': 42}, '0042', id='padded'),
+        pytest.param(scalar_batch2.format_padded, {'count': 0}, '0000', id='zero'),
+        pytest.param(
+            scalar_batch2.format_mixed,
+            {'name': 'run', 'count': 7, 'ratio': 1.234, 'flag': True},
+            'run-7-1.23-True',
+            id='mixed',
+        ),
+        pytest.param(scalar_batch2.format_concat, {'count': 7}, '0007.txt', id='concat'),
+        pytest.param(scalar_batch2.format_lowered, {'name': 'ABC'}, 'abc!', id='lowered'),
+        pytest.param(scalar_batch2.format_plain, {'name': 'a', 'count': 1}, 'a1', id='plain'),
+    ],
+)
+def test_fstring_runs(declaration, inputs, expected) -> None:
+    """Each f-string lowers to one expression step and runs through one task."""
+    template = declaration.build()
+    assert len(_expressions(template)) >= 1
+    outputs, node = run_get_node(declaration, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+    assert len(node.called) == 1
+
+
+def test_fstring_json_roundtrip() -> None:
+    """Stored f-strings rebuild the same typed expression tree."""
+    template = scalar_batch2.format_mixed.build()
+    rebuilt = GraphIR.from_dict(json.loads(json.dumps(template.to_dict())))
+    assert rebuilt == template
+    assert len(_expressions(rebuilt)) == 1
+
+
+@pytest.mark.parametrize(
+    'declaration, message',
+    [
+        pytest.param(scalar_batch2.reject_format_conversion, 'without `!s`', id='conversion'),
+        pytest.param(scalar_batch2.reject_format_spec, 'unsupported integer format', id='spec'),
+        pytest.param(scalar_batch2.reject_format_none, 'present scalar wires', id='none'),
+        pytest.param(scalar_batch2.reject_format_direct, 'cannot return them directly', id='direct'),
+    ],
+)
+def test_fstring_rejection(declaration, message) -> None:
+    """Unsupported f-strings fail at build time with a source diagnostic."""
+    with pytest.raises(GraphLanguageError, match=message):
+        declaration.build()

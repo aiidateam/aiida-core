@@ -209,3 +209,61 @@ def reject_startswith_int(name: str, count: int) -> bool:
 def reject_startswith_direct(name: str, prefix: str) -> bool:
     """Computed booleans are not stored nodes, so graphs cannot return them directly."""
     return name.startswith(prefix)  # type: ignore[return-value]
+
+
+@graph
+def format_padded(count: int) -> str:
+    """Inline `f'{count:04d}'` passed to an explicit task."""
+    return echo_str(value=f'{count:04d}')
+
+
+@graph
+def format_mixed(name: str, count: int, ratio: float, flag: bool) -> str:
+    """Inline f-string mixing `str`, `int`, `float`, and `bool` fields."""
+    label = f'{name}-{count}-{ratio:.2f}-{flag}'
+    return echo_str(value=label)
+
+
+@graph
+def format_concat(count: int) -> str:
+    """Inline f-string concatenating with a literal."""
+    return echo_str(value=f'{count:04d}' + '.txt')
+
+
+@graph
+def format_lowered(name: str) -> str:
+    """Inline f-string over a `lower()` call."""
+    return echo_str(value=f'{name.lower()}!')
+
+
+@graph
+def format_plain(name: str, count: int) -> str:
+    """Inline f-string with default specs."""
+    return echo_str(value=f'{name}{count}')
+
+
+# Rejected at build time for f-strings: the message after the colon is matched by the suite.
+
+
+@graph
+def reject_format_conversion(count: int) -> str:
+    """Conversions never run inline."""
+    return echo_str(value=f'{count!r}')
+
+
+@graph
+def reject_format_spec(count: int) -> str:
+    """Unknown specs never run inline."""
+    return echo_str(value=f'{count:>10}')
+
+
+@graph
+def reject_format_none(value: None) -> str:
+    """Only scalars interpolate."""
+    return echo_str(value=f'{value}')  # type: ignore[f-string-type]
+
+
+@graph
+def reject_format_direct(count: int) -> str:
+    """Computed strings are not stored nodes, so graphs cannot return them directly."""
+    return f'{count:04d}'  # type: ignore[return-value]

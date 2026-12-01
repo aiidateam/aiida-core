@@ -36,6 +36,8 @@ from aiida.engine.processes.graphs.expressions import (
     BuiltinCall,
     Comparison,
     Expression,
+    FormatField,
+    FormattedString,
     IsMember,
     IsNone,
     ListComprehension,
@@ -665,6 +667,7 @@ def _lower_return_leaf(state: _LoweringState, expression: ast.expr) -> _Referenc
         or _is_bool_expr(expression)
         or _is_lower_call(expression)
         or _is_computed_str(expression)
+        or _is_fstring(expression)
     ):
         _reject(state, node=expression, reason=_COMPUTED_RETURN_MESSAGE)
     if _is_ifexp(expression):
@@ -871,6 +874,10 @@ def _lower_str_operand(
         assert isinstance(node, ast.Call)
         expression, _ = _lower_lower_call(state, node, item, captures)
         return expression
+    if _is_fstring(node):
+        assert isinstance(node, ast.JoinedStr)
+        expression, _ = _lower_fstring(state, node, item, captures)
+        return expression
     if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
         if item is not None and _names_base(node) == item[0]:
             msg = 'attributes on the iteration variable are not supported; use the variable directly instead.'
@@ -927,6 +934,147 @@ def _lower_startswith_call(
     return BuiltinCall(func='startswith', args=(obj, prefix)), bool
 
 
+def _is_fstring(node: ast.expr) -> bool:
+    """Return whether a value node is an f-string."""
+    return isinstance(node, ast.JoinedStr)
+
+
+def _check_field_spec(state: _LoweringState, node: ast.expr, kind: type, spec: str) -> None:
+    """Reject a format spec outside the explicit allowlist for one scalar kind."""
+    import re as _re
+
+    if kind is int:
+        if spec == '' or _re.fullmatch(r'0?\d*d', spec):
+            return
+        msg = f"unsupported integer format specifier `{spec}`; use ``, `d`, or a width like `04d` instead."
+        _reject(state, node=node, reason=msg)
+    if kind is float:
+        if spec in ('', 'f', 'e') or _re.fullmatch(r'\.\d+[fe]', spec):
+            return
+        msg = f"unsupported float format specifier `{spec}`; use ``, `f`, or a precision like `.2f` instead."
+        _reject(state, node=node, reason=msg)
+    if kind is str:
+        if spec in ('', 's'):
+            return
+        msg = f"unsupported string format specifier `{spec}`; use `` or `s` instead."
+        _reject(state, node=node, reason=msg)
+    if kind is bool:
+        if spec in ('', 's'):
+            return
+        msg = f"unsupported boolean format specifier `{spec}`; use `` or `s` instead."
+        _reject(state, node=node, reason=msg)
+    msg = 'inline f-strings format `int`, `float`, `str`, or `bool` fields only.'
+    _reject(state, node=node, reason=msg)
+
+
+def _lower_format_field_value(
+    state: _LoweringState,
+    node: ast.expr,
+    item: _InlineItem | None,
+    captures: dict[str, _Reference],
+) -> tuple[Expression, type[int] | type[float] | type[str] | type[bool]]:
+    """Lower one f-string field value: a scalar wire, literal, or `lower()` call."""
+    if isinstance(node, ast.Constant):
+        value = node.value
+        if isinstance(value, bool):
+            return literal(value), bool
+        if isinstance(value, str):
+            try:
+                return literal(value), str
+            except GraphTypeCheckError:
+                msg = 'inline strings must be JSON values; build longer text in a task instead.'
+                _reject(state, node=node, reason=msg)
+        if value is None or not isinstance(value, (int, float)):
+            name = type(value).__name__
+            msg = f'inline f-strings format `int`, `float`, `str`, or `bool`, not `{name}`.'
+            _reject(state, node=node, reason=msg)
+        try:
+            return literal(value), int if isinstance(value, int) else float
+        except GraphTypeCheckError:
+            msg = 'inline numbers must be finite; compute non-finite values in tasks instead.'
+            _reject(state, node=node, reason=msg)
+    if _is_lower_call(node):
+        assert isinstance(node, ast.Call)
+        return _lower_lower_call(state, node, item, captures)
+    if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
+        if item is not None and _names_base(node) == item[0]:
+            msg = 'attributes on the iteration variable are not supported; use the variable directly instead.'
+            _reject(state, node=node, reason=msg)
+        reference = _lower_value(state, node)
+        assert isinstance(reference, _Reference)
+        shape = reference.shape
+        if not isinstance(shape, LeafShape) or not shape.types or not shape.required or type(None) in shape.types:
+            msg = 'inline f-strings format present scalar wires; annotate a single `int`, `float`, `str`, or `bool`.'
+            _reject(state, node=node, reason=msg)
+        assert isinstance(shape, LeafShape) and shape.types is not None
+        from aiida.orm import Bool as _Bool
+        from aiida.orm import Float as _Float
+        from aiida.orm import Int as _Int
+        from aiida.orm import Str as _Str
+
+        kinds: set[type] = set()
+        for option in shape.types:
+            if option is bool or option is _Bool:
+                kinds.add(bool)
+            elif option is int or (inspect.isclass(option) and issubclass(option, _Int)):
+                kinds.add(int)
+            elif option is float or (inspect.isclass(option) and issubclass(option, _Float)):
+                kinds.add(float)
+            elif option is str or (inspect.isclass(option) and issubclass(option, _Str)):
+                kinds.add(str)
+            else:
+                name = getattr(option, '__name__', repr(option))
+                msg = f'inline f-strings format `int`, `float`, `str`, or `bool`, not `{name}`.'
+                _reject(state, node=node, reason=msg)
+        if len(kinds) != 1:
+            msg = 'inline f-strings need one known scalar type per field; annotate a single type instead.'
+            _reject(state, node=node, reason=msg)
+        return ref(_capture_wire(captures, reference)), next(iter(kinds))
+    msg = 'inline f-strings format wires, literals, and `str.lower()` calls; put anything else in a task instead.'
+    _reject(state, node=node, reason=msg)
+
+
+def _lower_fstring(
+    state: _LoweringState,
+    node: ast.JoinedStr,
+    item: _InlineItem | None,
+    captures: dict[str, _Reference],
+) -> tuple[Expression, type[str]]:
+    """Lower one scalar f-string to a `FormattedString` with an explicit spec allowlist."""
+    template: list[str] = ['']
+    fields: list[FormatField] = []
+    for value in node.values:
+        if isinstance(value, ast.Constant):
+            if not isinstance(value.value, str):
+                msg = 'inline f-strings hold text and scalar fields; put this calculation in a task instead.'
+                _reject(state, node=value, reason=msg)
+            template[-1] += value.value
+            continue
+        if not isinstance(value, ast.FormattedValue):
+            msg = 'inline f-strings hold text and scalar fields; put this calculation in a task instead.'
+            _reject(state, node=value, reason=msg)
+        if value.conversion != -1:
+            msg = 'inline f-strings take plain fields without `!s`, `!r`, or `!a` conversions.'
+            _reject(state, node=value, reason=msg)
+        spec = ''
+        if value.format_spec is not None:
+            if not isinstance(value.format_spec, ast.JoinedStr):
+                msg = 'inline f-string specs are literal text; compute dynamic specs in a task instead.'
+                _reject(state, node=value.format_spec, reason=msg)
+            parts: list[str] = []
+            for piece in value.format_spec.values:
+                if not isinstance(piece, ast.Constant) or not isinstance(piece.value, str):
+                    msg = 'inline f-string specs are literal text; compute dynamic specs in a task instead.'
+                    _reject(state, node=value.format_spec, reason=msg)
+                parts.append(piece.value)
+            spec = ''.join(parts)
+        expression, kind = _lower_format_field_value(state, value.value, item, captures)
+        _check_field_spec(state, value, kind, spec)
+        fields.append(FormatField(value=expression, spec=spec))
+        template.append('')
+    return FormattedString(template=tuple(template), fields=tuple(fields)), str
+
+
 def _lower_add_operand(
     state: _LoweringState,
     node: ast.expr,
@@ -963,6 +1111,9 @@ def _lower_add_operand(
     if _is_lower_call(node):
         assert isinstance(node, ast.Call)
         return _lower_lower_call(state, node, item, captures)
+    if _is_fstring(node):
+        assert isinstance(node, ast.JoinedStr)
+        return _lower_fstring(state, node, item, captures)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         left, left_kind = _lower_add_operand(state, node.left, item, captures)
         right, right_kind = _lower_add_operand(state, node.right, item, captures)
@@ -1706,6 +1857,13 @@ def _materialize_builtin(state: _LoweringState, node: ast.Call, *, kind: type) -
     _reject(state, node=node, reason=msg)
 
 
+def _materialize_fstring(state: _LoweringState, node: ast.JoinedStr) -> _Reference:
+    """Evaluate one scalar f-string inline as an expression step."""
+    captures: dict[str, _Reference] = {}
+    expression, _ = _lower_fstring(state, node, None, captures)
+    return _place_expression(state, expression=expression, captures=captures, kind=str)
+
+
 def _is_comprehension(node: ast.expr) -> bool:
     """Return whether a value node needs inline comprehension lowering."""
     return isinstance(node, ast.ListComp)
@@ -1860,6 +2018,9 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
     elif _is_comprehension(statement.value):
         assert isinstance(statement.value, ast.ListComp)
         ref = _materialize_comprehension(state, statement.value)
+    elif _is_fstring(statement.value):
+        assert isinstance(statement.value, ast.JoinedStr)
+        ref = _materialize_fstring(state, statement.value)
     else:
         ref = _lower_alias(state, statement)
     for name in names:
@@ -2663,6 +2824,8 @@ def _solved_spec(
             kind = _node_type(arithmetic_kind)
         elif _is_lower_call(keyword.value):
             kind = _node_type(str)
+        elif _is_fstring(keyword.value):
+            kind = _node_type(str)
         elif _is_startswith_call(keyword.value):
             kind = _node_type(bool)
         elif _is_bool_expr(keyword.value):
@@ -2983,6 +3146,11 @@ def _lower_input(
     if _is_comprehension(expression):
         assert isinstance(expression, ast.ListComp)
         computed = _materialize_comprehension(state, expression)
+        _wire(state, instance=instance, port=path, value=computed, given=given)
+        return
+    if _is_fstring(expression):
+        assert isinstance(expression, ast.JoinedStr)
+        computed = _materialize_fstring(state, expression)
         _wire(state, instance=instance, port=path, value=computed, given=given)
         return
     _wire(state, instance=instance, port=path, value=_lower_value(state, expression), given=given)

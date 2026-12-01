@@ -32,6 +32,8 @@ __all__ = (
     'BuiltinCall',
     'Comparison',
     'Expression',
+    'FormatField',
+    'FormattedString',
     'IsMember',
     'IsNone',
     'ListComprehension',
@@ -130,10 +132,32 @@ class BuiltinCall:
     args: tuple[Expression, ...]
 
 
+@dataclass(frozen=True, kw_only=True)
+class FormatField:
+    """One interpolated field of a scalar f-string: the value expression and its format spec."""
+
+    value: Expression
+    spec: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class FormattedString:
+    """A scalar f-string with an explicit allowlist of specs, evaluated without `__format__` dispatch.
+
+    `template` holds the literal pieces around each field (`len(template) == len(fields) + 1`);
+    each field carries its value expression and a spec validated at build time for its
+    scalar kind (`int`, `float`, `str`, `bool`). Evaluation unwraps exact runtime types
+    before applying the corresponding builtin formatting.
+    """
+
+    template: tuple[str, ...]
+    fields: tuple[FormatField, ...]
+
+
 Expression: t.TypeAlias = (
-    'Literal | Reference | UnaryOperation | BinaryOperation | Comparison | IsNone | IsMember | ListComprehension | BuiltinCall'
+    'Literal | Reference | UnaryOperation | BinaryOperation | Comparison | IsNone | IsMember | ListComprehension | BuiltinCall | FormattedString'
 )
-"""A serializable inline expression: a literal, an alias, arithmetic, a comparison, a predicate, a map, or a builtin."""
+"""A serializable inline expression: a literal, an alias, arithmetic, a comparison, a predicate, a map, a builtin, or an f-string."""
 
 
 def literal(value: t.Any) -> Literal:
@@ -193,6 +217,14 @@ def dump_expression(expression: Expression) -> dict[str, t.Any]:
         }
     if isinstance(expression, BuiltinCall):
         return {'kind': 'builtin', 'func': expression.func, 'args': [dump_expression(arg) for arg in expression.args]}
+    if isinstance(expression, FormattedString):
+        return {
+            'kind': 'fstring',
+            'template': list(expression.template),
+            'fields': [
+                {'value': dump_expression(field.value), 'spec': field.spec} for field in expression.fields
+            ],
+        }
     assert_never(expression)
 
 
@@ -291,6 +323,29 @@ def load_expression(data: Mapping[str, t.Any]) -> Expression:
             msg = 'malformed builtin expression declaration.'
             raise GraphTypeCheckError(msg)
         return BuiltinCall(func=func, args=tuple(load_expression(arg) for arg in args))
+    if kind == 'fstring':
+        template, fields = data.get('template'), data.get('fields')
+        if (
+            not isinstance(template, list)
+            or not all(isinstance(piece, str) for piece in template)
+            or not isinstance(fields, list)
+        ):
+            msg = 'malformed f-string expression declaration.'
+            raise GraphTypeCheckError(msg)
+        loaded: list[FormatField] = []
+        for field in fields:
+            if not isinstance(field, Mapping) or not isinstance(field.get('spec'), str):
+                msg = 'malformed f-string expression declaration.'
+                raise GraphTypeCheckError(msg)
+            value = field.get('value')
+            if not isinstance(value, Mapping):
+                msg = 'malformed f-string expression declaration.'
+                raise GraphTypeCheckError(msg)
+            loaded.append(FormatField(value=load_expression(value), spec=field['spec']))
+        if len(template) != len(loaded) + 1:
+            msg = 'malformed f-string expression declaration.'
+            raise GraphTypeCheckError(msg)
+        return FormattedString(template=tuple(template), fields=tuple(loaded))
     msg = f'unsupported expression kind `{kind}`.'
     raise GraphTypeCheckError(msg)
 
@@ -500,7 +555,83 @@ def evaluate_expression(expression: Expression, scope: Mapping[str, t.Any]) -> t
         return result
     if isinstance(expression, BuiltinCall):
         return _evaluate_builtin(expression, scope)
+    if isinstance(expression, FormattedString):
+        return _evaluate_formatted(expression, scope)
     assert_never(expression)
+
+
+def _check_int_spec(spec: str) -> None:
+    """Reject an integer format spec outside the explicit allowlist."""
+    import re as _re
+
+    if spec == '' or _re.fullmatch(r'0?\d*d', spec):
+        return
+    msg = f"unsupported integer format specifier `{spec}`; use ``, `d`, or a width like `04d` instead."
+    raise GraphRuntimeError(msg)
+
+
+def _check_float_spec(spec: str) -> None:
+    """Reject a float format spec outside the explicit allowlist."""
+    import re as _re
+
+    if spec in ('', 'f', 'e') or _re.fullmatch(r'\.\d+[fe]', spec):
+        return
+    msg = f"unsupported float format specifier `{spec}`; use ``, `f`, or a precision like `.2f` instead."
+    raise GraphRuntimeError(msg)
+
+
+def _check_str_spec(spec: str) -> None:
+    """Reject a string format spec outside the explicit allowlist."""
+    if spec in ('', 's'):
+        return
+    msg = f"unsupported string format specifier `{spec}`; use `` or `s` instead."
+    raise GraphRuntimeError(msg)
+
+
+def _check_bool_spec(spec: str) -> None:
+    """Reject a boolean format spec outside the explicit allowlist."""
+    if spec in ('', 's'):
+        return
+    msg = f"unsupported boolean format specifier `{spec}`; use `` or `s` instead."
+    raise GraphRuntimeError(msg)
+
+
+def _format_scalar(value: t.Any, spec: str) -> str:
+    """Format one exact scalar with an allowlisted spec, without user `__format__` dispatch."""
+    from aiida.orm import Bool, Float, Int, Str
+
+    if isinstance(value, (Int, Float)):
+        value = value.value
+    elif isinstance(value, Bool):
+        value = value.value
+    elif isinstance(value, Str):
+        value = value.value
+    if type(value) is bool:
+        _check_bool_spec(spec)
+        return str.format('{:s}' if spec == 's' else '{}', value)
+    if type(value) is int:
+        _check_int_spec(spec)
+        return format(value, spec)
+    if type(value) is float:
+        if not math.isfinite(value):
+            msg = 'inline f-strings need finite numbers; compute non-finite values in a task instead.'
+            raise GraphRuntimeError(msg)
+        _check_float_spec(spec)
+        return format(value, spec)
+    if type(value) is str:
+        _check_str_spec(spec)
+        return value
+    msg = f'inline f-strings format `int`, `float`, `str`, or `bool`, not `{type(value).__name__}`.'
+    raise GraphRuntimeError(msg)
+
+
+def _evaluate_formatted(expression: FormattedString, scope: Mapping[str, t.Any]) -> str:
+    """Evaluate one scalar f-string by concatenating literal pieces and formatted fields."""
+    pieces: list[str] = [expression.template[0]]
+    for field, following in zip(expression.fields, expression.template[1:], strict=True):
+        pieces.append(_format_scalar(evaluate_expression(field.value, scope), field.spec))
+        pieces.append(following)
+    return ''.join(pieces)
 
 
 def _evaluate_builtin(expression: BuiltinCall, scope: Mapping[str, t.Any]) -> t.Any:

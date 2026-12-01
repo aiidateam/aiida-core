@@ -245,6 +245,23 @@ _ReferenceTree: t.TypeAlias = '_Reference | dict[str, _ReferenceTree]'
 
 
 @dataclass
+class _PartialBinding:
+    """A `partial` bound in one graph body, fixing some inputs of a task or graph.
+
+    The binding places nothing: it records the ultimate target and the fixed
+    input values captured at declaration time. Each fixed value is a lowered
+    `_CapturedValue` holding declaration-time references, so a later rebinding
+    of the same name cannot change it. Each use merges these with its own
+    arguments into one ordinary placement. `fixed` keys are top-level input
+    names; namespace values nest per field.
+    """
+
+    target: FunctionTaskHandle[t.Any, t.Any] | CalcJobTaskHandle | WorkChainTaskHandle | GraphHandle
+    call_name: str
+    fixed: dict[str, _CapturedValue]
+
+
+@dataclass
 class _LoweringState:
     """The steps, wiring, and references collected while lowering one graph body."""
 
@@ -256,6 +273,8 @@ class _LoweringState:
     input_shapes: dict[str, Shape] = field(default_factory=dict)
     names: dict[str, _Reference] = field(default_factory=dict)
     used: Counter[str] = field(default_factory=Counter)
+    partials: dict[str, _PartialBinding] = field(default_factory=dict)
+    synthetic_fixed: dict[str, _CapturedValue] = field(default_factory=dict)
 
     @property
     def key(self) -> str:
@@ -333,6 +352,9 @@ def task(
 
     def decorate(target: Callable[..., t.Any] | type[CalcJob] | type[WorkChain]) -> t.Any:
         """Validate the importable task reference and construct its process wrapper."""
+        if getattr(target, '__name__', None) == 'partial':
+            msg = '`partial` is reserved for binding fixed inputs without an import; rename the task instead'
+            raise GraphLanguageError(msg)
         if not inspect.isclass(target):
             _function_identifier(target)
         return _build_task(target, inputs=inputs, outputs=outputs, errors=errors)
@@ -375,6 +397,9 @@ def graph(function: Callable[..., t.Any] | None = None) -> t.Any:
 
     def decorate(target: Callable[..., t.Any]) -> GraphHandle[t.Any, t.Any]:
         """Capture the graph source without executing its body."""
+        if getattr(target, '__name__', None) == 'partial':
+            msg = '`partial` is reserved for binding fixed inputs without an import; rename the graph instead'
+            raise GraphLanguageError(msg)
         return GraphHandle(target)
 
     if function is not None:
@@ -483,6 +508,12 @@ def _declare_graph_inputs(state: _LoweringState, function: ast.FunctionDef) -> N
     defaults = _parameter_defaults(state, function=function)
     boundary = namespace_shape_for(state.definition.hints, tuple(arg.arg for arg in parameters), defaults=defaults)
     for arg in parameters:
+        if arg.arg == 'partial':
+            msg = (
+                '`partial` is reserved for binding fixed inputs without an import, '
+                + 'so no graph input may take that name; rename the input instead'
+            )
+            _reject(state, node=arg, reason=msg)
         state.inputs[arg.arg] = []
         shape = boundary.select(arg.arg)
         state.input_shapes[arg.arg] = shape
@@ -2892,6 +2923,18 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
         msg = 'assignment targets cannot nest or repeat; ' + 'assign to a plain name instead, one per line'
         _reject(state, node=statement, reason=msg)
     for name in names:
+        if name == 'partial':
+            msg = (
+                '`partial` is reserved for binding fixed inputs without an import, '
+                + 'so it cannot name a placement or binding; pick another name instead'
+            )
+            _reject(state, node=statement, reason=msg)
+        if name in state.partials:
+            msg = (
+                'a `partial` binding is fixed where it is declared, so it cannot be rebound; '
+                + f'{name!r} already binds a `partial`; assign each result a new name instead of reusing one'
+            )
+            _reject(state, node=statement, reason=msg)
         if name in state.names and not rebind:
             if name in state.input_shapes:
                 msg = (
@@ -2904,6 +2947,16 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
                 + 'assign each result a new name instead of reusing one'
             )
             _reject(state, node=statement, reason=msg)
+    value = statement.value
+    if isinstance(value, ast.Call) and _is_partial_call(state, value):
+        if len(names) != 1:
+            msg = (
+                'a `partial` binds fixed inputs without running anything, so it takes one name; '
+                + 'bind it to one name instead'
+            )
+            _reject(state, node=statement, reason=msg)
+        _bind_partial(state, name=names[0], node=value)
+        return names[0]
     if _is_lower_call(statement.value):
         assert isinstance(statement.value, ast.Call)
         ref = _materialize_builtin(state, statement.value, kind=str)
@@ -3031,7 +3084,11 @@ def _lower_unpack(state: _LoweringState, statement: ast.Assign, *, rebind: bool 
     target: ast.expr = statement.targets[0]
     assert isinstance(target, ast.Tuple)
     names: list[str] = [elt.id for elt in target.elts if isinstance(elt, ast.Name)]
-    if not names or len(names) != len(target.elts) or (not rebind and any(name in state.names for name in names)):
+    if (
+        not names
+        or len(names) != len(target.elts)
+        or (not rebind and any(name in state.names or name in state.partials for name in names))
+    ):
         msg = (
             'unpacking maps positions to declared output ports, so every element needs a fresh name; '
             + 'give each unpacked output a new name instead'
@@ -3041,6 +3098,13 @@ def _lower_unpack(state: _LoweringState, statement: ast.Assign, *, rebind: bool 
         msg = (
             'only calls are recorded as work; plain values would run without leaving a trace; '
             + 'each line must call a task or graph instead'
+        )
+        _reject(state, node=statement.value, reason=msg)
+    if _is_partial_call(state, statement.value):
+        assert isinstance(statement.value, ast.Call)
+        msg = (
+            'a `partial` binds fixed inputs without running anything, so it takes one name; '
+            + 'bind it to one name instead'
         )
         _reject(state, node=statement.value, reason=msg)
     ref: _Reference = _lower_call(state, expression=statement.value)
@@ -3135,6 +3199,12 @@ def _lower_arm(state: _LoweringState, statements: list[ast.stmt]) -> _Arm:
         reference = child.names[name]
     else:
         name = _lower_assignment(child, statement=statement, rebind=True)
+        if name in child.partials:
+            msg = (
+                'a branch arm exposes one wire, so a binding alone is not an arm; '
+                + 'declare the `partial` before the branch and use it in the arm instead'
+            )
+            _reject(state, node=statement, reason=msg)
         reference = child.names[name]
     if isinstance(reference.shape, NamespaceShape):
         return _namespace_arm(child, name=name, value=reference, alias=False)
@@ -3419,8 +3489,14 @@ def _wire_branch_inputs(
     """Wire the condition and the region inputs into a branch step."""
     given: dict[str, _CapturedValue] = {}
     _wire(state, instance=instance, port=_CONDITION_PORT, value=_lower_value(state, test), given=given)
+    for side in (first, second):
+        for name in side.child.inputs:
+            if name in side.child.synthetic_fixed:
+                _wire_fixed_value(state, instance, name, side.child.synthetic_fixed[name], given)
     read = {path.split('.')[0] for side in (first, second) for path in side.child.inputs}
     for name in sorted(read):
+        if any(name in side.child.synthetic_fixed for side in (first, second)):
+            continue
         _wire(state, instance=instance, port=name, value=state.names[name], given=given)
     return given
 
@@ -4336,13 +4412,17 @@ def _assigned_names(statements: list[ast.stmt]) -> set[str]:
     }
 
 
-def _callee_ids(statements: list[ast.stmt], enclosing: Mapping[str, _Reference]) -> set[int]:
+def _callee_ids(state: _LoweringState, statements: list[ast.stmt], enclosing: Mapping[str, _Reference]) -> set[int]:
     """Return the identities of called expressions and unshadowed module bases."""
     callees: set[int] = set()
     for node in _walk_region(statements):
         if not isinstance(node, ast.Call):
             continue
         callees.add(id(node.func))
+        if _is_partial_call(state, node):
+            # Only the bound target resolves as a declaration; fixed values are
+            # ordinary wires and stay readable as region inputs.
+            _add_partial_target_callees(state, node, enclosing, callees)
         # Dotted calls read through a module, not a wire; a base shadowing an
         # enclosing wire stays a read so the call rejects the ambiguity.
         func: ast.expr = node.func
@@ -4351,6 +4431,30 @@ def _callee_ids(statements: list[ast.stmt], enclosing: Mapping[str, _Reference])
         if isinstance(func, ast.Name) and func.id not in enclosing:
             callees.add(id(func))
     return callees
+
+
+def _add_partial_target_callees(
+    state: _LoweringState, binding_call: ast.Call, enclosing: Mapping[str, _Reference], callees: set[int]
+) -> None:
+    """Mark only the declaration names behind a partial binding as callees.
+
+    Fixed values stay readable as region inputs, so only the ultimate target
+    chain counts; nested partial targets recurse without their fixed keywords.
+    """
+    target = _partial_target_expr(binding_call)
+    if target is None:
+        return
+    if isinstance(target, ast.Call) and _is_partial_call(state, target):
+        _add_partial_target_callees(state, target, enclosing, callees)
+        return
+    for inner in ast.walk(target):
+        if (
+            isinstance(inner, ast.Name)
+            and isinstance(inner.ctx, ast.Load)
+            and inner.id not in enclosing
+            and inner.id != 'partial'
+        ):
+            callees.add(id(inner))
 
 
 def _member_test_skips(state: _LoweringState, statements: list[ast.stmt]) -> set[int]:
@@ -4386,7 +4490,7 @@ def _collect_region_inputs(state: _LoweringState, statements: list[ast.stmt]) ->
             )
             _reject(state, node=node, reason=msg)
     assigned = _assigned_names(statements)
-    callees = _callee_ids(statements, state.names)
+    callees = _callee_ids(state, statements, state.names)
     skipped = _member_test_skips(state, statements)
     reads: dict[str, ast.Name] = {}
     for node in _walk_region(statements):
@@ -4412,6 +4516,16 @@ def _collect_region_inputs(state: _LoweringState, statements: list[ast.stmt]) ->
             child.inputs.setdefault(name, [])
             child.input_shapes[name] = state.names[name].shape
             child.names[name] = _Reference(None, port=name, shape=state.names[name].shape)
+    for partial_name, binding in state.partials.items():
+        if partial_name not in assigned:
+            child.partials[partial_name] = _PartialBinding(
+                target=binding.target,
+                call_name=binding.call_name,
+                fixed={
+                    port: _rebase_fixed_value(state, child, f'partial_{partial_name}_{port}', captured)
+                    for port, captured in binding.fixed.items()
+                },
+            )
     return child
 
 
@@ -4420,6 +4534,9 @@ def _route_region(
 ) -> None:
     """Route the enclosing values a nested region reads."""
     for name in child.inputs:
+        if name in child.synthetic_fixed:
+            _wire_fixed_value(state, instance, name, child.synthetic_fixed[name], given)
+            continue
         base, _, sub = name.partition('.')
         if base not in state.names:
             continue
@@ -4577,6 +4694,349 @@ def _resolve_dotted(state: _LoweringState, expression: ast.Call) -> tuple[t.Any,
     return target, dotted
 
 
+def _is_partial_call(state: _LoweringState, node: ast.Call) -> bool:
+    """Return whether a call is the intrinsic bare ``partial(...)`` binding."""
+    if not isinstance(node.func, ast.Name) or node.func.id != 'partial':
+        return False
+    return 'partial' not in state.names and 'partial' not in state.partials and 'partial' not in state.input_shapes
+
+
+def _partial_target_expr(node: ast.Call) -> ast.expr | None:
+    """Return the bound target of a ``partial(...)`` call, or ``None`` when absent."""
+    if node.args:
+        return node.args[0]
+    return None
+
+
+def _partial_target_shape(
+    target: FunctionTaskHandle[t.Any, t.Any] | CalcJobTaskHandle | WorkChainTaskHandle | GraphHandle,
+    state: _LoweringState,
+) -> NamespaceShape:
+    """Return the input contract a partial target binds against."""
+    if isinstance(target, GraphHandle):
+        return _lower_graph(target, stack=state.stack).input_shape
+    return target._task_spec.input_shape
+
+
+def _resolve_partial_target(
+    state: _LoweringState, expression: ast.expr
+) -> tuple[
+    FunctionTaskHandle[t.Any, t.Any] | CalcJobTaskHandle | WorkChainTaskHandle | GraphHandle,
+    str,
+    dict[str, _CapturedValue],
+]:
+    """Resolve a partial target to its ultimate declaration, carrying composed bindings."""
+    if isinstance(expression, ast.Call) and _is_partial_call(state, expression):
+        nested = _build_partial_binding(state, expression)
+        return nested.target, nested.call_name, dict(nested.fixed)
+    if isinstance(expression, ast.Name) and expression.id in state.partials:
+        binding = state.partials[expression.id]
+        return binding.target, binding.call_name, dict(binding.fixed)
+    target, label = _resolve_partial_base(state, expression)
+    if not isinstance(target, (FunctionTaskHandle, CalcJobTaskHandle, WorkChainTaskHandle, GraphHandle)):
+        namespace = state.definition.function.__globals__
+        if target is None and label in vars(builtins):
+            msg = f'only registered declarations carry provenance; built-in {label!r}: wrap it in a task instead'
+        elif target is None and label not in namespace:
+            msg = (
+                'calls must name an importable declaration; ' + f'unknown name {label!r}; check the spelling instead'
+            )
+        else:
+            msg = (
+                'only registered declarations carry port contracts; '
+                + f'unregistered call {label!r}; add `@task` or `@graph`'
+            )
+        _reject(state, node=expression, reason=msg)
+    return target, label.rsplit('.', 1)[-1], {}
+
+
+def _resolve_partial_base(state: _LoweringState, expression: ast.expr) -> tuple[t.Any, str]:
+    """Resolve a partial target written as a plain or module-qualified name."""
+    namespace = state.definition.function.__globals__
+    if isinstance(expression, ast.Name):
+        if expression.id in state.names:
+            msg = (
+                'a name cannot be both a wire and a declaration; '
+                + f'{expression.id!r} is also used as a result name; rename one of them instead'
+            )
+            _reject(state, node=expression, reason=msg)
+        return namespace.get(expression.id), expression.id
+    if isinstance(expression, ast.Attribute):
+        node: ast.expr = expression
+        parts: list[str] = []
+        while isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        if not isinstance(node, ast.Name):
+            msg = (
+                'calls resolve by module-level name to importable declarations; '
+                + 'bind tasks and graphs by their plain or module-qualified names instead'
+            )
+            _reject(state, node=expression, reason=msg)
+        if node.id in state.names:
+            msg = (
+                'a name cannot be both a wire and a declaration; '
+                + f'{node.id!r} is also used as a result name; rename one of them instead'
+            )
+            _reject(state, node=expression, reason=msg)
+        dotted = '.'.join([node.id, *reversed(parts)])
+        target = namespace.get(node.id)
+        if target is None:
+            msg = (
+                'calls must name an importable declaration; '
+                + f'unknown name {dotted!r}; check the spelling instead'
+            )
+            _reject(state, node=expression, reason=msg)
+        if not inspect.ismodule(target):
+            msg = (
+                'calls resolve through modules to registered declarations; '
+                + f'{node.id!r} is not a module; import the module instead'
+            )
+            _reject(state, node=expression, reason=msg)
+        for attr in reversed(parts):
+            target = getattr(target, attr, None)
+            if target is None:
+                msg = (
+                    'calls must name an importable declaration; '
+                    + f'unknown name {dotted!r}; check the spelling instead'
+                )
+                _reject(state, node=expression, reason=msg)
+        return target, dotted
+    msg = 'a `partial` binds one task or graph with its fixed inputs; bind a task or graph by name instead'
+    _reject(state, node=expression, reason=msg)
+
+
+def _capture_fixed_value(state: _LoweringState, shape: Shape, expression: ast.expr) -> _CapturedValue:
+    """Lower one fixed input value, capturing declaration-time references."""
+    if isinstance(expression, ast.Call):
+        msg = (
+            'a `partial` fixes inputs without running anything, so fixed values cannot call; '
+            + 'pass a wire or literal instead'
+        )
+        _reject(state, node=expression, reason=msg)
+    if isinstance(expression, ast.Dict) and isinstance(shape, NamespaceShape):
+        seen: set[str] = set()
+        nested: dict[str, _CapturedValue] = {}
+        for key, value in zip(expression.keys, expression.values, strict=True):
+            if not isinstance(key, ast.Constant) or not isinstance(key.value, str):
+                msg = (
+                    'dictionary syntax for fixed namespaces must be known before anything runs; '
+                    + 'namespace keys must be string literals without unpacking; compute dynamic keys in tasks'
+                )
+                _reject(state, node=expression, reason=msg)
+            name = key.value
+            if name in seen:
+                msg = 'one port takes one value; ' + f'duplicate input {name!r}; pass it once'
+                _reject(state, node=expression, reason=msg)
+            try:
+                child = shape.select(name)
+            except KeyError:
+                msg = (
+                    'namespaces wire against declared contracts; '
+                    + f'{name!r} is not a declared name here; check the spelling instead'
+                )
+                _reject(state, node=expression, reason=msg)
+            seen.add(name)
+            nested[name] = _capture_fixed_value(state, child, value)
+        return nested
+    if isinstance(expression, ast.Dict):
+        try:
+            value = ast.literal_eval(expression)
+        except (ValueError, TypeError):
+            msg = (
+                'a mapping here either spells out fixed inputs or points at a whole input, nothing in between; '
+                + 'dictionary-valued ports require a literal value or a reference to the whole port'
+            )
+            _reject(state, node=expression, reason=msg)
+        try:
+            checked = json_default(value)
+        except GraphTypeCheckError:
+            msg = (
+                'stored inputs only hold finite JSON values; dictionary values must be finite JSON, '
+                + 'so compute non-finite values in tasks instead'
+            )
+            _reject(state, node=expression, reason=msg)
+        return t.cast('_CapturedValue', checked)
+    if isinstance(expression, ast.Constant) and expression.value is None and _drops_none_value(shape):
+        return {}
+    if (
+        _is_arithmetic(expression)
+        or _is_comparison(expression)
+        or _is_not(expression)
+        or _is_presence(expression)
+        or _is_member(expression)
+        or _is_boolop(expression)
+        or _is_ifexp(expression)
+        or _is_comprehension(expression)
+        or _is_dictcomp(expression)
+        or _is_fstring(expression)
+        or _is_lower_call(expression)
+        or _is_startswith_call(expression)
+        or _is_len_call(expression)
+        or _is_abs_call(expression)
+        or _is_sum_call(expression)
+        or _is_bytes_call(expression)
+        or _is_list_index(expression)
+        or _is_dict_index(expression)
+        or _is_collection_index(expression)
+        or _is_slice(expression)
+        or _is_computed_value_read(state, expression)
+    ):
+        msg = (
+            'a `partial` fixes inputs without running anything, so fixed values are wires or literals; '
+            + 'compute this in a task or pass it at the call instead'
+        )
+        _reject(state, node=expression, reason=msg)
+    return _lower_value(state, expression)
+
+
+def _is_computed_value_read(state: _LoweringState, expression: ast.expr) -> bool:
+    """Return whether a fixed value reads `.value` off a scalar, which evaluates inline."""
+    return (
+        isinstance(expression, ast.Attribute)
+        and _is_value_read(expression)
+        and not isinstance(_peek_shape(state, expression.value), NamespaceShape)
+    )
+
+
+def _build_partial_binding(state: _LoweringState, node: ast.Call) -> _PartialBinding:
+    """Build an unnamed partial binding from a ``partial(...)`` call without storing it."""
+    if len(node.args) != 1:
+        msg = (
+            '`partial` binds one callable with its fixed inputs; '
+            + 'pass the target positionally and the rest by keyword instead'
+        )
+        _reject(state, node=node, reason=msg)
+    for keyword in node.keywords:
+        if keyword.arg is None:
+            msg = 'a `partial` fixes named inputs, so it takes no unpacking; wire its ports one by one instead'
+            _reject(state, node=node, reason=msg)
+    target_expr = node.args[0]
+    target, call_name, fixed = _resolve_partial_target(state, target_expr)
+    shape = _partial_target_shape(target, state)
+    for keyword in node.keywords:
+        assert keyword.arg is not None
+        if keyword.arg == 'after':
+            msg = (
+                '`after` waits for an earlier call without passing a value, so it fixes nothing; '
+                + 'pass it at the call instead'
+            )
+            _reject(state, node=keyword, reason=msg)
+        if keyword.arg in fixed:
+            msg = f'`{keyword.arg}` is fixed twice; ' + 'pass it once instead'
+            _reject(state, node=keyword, reason=msg)
+        try:
+            child = shape.select(keyword.arg)
+        except KeyError:
+            msg = (
+                'calls wire against declared contracts; '
+                + f'{keyword.arg!r} is not an input of {call_name!r}; check the spelling instead'
+            )
+            _reject(state, node=keyword, reason=msg)
+        fixed[keyword.arg] = _capture_fixed_value(state, child, keyword.value)
+    return _PartialBinding(target=target, call_name=call_name, fixed=fixed)
+
+
+def _bind_partial(state: _LoweringState, name: str, node: ast.Call) -> None:
+    """Store a named `partial` binding built from its declaration call."""
+    state.partials[name] = _build_partial_binding(state, node)
+
+
+def _partial_use_binding(state: _LoweringState, expression: ast.Call) -> _PartialBinding | None:
+    """Return the binding behind a call through a `partial` name or inline binding."""
+    func = expression.func
+    if isinstance(func, ast.Name) and func.id in state.partials:
+        binding = state.partials[func.id]
+        return _PartialBinding(target=binding.target, call_name=binding.call_name, fixed=dict(binding.fixed))
+    if isinstance(func, ast.Call) and _is_partial_call(state, func):
+        return _build_partial_binding(state, func)
+    return None
+
+
+def _fixed_leaf_paths(captured: Mapping[str, _CapturedValue], prefix: str = '') -> set[str]:
+    """Return the dotted leaf paths of fixed inputs; absent markers contribute none."""
+    paths: set[str] = set()
+    for name, value in captured.items():
+        path = f'{prefix}.{name}' if prefix else name
+        if isinstance(value, dict):
+            paths.update(_fixed_leaf_paths(value, prefix=path))
+        else:
+            paths.add(path)
+    return paths
+
+
+def _paths_overlap(first: str, second: str) -> bool:
+    """Return whether two dotted input paths name the same leaf or nest it."""
+    return first == second or first.startswith(f'{second}.') or second.startswith(f'{first}.')
+
+
+def _wire_fixed_value(
+    state: _LoweringState, instance: str, port: str, captured: _CapturedValue, given: dict[str, t.Any]
+) -> None:
+    """Wire one captured fixed value into a placement, mirroring call wiring."""
+    if isinstance(captured, dict):
+        for name, value in captured.items():
+            _wire_fixed_value(state, instance, f'{port}.{name}', value, given)
+    elif isinstance(captured, _Reference):
+        _wire(state, instance=instance, port=port, value=captured, given=given)
+    else:
+        _place(given, port, captured)
+
+
+def _rebase_fixed_value(
+    state: _LoweringState, child: _LoweringState, prefix: str, captured: _CapturedValue
+) -> _CapturedValue:
+    """Rebase one captured fixed value onto synthetic region inputs."""
+    if isinstance(captured, dict):
+        rebased: dict[str, _CapturedValue] = {}
+        for name, value in captured.items():
+            rebased[name] = _rebase_fixed_value(state, child, f'{prefix}_{name}', value)
+        return rebased
+    if isinstance(captured, _Reference):
+        name = prefix
+        count = 2
+        while name in child.inputs or name in child.names or name in child.partials:
+            name = f'{prefix}_{count}'
+            count += 1
+        child.inputs[name] = []
+        child.input_shapes[name] = captured.shape
+        child.names[name] = _Reference(None, port=name, shape=captured.shape)
+        child.synthetic_fixed[name] = captured
+        return _Reference(None, port=name, shape=captured.shape)
+    return captured
+
+
+def _lower_merged_keywords(
+    state: _LoweringState,
+    instance: str,
+    name: str,
+    inputs: NamespaceShape,
+    keywords: list[ast.keyword],
+    fixed: Mapping[str, _CapturedValue],
+) -> dict[str, _CapturedValue]:
+    """Wire one call's arguments together with the fixed inputs of a `partial` use."""
+    open_fixed = {port: value for port, value in fixed.items() if value != {}}
+    site_given = _lower_keywords(state, instance, name, inputs, keywords, blocked=_fixed_leaf_paths(open_fixed))
+    if not fixed:
+        return site_given
+    given: dict[str, _CapturedValue] = {}
+    for port, captured in open_fixed.items():
+        _wire_fixed_value(state, instance, port, captured, given)
+    for port, value in site_given.items():
+        _merge_given(given, port, value)
+    return given
+
+
+def _merge_given(given: dict[str, t.Any], port: str, value: t.Any) -> None:
+    """Merge one use-site subtree into merged placement inputs without clobbering fixed fields."""
+    existing = given.get(port)
+    if isinstance(existing, dict) and isinstance(value, dict):
+        for name, item in value.items():
+            _merge_given(existing, name, item)
+    else:
+        _place(given, port, value)
+
+
 def _claim_name(state: _LoweringState, name: str) -> str:
     """Return a step name unused in this graph body."""
     state.used[name] += 1
@@ -4686,11 +5146,22 @@ def _solved_spec(
 
 def _lower_call(state: _LoweringState, expression: ast.expr) -> _Reference:
     """Place a task or graph call with wired graph inputs."""
-    name: str = _call_target_name(state, expression=expression)
     assert isinstance(expression, ast.Call)
-    target: FunctionTaskHandle[t.Any, t.Any] | CalcJobTaskHandle | WorkChainTaskHandle | GraphHandle = (
-        _registered_target(state, expression=expression, name=name)
-    )
+    if _is_partial_call(state, expression):
+        msg = (
+            'a `partial` binds fixed inputs without running anything, so it cannot run on its own; '
+            + 'bind it to one name, then call the binding with its remaining inputs instead'
+        )
+        _reject(state, node=expression, reason=msg)
+    binding = _partial_use_binding(state, expression)
+    if binding is not None:
+        target = binding.target
+        name = binding.call_name
+        fixed: Mapping[str, _CapturedValue] = binding.fixed
+    else:
+        name = _call_target_name(state, expression=expression)
+        target = _registered_target(state, expression=expression, name=name)
+        fixed = {}
     instance: str = _claim_name(state, name=name)
     if isinstance(target, GraphHandle):
         body: GraphIR = _lower_graph(target, stack=state.stack)
@@ -4707,14 +5178,20 @@ def _lower_call(state: _LoweringState, expression: ast.expr) -> _Reference:
         inputs = spec.input_shape
         result_port = spec.result_port
         result_shape = spec.result_shape
-    keywords: list[ast.keyword] = _bind_positional(state, expression=expression, name=name, inputs=inputs)
+    keywords: list[ast.keyword] = _bind_positional(
+        state,
+        expression=expression,
+        name=name,
+        inputs=inputs,
+        skip={port for port, value in fixed.items() if value != {}},
+    )
     if isinstance(target, GraphHandle):
-        given = _lower_keywords(state, instance=instance, name=name, inputs=inputs, keywords=keywords)
+        given = _lower_merged_keywords(state, instance, name, inputs, keywords, fixed)
         task = replace(task, inputs=given)
     else:
         spec = target._task_spec
         narrowed = _solved_spec(target, keywords, state, spec=spec, result_port=result_port)
-        given = _lower_keywords(state, instance=instance, name=name, inputs=inputs, keywords=keywords)
+        given = _lower_merged_keywords(state, instance, name, inputs, keywords, fixed)
         task = ProcessTask(name=instance, inputs=given, spec=narrowed)
         if narrowed is not spec:
             result_shape = narrowed.result_shape
@@ -4730,13 +5207,21 @@ def _lower_call(state: _LoweringState, expression: ast.expr) -> _Reference:
 
 
 def _bind_positional(
-    state: _LoweringState, expression: ast.Call, name: str, inputs: NamespaceShape
+    state: _LoweringState,
+    expression: ast.Call,
+    name: str,
+    inputs: NamespaceShape,
+    skip: t.AbstractSet[str] = frozenset(),
 ) -> list[ast.keyword]:
-    """Bind positional arguments through declared input order, like the explicit keywords."""
+    """Bind positional arguments through the declared input order, skipping fixed inputs.
+
+    A `partial` use binds positionally through the declaration order of the
+    inputs the binding leaves open, so fixed inputs never take a position.
+    """
     if not expression.args:
         keywords = list(expression.keywords)
     else:
-        order: list[str] = [field for field, _ in inputs.fields]
+        order: list[str] = [field for field, _ in inputs.fields if field not in skip]
         if len(expression.args) > len(order):
             msg = (
                 'positional arguments follow declared input order, so extras map to nothing; '
@@ -4814,7 +5299,12 @@ def _wire_after(state: _LoweringState, instance: str, keyword: ast.keyword) -> N
 
 
 def _lower_keywords(
-    state: _LoweringState, instance: str, name: str, inputs: NamespaceShape, keywords: list[ast.keyword]
+    state: _LoweringState,
+    instance: str,
+    name: str,
+    inputs: NamespaceShape,
+    keywords: list[ast.keyword],
+    blocked: t.AbstractSet[str] = frozenset(),
 ) -> dict[str, _CapturedValue]:
     """Wire one call's arguments to literals, references, and ordering edges."""
     given: dict[str, _CapturedValue] = {}
@@ -4837,7 +5327,15 @@ def _lower_keywords(
                 + f'{port!r} is not an input of {name!r}; check the spelling instead'
             )
             _reject(state, node=keyword, reason=msg)
-        _lower_input(state, instance=instance, path=port, expression=keyword.value, shape=shape, given=given)
+        _lower_input(
+            state,
+            instance=instance,
+            path=port,
+            expression=keyword.value,
+            shape=shape,
+            given=given,
+            blocked=blocked,
+        )
     return given
 
 
@@ -4896,14 +5394,15 @@ def _lower_input(
     expression: ast.expr,
     shape: Shape,
     given: dict[str, _CapturedValue],
+    blocked: t.AbstractSet[str] = frozenset(),
 ) -> None:
     """Expand dictionary syntax only for declared fixed input namespaces.
 
     An explicit `None` means absent unless the contract accepts it, so dropped
-    `None` literals read as not provided.
+    `None` literals read as not provided. Blocked paths are already fixed by a
+    `partial` binding, so wiring them again fails; namespace mappings still
+    recurse, so disjoint fields merge and only repeated leaves fail.
     """
-    if isinstance(expression, ast.Constant) and expression.value is None and _drops_none_value(shape):
-        return
     if isinstance(expression, ast.Dict) and isinstance(shape, NamespaceShape):
         _place(given, path, {})
         seen: set[str] = set()
@@ -4927,8 +5426,23 @@ def _lower_input(
                 )
                 _reject(state, node=expression, reason=msg)
             seen.add(name)
-            _lower_input(state, instance=instance, path=f'{path}.{name}', expression=value, shape=child, given=given)
+            _lower_input(
+                state,
+                instance=instance,
+                path=f'{path}.{name}',
+                expression=value,
+                shape=child,
+                given=given,
+                blocked=blocked,
+            )
         return
+    for fixed_path in blocked:
+        if _paths_overlap(path, fixed_path):
+            msg = (
+                'one port takes one value; '
+                + f'`{path}` is fixed by the `partial` and passed at the call; pass it once instead'
+            )
+            _reject(state, node=expression, reason=msg)
     if isinstance(expression, ast.Dict):
         try:
             value = ast.literal_eval(expression)
@@ -5042,6 +5556,12 @@ def _lower_value(
     if allow_call and isinstance(expression, ast.Call):
         return _lower_call(state, expression=expression)
     if isinstance(expression, ast.Name):
+        if expression.id in state.partials:
+            msg = (
+                f'{expression.id!r} binds a `partial`, not a task output; '
+                + 'call it with its remaining inputs instead'
+            )
+            _reject(state, node=expression, reason=msg)
         if expression.id not in state.names:
             msg = (
                 'names only exist after a call or an input introduces them; '

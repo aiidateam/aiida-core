@@ -65,6 +65,7 @@ The graph body supports:
 * ``dict`` literals with string keys as arguments: for namespace ports, such as ``nodes={'text': text}``, and for ``dict`` ports when every value is a literal.
 * ``**bundle`` to spread a namespace-typed name across the ports of a call, see :ref:`topics:workflows:graphs:spreading`.
 * ``after=first`` or ``after=(first, second)`` to wait for earlier calls without passing their values.
+* ``partial`` bindings to fix some inputs of a task or graph once and reuse them for ordinary calls, see :ref:`topics:workflows:graphs:partial`; ``partial`` needs no import and cannot name an input, wire, or binding.
 * A docstring as the first statement.
 
 Every call is assigned to a name, including calls to tasks without outputs; ``return`` and the tests of ``if`` and ``while`` also take inline arithmetic, ordering comparisons, and calls directly.
@@ -303,6 +304,31 @@ An alias reuses one declaration across graphs:
     @graph
     def forwarded_z(bundle: MultiplyAddInputs) -> int:
         return multiply_add(**bundle, z=1)
+
+.. _topics:workflows:graphs:partial:
+
+Partial input bindings
+^^^^^^^^^^^^^^^^^^^^^^
+
+``partial`` binds some inputs of a task or graph without running anything, so one binding serves every use that shares those inputs.
+It needs no import: the bare ``partial`` name is reserved in graph bodies and always binds.
+Each use merges the fixed values with its own arguments into one ordinary placement:
+
+.. code:: python
+
+    @graph
+    def calibrated(x: int, y: int, z: int) -> int:
+        configured = partial(add, y=y)
+        first = configured(x=x)
+        second = configured(x=z)
+        return add(x=first, y=second)
+
+A use takes the remaining inputs by keyword or, positionally, in the declared order of the inputs the binding leaves open: ``configured(item)`` and ``configured(x=item)`` both wire ``x``.
+Bindings compose (``partial(configured, more=wire)``), nest inline (``partial(add, y=y)(x=x)``), and work in branch arms and loop bodies.
+Fixed values capture the declaration-time references, so a later rebinding of the same name cannot change them.
+Fixed inputs bind by keyword only; a positional fixed input, a duplicate or unknown fixed input, a missing required input at the call, or an illegal target (anything that is not a task or graph) fails when the graph is built.
+A namespaced input merges field by field: fixing ``config={'settings': a}`` and calling with ``config={'label': b}`` combines the disjoint leaves, while repeating a leaf still fails.
+A ``partial`` over a nested graph inlines exactly like a direct call of that graph.
 
 Writable task inputs
 --------------------

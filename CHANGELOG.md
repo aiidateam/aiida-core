@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Graph partial input bindings
+
+Graph bodies accept `partial` bindings that fix some inputs of a task or graph once and reuse them for ordinary calls: `configured = partial(add, y=y)` followed by `first = configured(x=x)` places one ordinary `add` task with both inputs wired.
+Bindings compose, nest inline, and work in branch arms and loop bodies; namespaced inputs merge field by field.
+`partial` needs no import and cannot name a graph input, placement, or binding.
+
 ### Data containers
 
 `aiida.orm.DataList` and `aiida.orm.DataDict` store data nodes in ordered sequences and string-keyed mappings, respectively, and can be used as process inputs and outputs.

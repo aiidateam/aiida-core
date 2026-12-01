@@ -996,8 +996,11 @@ def _unwrap_abs_int(value: t.Any) -> int:
 
 def _unwrap_len_list(value: t.Any) -> list[t.Any]:
     """Return a stored list binding for `len`, without checking element types."""
+    from aiida.orm.nodes.data.container import DataList
     from aiida.orm.nodes.data.list import List
 
+    if isinstance(value, DataList):
+        return list(value)
     if isinstance(value, List):
         return value.get_list()
     if type(value) is list:
@@ -1071,6 +1074,15 @@ def _evaluate_builtin(expression: BuiltinCall, scope: Mapping[str, t.Any]) -> t.
         plain = _as_plain_str(value)
         if plain is not None:
             return len(plain)
+        from aiida.orm.nodes.data.container import DataDict as _LenDataDict
+        from aiida.orm.nodes.data.dict import Dict as _LenOrmDict
+
+        if isinstance(value, _LenDataDict):
+            return len(value)
+        if isinstance(value, _LenOrmDict):
+            return len(value.get_dict())
+        if type(value) is dict:
+            return len(value)
         items = _unwrap_len_list(value)
         return len(items)
     if expression.func == 'abs':
@@ -1109,8 +1121,12 @@ def _evaluate_builtin(expression: BuiltinCall, scope: Mapping[str, t.Any]) -> t.
             if isinstance(start, float) and not math.isfinite(start):
                 msg = 'inline `sum()` needs finite numbers; compute non-finite values in a task instead.'
                 raise GraphRuntimeError(msg)
+        from aiida.orm import Float as _SumFloat
+        from aiida.orm import Int as _SumInt
+
         total: int | float = start
-        for index, element in enumerate(values):
+        for index, raw_element in enumerate(values):
+            element = raw_element.value if isinstance(raw_element, (_SumInt, _SumFloat)) else raw_element
             if type(element) is bool or type(element) not in (int, float):
                 msg = f'inline `sum()` item {index} must be a finite `int` or `float`.'
                 raise GraphRuntimeError(msg)

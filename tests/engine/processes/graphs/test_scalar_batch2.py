@@ -299,7 +299,7 @@ def test_len_json_roundtrip() -> None:
     'declaration, message',
     [
         pytest.param(scalar_batch2.reject_len_arity, 'one positional value', id='arity'),
-        pytest.param(scalar_batch2.reject_len_int, 'or `list`', id='int'),
+        pytest.param(scalar_batch2.reject_len_int, 'reads `str`', id='int'),
         pytest.param(scalar_batch2.reject_len_direct, 'cannot return them directly', id='direct'),
     ],
 )

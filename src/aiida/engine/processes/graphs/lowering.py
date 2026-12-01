@@ -2216,28 +2216,33 @@ def _lower_len_operand(
         assert isinstance(reference, _Reference)
         shape = reference.shape
         if not isinstance(shape, LeafShape):
-            msg = '`len()` reads a present `str` or `list`; annotate a single `str` or `list[T]` instead.'
+            msg = '`len()` reads a present `str`, `list`, or `dict`; annotate a single type instead.'
             _reject(state, node=node, reason=msg)
         types = shape.types
         if not types or not shape.required or type(None) in types:
-            msg = '`len()` reads a present `str` or `list`; annotate a single `str` or `list[T]` instead.'
+            msg = '`len()` reads a present `str`, `list`, or `dict`; annotate a single type instead.'
             _reject(state, node=node, reason=msg)
         assert types is not None
         from aiida.orm import Str as _Str
+        from aiida.orm.nodes.data.container import DataDict as _DataDict
+        from aiida.orm.nodes.data.container import DataList as _DataList
+        from aiida.orm.nodes.data.dict import Dict as _Dict
         from aiida.orm.nodes.data.list import List as _List
 
         kinds: set[str] = set()
         for option in types:
             if option is str or (inspect.isclass(option) and issubclass(option, _Str)):
                 kinds.add('str')
-            elif option is list or (inspect.isclass(option) and issubclass(option, _List)):
+            elif option is list or (inspect.isclass(option) and issubclass(option, (_List, _DataList))):
                 kinds.add('list')
+            elif option is dict or (inspect.isclass(option) and issubclass(option, (_Dict, _DataDict))):
+                kinds.add('dict')
             else:
                 name = getattr(option, '__name__', repr(option))
-                msg = f'`len()` reads `str` or `list`, not `{name}`.'
+                msg = f'`len()` reads `str`, `list`, or `dict`, not `{name}`.'
                 _reject(state, node=node, reason=msg)
         if len(kinds) != 1:
-            msg = '`len()` needs one known type per operand; annotate a single `str` or `list[T]` instead.'
+            msg = '`len()` needs one known type per operand; annotate a single type instead.'
             _reject(state, node=node, reason=msg)
         return ref(_capture_wire(captures, reference))
     msg = '`len()` reads a `str` or `list` wire, a `str` literal, or a `str` expression on its own line.'

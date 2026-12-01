@@ -75,7 +75,7 @@ class GraphProcess(Process):
         spec.input(cls._GRAPH, valid_type=Dict)
         # The stored graph supplies the fixed contract for these per-instance ports.
         spec.input_namespace(cls._GRAPH_INPUTS, dynamic=True, required=False)
-        # Per-placement `CalcJob` metadata, keyed by placement name; never routed as graph inputs.
+        # `CalcJob` metadata keyed by call site name, separate from graph inputs.
         spec.input(cls._TASK_METADATA, valid_type=Dict, required=False, is_metadata=False)
         spec.input(cls._BINDING_MUTABILITY_INPUT, valid_type=dict, non_db=True, required=False)
         spec.outputs.dynamic = True
@@ -108,7 +108,7 @@ class GraphProcess(Process):
     def _launch_inputs(
         cls, body: GraphIR, inputs: dict[str, t.Any], task_metadata: Mapping[str, Mapping[str, t.Any]] | None = None
     ) -> dict[str, t.Any]:
-        """Fill graph arguments and stash per-placement `CalcJob` metadata."""
+        """Fill graph arguments and stash `CalcJob` metadata by call site."""
         prepared = _prepare_graph_inputs(body.build_input_namespace(), inputs, body.identifier)
         return {
             cls._GRAPH: Dict(dict=body.to_dict()),
@@ -223,7 +223,7 @@ class GraphProcess(Process):
         return self._body_nodes[key]
 
     def _stored_task_metadata(self) -> dict[str, t.Any]:
-        """Return the launch metadata stashed per placement name."""
+        """Return the launch metadata stored by call site name."""
         stored = self.inputs.get(self._TASK_METADATA, None)
         return stored.get_dict() if stored is not None else {}
 
@@ -268,7 +268,7 @@ class GraphProcess(Process):
     def _build_process_label(self) -> str:
         if self._graph.identifier:
             return self._graph.identifier
-        # Control-flow children carry no identifier; they take the placement name they were dispatched under.
+        # Control-flow children carry no identifier; they take the step name they were dispatched under.
         label = (self.inputs.get('metadata', {}) or {}).get('call_link_label')
         if self.get_parent_calc() is not None and isinstance(label, str) and label:
             return label

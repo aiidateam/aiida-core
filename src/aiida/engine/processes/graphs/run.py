@@ -348,11 +348,11 @@ class GraphRun:
         return output_mutability(
             self.graph.outputs,
             lambda end: select_mutability(
-                self.mutability if end.task is None else self._placement_output_mutability(end.task), end.port
+                self.mutability if end.task is None else self._step_output_mutability(end.task), end.port
             ),
         )
 
-    def _placement_output_mutability(self, name: str) -> BindingMutability:
+    def _step_output_mutability(self, name: str) -> BindingMutability:
         task = self.graph.task(name)
         if isinstance(task, ProcessTask):
             return process_output_mutability(task)
@@ -548,7 +548,7 @@ class GraphRun:
                     continue
                 _place(inputs, target, value)
                 set_binding_mutability(
-                    mutability, target, select_mutability(self._placement_output_mutability(edge.source), source)
+                    mutability, target, select_mutability(self._step_output_mutability(edge.source), source)
                 )
         return inputs, mutability
 

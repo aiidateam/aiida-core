@@ -35,7 +35,7 @@ def plain_add(x: int, y: int) -> int:
 
 @graph
 def chain(x: int, y: int) -> int:
-    """Two whole-result placements."""
+    """Use two calls that return whole results."""
     first = add(x=x, y=y)
     return add(x=first, y=y)
 
@@ -57,7 +57,7 @@ def diamond(x: int) -> int:
 
 @graph
 def ordered(x: int) -> int:
-    """Order a placement with `after`."""
+    """Order a task call with `after`."""
     first = prepare(value=x)
     return add(x=x, y=1, after=first)
 
@@ -71,7 +71,7 @@ def ordered_named(value: int) -> int:
 
 @graph
 def multiple_ordered(x: int) -> int:
-    """Order on two placements at once."""
+    """Order a task after two other calls."""
     first = prepare(value=x)
     second = prepare(value=x)
     return add(x=x, y=1, after=(first, second))
@@ -85,7 +85,7 @@ def labelled(x: int) -> int:
 
 @graph
 def failed(x: int) -> int:
-    """Fail through a broken placement."""
+    """Fail through a broken task call."""
     first = fail_always(x=x)
     return add(x=first, y=1)
 

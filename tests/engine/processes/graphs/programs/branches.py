@@ -81,7 +81,7 @@ def inline_condition(value: int) -> int:
 
 @graph
 def reserved_branch_name(value: int, flag: bool) -> int:
-    """Call a task named like generated branch placements."""
+    """Call a task named like generated branch step names."""
     first = branch_2(value=value)
     if flag:
         chosen = add(x=first, y=1)

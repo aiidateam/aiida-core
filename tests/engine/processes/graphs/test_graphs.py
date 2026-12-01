@@ -638,8 +638,8 @@ def test_task_can_run_without_retrievable_source(monkeypatch: pytest.MonkeyPatch
 
 
 def test_task_after_kwarg_rejected_outside_graphs() -> None:
-    """`after` orders graph placements; direct task calls reject it."""
-    with pytest.raises(GraphError, match='orders placements'):
+    """`after` orders graph steps; direct task calls reject it."""
+    with pytest.raises(GraphError, match='orders graph steps'):
         tasks.add(x=1, y=1, after='x')
 
 
@@ -768,8 +768,8 @@ def test_nested_graph_has_child_workflow_provenance() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-def test_branch_children_carry_placement_labels() -> None:
-    """Branch control children show their placement name instead of a bare class name."""
+def test_branch_children_carry_step_labels() -> None:
+    """Branch control children show their step name instead of a bare class name."""
     _, node = run_get_node(branches.external_choice, value=2, condition=True)
     assert node.is_finished_ok
     calls: dict[str, ProcessNode] = node.base.links.get_outgoing(link_type=LinkType.CALL_WORK).nested()
@@ -778,8 +778,8 @@ def test_branch_children_carry_placement_labels() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-def test_loop_children_carry_placement_labels() -> None:
-    """Loop iterations show their placement name instead of a bare class name."""
+def test_loop_children_carry_step_labels() -> None:
+    """Loop iterations show their step name instead of a bare class name."""
     _, node = run_get_node(loops.countdown, value=2, condition=True)
     assert node.is_finished_ok
     calls: dict[str, ProcessNode] = node.base.links.get_outgoing(link_type=LinkType.CALL_WORK).nested()
@@ -1137,7 +1137,7 @@ def test_calcjob_task_runs_straight_line_graph(aiida_code_installed) -> None:
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_nested_calcjob_graph_forwards_task_metadata(aiida_code_installed) -> None:
-    """Stashed placement metadata reaches `CalcJob` tasks in nested graphs."""
+    """Metadata keyed by call site reaches `CalcJob` tasks in nested graphs."""
     code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')
     outputs, node = run_get_node(calcjobs.add_nested, x=2, y=3, code=code, task_metadata={'add_calc': {'options': {}}})
     assert node.is_finished_ok
@@ -1146,7 +1146,7 @@ def test_nested_calcjob_graph_forwards_task_metadata(aiida_code_installed) -> No
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_calcjob_task_chains_values(aiida_code_installed) -> None:
-    """A downstream `CalcJob` placement consumes the parsed output of another."""
+    """A downstream `CalcJob` call consumes the parsed output of another."""
     code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')
     outputs, node = run_get_node(
         calcjobs.add_twice,
@@ -1165,7 +1165,7 @@ def test_calcjob_task_chains_values(aiida_code_installed) -> None:
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_calcjob_task_missing_metadata_fails_loudly(aiida_code_installed) -> None:
-    """A `CalcJob` placement without launch metadata names the placement."""
+    """Missing `CalcJob` launch metadata produces an error naming the call site."""
     code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')
     with pytest.raises(GraphValidationError, match='task `add_calc` is a `CalcJob` and needs launch metadata'):
         run_get_node(calcjobs.add_single, x=2, y=3, code=code)
@@ -1198,7 +1198,7 @@ def test_graph_metadata_with_nested_mapping_rejects() -> None:
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_standard_metadata_options_pass_through() -> None:
-    """The standard `options` key under `metadata` is not mistaken for placement options."""
+    """The standard `options` key under `metadata` is not mistaken for call site options."""
     launch_inputs = call_programs.chain.get_launch_inputs(x=1, y=2, metadata={'options': {'resources': {}}})
     assert launch_inputs['metadata'] == {'options': {'resources': {}}}
 
@@ -1226,7 +1226,7 @@ def test_workchain_task_runs_straight_line_graph() -> None:
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_workchain_task_chains_values() -> None:
-    """A downstream `WorkChain` placement consumes the output of another."""
+    """A downstream `WorkChain` call consumes the output of another."""
     outputs, node = run_get_node(workchains.add_twice, x=Int(2), y=Int(3))
     assert node.is_finished_ok
     assert outputs['result'].value == 8
@@ -1303,7 +1303,7 @@ def test_is_finished_ok_caches_per_node(monkeypatch: pytest.MonkeyPatch) -> None
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_merge_task_metadata_rejects_non_mapping() -> None:
-    """A non-mapping stash entry fails naming the placement."""
+    """A non-mapping metadata entry produces an error naming the call site."""
     from aiida.engine.processes.graphs.tasks import _merge_task_metadata
 
     task = calcjobs.add_single.build().tasks[0]

@@ -14,6 +14,11 @@ A **binding** records what supplies a value, such as a graph input or an earlier
     prepared = prepare(structure=original)
     return expand(structure=prepared)
 
+``expand(structure=prepared)`` is a **call site**, meaning a particular call in the graph source.
+The assignment to ``prepared`` binds a name to the result of a different call site.
+The compiler lowers each call site to a graph step.
+Branches and loops also become graph steps, but they are not call sites.
+
 In the call to ``expand``, ``structure`` is the input port and ``prepared`` refers to the output of ``prepare``.
 The binding is what lets the compiler wire the two ports together without running either task.
 In ``GraphIR``, routes wire graph inputs to task ports, while dependencies can wire one task's output to another task's input.

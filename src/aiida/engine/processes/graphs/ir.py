@@ -126,7 +126,7 @@ def _close_dynamic(
 ) -> PortNamespace:
     """Return a copy of ``ports`` whose dynamic namespaces hold exactly the declared fields.
 
-    The class spec is shared by every placement, so declared ports go into a copy: a namespace
+    The class spec is shared by every call site, so declared ports go into a copy: a namespace
     receiving new names becomes static, and every other port is kept as is. Solved generic
     outputs narrow matching static leaves instead, when ``narrow`` holds.
     """
@@ -186,7 +186,7 @@ def _static_outputs(process_class: type[Process], declared: NamespaceShape) -> P
 
 
 def _input_ports_at(task: GraphTask, path: str) -> list[t.Any]:
-    """Return the declared ports one placement path resolves to.
+    """Return the declared ports one step path resolves to.
 
     A branch condition is a synthetic port wired outside either side's declared inputs, so it
     resolves to nothing here. A loop condition instead names loop state declared by the body
@@ -582,24 +582,24 @@ class GraphTask(abc.ABC):
 
     @property
     def kind(self) -> _TaskKind:
-        """Return the placement kind."""
+        """Return the step kind."""
         return self.KIND
 
     @abc.abstractmethod
     def input_ports(self) -> tuple[PortNamespace, ...]:
-        """Return the contracts accepted by this placement."""
+        """Return the contracts accepted by this step."""
 
     @abc.abstractmethod
     def output_ports(self) -> PortNamespace:
-        """Return the static outputs produced by this placement."""
+        """Return the static outputs produced by this step."""
 
     def to_dict(self) -> dict[str, t.Any]:
-        """Return the placement without its kind-specific declaration."""
+        """Return the step without its kind-specific declaration."""
         return {'name': self.name, 'kind': self.kind, 'inputs': deepcopy(self.inputs)}
 
     @classmethod
     def from_dict(cls, data: Mapping[str, t.Any]) -> GraphTask:
-        """Rebuild the placement matching the stored kind."""
+        """Rebuild the step matching the stored kind."""
         try:
             common = {'name': data['name'], 'inputs': data.get('inputs', {})}
             kind = data.get('kind')
@@ -643,7 +643,7 @@ class GraphTask(abc.ABC):
 
 @dataclass(frozen=True, kw_only=True)
 class BodyTask(GraphTask):
-    """A placement whose executor is a nested graph template.
+    """A graph step whose executor is a nested graph template.
 
     Closed dispatch in `GraphTask.from_dict` only rebuilds the known kinds;
     subclassing alone does not register a new one. Never instantiated directly.
@@ -669,7 +669,7 @@ class BodyTask(GraphTask):
 
     @override
     def to_dict(self) -> dict[str, t.Any]:
-        """Return the placement with its nested template."""
+        """Return the step with its nested template."""
         return {**super().to_dict(), 'body': self.body.to_dict()}
 
 
@@ -727,7 +727,7 @@ class BranchControl(BodyTask):
 
     @override
     def to_dict(self) -> dict[str, t.Any]:
-        """Return the placement with both side templates and the condition port."""
+        """Return the step with both side templates and the condition port."""
         return {
             **super().to_dict(),
             'condition_port': self.condition_port,
@@ -775,7 +775,7 @@ class ProcessTask(GraphTask):
 
     @override
     def to_dict(self) -> dict[str, t.Any]:
-        """Return the placement with its task declaration."""
+        """Return the step with its task declaration."""
         return {**super().to_dict(), 'spec': self.spec.to_dict()}
 
 
@@ -804,11 +804,11 @@ class GraphIR:
 
     @property
     def task_names(self) -> tuple[str, ...]:
-        """Return the placement names in declaration order."""
+        """Return the step names in declaration order."""
         return tuple(task.name for task in self.tasks)
 
     def task(self, name: str) -> GraphTask:
-        """Return the placement with one name, or raise `KeyError`."""
+        """Return the step with one name, or raise `KeyError`."""
         for task in self.tasks:
             if task.name == name:
                 return task
@@ -896,7 +896,7 @@ class GraphIR:
         return origin.valid_type
 
     def predecessors(self, name: str) -> set[str]:
-        """Return the tasks one placement directly depends on."""
+        """Return the tasks one step directly depends on."""
         return {edge.source for edge in self.dependencies if edge.target == name}
 
     def to_dict(self) -> dict[str, t.Any]:

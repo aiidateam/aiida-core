@@ -49,7 +49,7 @@ def maybe_add(x: int, flag: bool) -> int | None:
 
 @task
 def branch_2(value: int) -> int:
-    """Add one; the name collides with generated branch placements."""
+    """Add one; the name collides with generated branch step names."""
     return value + 1
 
 
@@ -215,7 +215,7 @@ def mismatched_beta(value: int) -> Beta:
 
 @task
 def prepare(value: int) -> None:
-    """Order downstream placements after this one."""
+    """Order downstream tasks after this one."""
     return None
 
 
@@ -251,7 +251,7 @@ def read_flat_count_defaulted(config: FlatSettings = FlatSettings(count=9)) -> i
 
 def unannotated_function(x: int):  # rejected at decoration
     """Reject functions without a return annotation at decoration.
-    Static lowering wires placements against declared outputs, so annotate the
+    Static lowering wires calls using declared outputs, so annotate the
     function or wrap it in an annotated one instead of leaving it dynamic.
     """
     return x

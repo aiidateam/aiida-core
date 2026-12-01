@@ -155,12 +155,12 @@ Task kinds
 
 The ``task`` decorator accepts three kinds of objects:
 
-* **Function**, ``@task``: runs its Python body and records a ``CalcFunctionNode``.
+* **Function**, ``@task``: runs its Python body and records a ``TaskNode``.
 * **CalcJob**, ``add_calc = task(MyCalcJob)``: places a ``CalcJob`` subclass in the graph.
 * **WorkChain**, ``add_chain = task(MyWorkChain)``: places a ``WorkChain`` subclass in the graph.
 
-Each placement is a single task in the graph, with named inputs and a fixed set of outputs.
-At runtime it runs as a child process of the graph.
+Each call site uses a task in the graph, with its own input wiring and a fixed set of outputs.
+When the call site executes, it runs the task as a child process of the graph.
 A work chain keeps its own outline and child processes, so it appears in the provenance as a workflow nested under the graph.
 Task and graph names become link labels in the provenance graph, so they must consist of alphanumerics and underscores and must not start or end with an underscore.
 
@@ -182,14 +182,14 @@ Calls to a ``CalcJob`` task inside a graph pass all inputs except ``metadata``:
         total = add_calc(x=product, y=z, code=code)
         return total.sum
 
-Scheduler options are given at launch under ``task_metadata``, keyed by placement name:
+Scheduler options are given at launch under ``task_metadata``, keyed by call site name:
 
 .. code:: python
 
     run_get_node(multiply_add_calc, x=2, y=3, z=4, code=code, task_metadata={'add_calc': {'options': {...}}})
 
-Every ``CalcJob`` placement needs an entry; a missing one fails the launch with a ``GraphValidationError`` naming the placement.
-Nested graphs receive the same ``task_metadata``, keyed by their inner placement names, so give placements with different options distinct names.
+Every ``CalcJob`` call site needs an entry. A missing entry fails the launch with a ``GraphValidationError`` naming the call site.
+Nested graphs receive the same ``task_metadata``, keyed by their inner call site names, so give call sites with different options distinct names.
 Standard ``metadata`` such as ``label`` applies to the graph process itself.
 
 Static optional inputs, such as a restart folder, need no declaration: wire `None`
@@ -605,7 +605,7 @@ Provenance
 AiiDA records the graph run, the task runs, and their data:
 
 * The graph run is a process node.
-* Each task run is a child process node, with a call link named after its placement in the graph.
+* Each task run is a child process node, with a call link named after its call site in the graph.
 * Each annotated task input and output is a data node linked to the task node.
 
 AiiDA stores plain Python inputs and outputs as nodes automatically; passing an existing node reuses it.

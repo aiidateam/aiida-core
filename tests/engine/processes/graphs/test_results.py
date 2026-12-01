@@ -21,7 +21,7 @@ from aiida.engine import Err, ExitCode, ExitCodeEnum, Ok, Result, task
 from aiida.engine.launch import run_get_node
 from aiida.engine.processes.graphs.ir import BranchControl, GraphIR, ProcessTask, TaskIR
 from aiida.engine.processes.graphs.results import RestartErrors, _error_types, _result_contract
-from aiida.orm import Int, SinglefileData
+from aiida.orm import CalculationNode, Int, SinglefileData, WorkflowNode
 from tests.engine.processes.graphs.programs import results, shelljobs, workchains
 from tests.engine.processes.graphs.programs.results import DivisionErrors, InputErrors
 
@@ -553,12 +553,12 @@ def test_declared_failure_branches(
     outputs, node = run_get_node(declaration, **inputs)
     assert node.is_finished_ok
     assert outputs['result'].value == expected
-    calls = node.base.links.get_outgoing(link_type=LinkType.CALL_CALC).nested()
+    calls = node.base.links.get_outgoing(node_class=CalculationNode, link_type=LinkType.CALL).nested()
     assert len(calls) == 1
     (fallible,) = calls.values()
     assert fallible.exit_status == task_status
     assert set(fallible.outputs) == {task_arm}
-    branches = node.base.links.get_outgoing(link_type=LinkType.CALL_WORK).nested()
+    branches = node.base.links.get_outgoing(node_class=WorkflowNode, link_type=LinkType.CALL).nested()
     assert len(branches) == 1
     (branch,) = branches.values()
     assert branch.is_finished_ok
@@ -657,11 +657,11 @@ def test_single_name_binding_selects_arms(
     outputs, node = run_get_node(results.selected_ratio, **inputs)
     assert node.is_finished_ok
     assert outputs['result'].value == expected
-    calls = node.base.links.get_outgoing(link_type=LinkType.CALL_CALC).nested()
+    calls = node.base.links.get_outgoing(node_class=CalculationNode, link_type=LinkType.CALL).nested()
     assert len(calls) == 1
     (fallible,) = calls.values()
     assert fallible.exit_status == task_status
-    branches = node.base.links.get_outgoing(link_type=LinkType.CALL_WORK).nested()
+    branches = node.base.links.get_outgoing(node_class=WorkflowNode, link_type=LinkType.CALL).nested()
     assert len(branches) == 1
     (branch,) = branches.values()
     assert _placed_call_labels(branch) == {handler}
@@ -669,8 +669,8 @@ def test_single_name_binding_selects_arms(
 
 def _placed_call_labels(node: t.Any) -> set[str]:
     """Return the calc labels placed below a branch, descending into nested branches."""
-    labels = set(node.base.links.get_outgoing(link_type=LinkType.CALL_CALC).nested())
-    nested = node.base.links.get_outgoing(link_type=LinkType.CALL_WORK).nested()
+    labels = set(node.base.links.get_outgoing(node_class=CalculationNode, link_type=LinkType.CALL).nested())
+    nested = node.base.links.get_outgoing(node_class=WorkflowNode, link_type=LinkType.CALL).nested()
     for child in nested.values():
         labels.update(_placed_call_labels(child))
     return labels

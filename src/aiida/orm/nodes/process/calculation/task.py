@@ -14,6 +14,7 @@ from aiida.common.lang import override
 from aiida.common.links import LinkType
 from aiida.orm.nodes.process.calculation.calculation import CalculationNode
 from aiida.orm.nodes.process.process import ProcessNodeLinks
+from aiida.orm.utils.managers import NodeLinksManager
 from aiida.orm.utils.mixins import FunctionCalculationMixin
 
 if t.TYPE_CHECKING:
@@ -41,3 +42,9 @@ class TaskNode(FunctionCalculationMixin, CalculationNode):
     """Record the execution of a function-backed task."""
 
     _CLS_NODE_LINKS = TaskNodeLinks
+
+    @property
+    @override
+    def inputs(self) -> NodeLinksManager:
+        """Return the task's input ports, excluding implicit container member dependencies."""
+        return NodeLinksManager(node=self, link_type=LinkType.INPUT, incoming=True)

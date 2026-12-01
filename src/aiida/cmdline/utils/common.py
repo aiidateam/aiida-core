@@ -206,16 +206,16 @@ def get_node_info(node: orm.Node, include_summary: bool = True) -> str:
     :return: a string summary of the node including a description of all its links and log messages
     """
     from aiida import orm
-    from aiida.common.links import LinkType
+    from aiida.common.links import CALL_LINK_TYPES, INPUT_LINK_TYPES, LinkType
 
     if include_summary:
         result = get_node_summary(node)
     else:
         result = ''
 
-    nodes_caller = node.base.links.get_incoming(link_type=(LinkType.CALL_CALC, LinkType.CALL_WORK))
-    nodes_called = node.base.links.get_outgoing(link_type=(LinkType.CALL_CALC, LinkType.CALL_WORK))
-    nodes_input = node.base.links.get_incoming(link_type=(LinkType.INPUT_CALC, LinkType.INPUT_WORK))
+    nodes_caller = node.base.links.get_incoming(link_type=CALL_LINK_TYPES)
+    nodes_called = node.base.links.get_outgoing(link_type=CALL_LINK_TYPES)
+    nodes_input = node.base.links.get_incoming(link_type=INPUT_LINK_TYPES)
     nodes_output = node.base.links.get_outgoing(link_type=(LinkType.CREATE, LinkType.RETURN))
 
     if nodes_input:

@@ -19,6 +19,7 @@ from graphviz import Digraph, escape, nohtml
 
 from aiida import orm
 from aiida.common import LinkType
+from aiida.common.links import INPUT_LINK_TYPES
 from aiida.manage import get_manager
 from aiida.orm.utils.links import LinkPair
 from aiida.tools.graph.graph_traversers import traverse_graph
@@ -47,6 +48,8 @@ def default_link_styles(link_pair: LinkPair, add_label: bool, add_type: bool) ->
     :param add_type: include link type
     """
     style = {
+        LinkType.INPUT: {'style': 'solid', 'color': '#000000'},
+        LinkType.CALL: {'style': 'dotted', 'color': '#000000'},
         LinkType.INPUT_CALC: {
             'style': 'solid',
             'color': '#000000',  # black
@@ -511,6 +514,8 @@ class Graph:
             link_types_list = [
                 LinkType.CREATE,
                 LinkType.RETURN,
+                LinkType.INPUT,
+                LinkType.CALL,
                 LinkType.INPUT_CALC,
                 LinkType.INPUT_WORK,
                 LinkType.CALL_CALC,
@@ -696,7 +701,7 @@ class Graph:
                 max_iterations=1,
                 get_links=True,
                 backend=self.backend,
-                links_backward=[LinkType.INPUT_WORK, LinkType.INPUT_CALC],
+                links_backward=INPUT_LINK_TYPES,
             )
             traversed_graph['nodes'] = traversed_graph['nodes'].union(traversed_outputs['nodes'])
             traversed_graph['links'] = (traversed_graph['links'] or set()).union(traversed_outputs['links'] or set())

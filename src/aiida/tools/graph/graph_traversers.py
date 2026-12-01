@@ -140,6 +140,8 @@ def get_nodes_export(
     :param get_links:
         Pass True to also return the links between all nodes (found + initial).
 
+    :param input_forward: will traverse INPUT links in the forward direction.
+    :param call_backward: will traverse CALL links in the backward direction.
     :param input_calc_forward: will traverse INPUT_CALC links in the forward direction.
     :param create_backward: will traverse CREATE links in the backward direction.
     :param return_backward: will traverse RETURN links in the backward direction.
@@ -171,6 +173,10 @@ def validate_traversal_rules(
     ready to be used.
 
     :param ruleset: Ruleset template used to validate the set of rules.
+    :param input_backward: will traverse INPUT links in the backward direction.
+    :param call_forward: will traverse CALL links in the forward direction.
+    :param input_forward: will traverse INPUT links in the forward direction.
+    :param call_backward: will traverse CALL links in the backward direction.
     :param input_calc_forward: will traverse INPUT_CALC links in the forward direction.
     :param input_calc_backward: will traverse INPUT_CALC links in the backward direction.
     :param create_forward: will traverse CREATE links in the forward direction.

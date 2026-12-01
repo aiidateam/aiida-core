@@ -22,6 +22,7 @@ import yaml
 
 from aiida import orm
 from aiida.common import LinkType, timezone
+from aiida.common.links import CALL_LINK_TYPES
 from aiida.common.log import AIIDA_LOGGER
 from aiida.orm.utils import LinkTriple
 from aiida.tools._dumping.config import DumpMode
@@ -202,9 +203,7 @@ class ProcessDumpExecutor:
 
         # Case 2: Target path is DIFFERENT from primary logged path
         is_calc_node = isinstance(process_node, orm.CalculationNode)
-        is_sub_process = (
-            len(process_node.base.links.get_incoming(link_type=(LinkType.CALL_CALC, LinkType.CALL_WORK)).all()) > 0
-        )
+        is_sub_process = len(process_node.base.links.get_incoming(link_type=CALL_LINK_TYPES).all()) > 0
 
         # Option A: Symlink Calculation
         if self.config.symlink_calcs and is_calc_node:
@@ -503,7 +502,9 @@ class NodeRepoIoDumper:
 
         # Dump the node_inputs (linked Data nodes)
         if self.config.include_inputs:
-            input_links = calculation_node.base.links.get_incoming(link_type=LinkType.INPUT_CALC).all()
+            input_links = calculation_node.base.links.get_incoming(
+                link_type=(LinkType.INPUT_CALC, LinkType.INPUT)
+            ).all()
             if input_links:
                 input_path = output_path / io_dump_mapping.inputs
                 self._dump_calculation_io_files(
@@ -586,7 +587,7 @@ class WorkflowWalker:
             (could be top-level or sub-workflow)
         :param output_path: Dumping target output path
         """
-        called_links = workflow_node.base.links.get_outgoing(link_type=(LinkType.CALL_CALC, LinkType.CALL_WORK)).all()
+        called_links = workflow_node.base.links.get_outgoing(link_type=CALL_LINK_TYPES).all()
         # Sort by `ctime`
         called_links = sorted(called_links, key=lambda link_triple: link_triple.node.ctime)
 

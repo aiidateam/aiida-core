@@ -16,7 +16,7 @@ from pathlib import Path
 
 from aiida.common import exceptions
 from aiida.common.lang import classproperty
-from aiida.common.links import LinkType
+from aiida.common.links import CALL_LINK_TYPES, INPUT_LINK_TYPES, LinkType
 from aiida.common.processes import ProcessState
 from aiida.orm.nodes.caching import NodeCaching
 from aiida.orm.nodes.data.container import DataContainer
@@ -53,9 +53,7 @@ class ProcessNodeCaching(NodeCaching):
 
     def _has_container_inputs(self) -> bool:
         """Return whether the process has a container among its stored or pending inputs."""
-        inputs = self._node.base.links.get_incoming(
-            link_type=(LinkType.INPUT_CALC, LinkType.INPUT_WORK), include_container_members=False
-        )
+        inputs = self._node.base.links.get_incoming(link_type=INPUT_LINK_TYPES, include_container_members=False)
         return any(isinstance(entry.node, DataContainer) for entry in inputs)
 
     @property
@@ -117,7 +115,7 @@ class ProcessNodeCaching(NodeCaching):
                         ignore_errors=not isinstance(entry.node, DataContainer)
                     )
                     for entry in self._node.base.links.get_incoming(
-                        link_type=(LinkType.INPUT_CALC, LinkType.INPUT_WORK), include_container_members=False
+                        link_type=INPUT_LINK_TYPES, include_container_members=False
                     )
                     if entry.link_label not in self._hash_ignored_inputs
                 }
@@ -302,9 +300,7 @@ class ProcessNode(Sealable, Node):
         :return: `~aiida.engine.processes.builder.ProcessBuilder` instance
         """
         builder = self.process_class.get_builder()
-        inputs = self.base.links.get_incoming(
-            link_type=(LinkType.INPUT_CALC, LinkType.INPUT_WORK), include_container_members=False
-        ).nested()
+        inputs = self.base.links.get_incoming(link_type=INPUT_LINK_TYPES, include_container_members=False).nested()
         self.recursive_merge(inputs, self.get_metadata_inputs() or {})
         builder._update(inputs)
         return builder
@@ -680,7 +676,7 @@ class ProcessNode(Sealable, Node):
 
         :returns: list of process nodes called by this process
         """
-        return self.base.links.get_outgoing(link_type=(LinkType.CALL_CALC, LinkType.CALL_WORK)).all_nodes()
+        return self.base.links.get_outgoing(link_type=CALL_LINK_TYPES).all_nodes()
 
     @property
     def called_descendants(self) -> list[ProcessNode]:
@@ -703,7 +699,7 @@ class ProcessNode(Sealable, Node):
         :returns: process node that called this process node instance or None
         """
         try:
-            caller = self.base.links.get_incoming(link_type=(LinkType.CALL_CALC, LinkType.CALL_WORK)).one().node
+            caller = self.base.links.get_incoming(link_type=CALL_LINK_TYPES).one().node
         except ValueError:
             return None
         return caller

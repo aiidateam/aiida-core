@@ -21,11 +21,17 @@ class LinkType(Enum):
 
     CREATE = 'create'
     RETURN = 'return'
+    INPUT = 'input'
+    CALL = 'call'
     INPUT_CALC = 'input_calc'
     INPUT_WORK = 'input_work'
     CALL_CALC = 'call_calc'
     CALL_WORK = 'call_work'
     CONTAINS = 'contains'  # Stored as a membership edge, not in db_dblink.
+
+
+INPUT_LINK_TYPES = (LinkType.INPUT, LinkType.INPUT_CALC, LinkType.INPUT_WORK)
+CALL_LINK_TYPES = (LinkType.CALL, LinkType.CALL_CALC, LinkType.CALL_WORK)
 
 
 GraphTraversalRule = namedtuple('GraphTraversalRule', ['link_type', 'direction', 'toggleable', 'default'])
@@ -47,6 +53,10 @@ class GraphTraversalRules(Enum):
     """Graph traversal rules when deleting or exporting nodes."""
 
     DEFAULT = {
+        'input_forward': GraphTraversalRule(LinkType.INPUT, 'forward', True, False),
+        'input_backward': GraphTraversalRule(LinkType.INPUT, 'backward', True, False),
+        'call_forward': GraphTraversalRule(LinkType.CALL, 'forward', True, False),
+        'call_backward': GraphTraversalRule(LinkType.CALL, 'backward', True, False),
         'input_calc_forward': GraphTraversalRule(LinkType.INPUT_CALC, 'forward', True, False),
         'input_calc_backward': GraphTraversalRule(LinkType.INPUT_CALC, 'backward', True, False),
         'create_forward': GraphTraversalRule(LinkType.CREATE, 'forward', True, False),
@@ -62,6 +72,10 @@ class GraphTraversalRules(Enum):
     }
 
     DELETE = {
+        'input_forward': GraphTraversalRule(LinkType.INPUT, 'forward', False, True),
+        'input_backward': GraphTraversalRule(LinkType.INPUT, 'backward', False, False),
+        'call_forward': GraphTraversalRule(LinkType.CALL, 'forward', True, True),
+        'call_backward': GraphTraversalRule(LinkType.CALL, 'backward', False, True),
         'input_calc_forward': GraphTraversalRule(LinkType.INPUT_CALC, 'forward', False, True),
         'input_calc_backward': GraphTraversalRule(LinkType.INPUT_CALC, 'backward', False, False),
         'create_forward': GraphTraversalRule(LinkType.CREATE, 'forward', True, True),
@@ -77,6 +91,10 @@ class GraphTraversalRules(Enum):
     }
 
     EXPORT = {
+        'input_forward': GraphTraversalRule(LinkType.INPUT, 'forward', True, False),
+        'input_backward': GraphTraversalRule(LinkType.INPUT, 'backward', False, True),
+        'call_forward': GraphTraversalRule(LinkType.CALL, 'forward', False, True),
+        'call_backward': GraphTraversalRule(LinkType.CALL, 'backward', True, True),
         'contains_forward': GraphTraversalRule(LinkType.CONTAINS, 'forward', True, False),
         'contains_backward': GraphTraversalRule(LinkType.CONTAINS, 'backward', False, True),
         'input_calc_forward': GraphTraversalRule(LinkType.INPUT_CALC, 'forward', True, False),

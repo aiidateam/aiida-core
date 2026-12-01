@@ -137,8 +137,8 @@ def validate_link(
     :raise TypeError: if `source` or `target` is not a Node instance, or `link_type` is not a `LinkType` enum
     :raise ValueError: if the proposed link is invalid
     """
-    from aiida.common.links import LinkType, validate_link_label
-    from aiida.orm import CalculationNode, Data, Node, WorkflowNode
+    from aiida.common.links import CALL_LINK_TYPES, LinkType, validate_link_label
+    from aiida.orm import CalculationNode, Data, GraphNode, Node, TaskNode, WorkflowNode
 
     type_check(link_type, LinkType, f'link_type should be a LinkType enum but got: {type(link_type)}')
     type_check(source, Node, f'source should be a `Node` but got: {type(source)}')
@@ -172,6 +172,8 @@ def validate_link(
     # type can be defined, as long as the link label is unique for the sub set of links of that type. Finally, for
     # `unique_triple` the triple of node, link type and link label has to be unique.
     link_mapping: dict[LinkType, tuple[tuple[type[Node], ...], tuple[type[Node], ...], str, str]] = {
+        LinkType.INPUT: ((Data,), (TaskNode, GraphNode), 'unique_triple', 'unique_pair'),
+        LinkType.CALL: ((WorkflowNode,), (CalculationNode, WorkflowNode), 'unique_triple', 'unique'),
         LinkType.CALL_CALC: ((WorkflowNode,), (CalculationNode,), 'unique_triple', 'unique'),
         LinkType.CALL_WORK: ((WorkflowNode,), (WorkflowNode,), 'unique_triple', 'unique'),
         LinkType.CREATE: ((CalculationNode,), (Data,), 'unique_pair', 'unique'),
@@ -182,7 +184,12 @@ def validate_link(
 
     type_source, type_target, outdegree, indegree = link_mapping[link_type]
 
-    if not isinstance(source, type_source) or not isinstance(target, type_target):
+    modern_caller = isinstance(source, GraphNode)
+    modern_target = isinstance(target, (TaskNode, GraphNode))
+    invalid_input = link_type in (LinkType.INPUT_CALC, LinkType.INPUT_WORK) and modern_target
+    invalid_call = link_type in CALL_LINK_TYPES and ((link_type is LinkType.CALL) != (modern_caller or modern_target))
+
+    if invalid_input or invalid_call or not isinstance(source, type_source) or not isinstance(target, type_target):
         msg = f'cannot add a {link_type} link from {type(source)} to {type(target)}'
         raise ValueError(msg)
 
@@ -213,7 +220,8 @@ def validate_link(
         raise ValueError(msg)
 
     # If the indegree is `unique` there cannot already be any other incoming links of that type
-    if indegree == 'unique' and target.base.links.get_incoming(link_type=link_type, only_uuid=True).all():
+    incoming_types = CALL_LINK_TYPES if link_type in CALL_LINK_TYPES else link_type
+    if indegree == 'unique' and target.base.links.get_incoming(link_type=incoming_types, only_uuid=True).all():
         msg = f'node<{target.uuid}> already has an incoming {link_type} link'
         raise ValueError(msg)
 

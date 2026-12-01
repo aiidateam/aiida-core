@@ -7,7 +7,7 @@ import typing as t
 from aiida.common import exceptions
 from aiida.common.escaping import escape_for_sql_like, sql_string_match
 from aiida.common.lang import type_check
-from aiida.common.links import CONTAINER_MEMBER_LINK_PREFIX, LinkType
+from aiida.common.links import CONTAINER_MEMBER_LINK_PREFIX, INPUT_LINK_TYPES, LinkType
 from aiida.orm.querybuilder import QueryBuilder
 from aiida.orm.utils.links import LinkManager, LinkTriple
 
@@ -82,7 +82,7 @@ class NodeLinks:
         validate_link(source, self._node, link_type, link_label, backend=self._node.backend)
 
         # Check if the proposed link would introduce a cycle in the graph following ancestor/descendant rules
-        if link_type in [LinkType.CREATE, LinkType.INPUT_CALC, LinkType.INPUT_WORK]:
+        if link_type in (LinkType.CREATE, *INPUT_LINK_TYPES):
             builder = (
                 QueryBuilder(backend=self._node.backend)
                 .append(Node, filters={'id': self._node.pk}, tag='parent')

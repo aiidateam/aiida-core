@@ -682,6 +682,39 @@ def test_rewriting_keeps_only_the_current_checkpoint(
     assert persister.load_checkpoint(live.pid)['_pid'] == live.pid
 
 
+def test_resaving_restores_a_missing_checkpoint_file(
+    persister: AiidaCheckpointPersister, make_process: Callable[..., Process]
+):
+    """A file lost after its reference was stored is rewritten on the next save."""
+    live = make_process()
+    before = checkpoint_files()
+    persister.save_checkpoint(live)
+    digest = checkpoint_digest(live.node)
+    path = checkpoint_directory() / f'{live.node.uuid}-{digest}.pkl'
+    path.unlink()
+    assert checkpoint_files() == before
+
+    persister.save_checkpoint(live)
+    assert checkpoint_digest(live.node) == digest
+    assert checkpoint_files() - before == {path.name}
+
+
+def test_resaving_rewrites_a_corrupted_checkpoint_file(
+    persister: AiidaCheckpointPersister, make_process: Callable[..., Process]
+):
+    """A file with unreadable bytes and a matching reference is rewritten on the next save."""
+    live = make_process()
+    persister.save_checkpoint(live)
+    digest = checkpoint_digest(live.node)
+    path = checkpoint_directory() / f'{live.node.uuid}-{digest}.pkl'
+    path.write_bytes(b'not a checkpoint')
+
+    persister.save_checkpoint(live)
+
+    assert persister.load_checkpoint(live.pid)['_pid'] == live.pid
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == checkpoint_digest(live.node)
+
+
 def test_deleting_the_checkpoint_drops_the_checkpoint_file(
     persister: AiidaCheckpointPersister, make_process: Callable[..., Process]
 ):

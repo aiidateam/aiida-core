@@ -19,11 +19,11 @@ def arithmetic_expression(value: int) -> int:
     return add(x=value / 1, y=2)
 
 
-# rejected at lowering: every value needs a producing task.
+# rejected at lowering: conversions never run inline.
 @graph
 def fstring_argument(value: int) -> int:
-    """Format a string inline; every value needs a producing task."""
-    return add(x=value, y=f'{value}')
+    """Format with a conversion inline; conversions never run inline."""
+    return add(x=value, y=f'{value!r}')
 
 
 # rejected at lowering: literals must be finite JSON.

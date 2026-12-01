@@ -88,10 +88,10 @@ def test_nesting_and_mixed_types_run(declaration, inputs, expected) -> None:
     'declaration, message',
     [
         pytest.param(inline_expressions.reject_bool, '`bool` values do not support', id='bool'),
-        pytest.param(inline_expressions.reject_str, 'not `str`', id='str'),
+        pytest.param(inline_expressions.reject_str, 'concatenates `str` with `str` only', id='str'),
         pytest.param(inline_expressions.reject_nullable, 'nullable', id='nullable'),
-        pytest.param(inline_expressions.reject_unknown, 'known `int` or `float`', id='unknown'),
-        pytest.param(inline_expressions.reject_mixed_types, 'not `str`', id='incompatible'),
+        pytest.param(inline_expressions.reject_unknown, 'known `int`, `float`, or `bool`', id='unknown'),
+        pytest.param(inline_expressions.reject_mixed_types, 'concatenates `str` with `str` only', id='incompatible'),
         pytest.param(inline_expressions.reject_div, 'cannot feed', id='div'),
         pytest.param(inline_expressions.reject_pow, 'powers', id='pow'),
         pytest.param(inline_expressions.reject_nested_call, 'on its own line first', id='nested-call'),

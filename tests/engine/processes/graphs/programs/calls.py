@@ -171,9 +171,9 @@ def recursive_call(value: int) -> int:
 # rejected at lowering: built-ins cannot run here.
 @graph
 def builtin_call(values: list[int]) -> int:
-    """Call a built-in; built-ins cannot run here."""
-    count = len(values)
-    return add(x=count, y=1)
+    """Call an unsupported built-in; built-ins cannot run here."""
+    ordered = sorted(values)
+    return add(x=ordered[0], y=1)
 
 
 # rejected at lowering: calls resolve to declared names.

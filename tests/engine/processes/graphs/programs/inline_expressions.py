@@ -100,8 +100,8 @@ def orm_mixed(x: Int, y: Float) -> float:
 
 @graph
 def reject_bool(flag: bool) -> int:
-    """Booleans do not support inline arithmetic."""
-    return add(x=flag + 1, y=0)
+    """Booleans support only `+` with `int`; other operators stay in tasks."""
+    return add(x=flag - 1, y=0)
 
 
 @graph

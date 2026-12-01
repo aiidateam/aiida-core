@@ -303,6 +303,26 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
             id='branch-declared-false',
         ),
         pytest.param(workchains.forward_declared, {'x': 2, 'y': 3}, {'result': 11}, id='forward-declared'),
+        pytest.param(branches.early_return, {'value': 2, 'flag': True}, {'result': 3}, id='early-return-taken'),
+        pytest.param(branches.early_return, {'value': 2, 'flag': False}, {'result': 4}, id='early-return-fallthrough'),
+        pytest.param(
+            branches.early_return_both, {'value': 2, 'flag': True}, {'result': 3}, id='early-return-both-taken'
+        ),
+        pytest.param(
+            branches.early_return_both, {'value': 2, 'flag': False}, {'result': 4}, id='early-return-both-else'
+        ),
+        pytest.param(
+            branches.early_return_chain,
+            {'value': 2, 'first': False, 'second': True},
+            {'result': 4},
+            id='early-return-elif',
+        ),
+        pytest.param(
+            branches.early_return_chain,
+            {'value': 2, 'first': False, 'second': False},
+            {'result': 5},
+            id='early-return-else',
+        ),
     ],
 )
 @pytest.mark.parametrize('serialized', [pytest.param(False, id='declaration'), pytest.param(True, id='serialized')])

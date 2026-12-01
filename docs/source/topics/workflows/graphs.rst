@@ -627,6 +627,19 @@ Code after a jump in the same block runs only when the jump was not taken, so fr
 A lone ``break`` or ``continue`` in the taken arm may guard the work that follows it, but a lone jump in the ``else`` arm asks the author to test the exit first instead.
 A jump with no enclosing ``while`` or ``for`` is a Python syntax error, and loops take no ``else``.
 
+A branch arm may end with ``return`` to exit the graph early, instead of binding a name for a final ``return``:
+
+.. code:: python
+
+    @graph
+    def choose(x: int, flag: bool) -> int:
+        if flag:
+            return add(x=x, y=1)
+        return add(x=x, y=2)
+
+The taken arm (or every arm, down an ``elif`` chain) binds one shared return wire behind the scenes, so the other side still returns once: test the exit in the taken arm, with a single ``return`` after the ``if`` for the other side, or return from every arm.
+Anything around a return — code after it, longer trails, mappings, or returns inside loops — keeps its rejection: bind a result and return after the loop instead.
+
 Explicit ordering
 -----------------
 

@@ -499,6 +499,7 @@ def _lower_function(state: _LoweringState) -> GraphIR:
     if statements and isinstance(statements[0], ast.Expr) and isinstance(statements[0].value, ast.Constant):
         if isinstance(statements[0].value.value, str):
             statements = statements[1:]
+    statements = _desugar_early_returns(state, statements, _fresh_wire(state, 'early_return'))
     if not statements or not isinstance(statements[-1], ast.Return):
         msg = (
             f'{state.key}: the final return declares the graph outputs, so without it the graph promises nothing; '
@@ -3547,6 +3548,11 @@ def _lower_loop(state: _LoweringState, statement: ast.While, *, jump_flags: tupl
     """Lower a while statement to a resumable loop control task."""
     body: list[ast.stmt] = list(statement.body)
     test: ast.expr = statement.test
+    if _find_loop_return(body, into_loops=False) is not None:
+        found = _find_loop_return(body, into_loops=False)
+        assert found is not None
+        msg = '`return` inside a loop body is not supported yet; bind a result and return after the loop instead'
+        _reject(state, node=found, reason=msg)
     brk: str | None
     cont: str | None
     if jump_flags is None:
@@ -4117,6 +4123,204 @@ def _rewrite_loop_jumps(
     state.names[cont] = _place_expression(state, expression=literal(False), captures={}, kind=bool)
     rewritten, _, _ = _xform_block(state, body, brk=brk, cont=cont)
     return rewritten, brk, cont
+
+
+def _holds_branch_return(arm: list[ast.stmt]) -> bool:
+    """Return whether a branch arm holds a `return` outside any nested loop."""
+    for node in arm:
+        if isinstance(node, ast.Return):
+            return True
+        if isinstance(node, ast.If) and (_holds_branch_return(node.body) or _holds_branch_return(node.orelse)):
+            return True
+    return False
+
+
+def _find_loop_return(statements: list[ast.stmt], *, into_loops: bool = True) -> ast.Return | None:
+    """Return the first `return` nested in a loop body, or `None`.
+
+    Nested function bodies keep their own returns. Without `into_loops`, nested loops
+    stay out too, since each reports its own location when it lowers.
+    """
+    for statement in statements:
+        if isinstance(statement, ast.Return):
+            return statement
+        if isinstance(statement, ast.If):
+            found = _find_loop_return(statement.body, into_loops=into_loops) or _find_loop_return(
+                statement.orelse, into_loops=into_loops
+            )
+            if found is not None:
+                return found
+        elif into_loops and isinstance(statement, (ast.While, ast.For, ast.AsyncFor)):
+            found = _find_loop_return(statement.body, into_loops=into_loops)
+            if found is not None:
+                return found
+    return None
+
+
+def _arm_exit(arm: list[ast.stmt]) -> t.Literal['return', 'flow', 'unsupported']:
+    """Classify how a branch arm ends: by returning, by flowing on, or neither cleanly.
+
+    Loops stay opaque here: a return inside one reports the loop gap when the loop
+    lowers, instead of shaping the arm around it.
+    """
+    if not arm:
+        return 'flow'
+    if len(arm) == 1 and isinstance(arm[0], ast.Return):
+        return 'return'
+    if len(arm) == 1 and isinstance(arm[0], ast.If):
+        taken = _arm_exit(arm[0].body)
+        skipped = _arm_exit(arm[0].orelse)
+        if taken == 'unsupported' or skipped == 'unsupported':
+            return 'unsupported'
+        if taken == 'return' and skipped == 'return':
+            return 'return'
+        if taken == 'flow' and skipped == 'flow':
+            return 'flow'
+        return 'unsupported'
+    for node in arm:
+        if isinstance(node, ast.Return):
+            return 'unsupported'
+        if isinstance(node, ast.If) and (_holds_branch_return(node.body) or _holds_branch_return(node.orelse)):
+            return 'unsupported'
+    return 'flow'
+
+
+def _bind_arm_returns(state: _LoweringState, arm: list[ast.stmt], ret: str) -> list[ast.stmt]:
+    """Rewrite an exiting arm to bind the shared return wire instead."""
+    assert len(arm) == 1
+    (only,) = arm
+    if isinstance(only, ast.Return):
+        if only.value is None:
+            msg = (
+                'graphs only pass along existing nodes, so a bare return with no value names nothing; '
+                + 'return must use task outputs, graph inputs, or mappings of them'
+            )
+            _reject(state, node=only, reason=msg)
+        assert only.value is not None
+        if isinstance(only.value, ast.Dict):
+            msg = (
+                'an early `return` names one value per arm, so a mapping would hide which is which; '
+                + 'bind the fields first and return the mapping once at the end instead'
+            )
+            _reject(state, node=only.value, reason=msg)
+        binding = ast.Assign(targets=[ast.Name(id=ret, ctx=ast.Store())], value=only.value)
+        ast.copy_location(binding, only)
+        ast.fix_missing_locations(binding)
+        return [binding]
+    assert isinstance(only, ast.If)
+    taken = _bind_arm_returns(state, only.body, ret)
+    orelse = _bind_arm_returns(state, only.orelse, ret)
+    nested = ast.If(test=only.test, body=taken, orelse=orelse)
+    ast.copy_location(nested, only)
+    ast.fix_missing_locations(nested)
+    return [nested]
+
+
+def _desugar_early_returns(state: _LoweringState, statements: list[ast.stmt], ret: str) -> list[ast.stmt]:
+    """Rewrite top-level branch-arm early returns to bindings of one return wire.
+
+    An `if` whose taken arm returns (or every arm returns) binds the shared wire
+    instead, and a single following `return` joins it as the other side; the caller
+    appends the final `return` of the wire. Anything else around a return — code
+    after it, longer trails, or returns nested any deeper — keeps its rejection,
+    since branch arms hold one statement and loops exit through their condition.
+    """
+    out: list[ast.stmt] = []
+    index = 0
+    while index < len(statements):
+        statement = statements[index]
+        if isinstance(statement, ast.Return):
+            if index != len(statements) - 1:
+                msg = 'code after `return` never runs; end the graph there instead'
+                _reject(state, node=statements[index + 1], reason=msg)
+            out.append(statement)
+            return out
+        if not isinstance(statement, ast.If):
+            if (
+                isinstance(statement, (ast.While, ast.For, ast.AsyncFor))
+                and _find_loop_return(statement.body, into_loops=False) is not None
+            ):
+                found = _find_loop_return(statement.body, into_loops=False)
+                assert found is not None
+                msg = (
+                    '`return` inside a loop body is not supported yet; '
+                    + 'bind a result and return after the loop instead'
+                )
+                _reject(state, node=found, reason=msg)
+            out.append(statement)
+            index += 1
+            continue
+        taken_exit = _arm_exit(statement.body)
+        skipped_exit = _arm_exit(statement.orelse)
+        if taken_exit == 'flow' and skipped_exit == 'flow':
+            out.append(statement)
+            index += 1
+            continue
+        if 'unsupported' in (taken_exit, skipped_exit):
+            msg = (
+                'an early `return` must end its branch arm directly, with at most one `return` '
+                + 'following the `if` for the other side; restructure the arms instead'
+            )
+            _reject(state, node=statement, reason=msg)
+        trailer = statements[index + 1 :]
+        if taken_exit == 'return' and skipped_exit == 'return':
+            if trailer:
+                msg = 'both sides return, so the code after the `if` never runs; end the graph there instead'
+                _reject(state, node=trailer[0], reason=msg)
+            out.append(
+                ast.If(
+                    test=statement.test,
+                    body=_bind_arm_returns(state, statement.body, ret),
+                    orelse=_bind_arm_returns(state, statement.orelse, ret),
+                )
+            )
+            ast.copy_location(out[-1], statement)
+            ast.fix_missing_locations(out[-1])
+            final = ast.Return(value=ast.Name(id=ret, ctx=ast.Load()))
+            ast.copy_location(final, statement)
+            out.append(final)
+            return out
+        if taken_exit == 'flow':
+            msg = (
+                'only the taken arm of an `if` can return early; '
+                + 'test the exit first instead, like `if done: return ...`, with one `return` after the `if`'
+            )
+            _reject(state, node=statement, reason=msg)
+        if statement.orelse:
+            msg = (
+                'an early `return` leaves one following `return` for the other side; '
+                + 'move the rest into an `else` arm that returns too'
+            )
+            _reject(state, node=statement, reason=msg)
+        if not trailer:
+            msg = 'an early `return` still needs the other side to return; end the graph with a return instead'
+            _reject(state, node=statement, reason=msg)
+        if len(trailer) != 1 or not isinstance(trailer[0], ast.Return):
+            msg = (
+                'an early `return` leaves one following `return` for the other side; '
+                + 'move the rest into an `else` arm that returns too'
+            )
+            _reject(state, node=trailer[0] if trailer else statement, reason=msg)
+        assert len(trailer) == 1 and isinstance(trailer[0], ast.Return)
+        (following,) = trailer
+        if following.value is None or isinstance(following.value, ast.Dict):
+            msg = (
+                'graphs only pass along existing nodes, so a bare return with no value names nothing; '
+                + 'return must use task outputs, graph inputs, or mappings of them'
+            )
+            _reject(state, node=following, reason=msg)
+        assert following.value is not None and not isinstance(following.value, ast.Dict)
+        other = ast.Assign(targets=[ast.Name(id=ret, ctx=ast.Store())], value=following.value)
+        ast.copy_location(other, following)
+        ast.fix_missing_locations(other)
+        branch = ast.If(test=statement.test, body=_bind_arm_returns(state, statement.body, ret), orelse=[other])
+        ast.copy_location(branch, statement)
+        ast.fix_missing_locations(branch)
+        out.append(branch)
+        final = ast.Return(value=ast.Name(id=ret, ctx=ast.Load()))
+        ast.copy_location(final, statement)
+        out.append(final)
+        return out
 
 
 def _walk_region(statements: list[ast.stmt]) -> Iterator[ast.AST]:

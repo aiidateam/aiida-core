@@ -270,13 +270,87 @@ def walrus_condition(value: int, flag: bool) -> int:
     return chosen
 
 
-# rejected at lowering: graphs declare one output at the end.
 @graph
 def early_return(value: int, flag: bool) -> int:
-    """Return from a branch; graphs declare one output at the end."""
+    """Return early from the taken arm; the other side returns after the `if`."""
     if flag:
         return add(x=value, y=1)
     return add(x=value, y=2)
+
+
+@graph
+def early_return_both(value: int, flag: bool) -> int:
+    """Return early from both arms; each side binds the shared return wire."""
+    if flag:
+        return add(x=value, y=1)
+    else:
+        return add(x=value, y=2)
+
+
+@graph
+def early_return_chain(value: int, first: bool, second: bool) -> int:
+    """Return early down an `elif` chain; every arm binds the shared wire."""
+    if first:
+        return add(x=value, y=1)
+    elif second:
+        return add(x=value, y=2)
+    else:
+        return add(x=value, y=3)
+
+
+# rejected at lowering: only the taken arm of an `if` can return early.
+@graph
+def else_return(value: int, flag: bool) -> int:
+    """Return from the `else` arm; test the exit in the taken arm instead."""
+    if flag:
+        total = add(x=value, y=1)
+    else:
+        return add(x=value, y=2)
+    return total
+
+
+# rejected at lowering: both sides return, so the code after the `if` never runs.
+@graph
+def dead_after_return(value: int, flag: bool) -> int:
+    """Return after both arms returned; end the graph there instead."""
+    if flag:
+        return add(x=value, y=1)
+    else:
+        return add(x=value, y=2)
+    return add(x=value, y=3)
+
+
+# rejected at lowering: an early `return` leaves one following `return` for the other side.
+@graph
+def early_return_trailing(value: int, flag: bool) -> int:
+    """Trail an early `return` with two statements; move the rest into an `else` arm."""
+    if flag:
+        return add(x=value, y=1)
+    total = add(x=value, y=2)
+    return total
+
+
+# rejected at lowering: an early `return` must end its branch arm directly.
+@graph
+def nested_early_return(value: int, flag: bool, flip: bool) -> int:
+    """Return from a nested arm; restructure the arms instead."""
+    if flag:
+        if flip:
+            return add(x=value, y=1)
+        total = add(x=value, y=2)
+    return total
+
+
+# rejected at lowering: `return` inside a loop body is not supported yet.
+@graph
+def loop_return(value: int, flag: bool) -> int:
+    """Return from a loop body; bind a result and return after the loop instead."""
+    total = add(x=value, y=1)
+    while is_positive(value=total):
+        if flag:
+            return total
+        total = decrement(value=total)
+    return total
 
 
 # rejected at lowering: branch on conditions instead.

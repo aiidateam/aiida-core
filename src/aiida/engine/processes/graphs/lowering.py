@@ -4764,9 +4764,7 @@ def _desugar_loop_body_returns(
     return out
 
 
-def _desugar_loop_return(
-    state: _LoweringState, statements: list[ast.stmt], index: int
-) -> list[ast.stmt] | None:
+def _desugar_loop_return(state: _LoweringState, statements: list[ast.stmt], index: int) -> list[ast.stmt] | None:
     """Rewrite a top-level loop-with-returns plus its fallback return, or return `None`.
 
     `while`/`for` bodies holding `return` sites, followed by exactly one final

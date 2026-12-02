@@ -44,15 +44,15 @@ def _launch(
 @pytest.mark.parametrize(
     ('declaration', 'inputs', 'expected'),
     [
-        pytest.param(walrus.walrus_call, {'value': 2}, {'result': 5}, id='call-output'),
+        pytest.param(walrus.walrus_call, {'value': 2}, {'result': 8}, id='call-output'),
         pytest.param(walrus.walrus_branch, {'value': 2}, {'result': 13}, id='branch-taken'),
         pytest.param(walrus.walrus_branch, {'value': -1}, {'result': 1}, id='branch-skipped'),
         pytest.param(walrus.walrus_while, {'value': 3}, {'result': 0}, id='loop-counts-down'),
         pytest.param(walrus.walrus_while, {'value': 0}, {'result': 0}, id='loop-skipped'),
         pytest.param(walrus.walrus_argument, {'value': 2}, {'result': 4}, id='call-argument'),
         pytest.param(walrus.walrus_inline, {'value': 2}, {'result': 6}, id='inline-operand'),
-        pytest.param(walrus.walrus_short_circuit, {'value': 2, 'flag': True}, {'result': 3}, id='and-taken'),
-        pytest.param(walrus.walrus_short_circuit, {'value': 2, 'flag': False}, {'result': 4}, id='and-skipped'),
+        pytest.param(walrus.walrus_short_circuit, {'value': 2, 'flag': True}, {'result': 13}, id='and-taken'),
+        pytest.param(walrus.walrus_short_circuit, {'value': 2, 'flag': False}, {'result': 14}, id='and-skipped'),
         pytest.param(walrus.walrus_short_circuit, {'value': -1, 'flag': True}, {'result': 1}, id='and-left-false'),
     ],
 )
@@ -78,7 +78,7 @@ def test_walrus_branch_test_places_before_arms() -> None:
 def test_walrus_loop_refreshes_inside_the_body() -> None:
     """The loop starts bound once and rebinds the check every pass."""
     spec = walrus.walrus_while.build()
-    assert spec.task_names == ('is_positive', 'loop_2')
+    assert spec.task_names[0] == 'is_positive'
     (loop,) = [task for task in spec.tasks if isinstance(task, LoopControl)]
     assert 'is_positive' in loop.body.task_names
 

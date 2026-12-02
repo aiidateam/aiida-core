@@ -50,6 +50,7 @@ __all__ = (
 )
 
 _GRAPH_IR_VERSION: t.Final = '0.1'
+_GRAPH_IR_ERROR_RETURN_VERSION: t.Final = '0.5'
 _TASK_IR_VERSION: t.Final = '0.1'
 _CONDITION_PORT: t.Final = 'condition'
 _TaskKind: t.TypeAlias = t.Literal['process', 'graph', 'branch', 'loop', 'expression', 'map']
@@ -61,6 +62,18 @@ def _require_version(version: object, supported: str, what: str) -> str:
         msg = f'cannot read a {what} declaration of version `{version}`; supported version is `{supported}`.'
         raise GraphTypeCheckError(msg)
     return supported
+
+
+def _require_graph_version(version: object) -> str:
+    """Accept current and error-return graph declarations."""
+    if version in (_GRAPH_IR_VERSION, _GRAPH_IR_ERROR_RETURN_VERSION):
+        assert isinstance(version, str)
+        return version
+    msg = (
+        'cannot read a graph declaration of version '
+        f'`{version}`; supported versions are `{_GRAPH_IR_VERSION}` and `{_GRAPH_IR_ERROR_RETURN_VERSION}`.'
+    )
+    raise GraphTypeCheckError(msg)
 
 
 def _port_at(ports: PortNamespace, path: str) -> InputPort | OutputPort | PortNamespace | None:
@@ -625,18 +638,20 @@ class GraphTask(abc.ABC):
                 if body is None:
                     msg = 'malformed graph task declaration; missing body.'
                     raise GraphTypeCheckError(msg)
-                return SubgraphTask(body=body, **common)
+                return SubgraphTask(body=body, capture_error=data.get('capture_error', False), **common)
             if kind == 'branch':
                 if body is None:
                     msg = 'malformed graph task declaration; missing body.'
                     raise GraphTypeCheckError(msg)
                 condition_test, condition_member = _branch_condition(data)
+                stored_error = data.get('return_error')
                 return BranchControl(
                     body=body,
                     otherwise=GraphIR.from_dict(data['otherwise']),
                     condition_port=data.get('condition_port', _CONDITION_PORT),
                     condition_test=condition_test,
                     condition_member=condition_member,
+                    return_error=tuple(stored_error) if stored_error is not None else None,
                     **common,
                 )
             if kind == 'loop':
@@ -697,6 +712,36 @@ class SubgraphTask(BodyTask):
     """A nested graph dispatched once as a child process."""
 
     KIND: t.ClassVar[_TaskKind] = 'graph'
+    capture_error: bool = False
+
+    @override
+    def output_ports(self) -> PortNamespace:
+        """Return the nested outputs, or the captured value and error arms."""
+        ports = self.body.build_output_namespace()
+        if not self.capture_error:
+            return ports
+        from copy import copy as _copy
+
+        if self.body.result_port:
+            success = _copy(ports[self.body.result_port])
+            success.required = False
+        else:
+            success = PortNamespace('value', required=False)
+            for name, child in ports.items():
+                relaxed = _copy(child)
+                relaxed.required = False
+                success[name] = relaxed
+        arms = PortNamespace('outputs')
+        arms['value'] = success
+        return _with_error_arm(arms)
+
+    @override
+    def to_dict(self) -> dict[str, t.Any]:
+        """Return the step with its nested template and capture flag."""
+        data = super().to_dict()
+        if self.capture_error:
+            data['capture_error'] = True
+        return data
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -715,6 +760,7 @@ class BranchControl(BodyTask):
     otherwise: GraphIR
     condition_test: t.Literal['truthy', 'is_none', 'is_not_none', 'is_member', 'is_not_member'] = 'truthy'
     condition_member: tuple[str, str] | None = None
+    return_error: tuple[str, str] | None = None
 
     def __post_init__(self) -> None:
         """Reject unknown condition tests and member tests without exactly one error member."""
@@ -747,13 +793,16 @@ class BranchControl(BodyTask):
     @override
     def to_dict(self) -> dict[str, t.Any]:
         """Return the step with both side templates and the condition port."""
-        return {
+        data: dict[str, t.Any] = {
             **super().to_dict(),
             'condition_port': self.condition_port,
             'condition_test': self.condition_test,
             'condition_member': list(self.condition_member) if self.condition_member is not None else None,
             'otherwise': self.otherwise.to_dict(),
         }
+        if self.return_error is not None:
+            data['return_error'] = list(self.return_error)
+        return data
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -932,12 +981,25 @@ class GraphIR:
     identifier: str | None = None
     version: str = _GRAPH_IR_VERSION
     output_typehints: dict[str, tuple[type, ...]] = field(default_factory=dict)
+    exit_codes: dict[str, ExitCode] = field(default_factory=dict)
+    error_enums: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         # Imported here: validation reads this module's port helpers at runtime.
         from aiida.engine.processes.graphs.validate import validate_graph
 
+        object.__setattr__(self, 'exit_codes', dict(self.exit_codes))
+        object.__setattr__(self, 'error_enums', tuple(self.error_enums))
         validate_graph(self)
+
+    @cached_property
+    def declared_errors(self) -> frozenset[str]:
+        """Return the enum identifiers that can escape this template uncaught."""
+        errors: set[str] = set(self.error_enums)
+        for task in self.tasks:
+            if isinstance(task, BranchControl) and task.return_error is not None:
+                errors.add(task.return_error[0])
+        return frozenset(errors)
 
     @property
     def task_names(self) -> tuple[str, ...]:
@@ -1038,7 +1100,7 @@ class GraphIR:
 
     def to_dict(self) -> dict[str, t.Any]:
         """Return the graph template without live classes."""
-        return {
+        data: dict[str, t.Any] = {
             'tasks': [task.to_dict() for task in self.tasks],
             'dependencies': [edge.to_dict() for edge in self.dependencies],
             'inputs': {name: [list(route) for route in targets] for name, targets in self.inputs.items()},
@@ -1051,11 +1113,16 @@ class GraphIR:
                 for name, kinds in self.output_typehints.items()
             },
         }
+        if self.exit_codes:
+            data['exit_codes'] = {label: code._asdict() for label, code in self.exit_codes.items()}
+        if self.error_enums:
+            data['error_enums'] = list(self.error_enums)
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, t.Any]) -> GraphIR:
         """Rebuild a graph template from its serialized form."""
-        version = _require_version(data.get('version'), _GRAPH_IR_VERSION, 'graph')
+        version = _require_graph_version(data.get('version'))
         try:
             boundary = load_shape(data['input_namespace'])
             tasks = tuple(GraphTask.from_dict(task) for task in data['tasks'])
@@ -1079,4 +1146,6 @@ class GraphIR:
                 name: tuple(type(None) if kind is None else get_object_loader().load_object(kind) for kind in kinds)
                 for name, kinds in data.get('output_typehints', {}).items()
             },
+            exit_codes={label: ExitCode(**code) for label, code in data.get('exit_codes', {}).items()},
+            error_enums=tuple(data.get('error_enums', ())),
         )

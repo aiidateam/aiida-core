@@ -719,3 +719,100 @@ def test_field_selection_arm_merges(numerator: float, denominator: float, expect
     outputs, node = run_get_node(results.field_ratio, numerator=numerator, denominator=denominator)
     assert node.is_finished_ok
     assert outputs['result'].value == expected
+
+
+@pytest.mark.parametrize(
+    'declaration, labels, member',
+    [
+        pytest.param(
+            results.guarded_divide,
+            {'ZERO_DENOMINATOR'},
+            (get_object_loader().identify_object(DivisionErrors), 'ZERO_DENOMINATOR'),
+            id='single-enum',
+        ),
+        pytest.param(
+            results.guarded_signed,
+            {'DivisionErrors_ZERO_DENOMINATOR', 'InputErrors_NEGATIVE_NUMERATOR'},
+            (get_object_loader().identify_object(DivisionErrors), 'ZERO_DENOMINATOR'),
+            id='union-enums',
+        ),
+    ],
+)
+def test_result_graph_ir_round_trip(declaration: t.Any, labels: set[str], member: tuple[str, str]) -> None:
+    """A `Result` graph stores its exit codes and its early-failure guards through a round trip."""
+    spec = declaration.build()
+    assert spec.version == '0.5'
+    assert set(spec.exit_codes) == labels
+    assert spec.error_enums and all(isinstance(identifier, str) for identifier in spec.error_enums)
+    guard = next(entry for entry in spec.tasks if isinstance(entry, BranchControl))
+    assert isinstance(guard, BranchControl)
+    assert guard.return_error == member
+    assert guard.body.tasks == () and guard.otherwise.tasks == ()
+    assert GraphIR.from_dict(json.loads(json.dumps(spec.to_dict()))).to_dict() == spec.to_dict()
+
+
+@pytest.mark.parametrize(
+    ('declaration', 'match'),
+    [
+        pytest.param(results.bare_guarded_return, r'expected `Ok\(\.\.\.\)`', id='bare-return'),
+        pytest.param(results.guarded_else, 'early returns require', id='guard-with-else'),
+    ],
+)
+def test_result_graph_rejected(declaration: t.Any, match: str) -> None:
+    """A bare final return and an `else` on an early failure fail at lowering."""
+    with pytest.raises(GraphLanguageError, match=match):
+        declaration.build()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    ('declaration', 'inputs', 'expected'),
+    [
+        pytest.param(results.guarded_divide, {'numerator': 1.0, 'denominator': 2.0}, 0.5, id='single-ok'),
+        pytest.param(results.guarded_signed, {'numerator': 1.0, 'denominator': 2.0}, 0.5, id='union-ok'),
+    ],
+)
+def test_result_graph_ok_returns_value(declaration: t.Any, inputs: dict[str, t.Any], expected: float) -> None:
+    """A passed guard runs the placements after it and returns the wrapped outputs."""
+    outputs, node = run_get_node(declaration, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    ('declaration', 'inputs', 'status', 'message'),
+    [
+        pytest.param(
+            results.guarded_divide,
+            {'numerator': 1.0, 'denominator': 0.0},
+            410,
+            'The denominator is zero.',
+            id='single-guard',
+        ),
+        pytest.param(
+            results.guarded_signed,
+            {'numerator': 1.0, 'denominator': 0.0},
+            410,
+            'The denominator is zero.',
+            id='union-first-guard',
+        ),
+        pytest.param(
+            results.guarded_signed,
+            {'numerator': -1.0, 'denominator': 2.0},
+            411,
+            'Negative numerator: {value}',
+            id='union-second-guard',
+        ),
+    ],
+)
+def test_result_graph_guard_fails_with_declared_status(
+    declaration: t.Any, inputs: dict[str, t.Any], status: int, message: str
+) -> None:
+    """A taken guard fails the graph with the declared status and dispatches nothing after it."""
+    outputs, node = run_get_node(declaration, **inputs)
+    assert node.exit_status == status
+    assert node.exit_message == message
+    assert dict(outputs) == {}
+    calls = node.base.links.get_outgoing(node_class=CalculationNode, link_type=LinkType.CALL).nested()
+    assert not calls

@@ -203,6 +203,7 @@ class _GraphRunState(t.TypedDict, total=False):
     dispatched: dict[str, int]
     done: dict[str, int]
     passed: dict[str, dict[str, t.Any]]
+    return_failures: dict[str, list[str]]
 
 
 @dataclass
@@ -216,6 +217,7 @@ class GraphRun:
     dispatched: dict[str, int] = field(default_factory=dict)
     done: dict[str, int] = field(default_factory=dict)
     passed: dict[str, dict[str, t.Any]] = field(default_factory=dict)
+    return_failures: dict[str, tuple[str, str]] = field(default_factory=dict)
     _ok: dict[int, bool] = field(default_factory=dict, repr=False, compare=False)
 
     @property
@@ -256,6 +258,9 @@ class GraphRun:
         """Return the tasks whose instances all completed or passed state through."""
         done: set[str] = set()
         for name, runs in self.instances.items():
+            if name in self.return_failures:
+                done.add(name)
+                continue
             if isinstance(self.graph.task(name), MapControl):
                 # Maps finish when their collector created the result container, or as failed
                 # once every item completed with at least one failure (no collector ever runs).
@@ -288,6 +293,8 @@ class GraphRun:
         """Return the finished tasks whose outputs all finished successfully."""
         ok: set[str] = set()
         for name in self.finished:
+            if name in self.return_failures:
+                continue
             if name in self.passed:
                 ok.add(name)
                 continue
@@ -486,6 +493,7 @@ class GraphRun:
             'dispatched': dict(self.dispatched),
             'done': dict(self.done),
             'passed': {name: dict(outputs) for name, outputs in self.passed.items()},
+            'return_failures': {name: list(member) for name, member in self.return_failures.items()},
         }
 
     @classmethod
@@ -511,6 +519,7 @@ class GraphRun:
             dispatched=dict(data.get('dispatched', {})),
             done=dict(data.get('done', {})),
             passed={name: dict(outputs) for name, outputs in data.get('passed', {}).items()},
+            return_failures={name: (member[0], member[1]) for name, member in data.get('return_failures', {}).items()},
         )
 
     def _begin(self, name: str, step: _Step) -> None:
@@ -539,7 +548,12 @@ class GraphRun:
     def _begin_branch(
         self, task: BranchControl, inputs: dict[str, t.Any], mutability: dict[str, BindingMutability], step: _Step
     ) -> None:
-        """Dispatch the taken side of a branch, testing presence without truthiness coercion."""
+        """Dispatch the taken side of a branch, testing presence without truthiness coercion.
+
+        An early `return Err(...)` guard carries no body: the taken guard records the
+        declared failure instead of dispatching, while a passed guard completes empty
+        so the placements ordered after it can run.
+        """
         condition = inputs.pop(task.condition_port, None)
         if task.condition_test == 'is_none':
             selected = condition is None
@@ -550,8 +564,14 @@ class GraphRun:
             selected = matched if task.condition_test == 'is_member' else not matched
         else:
             selected = _holds(condition)
-        taken = task.body if selected else task.otherwise
         self.instances[task.name] = [task.name]
+        if task.return_error is not None:
+            if selected:
+                self.return_failures[task.name] = task.return_error
+            else:
+                self.passed[task.name] = {}
+            return
+        taken = task.body if selected else task.otherwise
         # Each side may consume a different subset of the enclosing inputs.
         step.begin(
             task.name,

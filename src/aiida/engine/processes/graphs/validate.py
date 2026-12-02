@@ -51,6 +51,13 @@ def validate_graph(graph: GraphIR) -> None:
             msg = f'task `{task.name}` declares ports the spec cannot represent.'
             raise GraphTypeCheckError(msg) from exception
         _validate_region(task)
+        if (
+            isinstance(task, BranchControl)
+            and task.return_error is not None
+            and task.return_error[0] not in graph.error_enums
+        ):
+            msg = f'branch `{task.name}` returns an error outside the graph `Result` declaration.'
+            raise GraphTypeCheckError(msg)
     _validate_outputs(graph, boundary)
     _validate_acyclic(graph)
     validate_binding_mutability(graph, boundary)

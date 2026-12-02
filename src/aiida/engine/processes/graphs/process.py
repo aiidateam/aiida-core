@@ -17,10 +17,11 @@ from collections.abc import Mapping, MutableMapping
 from aiida.common.exceptions import GraphTypeCheckError, GraphValidationError
 from aiida.common.extendeddicts import AttributesFrozendict
 from aiida.common.lang import override
+from aiida.common.loaders import get_object_loader
 from aiida.common.processes import ProcessState
 from aiida.engine.processes.exit_code import ExitCode
 from aiida.engine.processes.graphs.inputs import _at, _prepare_graph_inputs
-from aiida.engine.processes.graphs.ir import GraphIR, MapControl, ProcessTask, _input_ports_at
+from aiida.engine.processes.graphs.ir import BranchControl, GraphIR, MapControl, ProcessTask, _input_ports_at
 from aiida.engine.processes.graphs.par_map import _collect_dict, _collect_list
 from aiida.engine.processes.graphs.run import GraphRun, _GraphRunState, _Start
 from aiida.engine.processes.graphs.tasks import _merge_task_metadata, _needs_metadata
@@ -266,6 +267,11 @@ class GraphProcess(Process):
         state = self._run_state
         if state.failed:
             failed = state.failed[0]
+            task = state.graph.task(failed)
+            if isinstance(task, BranchControl) and task.return_error is not None and failed in state.return_failures:
+                identifier, name = state.return_failures[failed]
+                member = get_object_loader().load_object(identifier).__members__[name]
+                return member.value
             if isinstance(state.graph.task(failed), MapControl):
                 for instance in state.failed_map_items(failed):
                     self.report(f'map `{failed}` item `{instance}` did not finish successfully')

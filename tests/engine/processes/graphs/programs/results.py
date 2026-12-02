@@ -366,3 +366,43 @@ def engine_clash_status() -> Result[int, ClashStatus]:
 def engine_clash_label() -> Result[int, ClashLabel]:
     """Reject a declared label that collides with an engine exit code."""
     raise AssertionError('building must not execute the body')
+
+
+@graph
+def guarded_divide(numerator: float, denominator: float) -> Result[float, DivisionErrors]:
+    """Divide with an early declared failure; the taken guard fails the graph before dispatching."""
+    if denominator == 0:
+        return Err(DivisionErrors.ZERO_DENOMINATOR)
+    outcome = divide(numerator=numerator, denominator=denominator)
+    return Ok(outcome.value)
+
+
+@graph
+def guarded_signed(numerator: float, denominator: float) -> Result[float, DivisionErrors | InputErrors]:
+    """Divide with one guard per error enum; each taken guard fails the graph with its status."""
+    if denominator == 0:
+        return Err(DivisionErrors.ZERO_DENOMINATOR)
+    if numerator < 0:
+        return Err(InputErrors.NEGATIVE_NUMERATOR)
+    outcome = divide_signed(numerator=numerator, denominator=denominator)
+    return Ok(outcome.value)
+
+
+# rejected at lowering: a `Result` graph returns its outputs wrapped in `Ok`.
+@graph
+def bare_guarded_return(numerator: float, denominator: float) -> Result[float, DivisionErrors]:
+    """Return the success arm without `Ok`; the final return must wrap its outputs."""
+    outcome = divide(numerator=numerator, denominator=denominator)
+    return outcome.value  # type: ignore[return-value] - misuse: bare return in a Result graph
+
+
+# rejected at lowering: an early `return Err(...)` takes no `else`.
+@graph
+def guarded_else(numerator: float, denominator: float) -> Result[float, DivisionErrors]:
+    """Branch an early failure with `else`; guards return without a second side."""
+    if denominator == 0:
+        return Err(DivisionErrors.ZERO_DENOMINATOR)
+    else:
+        return Err(DivisionErrors.ZERO_DENOMINATOR)
+    outcome = divide(numerator=numerator, denominator=denominator)
+    return Ok(outcome.value)

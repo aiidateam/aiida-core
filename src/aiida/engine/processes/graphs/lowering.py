@@ -54,6 +54,7 @@ from aiida.engine.processes.graphs.expressions import (
 from aiida.engine.processes.graphs.inputs import _drops_none_value, _place
 from aiida.engine.processes.graphs.ir import (
     _CONDITION_PORT,
+    _GRAPH_IR_ERROR_RETURN_VERSION,
     BranchControl,
     Dependency,
     Endpoint,
@@ -69,6 +70,7 @@ from aiida.engine.processes.graphs.ir import (
 )
 from aiida.engine.processes.graphs.par_map import par_map
 from aiida.engine.processes.graphs.process import GraphProcess
+from aiida.engine.processes.graphs.results import Err, Ok, _error_types, _result_contract
 from aiida.engine.processes.graphs.shapes import (
     Forward,
     LeafShape,
@@ -557,6 +559,13 @@ def _lower_function(state: _LoweringState) -> GraphIR:
     if statements and isinstance(statements[0], ast.Expr) and isinstance(statements[0].value, ast.Constant):
         if isinstance(statements[0].value.value, str):
             statements = statements[1:]
+    annotation = state.definition.hints.get('return')
+    try:
+        _success, error_codes = _result_contract(annotation)
+    except GraphTypeCheckError as exception:
+        _reject(state, node=function, reason=str(exception))
+    if error_codes:
+        return _lower_result_function(state, function=function, statements=statements, boundary=boundary)
     statements = _desugar_early_returns(state, statements, _fresh_wire(state, 'early_return'))
     if not statements or not isinstance(statements[-1], ast.Return):
         msg = (
@@ -614,13 +623,184 @@ def _lower_function(state: _LoweringState) -> GraphIR:
     )
 
 
+def _lower_result_function(
+    state: _LoweringState,
+    *,
+    function: ast.FunctionDef,
+    statements: list[ast.stmt],
+    boundary: NamespaceShape,
+) -> GraphIR:
+    """Lower a graph annotated with `Result[Success, Errors]`.
+
+    The final return must wrap its outputs in `Ok(...)`; each top-level `if`
+    with a sole `return Err(...)` and no `else` declares an early failure.
+    Placements after a guard wait for it, so a taken guard fails the graph
+    with the declared status instead of dispatching further tasks.
+    """
+    annotation = state.definition.hints.get('return')
+    success, error_codes = _result_contract(annotation)
+    kinds = _error_types(t.get_args(annotation)[1])
+    error_enums = {get_object_loader().identify_object(kind) for kind in kinds}
+    for label, code in error_codes.items():
+        if code.status == 400 or label == 'ERROR_TASK_FAILED':
+            msg = f'graph error `{label}` ({code.status}) conflicts with an engine exit code.'
+            _reject(state, node=function, reason=msg)
+    if not statements or not isinstance(statements[-1], ast.Return):
+        msg = (
+            f'{state.key}: the final return declares the graph outputs, so without it the graph promises nothing; '
+            + 'end the graph with `return Ok(...)` declaring its outputs'
+        )
+        raise GraphLanguageError(msg)
+    previous_guard: str | None = None
+    for statement in statements[:-1]:
+        start = len(state.tasks)
+        guard: str | None = None
+        if isinstance(statement, ast.If):
+            if len(statement.body) == 1 and isinstance(statement.body[0], ast.Return):
+                guard = _lower_error_guard(state, statement, statement.body[0], error_enums)
+            else:
+                _lower_branch(state, statement=statement)
+        elif isinstance(statement, ast.While):
+            _lower_loop(state, statement=statement)
+        elif isinstance(statement, (ast.For, ast.AsyncFor)):
+            _lower_for(state, statement=statement)
+        elif isinstance(statement, ast.With):
+            _lower_dataflow(state, statement)
+        elif isinstance(statement, (ast.Import, ast.ImportFrom)):
+            msg = (
+                'the body declares a template and never executes, so imports there would do nothing; '
+                + 'imports are not supported in graph bodies; import inside task bodies instead'
+            )
+            _reject(state, node=statement, reason=msg)
+        elif isinstance(statement, ast.ClassDef):
+            msg = (
+                'body-local classes have no importable source for the daemon to re-import; '
+                + 'define process classes at module scope and reference them with `@task` instead'
+            )
+            _reject(state, node=statement, reason=msg)
+        elif (
+            isinstance(statement, ast.Assign)
+            and len(statement.targets) == 1
+            and isinstance(statement.targets[0], ast.Tuple)
+        ):
+            _lower_unpack(state, statement=statement)
+        elif isinstance(statement, ast.AugAssign):
+            _lower_augassign(state, statement=statement)
+        else:
+            _lower_assignment(state, statement=statement)
+        _order_after_guard(state, previous_guard, start)
+        if guard is not None:
+            previous_guard = guard
+    result: ast.expr | None = statements[-1].value
+    if result is None:
+        msg = (
+            'graphs only pass along existing nodes, so a bare return with no value names nothing; '
+            + 'return must use task outputs, graph inputs, or mappings of them'
+        )
+        _reject(state, node=statements[-1], reason=msg)
+    result = _result_argument(state, result, Ok)
+    start = len(state.tasks)
+    outputs, output_typehints = _lower_outputs(state, result=result, annotation=success)
+    _order_after_guard(state, previous_guard, start)
+    return GraphIR(
+        tasks=tuple(state.tasks),
+        dependencies=tuple(state.dependencies),
+        inputs={name: tuple(targets) for name, targets in state.inputs.items()},
+        outputs=outputs,
+        identifier=state.key,
+        output_typehints=output_typehints,
+        input_shape=boundary,
+        exit_codes=dict(error_codes),
+        error_enums=tuple(sorted(error_enums)),
+        version=_GRAPH_IR_ERROR_RETURN_VERSION,
+    )
+
+
+def _result_argument(state: _LoweringState, expression: ast.expr, wrapper: type[Ok] | type[Err]) -> ast.expr:
+    """Unwrap the single positional argument of an explicit result constructor."""
+    if isinstance(expression, ast.Call):
+        base, parts = _attribute_path(expression.func)
+        if isinstance(base, ast.Name) and base.id not in state.names:
+            resolved: t.Any = state.definition.function.__globals__.get(base.id)
+            for part in parts:
+                resolved = getattr(resolved, part, None)
+            if resolved is wrapper and len(expression.args) == 1 and not expression.keywords:
+                return expression.args[0]
+    _reject(state, node=expression, reason=f'expected `{wrapper.__name__}(...)` with one positional argument')
+
+
+def _lower_error_guard(state: _LoweringState, statement: ast.If, returned: ast.Return, error_enums: set[str]) -> str:
+    """Place an outputless branch which returns a declared error when selected."""
+    if statement.orelse or not error_enums or returned.value is None:
+        _reject(
+            state, node=returned, reason='early returns require `if condition: return Err(...)` and a Result annotation'
+        )
+    error = _result_argument(state, returned.value, Err)
+    member = _resolve_enum_member(state, error)
+    if member is None or member[0] not in error_enums:
+        _reject(state, node=error, reason='Err must name a member of an exit-code enum declared in Result')
+    test, condition_test, condition_member = _lower_error_condition(state, statement.test)
+    instance = _claim_name(state, f'branch_{len(state.tasks) + 1}')
+    given: dict[str, _CapturedValue] = {}
+    _wire(state, instance=instance, port=_CONDITION_PORT, value=_lower_value(state, test), given=given)
+    empty = GraphIR(tasks=(), input_shape=NamespaceShape(fields=()))
+    state.tasks.append(
+        BranchControl(
+            name=instance,
+            inputs=given,
+            body=empty,
+            otherwise=empty,
+            condition_test=condition_test,
+            condition_member=condition_member,
+            return_error=member,
+        )
+    )
+    return instance
+
+
+def _lower_error_condition(
+    state: _LoweringState, test: ast.expr
+) -> tuple[
+    ast.expr, t.Literal['truthy', 'is_none', 'is_not_none', 'is_member', 'is_not_member'], tuple[str, str] | None
+]:
+    """Lower an error-guard test with the same rules as a branch condition."""
+    if isinstance(test, ast.Call):
+        test = _bind_call_condition(state, test=test)
+    elif _is_computed_bool(test):
+        test = _bind_bool_condition(state, test=test)
+    elif _is_ifexp(test):
+        assert isinstance(test, ast.IfExp)
+        cond = _fresh_wire(state, 'condition')
+        state.names[cond] = _lower_ifexp(state, test)
+        try:
+            _bool_kind(state, test, state.names[cond].shape)
+        except GraphLanguageError:
+            msg = 'error guards decide between returning and continuing, so they must be true or false.'
+            _reject(state, node=test, reason=msg)
+        test = ast.Name(id=cond, ctx=ast.Load())
+    test = _hoist_walrus(state, test)
+    condition_test: t.Literal['truthy', 'is_none', 'is_not_none', 'is_member', 'is_not_member'] = 'truthy'
+    condition_member: tuple[str, str] | None = None
+    if (none_test := _match_none_test(test)) is not None:
+        test, condition_test = none_test
+    elif (matched := _match_member_test(state, test)) is not None:
+        test, condition_test, condition_member = matched
+    return test, condition_test, condition_member
+
+
+def _order_after_guard(state: _LoweringState, guard: str | None, start: int) -> None:
+    """Do not start placements after an early return until its guard has passed."""
+    if guard is not None:
+        state.dependencies.extend(Dependency(guard, target=task.name) for task in state.tasks[start:])
+
+
 def _lower_outputs(
-    state: _LoweringState, result: ast.expr
+    state: _LoweringState, result: ast.expr, annotation: object | None = None
 ) -> tuple[dict[str, OutputTree], dict[str, tuple[type, ...]]]:
     """Lower the return statement to named endpoints and their type hints."""
     hints = state.definition.hints
     references = _lower_return(state, expression=result)
-    returned = shape_for_annotation(hints.get('return'))
+    returned = shape_for_annotation(annotation if annotation is not None else hints.get('return'))
     outputs: dict[str, OutputTree] = {name: _endpoint_tree(reference) for name, reference in references.items()}
     if len(outputs) == 1 and not isinstance(result, ast.Dict):
         outputs = {'result': next(iter(outputs.values()))}

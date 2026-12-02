@@ -37,23 +37,40 @@ from aiida.engine.processes.graphs.ir import (
     BranchControl,
     Dependency,
     Endpoint,
+    GraphCall,
     GraphIR,
+    GraphStep,
     LoopControl,
     OutputTree,
-    ProcessTask,
     Route,
-    SubgraphTask,
+    TaskCall,
     TaskIR,
 )
 from aiida.engine.processes.graphs.process import GraphProcess
 from aiida.engine.processes.graphs.shapes import (
     Forward,
     LeafShape,
+    LeafType,
     NamespaceShape,
+    NamespaceType,
     Shape,
+    ValueType,
+    input_field,
     json_default,
     namespace_shape_for,
     shape_for_annotation,
+    value_type_of,
+)
+from aiida.engine.processes.graphs.source_ir import (
+    After,
+    Assignment,
+    BindingReference,
+    Expression,
+    FieldSelection,
+    InputBinding,
+    Literal,
+    ProcessCallExpression,
+    Scalar,
 )
 from aiida.engine.processes.graphs.tasks import (
     CalcJobTaskHandle,
@@ -216,8 +233,14 @@ class _Reference:
     port: str
     shape: Shape
 
+    @property
+    def value_type(self) -> ValueType:
+        """Ignore boundary policies when typing a read of this value."""
+        return value_type_of(self.shape)
 
-_CapturedValue: t.TypeAlias = '_Reference | int | float | str | bool | dict[str, _CapturedValue] | None'
+
+_Value: t.TypeAlias = _Reference | Scalar
+_CapturedValue: t.TypeAlias = '_Value | dict[str, _CapturedValue]'
 _ReferenceTree: t.TypeAlias = '_Reference | dict[str, _ReferenceTree]'
 
 
@@ -227,7 +250,7 @@ class _LoweringState:
 
     definition: _SourceDefinition
     stack: tuple[str, ...]
-    tasks: list[ProcessTask | SubgraphTask | BranchControl | LoopControl] = field(default_factory=list)
+    tasks: list[GraphStep] = field(default_factory=list)
     dependencies: list[Dependency] = field(default_factory=list)
     inputs: dict[str, list[Route]] = field(default_factory=dict)
     input_shapes: dict[str, Shape] = field(default_factory=dict)
@@ -620,8 +643,8 @@ def _lower_return_value(state: _LoweringState, expression: ast.expr) -> _Referen
     return reference
 
 
-def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: bool = False) -> str:
-    """Bind a call result or an existing reference to assignment targets."""
+def _bind_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: bool) -> Assignment:
+    """Resolve the targets and entire RHS before placing any execution steps."""
     if isinstance(statement, ast.AnnAssign):
         msg = 'drop the annotation; types come from the task or input instead'
         _reject(state, node=statement, reason=msg)
@@ -648,25 +671,24 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
                 + 'assign each result a new name instead of reusing one'
             )
             _reject(state, node=statement, reason=msg)
-    if not isinstance(statement.value, ast.Call):
-        ref = _lower_alias(state, statement)
-    else:
-        ref = _lower_call(state, expression=statement.value)
-    for name in names:
-        state.names[name] = ref
-    return names[0]
-
-
-def _lower_alias(state: _LoweringState, statement: ast.Assign) -> _Reference:
-    """Lower a non-call assignment to its wire, rejecting plain values."""
-    reference = _lower_value(state, statement.value)
-    if not isinstance(reference, _Reference):
+    value = _bind_expression(state, statement.value, allow_call=isinstance(statement.value, ast.Call))
+    if isinstance(value, Literal):
         msg = (
             'only calls are recorded as work; plain values would run without leaving a trace; '
             + 'each line must call a task or graph instead'
         )
         _reject(state, node=statement.value, reason=msg)
-    return reference
+    return Assignment(targets=tuple(names), value=value)
+
+
+def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: bool = False) -> str:
+    """Place an assignment's computation and bind its result in the current block."""
+    assignment = _bind_assignment(state, statement, rebind=rebind)
+    reference = _emit_expression(state, assignment.value)
+    assert isinstance(reference, _Reference)
+    for name in assignment.targets:
+        state.names[name] = reference
+    return assignment.targets[0]
 
 
 def _lower_unpack(state: _LoweringState, statement: ast.Assign, *, rebind: bool = False) -> None:
@@ -686,7 +708,8 @@ def _lower_unpack(state: _LoweringState, statement: ast.Assign, *, rebind: bool 
             + 'each line must call a task or graph instead'
         )
         _reject(state, node=statement.value, reason=msg)
-    ref: _Reference = _lower_call(state, expression=statement.value)
+    ref = _lower_value(state, statement.value, allow_call=True)
+    assert isinstance(ref, _Reference)
     if not isinstance(ref.shape, NamespaceShape):
         if len(names) == 1:
             state.names[names[0]] = ref
@@ -1219,7 +1242,7 @@ def _select_subpath(value: _Reference, sub: str) -> _Reference:
     for segment in sub.split('.'):
         # Dotted region inputs arrive through `_select_field`, so the base shape is a namespace.
         assert isinstance(shape, NamespaceShape)
-        shape = shape.select(segment)
+        shape = input_field(shape, segment)
     return _Reference(value.task, port=port, shape=shape)
 
 
@@ -1373,43 +1396,41 @@ def _claim_name(state: _LoweringState, name: str) -> str:
     return instance
 
 
-def _wired_type(value: t.Any) -> type | None:
-    """Return the ORM type a wired value carries, or `None` without evidence."""
-    if isinstance(value, _Reference):
-        shape = value.shape
-        if not isinstance(shape, LeafShape) or not shape.types:
-            return None
-        mapped = [_node_type(kind) for kind in shape.types]
-        mapped = [kind for kind in mapped if kind is not None and kind is not type(None)]
-        return mapped[0] if len(mapped) == 1 else None
-    if value is None:
+def _expression_type(expression: Expression) -> ValueType:
+    if isinstance(expression, Literal):
+        return LeafType(types=(type(expression.value),))
+    return expression.value_type
+
+
+def _wired_type(binding: InputBinding) -> type | None:
+    """Find the stored type of a bound argument, if it is unambiguous."""
+    if binding.value is None or isinstance(binding.value, dict):
         return None
-    return _node_type(type(value))
+    value_type = _expression_type(binding.value)
+    if not isinstance(value_type, LeafType) or not value_type.types:
+        return None
+    mapped = [_node_type(kind) for kind in value_type.types]
+    mapped = [kind for kind in mapped if kind is not None and kind is not type(None)]
+    return mapped[0] if len(mapped) == 1 else None
 
 
 def _solved_spec(
     target: FunctionTaskHandle[t.Any, t.Any] | CalcJobTaskHandle | WorkChainTaskHandle,
-    keywords: list[ast.keyword],
-    state: _LoweringState,
+    arguments: Mapping[str, InputBinding],
     *,
     spec: TaskIR,
     result_port: str,
 ) -> TaskIR:
-    """Copy a generic task spec with solved output types, or return it unchanged.
-
-    Solving reads the argument expressions because wiring routes references
-    outside the inputs wired at the call site, so those inputs alone cannot resolve the type variable.
-    """
+    """Solve a generic result using bound argument types before placing the call."""
     typevars, output_var = _typevar_solution(target)
     if output_var is None or not result_port:
         return spec
     kinds: list[type] = []
     tainted = False
     for name in typevars.get(output_var, []):
-        keyword = next((keyword for keyword in keywords if keyword.arg == name), None)
-        if keyword is None:
+        if name not in arguments:
             continue
-        kind = _wired_type(_lower_value(state, keyword.value))
+        kind = _wired_type(arguments[name])
         if kind is None:
             tainted = True
         else:
@@ -1422,49 +1443,54 @@ def _solved_spec(
     return replace(spec, declared_outputs=narrowed)
 
 
-def _lower_call(state: _LoweringState, expression: ast.expr) -> _Reference:
-    """Place a task or graph call with wired graph inputs."""
-    name: str = _call_target_name(state, expression=expression)
-    assert isinstance(expression, ast.Call)
-    target: FunctionTaskHandle[t.Any, t.Any] | CalcJobTaskHandle | WorkChainTaskHandle | GraphHandle = (
-        _registered_target(state, expression=expression, name=name)
+def _bind_process_expression(state: _LoweringState, source: ast.Call) -> ProcessCallExpression:
+    """Resolve a call and recursively bind its arguments without placing it."""
+    name = _call_target_name(state, expression=source)
+    handle = _registered_target(state, expression=source, name=name)
+    target: TaskIR | GraphIR = (
+        _lower_graph(handle, stack=state.stack) if isinstance(handle, GraphHandle) else handle._task_spec
     )
-    instance: str = _claim_name(state, name=name)
-    if isinstance(target, GraphHandle):
-        body: GraphIR = _lower_graph(target, stack=state.stack)
-        task: ProcessTask | SubgraphTask = SubgraphTask(name=instance, inputs={}, body=body)
-        inputs: NamespaceShape = body.input_shape
-        result_port: str = body.result_port
-        result_shape: Shape = body.result_shape
-    else:
-        spec = target._task_spec
-        if isinstance(target, CalcJobTaskHandle):
-            names = [field for field, _ in spec.input_shape.fields]
-            assert 'metadata' not in names, 'CalcJob metadata must stay out of the graph contract'
-        task = ProcessTask(name=instance, inputs={}, spec=spec)
-        inputs = spec.input_shape
-        result_port = spec.result_port
-        result_shape = spec.result_shape
-    keywords: list[ast.keyword] = _bind_positional(state, expression=expression, name=name, inputs=inputs)
-    if isinstance(target, GraphHandle):
-        given = _lower_keywords(state, instance=instance, name=name, inputs=inputs, keywords=keywords)
-        task = replace(task, inputs=given)
-    else:
-        spec = target._task_spec
-        narrowed = _solved_spec(target, keywords, state, spec=spec, result_port=result_port)
-        given = _lower_keywords(state, instance=instance, name=name, inputs=inputs, keywords=keywords)
-        task = ProcessTask(name=instance, inputs=given, spec=narrowed)
-        if narrowed is not spec:
-            result_shape = narrowed.result_shape
-    missing: list[str] = _missing_required_inputs(state, instance=instance, shape=inputs, given=task.inputs)
-    if missing:
+    inputs = target.input_shape
+    if isinstance(handle, CalcJobTaskHandle):
+        assert all(field != 'metadata' for field, _ in inputs.fields), 'CalcJob metadata is not a graph input'
+    keywords = _bind_positional(state, expression=source, name=name, inputs=inputs)
+    arguments = tuple(_bind_keywords(state, name=name, inputs=inputs, keywords=keywords))
+    values = {binding.path: binding for binding in arguments if isinstance(binding, InputBinding)}
+    if missing := _missing_required_inputs(inputs, values):
         msg = (
             'required inputs must be wired before the graph is stored; '
             + f'task {name!r} is missing required inputs: {missing}; pass them as call arguments'
         )
-        _reject(state, node=expression, reason=msg)
-    state.tasks.append(task)
-    return _Reference(instance, port=result_port, shape=result_shape)
+        _reject(state, node=source, reason=msg)
+    if not isinstance(handle, GraphHandle):
+        assert isinstance(target, TaskIR)
+        target = _solved_spec(handle, values, spec=target, result_port=target.result_port)
+    return ProcessCallExpression(
+        name=name, target=target, arguments=arguments, value_type=value_type_of(target.result_shape)
+    )
+
+
+def _place_process_expression(state: _LoweringState, call: ProcessCallExpression) -> _Reference:
+    """Emit a call and the dependencies on its already bound arguments."""
+    instance = _claim_name(state, name=call.name)
+    given: dict[str, t.Any] = {}
+    for argument in call.arguments:
+        if isinstance(argument, After):
+            reference = _emit_expression(state, argument.predecessor)
+            if not isinstance(reference, _Reference) or reference.task is None:
+                msg = 'ordering edges connect graph steps, not values; after needs a task from an earlier line instead'
+                _reject(state, node=argument.source, reason=msg)
+            state.dependencies.append(Dependency(reference.task, target=instance))
+        elif isinstance(argument.value, dict):
+            _place(given, argument.path, copy.deepcopy(argument.value))
+        elif argument.value is not None:
+            _wire(state, instance, argument.path, _emit_expression(state, argument.value), given)
+    target = call.target
+    if isinstance(target, GraphIR):
+        state.tasks.append(GraphCall(name=instance, inputs=given, body=target))
+    else:
+        state.tasks.append(TaskCall(name=instance, inputs=given, spec=target))
+    return _Reference(instance, port=target.result_port, shape=target.result_shape)
 
 
 def _bind_positional(
@@ -1500,21 +1526,21 @@ def _spread_keywords(
             expanded.append(keyword)
             continue
         label = keyword.value.id if isinstance(keyword.value, ast.Name) else '<value>'
-        reference = _lower_value(state, keyword.value)
-        if not isinstance(reference, _Reference) or not isinstance(reference.shape, NamespaceShape):
+        shape = _expression_type(_bind_expression(state, keyword.value))
+        if not isinstance(shape, NamespaceType):
             msg = (
                 'spreading copies a whole namespace wire by wire, so only a namespace-typed name spreads; '
                 + f'`{label}` is not a namespace; wire its ports one by one instead'
             )
             _reject(state, node=keyword, reason=msg)
-        for field_name, _ in reference.shape.fields:
+        for field_name, _ in shape.fields:
             if not any(field_name == target for target, _ in inputs.fields):
                 msg = (
                     f'`**{label}` field `{field_name}` matches no input of `{name}`; '
                     + 'spread a namespace matching the task inputs instead'
                 )
                 _reject(state, node=keyword, reason=msg)
-        provides = {field_name for field_name, _ in reference.shape.fields}
+        provides = {field_name for field_name, _ in shape.fields}
         for field_name, _ in inputs.fields:
             if field_name not in provides:
                 continue
@@ -1538,24 +1564,10 @@ def _spread_keywords(
     return expanded
 
 
-def _wire_after(state: _LoweringState, instance: str, keyword: ast.keyword) -> None:
-    """Wire ordering edges from an `after` argument."""
-    ordered: list[ast.expr] = (
-        keyword.value.elts if isinstance(keyword.value, (ast.Tuple, ast.List)) else [keyword.value]
-    )
-    for predecessor in ordered:
-        reference = _lower_value(state, expression=predecessor)
-        if not isinstance(reference, _Reference) or reference.task is None:
-            msg = 'ordering edges connect graph steps, not values; ' + 'after needs a task from an earlier line instead'
-            _reject(state, node=predecessor, reason=msg)
-        state.dependencies.append(Dependency(reference.task, target=instance))
-
-
-def _lower_keywords(
-    state: _LoweringState, instance: str, name: str, inputs: NamespaceShape, keywords: list[ast.keyword]
-) -> dict[str, _CapturedValue]:
-    """Wire one call's arguments to literals, references, and ordering edges."""
-    given: dict[str, _CapturedValue] = {}
+def _bind_keywords(
+    state: _LoweringState, *, name: str, inputs: NamespaceShape, keywords: list[ast.keyword]
+) -> Iterator[InputBinding | After]:
+    """Bind value and ordering arguments in source order."""
     seen: set[str] = set()
     for keyword in keywords:
         port = keyword.arg
@@ -1565,7 +1577,10 @@ def _lower_keywords(
             _reject(state, node=keyword, reason=msg)
         seen.add(port)
         if port == 'after':
-            _wire_after(state, instance=instance, keyword=keyword)
+            value = keyword.value
+            predecessors = value.elts if isinstance(value, (ast.List, ast.Tuple)) else [value]
+            for predecessor in predecessors:
+                yield After(source=predecessor, predecessor=_bind_expression(state, predecessor))
             continue
         try:
             shape = inputs.select(port)
@@ -1575,47 +1590,32 @@ def _lower_keywords(
                 + f'{port!r} is not an input of {name!r}; check the spelling instead'
             )
             _reject(state, node=keyword, reason=msg)
-        _lower_input(state, instance=instance, path=port, expression=keyword.value, shape=shape, given=given)
-    return given
+        yield from _bind_input(state, path=port, expression=keyword.value, shape=shape)
 
 
 def _missing_required_inputs(
-    state: _LoweringState, instance: str, shape: NamespaceShape, given: t.Any, prefix: str = ''
+    shape: NamespaceShape, arguments: Mapping[str, InputBinding], prefix: str = ''
 ) -> list[str]:
-    """Return the required task inputs that are neither wired nor routed from graph inputs."""
+    """Check argument coverage without consulting any graph wiring."""
     missing: list[str] = []
-    mapping = given if isinstance(given, Mapping) else {}
-    for field_name, child in shape.fields:
-        path = f'{prefix}.{field_name}' if prefix else field_name
+    for name, child in shape.fields:
+        path = f'{prefix}.{name}' if prefix else name
+        binding = arguments.get(path)
+        value = binding.value if binding is not None else None
         if isinstance(child, NamespaceShape):
-            missing.extend(
-                _missing_required_inputs(
-                    state, instance=instance, shape=child, given=mapping.get(field_name), prefix=path
-                )
-            )
-        elif child.required and field_name not in mapping and not _is_routed(state, instance=instance, path=path):
+            # A dictionary display binds fields separately, unlike an expression supplying the whole namespace.
+            if value is None or isinstance(value, (dict, Literal)):
+                missing.extend(_missing_required_inputs(child, arguments, prefix=path))
+        elif child.required and value is None:
             missing.append(path)
     return missing
-
-
-def _is_routed(state: _LoweringState, instance: str, path: str) -> bool:
-    """Return whether a wired value reaches a task input."""
-    routed = [entry for targets in state.inputs.values() for target, entry in targets if target == instance]
-    if any(path == entry or path.startswith(f'{entry}.') for entry in routed):
-        return True
-    return any(
-        edge.target == instance
-        and edge.target_port is not None
-        and (edge.target_port == path or path.startswith(f'{edge.target_port}.'))
-        for edge in state.dependencies
-    )
 
 
 def _wire(
     state: _LoweringState,
     instance: str,
     port: str,
-    value: _Reference | int | float | str | bool | None,
+    value: _Value,
     given: dict[str, t.Any],
 ) -> None:
     """Route a literal, input, or task output into a graph step."""
@@ -1627,23 +1627,17 @@ def _wire(
         state.dependencies.append(Dependency(value.task, target=instance, source_port=value.port, target_port=port))
 
 
-def _lower_input(
-    state: _LoweringState,
-    instance: str,
-    path: str,
-    expression: ast.expr,
-    shape: Shape,
-    given: dict[str, _CapturedValue],
-) -> None:
-    """Expand dictionary syntax only for declared fixed input namespaces.
+def _bind_input(state: _LoweringState, *, path: str, expression: ast.expr, shape: Shape) -> Iterator[InputBinding]:
+    """Resolve a leaf or expand dictionary syntax for a declared input namespace.
 
     An explicit `None` means absent unless the contract accepts it, so dropped
     `None` literals read as not provided.
     """
     if isinstance(expression, ast.Constant) and expression.value is None and _drops_none_value(shape):
+        yield InputBinding(path=path, value=None)
         return
     if isinstance(expression, ast.Dict) and isinstance(shape, NamespaceShape):
-        _place(given, path, {})
+        yield InputBinding(path=path, value={})
         seen: set[str] = set()
         for key, value in zip(expression.keys, expression.values, strict=True):
             if not isinstance(key, ast.Constant) or not isinstance(key.value, str):
@@ -1665,7 +1659,7 @@ def _lower_input(
                 )
                 _reject(state, node=expression, reason=msg)
             seen.add(name)
-            _lower_input(state, instance=instance, path=f'{path}.{name}', expression=value, shape=child, given=given)
+            yield from _bind_input(state, path=f'{path}.{name}', expression=value, shape=child)
         return
     if isinstance(expression, ast.Dict):
         try:
@@ -1695,17 +1689,34 @@ def _lower_input(
                 + 'so compute non-finite values in tasks instead'
             )
             _reject(state, node=expression, reason=msg)
-        _place(given, path, checked)
+        assert isinstance(checked, dict)
+        yield InputBinding(path=path, value=checked)
         return
-    _wire(state, instance=instance, port=path, value=_lower_value(state, expression), given=given)
+    yield InputBinding(path=path, value=_bind_expression(state, expression))
 
 
-def _lower_value(
-    state: _LoweringState, expression: ast.expr, *, allow_call: bool = False
-) -> _Reference | int | float | str | bool | None:
-    """Lower a value expression to a reference or literal."""
+def _emit_expression(state: _LoweringState, expression: Expression) -> _Value:
+    """Emit only the scheduling boundaries the bound expression needs."""
+    if isinstance(expression, Literal):
+        return expression.value
+    if isinstance(expression, BindingReference):
+        return state.names[expression.name]
+    if isinstance(expression, ProcessCallExpression):
+        return _place_process_expression(state, expression)
+    parent = _emit_expression(state, expression.parent)
+    assert isinstance(parent, _Reference) and isinstance(parent.shape, NamespaceShape)
+    return _Reference(parent.task, port=expression.port, shape=input_field(parent.shape, expression.field))
+
+
+def _lower_value(state: _LoweringState, expression: ast.expr, *, allow_call: bool = False) -> _Value:
+    """Bind a complete expression before lowering it to a literal or a wire."""
+    return _emit_expression(state, _bind_expression(state, expression, allow_call=allow_call))
+
+
+def _bind_expression(state: _LoweringState, expression: ast.expr, *, allow_call: bool = False) -> Expression:
+    """Build a typed source expression without placing any steps in the enclosing graph."""
     if allow_call and isinstance(expression, ast.Call):
-        return _lower_call(state, expression=expression)
+        return _bind_process_expression(state, expression)
     if isinstance(expression, ast.Name):
         if expression.id not in state.names:
             msg = (
@@ -1713,15 +1724,15 @@ def _lower_value(
                 + f'{expression.id!r} is not known here; assign it on an earlier line instead'
             )
             _reject(state, node=expression, reason=msg)
-        return state.names[expression.id]
+        return BindingReference(name=expression.id, value_type=state.names[expression.id].value_type)
     if isinstance(expression, ast.Attribute):
-        return _select_field(state, expression.value, expression.attr, expression, allow_call=allow_call)
+        return _bind_field(state, expression.value, expression.attr, expression, allow_call=allow_call)
     if (
         isinstance(expression, ast.Subscript)
         and isinstance(expression.slice, ast.Constant)
         and isinstance(expression.slice.value, str)
     ):
-        return _select_field(state, expression.value, expression.slice.value, expression, allow_call=allow_call)
+        return _bind_field(state, expression.value, expression.slice.value, expression, allow_call=allow_call)
     if isinstance(expression, (ast.Constant, ast.UnaryOp)):
         try:
             value = ast.literal_eval(expression)
@@ -1729,7 +1740,6 @@ def _lower_value(
             _reject(state, node=expression, reason=_unsupported_reason(expression))
         if value is None or isinstance(value, (int, float, str, bool)):
             try:
-                # Validate finiteness; valid values pass through unchanged below.
                 json_default(value)
             except GraphTypeCheckError:
                 msg = (
@@ -1737,7 +1747,7 @@ def _lower_value(
                     + 'inline numbers must be finite; compute non-finite values in tasks instead'
                 )
                 _reject(state, node=expression, reason=msg)
-            return value
+            return Literal(value=value)
     _reject(state, node=expression, reason=_unsupported_reason(expression))
 
 
@@ -1749,31 +1759,37 @@ def _unsupported_reason(expression: ast.expr) -> str:
     return 'put this calculation in a task instead'
 
 
-def _select_field(
-    state: _LoweringState, parent: ast.expr, attr: str, node: ast.AST, *, allow_call: bool = False
-) -> _Reference:
-    """Resolve a named field on a task output or a declared namespace."""
-    reference = _lower_value(state, parent, allow_call=allow_call)
-    if not isinstance(reference, _Reference):
+def _bind_field(state: _LoweringState, parent: ast.expr, attr: str, node: ast.AST, *, allow_call: bool) -> Expression:
+    """Check a field against the source expression's contract before it is placed."""
+    expression = _bind_expression(state, parent, allow_call=allow_call)
+    if isinstance(expression, Literal):
         msg = (
             'field selection starts from a wire with declared fields; ' + 'pick a task output or an input group instead'
         )
         _reject(state, node=node, reason=msg)
-    if not isinstance(reference.shape, NamespaceShape):
-        if reference.task is not None and reference.port == attr:
-            return reference
+    if isinstance(expression, BindingReference):
+        port = state.names[expression.name].port
+    elif isinstance(expression, FieldSelection):
+        port = expression.port
+    else:
+        port = expression.target.result_port
+    value_type = expression.value_type
+    if not isinstance(value_type, NamespaceType):
+        graph_input = isinstance(expression, BindingReference) and state.names[expression.name].task is None
+        if port == attr and not graph_input:
+            return expression
         msg = 'a single stored value has no fields to select; use the value directly instead'
         _reject(state, node=node, reason=msg)
-    path = f'{reference.port}.{attr}' if reference.port else attr
+    path = f'{port}.{attr}' if port else attr
     try:
-        shape = reference.shape.select(attr)
+        field_type = value_type.select(attr)
     except KeyError:
         msg = (
             'selection follows the declared inputs and outputs; '
             + f'{path!r} is not a declared field; check the spelling instead'
         )
         _reject(state, node=node, reason=msg)
-    return _Reference(reference.task, port=path, shape=shape)
+    return FieldSelection(parent=expression, field=attr, port=path, value_type=field_type)
 
 
 def _lower_graph(handle: GraphHandle, stack: tuple[str, ...]) -> GraphIR:

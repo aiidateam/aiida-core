@@ -14,12 +14,22 @@ import typing as t
 
 from aiida.common.exceptions import GraphTypeCheckError
 from aiida.engine.processes.graphs.bindings import validate_binding_mutability
-from aiida.engine.processes.graphs.ir import BranchControl, Endpoint, LoopControl, OutputTree, _input_ports_at, _port_at
-from aiida.engine.processes.ports import OutputPort, PortNamespace, _infer_node_types
+from aiida.engine.processes.graphs.inputs import _shape_from_port
+from aiida.engine.processes.graphs.ir import (
+    BranchControl,
+    LoopControl,
+    OutputTree,
+    ProcessCall,
+    _input_ports_at,
+    _port_at,
+    input_shapes_at,
+)
+from aiida.engine.processes.graphs.shapes import LeafShape, NamespaceShape, Shape, shape_at
+from aiida.engine.processes.ports import PortNamespace, _infer_node_types
 from aiida.orm.nodes.data.data import Data
 
 if t.TYPE_CHECKING:
-    from aiida.engine.processes.graphs.ir import Dependency, GraphIR, GraphTask, Route
+    from aiida.engine.processes.graphs.ir import Dependency, GraphIR, GraphStep, Route
 
 
 def validate_graph(graph: GraphIR) -> None:
@@ -32,14 +42,15 @@ def validate_graph(graph: GraphIR) -> None:
     _validate_inputs(graph, boundary)
     _validate_dependencies(graph)
     for task in graph.tasks:
-        try:
-            task.input_ports()
-            task.output_ports()
-        except GraphTypeCheckError as exception:
-            msg = f'task `{task.name}` declares ports the spec cannot represent.'
-            raise GraphTypeCheckError(msg) from exception
+        if isinstance(task, ProcessCall):
+            try:
+                task.input_ports()
+                task.output_ports()
+            except GraphTypeCheckError as exception:
+                msg = f'task `{task.name}` declares ports the spec cannot represent.'
+                raise GraphTypeCheckError(msg) from exception
         _validate_region(task)
-    _validate_outputs(graph, boundary)
+    _validate_outputs(graph)
     _validate_acyclic(graph)
     validate_binding_mutability(graph, boundary)
 
@@ -51,7 +62,7 @@ def _validate_inputs(graph: GraphIR, boundary: PortNamespace) -> None:
             _validate_routed_input(graph, boundary, name, route)
 
 
-def _task_at(graph: GraphIR, name: str, context: str) -> GraphTask:
+def _task_at(graph: GraphIR, name: str, context: str) -> GraphStep:
     """Return the named task, raising a diagnostic for dangling references."""
     try:
         return graph.task(name)
@@ -63,16 +74,21 @@ def _task_at(graph: GraphIR, name: str, context: str) -> GraphTask:
 def _validate_routed_input(graph: GraphIR, boundary: PortNamespace, name: str, route: Route) -> None:
     """Check that one routed graph input names a known task input of compatible type."""
     task = _task_at(graph, route.task, f'input `{name}`')
-    ports = _input_ports_at(task, route.port)
-    if not ports and not _accepts_condition(task, route.port):
-        msg = f'input `{name}` refers to unknown input `{route.task}.{route.port}`.'
-        raise GraphTypeCheckError(msg)
     origin = _port_at(boundary, name)
     if origin is None:
         msg = f'input `{name}` refers to unknown graph input.'
         raise GraphTypeCheckError(msg)
+    if _accepts_condition(task, route.port):
+        return
+    ports = _input_ports_at(task, route.port)
+    shapes = input_shapes_at(task, route.port)
+    if not ports and not shapes:
+        msg = f'input `{name}` refers to unknown input `{route.task}.{route.port}`.'
+        raise GraphTypeCheckError(msg)
     for target in ports:
         _check_types(origin, target, f'graph input `{name}`')
+    for shape in shapes:
+        _check_value_types(_shape_from_port(origin), shape, f'graph input `{name}`')
 
 
 def _validate_dependencies(graph: GraphIR) -> None:
@@ -87,30 +103,41 @@ def _validate_edge(graph: GraphIR, edge: Dependency) -> None:
     target = _task_at(graph, edge.target, 'dependency')
     if edge.carried_between is None:
         return
-    origin = _port_at(source.output_ports(), edge.source_port or '')
-    ports = _input_ports_at(target, edge.target_port or '')
-    if origin is None:
-        msg = f'dependency refers to unknown output `{edge.source}.{edge.source_port}`.'
-        raise GraphTypeCheckError(msg)
-    if (
-        isinstance(origin, PortNamespace)
-        and not _accepts_region(target, edge.target_port)
-        and not any(isinstance(port, PortNamespace) for port in ports)
-        and (not ports or _accepts_condition(target, edge.target_port))
-    ):
-        # A whole namespace always names stored outputs; without a namespace
-        # to land in, the type check below reports the mismatch instead.
-        # Unwired conditions keep the unknown-output rejection.
-        msg = f'dependency refers to unknown output `{edge.source}.{edge.source_port}`.'
-        raise GraphTypeCheckError(msg)
-    if not ports and not _accepts_condition(target, edge.target_port):
-        msg = f'dependency refers to unknown input `{edge.target}.{edge.target_port}`.'
-        raise GraphTypeCheckError(msg)
-    for port in ports:
-        _check_types(origin, port, f'dependency `{edge.source}` to `{edge.target}`')
+    if isinstance(source, ProcessCall) and isinstance(target, ProcessCall):
+        origin = _port_at(source.output_ports(), edge.source_port or '')
+        if origin is None:
+            msg = f'dependency refers to unknown output `{edge.source}.{edge.source_port}`.'
+            raise GraphTypeCheckError(msg)
+        ports = _input_ports_at(target, edge.target_port or '')
+        if not ports:
+            msg = f'dependency refers to unknown input `{edge.target}.{edge.target_port}`.'
+            raise GraphTypeCheckError(msg)
+        for port in ports:
+            _check_types(origin, port, f'dependency `{source.name}` to `{target.name}`')
+        return
+    _validate_binding_edge(source, target, *edge.carried_between)
 
 
-def _validate_region(task: GraphTask) -> None:
+def _validate_binding_edge(source: GraphStep, target: GraphStep, source_path: str, target_path: str) -> None:
+    """Check region and evaluation wiring against shapes, not process port objects."""
+    origin = shape_at(source.output_shape, source_path)
+    if origin is None or (isinstance(origin, NamespaceShape) and _accepts_condition(target, target_path)):
+        msg = f'dependency refers to unknown output `{source.name}.{source_path}`.'
+        raise GraphTypeCheckError(msg)
+    context = f'dependency `{source.name}` to `{target.name}`'
+    if _accepts_condition(target, target_path):
+        return
+    shapes = input_shapes_at(target, target_path)
+    if isinstance(target, ProcessCall):
+        shapes = tuple(_shape_from_port(port) for port in _input_ports_at(target, target_path))
+    if not shapes:
+        msg = f'dependency refers to unknown input `{target.name}.{target_path}`.'
+        raise GraphTypeCheckError(msg)
+    for shape in shapes:
+        _check_value_types(origin, shape, context)
+
+
+def _validate_region(task: GraphStep) -> None:
     """Check that control-flow bodies agree on their condition and outputs."""
     if isinstance(task, BranchControl):
         if task.condition_port in task.body.inputs or task.condition_port in task.otherwise.inputs:
@@ -122,9 +149,10 @@ def _validate_region(task: GraphTask) -> None:
                 'convert outputs to a shared type in a task instead.'
             )
             raise GraphTypeCheckError(msg)
-        _check_compatible(
-            task.body.build_output_namespace(), task.otherwise.build_output_namespace(), f'branch `{task.name}`'
-        )
+        first, second = (branch.output_shape for branch in task.branches)
+        context = f'branch `{task.name}`'
+        _check_value_types(first, second, context)
+        _check_value_types(second, first, context)
     if isinstance(task, LoopControl) and type(task.max_iterations) is not int:
         msg = f'loop `{task.name}` needs an integer `max_iterations`.'
         raise GraphTypeCheckError(msg)
@@ -140,33 +168,26 @@ def _validate_region(task: GraphTask) -> None:
         raise GraphTypeCheckError(msg)
 
 
-def _validate_outputs(graph: GraphIR, boundary: PortNamespace) -> None:
-    """Check that graph outputs reference declared leaves of compatible types."""
-    outputs = graph.build_output_namespace()
-    for name, tree in graph.outputs.items():
-        port = outputs[name]
-        assert isinstance(port, (OutputPort, PortNamespace))
-        _validate_output_tree(graph, boundary, tree, port, f'graph output `{name}`')
+def _validate_outputs(graph: GraphIR) -> None:
+    """Check that each graph output matches its source binding."""
+    for name, target in graph.output_shape.fields:
+        _validate_output_tree(graph, graph.outputs[name], target, f'graph output `{name}`')
 
 
-def _validate_output_tree(
-    graph: GraphIR, boundary: PortNamespace, tree: OutputTree, port: OutputPort | PortNamespace, context: str
-) -> None:
-    """Check one output leaf or nested mapping against its declared contracts."""
+def _validate_output_tree(graph: GraphIR, tree: OutputTree, target: Shape, context: str) -> None:
     if isinstance(tree, dict):
-        assert isinstance(port, PortNamespace)  # `build_output_namespace` mirrors the output tree
-        for field, child in tree.items():
-            child_port = port[field]
-            assert isinstance(child_port, (OutputPort, PortNamespace))
-            _validate_output_tree(graph, boundary, child, child_port, f'{context}.{field}')
+        assert isinstance(target, NamespaceShape)
+        for name, child in target.fields:
+            _validate_output_tree(graph, tree[name], child, f'{context}.{name}')
         return
-    assert isinstance(tree, Endpoint)
-    origin = (
-        _port_at(boundary, tree.port)
-        if tree.task is None
-        else _port_at(graph.task(tree.task).output_ports(), tree.port)
-    )
-    _check_types(origin, port, context)
+    if tree.task is None:
+        scope = graph.input_shape
+    else:
+        step = graph.task(tree.task)
+        scope = step.output_shape
+    origin = shape_at(scope, tree.port)
+    assert isinstance(origin, LeafShape)
+    _check_value_types(origin, target, context)
 
 
 def _validate_acyclic(graph: GraphIR) -> None:
@@ -179,6 +200,41 @@ def _validate_acyclic(graph: GraphIR) -> None:
             raise GraphTypeCheckError(msg)
         for name in free:
             del remaining[name]
+
+
+def _check_value_types(source: Shape, target: Shape, context: str) -> None:
+    """Compare native alternatives before considering a port's node conversion."""
+    if isinstance(source, NamespaceShape) or isinstance(target, NamespaceShape):
+        if not isinstance(source, NamespaceShape) or not isinstance(target, NamespaceShape):
+            msg = f'{context} has incompatible value and namespace shapes.'
+            raise GraphTypeCheckError(msg)
+        children = dict(source.fields)
+        for name, child in target.fields:
+            if name in children:
+                _check_value_types(children.pop(name), child, context)
+            elif child.required:
+                msg = f'{context} is missing required field `{name}`.'
+                raise GraphTypeCheckError(msg)
+        if children:
+            msg = f'{context} has unexpected fields {sorted(children)}.'
+            raise GraphTypeCheckError(msg)
+        return
+    if source.types is None or target.types is None or Data in source.types:
+        return
+    for kind in source.types:
+        if kind is type(None):
+            continue
+        if any(issubclass(kind, accepted) for accepted in target.types):
+            continue
+        if any(
+            issubclass(produced, accepted)
+            for produced in _infer_node_types(kind)
+            for declared in target.types
+            for accepted in _infer_node_types(declared)
+        ):
+            continue
+        msg = f'{context} has incompatible types: {_type_names(source.types)} cannot feed {_type_names(target.types)}.'
+        raise GraphTypeCheckError(msg)
 
 
 def _check_types(source: t.Any, target: t.Any, context: str) -> None:
@@ -201,12 +257,6 @@ def _check_types(source: t.Any, target: t.Any, context: str) -> None:
         raise GraphTypeCheckError(msg)
 
 
-def _check_compatible(first: PortNamespace, second: PortNamespace, context: str) -> None:
-    """Check that two output contracts accept each other."""
-    _check_types(first, second, context)
-    _check_types(second, first, context)
-
-
 def _check_namespaces(source: PortNamespace, target: PortNamespace, context: str) -> None:
     """Check that shared fields agree, required fields exist, and a static target declares every field."""
     for name, child in target.items():
@@ -223,17 +273,7 @@ def _check_namespaces(source: PortNamespace, target: PortNamespace, context: str
             raise GraphTypeCheckError(msg)
 
 
-def _accepts_region(task: GraphTask, port: str | None) -> bool:
-    """Return whether a graph step wires a whole namespace into a control-flow region.
-
-    Branch and loop bodies select fields from region inputs themselves, so the
-    enclosing graph routes the whole namespace instead of one leaf.
-    Task-to-task edges accept whole namespaces only into matching namespaces.
-    """
-    return isinstance(task, (BranchControl, LoopControl)) and port is not None and port != task.condition_port
-
-
-def _accepts_condition(task: GraphTask, port: str | None) -> bool:
+def _accepts_condition(task: GraphStep, port: str | None) -> bool:
     """Return whether a branch wires its synthetic condition outside declared inputs.
 
     Graph-input-wired conditions bypass lowering-time type checks (the input's declared

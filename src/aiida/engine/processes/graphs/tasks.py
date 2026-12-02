@@ -52,7 +52,7 @@ from aiida.engine.utils import is_process_function
 from aiida.orm import CalcJobNode, Data, EnumData, TaskNode, WorkChainNode, to_aiida_type
 
 if t.TYPE_CHECKING:
-    from aiida.engine.processes.graphs.ir import ProcessTask
+    from aiida.engine.processes.graphs.ir import TaskCall
 
 __all__ = (
     'CalcJobTaskHandle',
@@ -566,18 +566,16 @@ class WorkChainTaskHandle:
         return self._process_class.spec()
 
 
-def _needs_metadata(task: t.Any) -> t.TypeGuard[ProcessTask]:
+def _needs_metadata(task: t.Any) -> t.TypeGuard[TaskCall]:
     """Return whether a graph step dispatches a `CalcJob` directly."""
-    from aiida.engine.processes.graphs.ir import ProcessTask
+    from aiida.engine.processes.graphs.ir import TaskCall
 
-    if not isinstance(task, ProcessTask):
+    if not isinstance(task, TaskCall):
         return False
     return issubclass(task.spec.process_class, CalcJob)
 
 
-def _merge_task_metadata(
-    task: ProcessTask, provided: Mapping[str, t.Any], inputs: dict[str, t.Any]
-) -> dict[str, t.Any]:
+def _merge_task_metadata(task: TaskCall, provided: Mapping[str, t.Any], inputs: dict[str, t.Any]) -> dict[str, t.Any]:
     """Merge the `CalcJob` metadata for this call site, failing loudly when absent."""
     call_site_name = task.name
     try:

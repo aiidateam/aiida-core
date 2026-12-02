@@ -1,0 +1,85 @@
+###########################################################################
+# Copyright (c), The AiiDA team. All rights reserved.                     #
+# This file is part of the AiiDA code.                                    #
+#                                                                         #
+# The code is hosted on GitHub at https://github.com/aiidateam/aiida-core #
+# For further information on the license, see the LICENSE.txt file        #
+# For further information please visit http://www.aiida.net               #
+###########################################################################
+"""Typed source statements and expressions, before scheduling and wiring."""
+
+from __future__ import annotations
+
+import typing as t
+from dataclasses import dataclass
+
+if t.TYPE_CHECKING:
+    import ast
+
+    from aiida.engine.processes.graphs.ir import GraphIR, TaskIR
+    from aiida.engine.processes.graphs.shapes import ValueType
+
+
+@dataclass(frozen=True, kw_only=True)
+class BindingReference:
+    """Read a name available in the current block."""
+
+    name: str
+    value_type: ValueType
+
+
+@dataclass(frozen=True, kw_only=True)
+class FieldSelection:
+    """Select a field without placing its producer yet."""
+
+    parent: Expression
+    field: str
+    port: str
+    value_type: ValueType
+
+
+Scalar: t.TypeAlias = bool | int | float | str | None
+
+
+@dataclass(frozen=True, kw_only=True)
+class Literal:
+    """A statically supplied scalar argument."""
+
+    value: Scalar
+
+
+@dataclass(frozen=True, kw_only=True)
+class InputBinding:
+    """Supply an expression, a literal mapping, or an explicitly omitted input."""
+
+    path: str
+    value: Expression | dict[str, object] | None
+
+
+@dataclass(frozen=True, kw_only=True)
+class After:
+    """An ordering argument, distinct from a value that travels through a port."""
+
+    source: ast.expr
+    predecessor: Expression
+
+
+@dataclass(frozen=True, kw_only=True)
+class ProcessCallExpression:
+    """A resolved call whose arguments may contain inline operations or other calls."""
+
+    name: str
+    target: TaskIR | GraphIR
+    arguments: tuple[InputBinding | After, ...]
+    value_type: ValueType
+
+
+Expression: t.TypeAlias = Literal | BindingReference | FieldSelection | ProcessCallExpression
+
+
+@dataclass(frozen=True, kw_only=True)
+class Assignment:
+    """Bind the result of one expression to names in the current block."""
+
+    targets: tuple[str, ...]
+    value: Expression

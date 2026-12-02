@@ -78,16 +78,18 @@ The candidates column lists compatible directions that still need typing, evalua
      - Standalone finite scalar bindings and ``:=`` with path-sensitive scope.
      - Unpacking native values of known shape, such as fixed tuples.
    * - Arithmetic
-     - Numeric ``+``, ``-``, and ``*``.
-     - Unary ``+`` and ``-``, ``//``, ``%``, finite true division, and mixed ``bool + int`` in either order.
-     - Powers, bitwise operations, shifts, and matrix multiplication with explicit operand and result rules.
+     - Numeric ``+``, ``-``, ``*``, ``//``, ``%``, ``/``, unary signs, and mixed ``bool + int`` in either order.
+       Integer powers, shifts and binary bitwise operators.
+     -
+     - Matrix multiplication with explicit operand and result rules.
    * - Comparisons and logic
-     - Already computed boolean values can control branches and loops.
-     - Numeric ordering and equality, boolean equality, nullable ``is None`` tests, declared error-member tests, ``not``, short-circuit boolean ``and`` and ``or``, and conditional expressions.
+     - Single numeric ordering comparisons, numeric/boolean/string equality, and ``is None`` tests.
+       Declared error-member tests in branches.
+     - ``not``, short-circuit boolean ``and`` and ``or``, and conditional expressions.
      - Chained comparisons, typed membership, truth tests, and operand-returning boolean expressions with a checked result contract.
    * - Text
-     - String literals, wires, mapping keys, ``str.lower()`` and ``str.startswith(prefix)``.
-     - Concatenation and f-strings over native scalars with allowlisted format specs.
+     - String literals, wires, mapping keys, concatenation, ``str.lower()`` and ``str.startswith(prefix)``.
+     - F-strings over native scalars with allowlisted format specs.
      - More formatting specs or conversions with defined native semantics.
    * - Literals and displays
      - Finite scalar and ``None`` literals, byte literals in inline expressions, and supported dict displays for port namespaces or literal mappings.
@@ -135,6 +137,17 @@ The prototype surfaced several examples:
 
 Do not force every inline form into a call registry: ``and``, ``or``, and conditional expressions decide which operands run at all.
 They need explicit evaluation rules, unlike an ordinary scalar member call.
+
+Scalar operators
+----------------
+
+Arithmetic accepts plain integers and finite floats (or their corresponding AiiDA scalar nodes).
+True division returns a float; other numeric operators return an integer for two integers and a float if either operand is a float.
+``+`` also accepts two strings, or one integer and one boolean (producing an integer).
+``**``, ``<<`` and ``>>`` require integer operands and an exponent or shift amount between 0 and 1024, inclusive.
+Division by zero, non-finite numeric inputs or results, and out-of-range exponents or shift amounts fail at runtime.
+Ordering compares only numbers; equality accepts two numbers, two booleans, or two strings.
+Comparison results are native booleans, and arithmetic and comparison results can be restored from checkpoints without reevaluating their operands.
 
 Registered string methods
 -------------------------

@@ -68,6 +68,35 @@ class BinaryOperator(str, Enum):
     ADD = 'add'
     SUBTRACT = 'subtract'
     MULTIPLY = 'multiply'
+    FLOOR_DIVIDE = 'floor_divide'
+    MODULO = 'modulo'
+    TRUE_DIVIDE = 'true_divide'
+    POWER = 'power'
+    BIT_AND = 'bit_and'
+    BIT_OR = 'bit_or'
+    BIT_XOR = 'bit_xor'
+    LSHIFT = 'lshift'
+    RSHIFT = 'rshift'
+
+
+class UnaryOperator(str, Enum):
+    """Stable names for the unary operations understood by the evaluator."""
+
+    POS = 'pos'
+    NEG = 'neg'
+
+
+class ComparisonOperator(str, Enum):
+    """Stable names for the comparisons understood by the evaluator."""
+
+    LT = 'lt'
+    LTE = 'lte'
+    GT = 'gt'
+    GTE = 'gte'
+    EQ = 'eq'
+    NE = 'ne'
+    IS = 'is'
+    IS_NOT = 'is_not'
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -75,6 +104,23 @@ class BinaryOperation:
     """Apply an operator to two Python expressions without scheduling either operand."""
 
     operation: BinaryOperator
+    left: PythonExpression
+    right: PythonExpression
+
+
+@dataclass(frozen=True, kw_only=True)
+class UnaryOperation:
+    """Apply a unary sign to one Python expression without scheduling its operand."""
+
+    operation: UnaryOperator
+    operand: PythonExpression
+
+
+@dataclass(frozen=True, kw_only=True)
+class Comparison:
+    """Compare two Python expressions eagerly without scheduling either operand."""
+
+    operation: ComparisonOperator
     left: PythonExpression
     right: PythonExpression
 
@@ -126,7 +172,13 @@ class MemberAccess(t.Generic[_Operand_co]):
 
 
 PythonExpression: t.TypeAlias = (
-    Literal | Reference | BinaryOperation | MemberCall['PythonExpression'] | MemberAccess['PythonExpression']
+    Literal
+    | Reference
+    | BinaryOperation
+    | UnaryOperation
+    | Comparison
+    | MemberCall['PythonExpression']
+    | MemberAccess['PythonExpression']
 )
 
 
@@ -295,23 +347,124 @@ def _check_stored_member_arguments(expression: MemberCall[PythonExpression]) -> 
     )
 
 
-def _numeric_types(value_type: ValueType) -> tuple[type, ...]:
-    if (
-        not isinstance(value_type, LeafType)
-        or not value_type.types
-        or any(kind not in (int, float, Int, Float) for kind in value_type.types)
-    ):
-        msg = 'inline arithmetic requires non-nullable int or float operands.'
+_MAX_INT_POWER: t.Final = 1024
+"""Largest accepted exponent for ``int ** int``; larger powers would allocate unbounded memory."""
+
+_MAX_SHIFT: t.Final = 1024
+"""Largest accepted shift amount for ``<<`` and ``>>``; larger shifts would allocate unbounded memory."""
+
+
+def _leaf_names(value_type: ValueType) -> tuple[type, ...] | None:
+    """Return the declared leaf alternatives, or `None` for an unconstrained leaf."""
+    if not isinstance(value_type, LeafType) or not value_type.types:
+        return None
+    return value_type.types
+
+
+def _native_alternatives(value_type: ValueType) -> tuple[type, ...]:
+    """Map declared kinds to their native scalars for operator checks."""
+    kinds = _leaf_names(value_type)
+    if kinds is None:
+        msg = 'inline operators require declared operand types.'
         raise GraphTypeCheckError(msg)
-    return tuple(float if kind in (float, Float) else int for kind in value_type.types)
+    mapped: list[type] = []
+    for kind in kinds:
+        if kind in (int, Int):
+            mapped.append(int)
+        elif kind in (float, Float):
+            mapped.append(float)
+        elif kind in (bool, Bool):
+            mapped.append(bool)
+        elif kind in (str, Str):
+            mapped.append(str)
+        elif kind is type(None):
+            mapped.append(type(None))
+        else:
+            msg = 'inline operators require non-nullable int, float, bool, str, or None operands.'
+            raise GraphTypeCheckError(msg)
+    return tuple(dict.fromkeys(mapped))
 
 
-def infer_binary_type(left: ValueType, right: ValueType) -> LeafType:
-    """Check numeric operand types and derive the type of their result."""
-    left_types, right_types = _numeric_types(left), _numeric_types(right)
-    if float not in left_types and float not in right_types:
+_NUMERIC = frozenset({int, float})
+_INTEGER_OPERATORS = frozenset(
+    {
+        BinaryOperator.POWER,
+        BinaryOperator.BIT_AND,
+        BinaryOperator.BIT_OR,
+        BinaryOperator.BIT_XOR,
+        BinaryOperator.LSHIFT,
+        BinaryOperator.RSHIFT,
+    }
+)
+
+
+def infer_arithmetic_type(operation: BinaryOperator, left: ValueType, right: ValueType) -> LeafType:
+    """Every possible combination of declared operand types must be supported."""
+    results: dict[type, None] = {}
+    for lhs in _native_alternatives(left):
+        for rhs in _native_alternatives(right):
+            if operation in _INTEGER_OPERATORS:
+                if lhs is not int or rhs is not int:
+                    msg = 'inline bitwise, shift, and power operators require non-nullable int operands.'
+                    raise GraphTypeCheckError(msg)
+                results[int] = None
+            elif operation is BinaryOperator.ADD and lhs is rhs is str:
+                results[str] = None
+            elif operation is BinaryOperator.ADD and {lhs, rhs} == {bool, int}:
+                results[int] = None
+            elif lhs in _NUMERIC and rhs in _NUMERIC:
+                results[float if operation is BinaryOperator.TRUE_DIVIDE or float in (lhs, rhs) else int] = None
+            elif operation is BinaryOperator.ADD and lhs is rhs is bool:
+                msg = 'inline arithmetic does not support bool with bool.'
+                raise GraphTypeCheckError(msg)
+            elif operation is BinaryOperator.ADD and bool in (lhs, rhs):
+                msg = 'inline arithmetic only supports bool with int.'
+                raise GraphTypeCheckError(msg)
+            else:
+                msg = 'inline arithmetic requires non-nullable int or float operands.'
+                raise GraphTypeCheckError(msg)
+    return LeafType(types=tuple(results))
+
+
+def infer_unary_type(operation: UnaryOperator, operand: ValueType) -> LeafType:
+    """Check a unary sign operand and derive its result type."""
+    kinds = _native_alternatives(operand)
+    if not set(kinds) <= {int, float} or bool in kinds:
+        msg = 'inline unary operators require a non-nullable int or float operand.'
+        raise GraphTypeCheckError(msg)
+    if float not in kinds:
         return LeafType(types=(int,))
-    return LeafType(types=(int, float) if int in left_types and int in right_types else (float,))
+    if int not in kinds:
+        return LeafType(types=(float,))
+    return LeafType(types=(int, float))
+
+
+def infer_comparison_type(operation: ComparisonOperator, left: ValueType, right: ValueType) -> LeafType:
+    """Check comparison operand categories and derive the boolean result type."""
+    left_kinds, right_kinds = _native_alternatives(left), _native_alternatives(right)
+    if operation in (ComparisonOperator.LT, ComparisonOperator.LTE, ComparisonOperator.GT, ComparisonOperator.GTE):
+        for kinds in (left_kinds, right_kinds):
+            if not set(kinds) <= {int, float} or bool in kinds:
+                msg = 'inline ordering comparisons require non-nullable int or float operands.'
+                raise GraphTypeCheckError(msg)
+        return LeafType(types=(bool,))
+    if operation in (ComparisonOperator.EQ, ComparisonOperator.NE):
+        left_numeric = set(left_kinds) <= {int, float} and bool not in left_kinds
+        right_numeric = set(right_kinds) <= {int, float} and bool not in right_kinds
+        if left_numeric and right_numeric:
+            return LeafType(types=(bool,))
+        if set(left_kinds) == {bool} and set(right_kinds) == {bool}:
+            return LeafType(types=(bool,))
+        if set(left_kinds) == {str} and set(right_kinds) == {str}:
+            return LeafType(types=(bool,))
+        msg = 'inline equality requires two numeric, two bool, or two string operands.'
+        raise GraphTypeCheckError(msg)
+    if operation in (ComparisonOperator.IS, ComparisonOperator.IS_NOT):
+        if set(left_kinds) != {type(None)} and set(right_kinds) != {type(None)}:
+            msg = 'inline `is` comparisons only support `None`.'
+            raise GraphTypeCheckError(msg)
+        return LeafType(types=(bool,))
+    assert_never(operation)
 
 
 def infer_expression(expression: PythonExpression, scope: NamespaceType) -> LeafType:
@@ -328,7 +481,19 @@ def infer_expression(expression: PythonExpression, scope: NamespaceType) -> Leaf
             raise GraphTypeCheckError(msg)
         return value_type
     if isinstance(expression, BinaryOperation):
-        return infer_binary_type(infer_expression(expression.left, scope), infer_expression(expression.right, scope))
+        return infer_arithmetic_type(
+            expression.operation,
+            infer_expression(expression.left, scope),
+            infer_expression(expression.right, scope),
+        )
+    if isinstance(expression, UnaryOperation):
+        return infer_unary_type(expression.operation, infer_expression(expression.operand, scope))
+    if isinstance(expression, Comparison):
+        return infer_comparison_type(
+            expression.operation,
+            infer_expression(expression.left, scope),
+            infer_expression(expression.right, scope),
+        )
     if isinstance(expression, MemberCall):
         if expression.receiver is not None:
             actual = member_receiver_type(infer_expression(expression.receiver, scope))
@@ -366,6 +531,19 @@ def dump_expression(expression: PythonExpression) -> dict[str, object]:
             'left': dump_expression(expression.left),
             'right': dump_expression(expression.right),
         }
+    if isinstance(expression, UnaryOperation):
+        return {
+            'kind': 'unary',
+            'operation': expression.operation.value,
+            'operand': dump_expression(expression.operand),
+        }
+    if isinstance(expression, Comparison):
+        return {
+            'kind': 'comparison',
+            'operation': expression.operation.value,
+            'left': dump_expression(expression.left),
+            'right': dump_expression(expression.right),
+        }
     if isinstance(expression, MemberCall):
         return {
             'kind': 'member_call',
@@ -398,6 +576,22 @@ def load_expression(data: object) -> PythonExpression:
                 raise GraphTypeCheckError(msg) from exception
             return BinaryOperation(
                 operation=operation, left=load_expression(data['left']), right=load_expression(data['right'])
+            )
+        if data.get('kind') == 'unary' and 'operand' in data:
+            try:
+                unary = UnaryOperator(data.get('operation'))
+            except ValueError as exception:
+                msg = 'unsupported inline unary operator.'
+                raise GraphTypeCheckError(msg) from exception
+            return UnaryOperation(operation=unary, operand=load_expression(data['operand']))
+        if data.get('kind') == 'comparison' and 'left' in data and 'right' in data:
+            try:
+                comparison = ComparisonOperator(data.get('operation'))
+            except ValueError as exception:
+                msg = 'unsupported inline comparison operator.'
+                raise GraphTypeCheckError(msg) from exception
+            return Comparison(
+                operation=comparison, left=load_expression(data['left']), right=load_expression(data['right'])
             )
         if data.get('kind') == 'member_call' and 'receiver' in data:
             try:
@@ -446,18 +640,19 @@ def evaluate_expression(expression: PythonExpression, scope: Mapping[str, object
             msg = f'inline input `{expression.path}` was not supplied.'
             raise GraphRuntimeError(msg) from exception
     if isinstance(expression, BinaryOperation):
-        left = _number(evaluate_expression(expression.left, scope))
-        right = _number(evaluate_expression(expression.right, scope))
-        operations = {
-            BinaryOperator.ADD: operator.add,
-            BinaryOperator.SUBTRACT: operator.sub,
-            BinaryOperator.MULTIPLY: operator.mul,
-        }
-        try:
-            return _number(operations[expression.operation](left, right))
-        except OverflowError as exception:
-            msg = 'inline arithmetic result is outside the supported numeric range.'
-            raise GraphRuntimeError(msg) from exception
+        return _evaluate_binary(
+            expression.operation,
+            evaluate_expression(expression.left, scope),
+            evaluate_expression(expression.right, scope),
+        )
+    if isinstance(expression, UnaryOperation):
+        return _evaluate_unary(expression.operation, evaluate_expression(expression.operand, scope))
+    if isinstance(expression, Comparison):
+        return _evaluate_comparison(
+            expression.operation,
+            evaluate_expression(expression.left, scope),
+            evaluate_expression(expression.right, scope),
+        )
     if isinstance(expression, MemberCall):
         spec = _member_spec(expression.receiver_type, expression.member)
         prefix: tuple[object, ...] = ()
@@ -511,4 +706,153 @@ def _number(value: object) -> int | float:
     if type(value) is int or (type(value) is float and math.isfinite(value)):
         return value
     msg = 'inline arithmetic requires finite int or float values.'
+    raise GraphRuntimeError(msg)
+
+
+def _integer(value: object) -> int:
+    """Normalize only known integer nodes, rejecting booleans which subclass `int`."""
+    if type(value) is Int:
+        value = value.value
+    if type(value) is int:
+        return value
+    msg = 'inline integer operators require int values.'
+    raise GraphRuntimeError(msg)
+
+
+def _evaluate_binary(operation: BinaryOperator, left: object, right: object) -> object:
+    """Evaluate one binary operator without dispatching on arbitrary objects."""
+    if operation in _INTEGER_OPERATORS:
+        return _binary_integers(operation, _integer(left), _integer(right))
+    if operation is BinaryOperator.ADD:
+        if type(left) in (str, Str) or type(right) in (str, Str):
+            return _text(left) + _text(right)
+        left_value = left.value if type(left) is Bool else left
+        right_value = right.value if type(right) is Bool else right
+        if type(left_value) is bool and type(right_value) is not bool:
+            return int(left_value) + _integer(right)
+        if type(right_value) is bool and type(left_value) is not bool:
+            return _integer(left) + int(right_value)
+    return _checked_float_result(_binary_numbers(operation, _number(left), _number(right)))
+
+
+def _text(value: object) -> str:
+    """Normalize only known string nodes for concatenation."""
+    if type(value) is Str:
+        return value.value
+    if type(value) is str:
+        return value
+    msg = 'inline string concatenation requires str values.'
+    raise GraphRuntimeError(msg)
+
+
+def _binary_numbers(operation: BinaryOperator, left: int | float, right: int | float) -> int | float:
+    """Apply a numeric operator, mapping zero division and overflow to runtime errors."""
+    try:
+        if operation is BinaryOperator.ADD:
+            return operator.add(left, right)
+        if operation is BinaryOperator.SUBTRACT:
+            return operator.sub(left, right)
+        if operation is BinaryOperator.MULTIPLY:
+            return operator.mul(left, right)
+        if operation is BinaryOperator.FLOOR_DIVIDE:
+            return operator.floordiv(left, right)
+        if operation is BinaryOperator.MODULO:
+            return operator.mod(left, right)
+        if operation is BinaryOperator.TRUE_DIVIDE:
+            return operator.truediv(left, right)
+    except ZeroDivisionError as exception:
+        msg = 'inline divide by zero.'
+        raise GraphRuntimeError(msg) from exception
+    except OverflowError as exception:
+        msg = 'inline arithmetic result is outside the supported numeric range.'
+        raise GraphRuntimeError(msg) from exception
+    raise AssertionError(operation)
+
+
+def _checked_float_result(value: int | float) -> int | float:
+    """Reject nonfinite float results without coercing integer results."""
+    if type(value) is float and not math.isfinite(value):
+        msg = 'inline arithmetic result is nonfinite; requires finite int or float values.'
+        raise GraphRuntimeError(msg)
+    if type(value) is int or (type(value) is float and math.isfinite(value)):
+        return value
+    msg = 'inline arithmetic requires finite int or float values.'
+    raise GraphRuntimeError(msg)
+
+
+def _binary_integers(operation: BinaryOperator, left: int, right: int) -> int:
+    """Apply an integer-only operator with documented bounds on exponent and shift."""
+    try:
+        if operation is BinaryOperator.POWER:
+            if right < 0:
+                msg = 'inline power with a negative exponent is not supported.'
+                raise GraphRuntimeError(msg)
+            if right > _MAX_INT_POWER:
+                msg = f'inline power exponent exceeds the supported bound {_MAX_INT_POWER}.'
+                raise GraphRuntimeError(msg)
+            return pow(left, right)
+        if operation is BinaryOperator.BIT_AND:
+            return operator.and_(left, right)
+        if operation is BinaryOperator.BIT_OR:
+            return operator.or_(left, right)
+        if operation is BinaryOperator.BIT_XOR:
+            return operator.xor(left, right)
+        if operation in (BinaryOperator.LSHIFT, BinaryOperator.RSHIFT):
+            if right < 0:
+                msg = 'inline shift with a negative amount is not supported.'
+                raise GraphRuntimeError(msg)
+            if right > _MAX_SHIFT:
+                msg = f'inline shift amount exceeds the supported bound {_MAX_SHIFT}.'
+                raise GraphRuntimeError(msg)
+            return operator.lshift(left, right) if operation is BinaryOperator.LSHIFT else operator.rshift(left, right)
+    except (OverflowError, ValueError) as exception:
+        msg = f'inline integer operation failed: {exception}'
+        raise GraphRuntimeError(msg) from exception
+    raise AssertionError(operation)
+
+
+def _evaluate_unary(operation: UnaryOperator, operand: object) -> int | float:
+    """Evaluate a unary sign without dispatching on arbitrary objects."""
+    value = _number(operand)
+    result = +value if operation is UnaryOperator.POS else -value
+    if type(result) is float and not math.isfinite(result):
+        msg = 'inline arithmetic result is nonfinite; requires finite int or float values.'
+        raise GraphRuntimeError(msg)
+    return result
+
+
+def _evaluate_comparison(operation: ComparisonOperator, left: object, right: object) -> bool:
+    """Evaluate a comparison without dispatching on arbitrary objects."""
+    if operation in (ComparisonOperator.IS, ComparisonOperator.IS_NOT):
+        # `x is None` holds exactly when the evaluated side is the `None` singleton.
+        if left is None or right is None:
+            matched = left is right
+            return matched if operation is ComparisonOperator.IS else not matched
+        msg = 'inline `is` comparisons only support `None`.'
+        raise GraphRuntimeError(msg)
+    if operation in (ComparisonOperator.LT, ComparisonOperator.LTE, ComparisonOperator.GT, ComparisonOperator.GTE):
+        left_number = _number(left)
+        right_number = _number(right)
+        comparisons = {
+            ComparisonOperator.LT: operator.lt,
+            ComparisonOperator.LTE: operator.le,
+            ComparisonOperator.GT: operator.gt,
+            ComparisonOperator.GTE: operator.ge,
+        }
+        return bool(comparisons[operation](left_number, right_number))
+    if operation in (ComparisonOperator.EQ, ComparisonOperator.NE):
+        matched = _equality(left, right)
+        return matched if operation is ComparisonOperator.EQ else not matched
+    assert_never(operation)
+
+
+def _equality(left: object, right: object) -> bool:
+    """Compare numerics, booleans, or strings strictly within one category."""
+    if type(left) in (int, float, Int, Float) and type(right) in (int, float, Int, Float):
+        return _number(left) == _number(right)
+    if type(left) in (bool, Bool) and type(right) in (bool, Bool):
+        return _member_value(left, bool) is _member_value(right, bool)
+    if type(left) in (str, Str) and type(right) in (str, Str):
+        return _text(left) == _text(right)
+    msg = 'inline equality requires two numeric, two bool, or two string values.'
     raise GraphRuntimeError(msg)

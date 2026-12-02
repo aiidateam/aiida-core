@@ -13,7 +13,13 @@ from __future__ import annotations
 import typing as t
 from dataclasses import dataclass
 
-from aiida.engine.processes.graphs.expressions import Literal, MemberAccess, MemberCall
+from aiida.engine.processes.graphs.expressions import (
+    ComparisonOperator,
+    Literal,
+    MemberAccess,
+    MemberCall,
+    UnaryOperator,
+)
 
 if t.TYPE_CHECKING:
     import ast
@@ -52,6 +58,25 @@ class PythonOperation:
 
 
 @dataclass(frozen=True, kw_only=True)
+class PythonUnaryOperation:
+    """A unary sign whose operand may contain a declared process call."""
+
+    operator: UnaryOperator
+    operand: Expression
+    value_type: LeafType
+
+
+@dataclass(frozen=True, kw_only=True)
+class PythonComparison:
+    """An eager comparison whose operands may contain declared process calls."""
+
+    operator: ComparisonOperator
+    left: Expression
+    right: Expression
+    value_type: LeafType
+
+
+@dataclass(frozen=True, kw_only=True)
 class InputBinding:
     """Supply an expression, a literal mapping, or an explicitly omitted input."""
 
@@ -82,6 +107,8 @@ Expression: t.TypeAlias = (
     | BindingReference
     | FieldSelection
     | PythonOperation
+    | PythonUnaryOperation
+    | PythonComparison
     | MemberCall['Expression']
     | MemberAccess['Expression']
     | ProcessCallExpression

@@ -93,11 +93,19 @@ def expression_mutability(expression: PythonExpression, inputs: BindingMutabilit
     """Return the write permission of an evaluated expression leaf."""
     from typing_extensions import assert_never
 
-    from aiida.engine.processes.graphs.expressions import BinaryOperation, Literal, MemberAccess, MemberCall, Reference
+    from aiida.engine.processes.graphs.expressions import (
+        BinaryOperation,
+        Comparison,
+        Literal,
+        MemberAccess,
+        MemberCall,
+        Reference,
+        UnaryOperation,
+    )
 
     if isinstance(expression, Reference):
         return select_mutability(inputs, expression.path)
-    if isinstance(expression, (BinaryOperation, Literal, MemberAccess, MemberCall)):
+    if isinstance(expression, (BinaryOperation, Comparison, Literal, MemberAccess, MemberCall, UnaryOperation)):
         return True
     assert_never(expression)
 

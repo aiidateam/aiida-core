@@ -35,6 +35,8 @@ from aiida.engine.processes.graphs.expressions import (
     INT_PROPERTIES,
     BinaryOperation,
     BinaryOperator,
+    Comparison,
+    ComparisonOperator,
     InlineType,
     Literal,
     MemberAccess,
@@ -42,9 +44,13 @@ from aiida.engine.processes.graphs.expressions import (
     PythonExpression,
     Reference,
     Scalar,
+    UnaryOperation,
+    UnaryOperator,
     bind_member_arguments,
     check_member_argument_types,
-    infer_binary_type,
+    infer_arithmetic_type,
+    infer_comparison_type,
+    infer_unary_type,
     member_receiver_type,
 )
 from aiida.engine.processes.graphs.inputs import _drops_none_value, _place
@@ -88,7 +94,9 @@ from aiida.engine.processes.graphs.source_ir import (
     FieldSelection,
     InputBinding,
     ProcessCallExpression,
+    PythonComparison,
     PythonOperation,
+    PythonUnaryOperation,
 )
 from aiida.engine.processes.graphs.tasks import (
     CalcJobTaskHandle,
@@ -110,9 +118,9 @@ R = t.TypeVar('R')
 # Value forms the language rejects, with the guidance each carries. The key sets
 # are the unsupported list; anything missing here reports the generic fallback.
 _VALUE_REJECTIONS: dict[tuple[type[ast.expr], ...], str] = {
-    (ast.BoolOp, ast.Compare): (
-        'operators compute a new value, which only a task can create and record; '
-        + 'put this check in a task and use its result instead'
+    (ast.BoolOp,): (
+        'boolean `and` and `or` decide which operand runs, so eagerly evaluating both '
+        + 'could speculatively run process calls; put this check in a task and use its result instead'
     ),
     (ast.IfExp,): 'an inline conditional evaluates Python instead of branching; write this as if and else instead',
     (ast.NamedExpr,): 'bindings must stay visible as wires; give it a name on its own line before the if instead',
@@ -1758,7 +1766,13 @@ def _operand_type(state: _LoweringState, expression: Expression) -> ValueType:
 
 
 def _place_python_expression(
-    state: _LoweringState, source: PythonOperation | MemberAccess[Expression] | MemberCall[Expression] | Literal
+    state: _LoweringState,
+    source: PythonOperation
+    | PythonUnaryOperation
+    | PythonComparison
+    | MemberAccess[Expression]
+    | MemberCall[Expression]
+    | Literal,
 ) -> _Reference:
     """Keep Python operands in the same evaluator and capture results of process calls."""
     instance = _claim_name(state, 'inline')
@@ -1768,6 +1782,12 @@ def _place_python_expression(
     def inline(expression: Expression) -> PythonExpression:
         if isinstance(expression, PythonOperation):
             return BinaryOperation(
+                operation=expression.operator, left=inline(expression.left), right=inline(expression.right)
+            )
+        if isinstance(expression, PythonUnaryOperation):
+            return UnaryOperation(operation=expression.operator, operand=inline(expression.operand))
+        if isinstance(expression, PythonComparison):
+            return Comparison(
                 operation=expression.operator, left=inline(expression.left), right=inline(expression.right)
             )
         if isinstance(expression, MemberCall):
@@ -1800,21 +1820,76 @@ def _place_python_expression(
     return _Reference(instance, port='result', shape=result_type)
 
 
-def _bind_python_operation(state: _LoweringState, source: ast.BinOp) -> PythonOperation:
-    operators: dict[type[ast.operator], BinaryOperator] = {
+def _bind_python_operator(
+    state: _LoweringState, source: ast.BinOp | ast.UnaryOp | ast.Compare
+) -> PythonOperation | PythonUnaryOperation | PythonComparison:
+    """Bind binary, unary, and comparison syntax through one operand binder."""
+    binary_operators: dict[type[ast.operator], BinaryOperator] = {
         ast.Add: BinaryOperator.ADD,
         ast.Sub: BinaryOperator.SUBTRACT,
         ast.Mult: BinaryOperator.MULTIPLY,
+        ast.FloorDiv: BinaryOperator.FLOOR_DIVIDE,
+        ast.Mod: BinaryOperator.MODULO,
+        ast.Div: BinaryOperator.TRUE_DIVIDE,
+        ast.Pow: BinaryOperator.POWER,
+        ast.BitAnd: BinaryOperator.BIT_AND,
+        ast.BitOr: BinaryOperator.BIT_OR,
+        ast.BitXor: BinaryOperator.BIT_XOR,
+        ast.LShift: BinaryOperator.LSHIFT,
+        ast.RShift: BinaryOperator.RSHIFT,
     }
-    if (operation := operators.get(type(source.op))) is None:
+    if isinstance(source, ast.BinOp):
+        if isinstance(source.op, ast.MatMult):
+            msg = 'matrix multiplication has no inline contract; compute it in a task instead'
+            _reject(state, node=source, reason=msg)
+        if (operation := binary_operators.get(type(source.op))) is None:
+            _reject(state, node=source, reason=_unsupported_reason(source))
+        left = _bind_expression(state, source.left, allow_call=True)
+        right = _bind_expression(state, source.right, allow_call=True)
+        try:
+            value_type = infer_arithmetic_type(operation, _operand_type(state, left), _operand_type(state, right))
+        except GraphTypeCheckError as exception:
+            _reject(state, node=source, reason=str(exception))
+        return PythonOperation(operator=operation, left=left, right=right, value_type=value_type)
+    if isinstance(source, ast.UnaryOp):
+        unary_operators: dict[type[ast.unaryop], UnaryOperator] = {
+            ast.UAdd: UnaryOperator.POS,
+            ast.USub: UnaryOperator.NEG,
+        }
+        if (unary := unary_operators.get(type(source.op))) is None:
+            _reject(state, node=source, reason=_unsupported_reason(source))
+        operand = _bind_expression(state, source.operand, allow_call=True)
+        try:
+            value_type = infer_unary_type(unary, _operand_type(state, operand))
+        except GraphTypeCheckError as exception:
+            _reject(state, node=source, reason=str(exception))
+        return PythonUnaryOperation(operator=unary, operand=operand, value_type=value_type)
+    assert isinstance(source, ast.Compare)
+    if len(source.ops) != 1 or len(source.comparators) != 1:
+        msg = (
+            'chained comparisons decide how many operands run, so eagerly evaluating every side '
+            + 'could speculatively run process calls; compare two values at a time instead'
+        )
+        _reject(state, node=source, reason=msg)
+    comparison_operators: dict[type[ast.cmpop], ComparisonOperator] = {
+        ast.Lt: ComparisonOperator.LT,
+        ast.LtE: ComparisonOperator.LTE,
+        ast.Gt: ComparisonOperator.GT,
+        ast.GtE: ComparisonOperator.GTE,
+        ast.Eq: ComparisonOperator.EQ,
+        ast.NotEq: ComparisonOperator.NE,
+        ast.Is: ComparisonOperator.IS,
+        ast.IsNot: ComparisonOperator.IS_NOT,
+    }
+    if (comparison := comparison_operators.get(type(source.ops[0]))) is None:
         _reject(state, node=source, reason=_unsupported_reason(source))
     left = _bind_expression(state, source.left, allow_call=True)
-    right = _bind_expression(state, source.right, allow_call=True)
+    right = _bind_expression(state, source.comparators[0], allow_call=True)
     try:
-        value_type = infer_binary_type(_operand_type(state, left), _operand_type(state, right))
+        value_type = infer_comparison_type(comparison, _operand_type(state, left), _operand_type(state, right))
     except GraphTypeCheckError as exception:
         _reject(state, node=source, reason=str(exception))
-    return PythonOperation(operator=operation, left=left, right=right, value_type=value_type)
+    return PythonComparison(operator=comparison, left=left, right=right, value_type=value_type)
 
 
 def _bind_call_expression(state: _LoweringState, source: ast.Call) -> ProcessCallExpression | MemberCall[Expression]:
@@ -1872,8 +1947,23 @@ def _bind_expression(state: _LoweringState, expression: ast.expr, *, allow_call:
     """Build a typed source expression without placing any steps in the enclosing graph."""
     if allow_call and isinstance(expression, ast.Call):
         return _bind_call_expression(state, expression)
-    if isinstance(expression, ast.BinOp):
-        return _bind_python_operation(state, expression)
+    if isinstance(expression, (ast.BinOp, ast.Compare)):
+        return _bind_python_operator(state, expression)
+    if isinstance(expression, ast.UnaryOp):
+        try:
+            folded: object = ast.literal_eval(expression)
+        except (ValueError, TypeError, SyntaxError):
+            return _bind_python_operator(state, expression)
+        if folded is None or isinstance(folded, (int, float, str, bool, bytes)):
+            try:
+                return Literal(value=folded)
+            except GraphTypeCheckError:
+                msg = (
+                    'literals are saved with the graph, which only holds finite values; '
+                    + 'inline numbers must be finite; compute non-finite values in tasks instead'
+                )
+                _reject(state, node=expression, reason=msg)
+        return _bind_python_operator(state, expression)
     if isinstance(expression, ast.Name):
         if expression.id not in state.names:
             msg = (

@@ -27,7 +27,7 @@ from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.exit_code import ExitCode
 from aiida.engine.processes.graphs.inputs import _port_for_shape, _shape_from_port
 from aiida.engine.processes.graphs.shapes import LeafShape, NamespaceShape, Shape, dump_shape, load_shape
-from aiida.engine.processes.ports import InputPort, OutputPort, PortNamespace, _infer_node_types
+from aiida.engine.processes.ports import InputPort, OutputPort, PortNamespace, _infer_node_types, checkpoint_leaves
 from aiida.engine.processes.process import Process
 from aiida.orm.nodes.data.data import Data
 
@@ -795,6 +795,7 @@ class GraphIR:
     identifier: str | None = None
     version: str = _GRAPH_IR_VERSION
     output_typehints: dict[str, tuple[type, ...]] = field(default_factory=dict)
+    checkpoint_outputs: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         # Imported here: validation reads this module's port helpers at runtime.
@@ -851,7 +852,30 @@ class GraphIR:
         namespace = PortNamespace('outputs')
         for name, source in self.outputs.items():
             namespace[name] = self._build_output_port(name, source, path=name)
+        if self.identifier is not None:
+            undeclared = set(checkpoint_leaves(namespace)) - set(self.checkpoint_outputs)
+            if undeclared:
+                msg = f'graph outputs {sorted(undeclared)} cannot wire a checkpoint-only value to a durable port.'
+                raise GraphTypeCheckError(msg)
         return namespace
+
+    @cached_property
+    def has_checkpoint_ports(self) -> bool:
+        """Whether this template or any nested step uses checkpoint-only ports."""
+        if self.checkpoint_outputs or next(checkpoint_leaves(self.build_input_namespace()), None) is not None:
+            return True
+        for task in self.tasks:
+            if next(checkpoint_leaves(task.output_ports()), None) is not None:
+                return True
+            if isinstance(task, SubgraphTask) and task.body.has_checkpoint_ports:
+                return True
+            if isinstance(task, BranchControl) and (
+                task.body.has_checkpoint_ports or task.otherwise.has_checkpoint_ports
+            ):
+                return True
+            if isinstance(task, LoopControl) and task.body.has_checkpoint_ports:
+                return True
+        return False
 
     def _build_output_port(self, name: str, source: OutputTree, path: str) -> OutputPort | PortNamespace:
         """Return one output leaf or namespace, preserving the stored node types.
@@ -881,7 +905,7 @@ class GraphIR:
         valid_type = self._output_types(top, origin) or (Data,)
         # A required leaf under an optional namespace, such as a `Result` success, may be absent with it.
         required = _output_required(origin) and _ancestry_required(ports, source.port)
-        return OutputPort(name, valid_type=valid_type, required=required)
+        return OutputPort(name, valid_type=valid_type, required=required, durable=origin.durable)
 
     def _output_types(self, name: str, origin: InputPort | OutputPort) -> tuple[type, ...] | type | None:
         """Return the stored types of a graph output, normalizing runtime declarations."""
@@ -909,6 +933,7 @@ class GraphIR:
             'identifier': self.identifier,
             'version': self.version,
             'input_namespace': dump_shape(self.input_shape),
+            **({'checkpoint_outputs': list(self.checkpoint_outputs)} if self.checkpoint_outputs else {}),
             'output_typehints': {
                 name: [None if kind is type(None) else get_object_loader().identify_object(kind) for kind in kinds]
                 for name, kinds in self.output_typehints.items()
@@ -938,6 +963,7 @@ class GraphIR:
             outputs={name: _load_output_tree(source) for name, source in data.get('outputs', {}).items()},
             identifier=data.get('identifier'),
             version=version,
+            checkpoint_outputs=tuple(data.get('checkpoint_outputs', ())),
             output_typehints={
                 name: tuple(type(None) if kind is None else get_object_loader().load_object(kind) for kind in kinds)
                 for name, kinds in data.get('output_typehints', {}).items()

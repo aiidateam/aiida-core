@@ -190,6 +190,10 @@ def _check_types(source: t.Any, target: t.Any, context: str) -> None:
         _check_namespaces(source, target, context)
         return
 
+    if not source.durable and target.durable:
+        msg = f'{context} cannot wire a checkpoint-only value to a durable port.'
+        raise GraphTypeCheckError(msg)
+
     produced, accepted = _stored_types(source), _stored_types(target)
     if (
         produced

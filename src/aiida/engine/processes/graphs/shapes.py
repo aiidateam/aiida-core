@@ -20,7 +20,14 @@ from dataclasses import dataclass
 from aiida.common.exceptions import GraphLanguageError, GraphTypeCheckError
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.generic.ports import UNSPECIFIED
-from aiida.engine.processes.port_model import _fields_of, _namespace_value, _port_field, _without_marks
+from aiida.engine.processes.port_model import (
+    PortField,
+    _fields_of,
+    _namespace_value,
+    _port_durable,
+    _port_field,
+    _without_marks,
+)
 from aiida.engine.processes.ports import _infer_runtime_types
 
 if t.TYPE_CHECKING:
@@ -53,6 +60,7 @@ class LeafShape(_ValueShape):
 
     types: tuple[type, ...] | None = None
     mutable: bool = False
+    durable: bool = True
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -212,6 +220,10 @@ def shape_for_annotation(
         default = json_default(default)
     contract = _port_field(annotation)
     resolved_help = help or contract.help
+    try:
+        durable = _port_durable(annotation)
+    except TypeError as exception:
+        raise GraphTypeCheckError(str(exception)) from exception
     marker = _forward_marker(annotation)
     if marker is not None:
         return _forwarded_shape(marker.task, marker.exclude)
@@ -225,13 +237,17 @@ def shape_for_annotation(
             default=default,
             help=resolved_help,
             mutable=mutable or contract.mutable,
+            durable=durable,
         )
+    if not durable:
+        msg = 'checkpoint-only policy must be set on leaf ports, not namespaces.'
+        raise GraphTypeCheckError(msg)
     return NamespaceShape(
         fields=tuple(
             (
                 field.name,
                 shape_for_annotation(
-                    field.annotation,
+                    t.Annotated[field.annotation, PortField(durable=field.durable)],
                     required=field.required,
                     default=field.default,
                     help=field.help,
@@ -291,6 +307,8 @@ def dump_shape(shape: Shape, *, defaults: bool = True) -> dict[str, t.Any]:
         )
         if shape.mutable:
             result['mutable'] = True
+        if not shape.durable:
+            result['durable'] = False
     elif isinstance(shape, NamespaceShape):
         result.update(
             kind='namespace', fields={name: dump_shape(field, defaults=defaults) for name, field in shape.fields}
@@ -312,11 +330,13 @@ def load_shape(data: Mapping[str, t.Any]) -> Shape:
     if data['kind'] == 'leaf':
         types = data.get('types')
         mutable = data.get('mutable', False)
-        if not isinstance(mutable, bool):
-            msg = 'shape declarations require a boolean mutable flag.'
+        durable = data.get('durable', True)
+        if not isinstance(mutable, bool) or not isinstance(durable, bool):
+            msg = 'shape declarations require boolean mutable and durable flags.'
             raise GraphTypeCheckError(msg)
         return LeafShape(
             mutable=mutable,
+            durable=durable,
             types=None
             if types is None
             else tuple(type(None) if kind is None else get_object_loader().load_object(kind) for kind in types),

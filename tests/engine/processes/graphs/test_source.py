@@ -383,6 +383,11 @@ def test_namespace_alias_arms_build() -> None:
             id='alias-mismatched',
         ),
         pytest.param(
+            branches.literal_mismatched,
+            'branch `branch_1` has incompatible types: `Int` cannot feed `Str`.',
+            id='literal-mismatched',
+        ),
+        pytest.param(
             branches.forward_mismatch,
             'dependency `arithmetic_pair` to `add` has incompatible value and namespace shapes.',
             id='namespace-to-leaf',

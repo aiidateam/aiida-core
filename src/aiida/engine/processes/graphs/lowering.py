@@ -3659,6 +3659,42 @@ def _lower_alias(state: _LoweringState, value: ast.expr) -> _Reference:
     return reference
 
 
+def _lower_literal_arm(child: _LoweringState, statement: ast.stmt) -> tuple[str, _Reference] | None:
+    """Bind one scalar literal branch arm to an inline literal step, or return `None`.
+
+    Only branch arms take literals: the taken side still runs an expression step,
+    so the value stays visible to scheduling and provenance. Straight-line code
+    keeps rejecting plain values through `_lower_alias`.
+    """
+    if (
+        not isinstance(statement, ast.Assign)
+        or len(statement.targets) != 1
+        or not isinstance(statement.targets[0], ast.Name)
+        or not isinstance(statement.value, ast.Constant)
+        or type(statement.value.value) not in (bool, int, float, str)
+    ):
+        return None
+    name = statement.targets[0].id
+    if name in child.partials:
+        msg = (
+            'a branch arm exposes one wire, so a binding alone is not an arm; '
+            + 'declare the `partial` before the branch and use it in the arm instead'
+        )
+        _reject(state=child, node=statement, reason=msg)
+    value = statement.value.value
+    try:
+        expression = literal(value)
+    except GraphTypeCheckError:
+        msg = (
+            'literals are saved with the graph, which only holds finite values; '
+            + 'inline numbers must be finite; compute non-finite values in tasks instead'
+        )
+        _reject(state=child, node=statement.value, reason=msg)
+    placed = _place_expression(child, expression=expression, captures={}, kind=type(value))
+    child.names[name] = placed
+    return name, placed
+
+
 def _lower_unpack(state: _LoweringState, statement: ast.Assign, *, rebind: bool = False) -> None:
     """Bind each tuple element to one output of a multi-output call."""
     target: ast.expr = statement.targets[0]
@@ -3795,14 +3831,18 @@ def _lower_arm(state: _LoweringState, statements: list[ast.stmt]) -> _Arm:
         name = statement.target.id
         reference = child.names[name]
     else:
-        name = _lower_assignment(child, statement=statement, rebind=True)
-        if name in child.partials:
-            msg = (
-                'a branch arm exposes one wire, so a binding alone is not an arm; '
-                + 'declare the `partial` before the branch and use it in the arm instead'
-            )
-            _reject(state, node=statement, reason=msg)
-        reference = child.names[name]
+        armed = _lower_literal_arm(child, statement)
+        if armed is not None:
+            name, reference = armed
+        else:
+            name = _lower_assignment(child, statement=statement, rebind=True)
+            if name in child.partials:
+                msg = (
+                    'a branch arm exposes one wire, so a binding alone is not an arm; '
+                    + 'declare the `partial` before the branch and use it in the arm instead'
+                )
+                _reject(state, node=statement, reason=msg)
+            reference = child.names[name]
     if isinstance(reference.shape, NamespaceShape):
         return _namespace_arm(child, name=name, value=reference, alias=False)
     return _Arm(name, child=child, body=_lower_region_body(child, {reference.port: reference}))

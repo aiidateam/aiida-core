@@ -136,6 +136,23 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
         pytest.param(branches.external_choice, {'value': 2, 'condition': True}, {'result': 3}, id='external-true'),
         pytest.param(branches.external_choice, {'value': 2, 'condition': False}, {'result': 4}, id='external-false'),
         pytest.param(
+            branches.literal_fallback, {'value': 2, 'condition': True}, {'result': 3}, id='literal-fallback-taken'
+        ),
+        pytest.param(
+            branches.literal_fallback, {'value': 2, 'condition': False}, {'result': 0}, id='literal-fallback-skipped'
+        ),
+        pytest.param(branches.literal_choice, {'condition': True}, {'result': 1}, id='literal-choice-true'),
+        pytest.param(branches.literal_choice, {'condition': False}, {'result': 2}, id='literal-choice-false'),
+        pytest.param(
+            branches.literal_selection, {'value': 2, 'condition': True}, {'result': 3}, id='literal-selection-taken'
+        ),
+        pytest.param(
+            branches.literal_selection,
+            {'value': 2, 'condition': False},
+            {'result': 0},
+            id='literal-selection-skipped',
+        ),
+        pytest.param(
             branches.nested_plain, {'value': 2, 'flag': True, 'flip': True}, {'result': 11}, id='nested-plain-both'
         ),
         pytest.param(

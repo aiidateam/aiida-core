@@ -546,3 +546,41 @@ def nested_overwrite_missing_inner_else(value: int, flag: bool, flip: bool) -> i
         if flip:
             total = add(x=value, y=2)
     return total
+
+
+@graph
+def literal_fallback(value: int, condition: bool) -> int:
+    """Branch between a task call and a scalar literal."""
+    if condition:
+        selected_branch = add(x=value, y=1)
+    else:
+        selected_branch = 0
+    return selected_branch
+
+
+@graph
+def literal_choice(condition: bool) -> int:
+    """Branch between two scalar literals."""
+    if condition:
+        selected_branch = 1
+    else:
+        selected_branch = 2
+    return selected_branch
+
+
+@graph
+def literal_selection(value: int, condition: bool) -> int:
+    """Select between a call and a literal with a conditional expression."""
+    selected_branch = add(x=value, y=1) if condition else 0
+    return selected_branch
+
+
+# rejected at lowering: branch outputs have incompatible types.
+@graph
+def literal_mismatched(value: int, flag: bool) -> int:
+    """Branch between an integer call and a string literal; arms must agree on types."""
+    if flag:
+        chosen = add(x=value, y=1)
+    else:
+        chosen = 'zero'
+    return chosen

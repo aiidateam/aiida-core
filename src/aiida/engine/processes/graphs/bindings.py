@@ -18,9 +18,11 @@ import typing as t
 from collections.abc import Callable, Mapping
 
 from aiida.common.exceptions import GraphRuntimeError, GraphTypeCheckError
+from aiida.engine.processes.graphs.expressions import ValueExpr
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
     Endpoint,
+    ExprStep,
     GraphCall,
     GraphIR,
     GraphStep,
@@ -84,6 +86,19 @@ def output_mutability(tree: OutputTree, resolve: Callable[[Endpoint], BindingMut
     if isinstance(tree, Endpoint):
         return resolve(tree)
     return {name: output_mutability(child, resolve) for name, child in tree.items()}
+
+
+def expression_mutability(expression: ValueExpr, inputs: BindingMutability) -> BindingMutability:
+    """Return the write permission of an evaluated expression leaf."""
+    from typing_extensions import assert_never
+
+    from aiida.engine.processes.graphs.expressions import BinaryOperation, Literal, Reference
+
+    if isinstance(expression, Reference):
+        return select_mutability(inputs, expression.path)
+    if isinstance(expression, (BinaryOperation, Literal)):
+        return True
+    assert_never(expression)
 
 
 def check_write_permissions(
@@ -163,6 +178,8 @@ class _StaticBindings:
                 check_write_permissions(ports, inputs, task.name)
         if isinstance(task, TaskCall):
             return process_output_mutability(task)
+        if isinstance(task, ExprStep):
+            return {'result': expression_mutability(task.expression, inputs)}
         if isinstance(task, GraphCall):
             return _StaticBindings(task.body, declared_input_mutability(task.body.build_input_namespace())).outputs()
         if isinstance(task, BranchControl):

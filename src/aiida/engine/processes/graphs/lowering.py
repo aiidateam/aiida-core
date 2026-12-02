@@ -31,12 +31,22 @@ from aiida.common.links import validate_link_label
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.calcjobs import CalcJob
 from aiida.engine.processes.exit_code import ExitCodeEnum
+from aiida.engine.processes.graphs.expressions import (
+    BinaryOperation,
+    BinaryOperator,
+    Literal,
+    Reference,
+    Scalar,
+    ValueExpr,
+    infer_binary_type,
+)
 from aiida.engine.processes.graphs.inputs import _drops_none_value, _place
 from aiida.engine.processes.graphs.ir import (
     _CONDITION_PORT,
     BranchControl,
     Dependency,
     Endpoint,
+    ExprStep,
     GraphCall,
     GraphIR,
     GraphStep,
@@ -56,8 +66,10 @@ from aiida.engine.processes.graphs.shapes import (
     PortNamespaceDeclaration,
     ValueType,
     input_field,
+    input_guarantees_value,
     json_default,
     namespace_shape_for,
+    required_shape,
     shape_for_annotation,
     value_type_of,
 )
@@ -220,19 +232,63 @@ class _Reference:
 
     task: str | None  # None denotes a graph input.
     port: str
-    shape: PortDeclaration
+    shape: PortDeclaration | LeafType
 
     @property
     def value_type(self) -> ValueType:
         """Ignore boundary policies when typing a read of this value."""
-        return value_type_of(self.shape)
+        return self.shape if isinstance(self.shape, LeafType) else value_type_of(self.shape)
+
+    @property
+    def boundary_shape(self) -> PortDeclaration:
+        """Declare the reference as an input of a dispatched child region."""
+        return required_shape(self.shape) if isinstance(self.shape, LeafType) else self.shape
 
 
-Scalar: t.TypeAlias = bool | int | float | str | None
-_Value: t.TypeAlias = _Reference | ast.Constant
+_Value: t.TypeAlias = _Reference | Literal
 _CallInput: t.TypeAlias = _Value | dict[str, object] | None
 _CapturedValue: t.TypeAlias = 'Scalar | dict[str, _CapturedValue]'
 _ReferenceTree: t.TypeAlias = '_Reference | dict[str, _ReferenceTree]'
+
+
+@dataclass(frozen=True)
+class _Operand:
+    """A slice of the final evaluator expression and its inferred type."""
+
+    expression: ValueExpr
+    value_type: ValueType
+
+
+@dataclass
+class _ExpressionInputs:
+    """Collect the dependencies and input types of a single evaluator step."""
+
+    instance: str | None = None
+    captures: dict[tuple[str | None, str], str] = field(default_factory=dict)
+    types: dict[str, ValueType] = field(default_factory=dict)
+
+    def step_name(self, state: _LoweringState) -> str:
+        """Reserve the step name before creating its dependencies."""
+        if self.instance is None:
+            self.instance = _claim_name(state, 'inline')
+        return self.instance
+
+    def read(self, state: _LoweringState, value: Literal | _Reference | _Operand) -> _Operand:
+        """Read an evaluator value, adding a dependency if it comes from outside the step."""
+        if isinstance(value, _Operand):
+            return value
+        if isinstance(value, Literal):
+            return _Operand(value, LeafType(types=(type(value.value),)))
+        if not isinstance(value.shape, LeafType) and not input_guarantees_value(value.shape):
+            msg = 'an expression operand may be absent; use a value guaranteed to be present.'
+            raise GraphTypeCheckError(msg)
+        key = (value.task, value.port)
+        if key not in self.captures:
+            name = f'operand_{len(self.types)}'
+            self.captures[key] = name
+            self.types[name] = value.value_type
+            _wire(state, self.step_name(state), name, value, {})
+        return _Operand(Reference(path=self.captures[key]), value.value_type)
 
 
 @dataclass
@@ -857,7 +913,7 @@ def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
             )
             _reject(state, node=statement, reason=msg)
         selected = first.child.names[first.name]
-        second = _passthrough_arm(state, name=first.name, port=selected.port, shape=selected.shape)
+        second = _passthrough_arm(state, name=first.name, port=selected.port, shape=selected.boundary_shape)
     _check_arms_agree(state, statement=statement, first=first, second=second)
     port = _merge_port(first, second)
     if port is not None:
@@ -1090,8 +1146,9 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
             )
             _reject(state, node=statement, reason=msg)
         child.inputs.setdefault(name, [])
-        child.input_shapes[name] = state.names[name].shape
-        child.names[name] = _Reference(None, port=name, shape=state.names[name].shape)
+        shape = state.names[name].boundary_shape
+        child.input_shapes[name] = shape
+        child.names[name] = _Reference(None, port=name, shape=shape)
     if condition not in assigned:
         msg = 'without an update the loop never ends; ' + 'update the check inside the loop body instead'
         _reject(state, node=statement, reason=msg)
@@ -1193,14 +1250,15 @@ def _collect_region_inputs(state: _LoweringState, statements: list[ast.stmt]) ->
             )
             _reject(state, node=reads[name], reason=msg)
         child.inputs[name] = []
-        shape = state.names[name].shape
+        shape = state.names[name].boundary_shape
         child.input_shapes[name] = shape
         child.names[name] = _Reference(None, port=name, shape=shape)
     for name in sorted(assigned):
         if name in state.names:
             child.inputs.setdefault(name, [])
-            child.input_shapes[name] = state.names[name].shape
-            child.names[name] = _Reference(None, port=name, shape=state.names[name].shape)
+            shape = state.names[name].boundary_shape
+            child.input_shapes[name] = shape
+            child.names[name] = _Reference(None, port=name, shape=shape)
     return child
 
 
@@ -1581,7 +1639,7 @@ def _wire(
     given: dict[str, t.Any],
 ) -> None:
     """Route a literal, input, or task output into a graph step."""
-    if isinstance(value, ast.Constant):
+    if isinstance(value, Literal):
         _place(given, port, value.value)
     elif value.task is None:
         state.inputs.setdefault(value.port, []).append(Route(instance, port=port))
@@ -1656,13 +1714,61 @@ def _lower_input(
         assert isinstance(checked, dict)
         yield path, checked
         return
-    yield path, _lower_value(state, expression)
+    yield path, _lower_value(state, expression, allow_call=True)
+
+
+def _lower_operand(
+    state: _LoweringState, inputs: _ExpressionInputs, expression: ast.expr, *, allow_call: bool = True
+) -> _Operand:
+    return inputs.read(state, _lower_expression(state, inputs, expression, allow_call=allow_call))
+
+
+def _lower_python_operator(state: _LoweringState, inputs: _ExpressionInputs, source: ast.BinOp) -> _Operand:
+    """Lower a supported numeric operation directly to an evaluator node."""
+    operators: dict[type[ast.operator], BinaryOperator] = {
+        ast.Add: BinaryOperator.ADD,
+        ast.Sub: BinaryOperator.SUBTRACT,
+        ast.Mult: BinaryOperator.MULTIPLY,
+    }
+    if (operation := operators.get(type(source.op))) is None:
+        _reject(state, node=source, reason=_unsupported_reason(source))
+    inputs.step_name(state)
+    try:
+        left = _lower_operand(state, inputs, source.left)
+        right = _lower_operand(state, inputs, source.right)
+        value_type = infer_binary_type(left.value_type, right.value_type)
+    except GraphTypeCheckError as exception:
+        _reject(state, node=source, reason=str(exception))
+    return _Operand(BinaryOperation(operation=operation, left=left.expression, right=right.expression), value_type)
 
 
 def _lower_value(state: _LoweringState, expression: ast.expr, *, allow_call: bool = False) -> _Value:
-    """Resolve an AST expression to a literal or graph endpoint."""
+    """Place any steps needed by the AST expression, or return an existing value."""
+    inputs = _ExpressionInputs()
+    value = _lower_expression(state, inputs, expression, allow_call=allow_call)
+    if isinstance(value, _Reference):
+        return value
+    if isinstance(value, Literal):
+        return value
+    operand = inputs.read(state, value)
+    instance = inputs.step_name(state)
+    step = ExprStep(
+        name=instance, expression=operand.expression, input_type=NamespaceType(fields=tuple(inputs.types.items()))
+    )
+    state.tasks.append(step)
+    result_type = step.output_type.select('result')
+    assert isinstance(result_type, LeafType)
+    return _Reference(instance, port='result', shape=result_type)
+
+
+def _lower_expression(
+    state: _LoweringState, inputs: _ExpressionInputs, expression: ast.expr, *, allow_call: bool = False
+) -> Literal | _Reference | _Operand:
+    """Resolve an AST expression to a literal, graph endpoint, or evaluator operand."""
     if allow_call and isinstance(expression, ast.Call):
         return _lower_process_call(state, expression)
+    if isinstance(expression, ast.BinOp):
+        return _lower_python_operator(state, inputs, expression)
     if isinstance(expression, ast.Name):
         if expression.id not in state.names:
             msg = (
@@ -1672,15 +1778,15 @@ def _lower_value(state: _LoweringState, expression: ast.expr, *, allow_call: boo
             _reject(state, node=expression, reason=msg)
         return state.names[expression.id]
     if isinstance(expression, ast.Attribute):
-        value = _lower_value(state, expression.value, allow_call=allow_call)
-        return _select_field(state, value, expression.attr, expression)
+        value = _lower_expression(state, inputs, expression.value, allow_call=allow_call)
+        return _select_field(state, inputs, value, expression.attr, expression)
     if (
         isinstance(expression, ast.Subscript)
         and isinstance(expression.slice, ast.Constant)
         and isinstance(expression.slice.value, str)
     ):
-        value = _lower_value(state, expression.value, allow_call=allow_call)
-        return _select_field(state, value, expression.slice.value, expression)
+        value = _lower_expression(state, inputs, expression.value, allow_call=allow_call)
+        return _select_field(state, inputs, value, expression.slice.value, expression)
     if isinstance(expression, (ast.Constant, ast.UnaryOp)):
         try:
             value = ast.literal_eval(expression)
@@ -1688,14 +1794,13 @@ def _lower_value(state: _LoweringState, expression: ast.expr, *, allow_call: boo
             _reject(state, node=expression, reason=_unsupported_reason(expression))
         if value is None or isinstance(value, (int, float, str, bool)):
             try:
-                json_default(value)
+                return Literal(value=value)
             except GraphTypeCheckError:
                 msg = (
-                    'literals are saved with the graph, which only holds finite values; '
-                    + 'inline numbers must be finite; compute non-finite values in tasks instead'
+                    'numeric literals in graph expressions must be finite because they are saved with the graph; '
+                    + 'compute non-finite values in tasks instead'
                 )
                 _reject(state, node=expression, reason=msg)
-            return ast.Constant(value=value)
     _reject(state, node=expression, reason=_unsupported_reason(expression))
 
 
@@ -1707,14 +1812,16 @@ def _unsupported_reason(expression: ast.expr) -> str:
     return 'put this calculation in a task instead'
 
 
-def _select_field(state: _LoweringState, value: _Value, attr: str, node: ast.expr) -> _Reference:
+def _select_field(
+    state: _LoweringState, inputs: _ExpressionInputs, value: Literal | _Reference | _Operand, attr: str, node: ast.expr
+) -> _Reference | _Operand:
     port = value.port if isinstance(value, _Reference) else 'result'
-    value_type = LeafType(types=(type(value.value),)) if isinstance(value, ast.Constant) else value.value_type
+    value_type = LeafType(types=(type(value.value),)) if isinstance(value, Literal) else value.value_type
     if not isinstance(value_type, NamespaceType):
         graph_input = isinstance(value, _Reference) and value.task is None
-        if port == attr and not graph_input and not isinstance(value, ast.Constant):
+        if port == attr and not graph_input and not isinstance(value, Literal):
             return value
-        if isinstance(value, ast.Constant):
+        if isinstance(value, Literal):
             msg = (
                 'field selection starts from a wire with declared fields; '
                 + 'pick a task output or an input group instead'

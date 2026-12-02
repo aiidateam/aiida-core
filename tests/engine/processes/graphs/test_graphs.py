@@ -614,6 +614,17 @@ def test_loop_pair_sum_runs(rounds: int) -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'rounds', [pytest.param(0, id='never'), pytest.param(1, id='once'), pytest.param(2, id='twice')]
+)
+def test_loop_into_dynamic_input_runs(rounds: int) -> None:
+    """A loop-carried namespace feeds an optional dynamic process input."""
+    outputs, node = run_get_node(workchains.loop_into_dynamic_input, text=Dict({'text': 'hello'}), rounds=rounds)
+    assert node.is_finished_ok
+    assert outputs['result'].value == {'text': 'hello'}
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
 @pytest.mark.parametrize('flag', [pytest.param(True, id='true'), pytest.param(False, id='false')])
 def test_call_namespace_arms_run(flag: bool) -> None:
     """A field selected after namespace graph calls on both arms reads the branch root."""

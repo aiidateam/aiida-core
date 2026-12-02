@@ -21,12 +21,12 @@ from aiida.common.exceptions import GraphRuntimeError, GraphTypeCheckError
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
     Endpoint,
+    GraphCall,
     GraphIR,
-    GraphTask,
+    GraphStep,
     LoopControl,
     OutputTree,
-    ProcessTask,
-    SubgraphTask,
+    TaskCall,
 )
 from aiida.engine.processes.ports import InputPort, PortNamespace
 from aiida.orm import CalculationNode
@@ -65,7 +65,7 @@ def set_binding_mutability(inputs: dict[str, BindingMutability], path: str, muta
 
 
 def wired_input_mutability(
-    graph: GraphIR, task: GraphTask, given: BindingMutability, output: Callable[[str], BindingMutability]
+    graph: GraphIR, task: GraphStep, given: BindingMutability, output: Callable[[str], BindingMutability]
 ) -> dict[str, BindingMutability]:
     """Follow graph routes and dependencies alongside the corresponding values."""
     inputs: dict[str, BindingMutability] = {}
@@ -111,7 +111,7 @@ def check_write_permissions(
             raise GraphTypeCheckError(msg)
 
 
-def process_output_mutability(task: ProcessTask) -> bool:
+def process_output_mutability(task: TaskCall) -> bool:
     """Calculation outputs are fresh sources; workflow outputs are references."""
     return issubclass(task.spec.process_class._node_class, CalculationNode)
 
@@ -157,13 +157,13 @@ class _StaticBindings:
             )
         return self.results[name]
 
-    def _step_outputs(self, task: GraphTask, inputs: dict[str, BindingMutability]) -> BindingMutability:
-        if isinstance(task, (ProcessTask, SubgraphTask)):
+    def _step_outputs(self, task: GraphStep, inputs: dict[str, BindingMutability]) -> BindingMutability:
+        if isinstance(task, (TaskCall, GraphCall)):
             for ports in task.input_ports():
                 check_write_permissions(ports, inputs, task.name)
-        if isinstance(task, ProcessTask):
+        if isinstance(task, TaskCall):
             return process_output_mutability(task)
-        if isinstance(task, SubgraphTask):
+        if isinstance(task, GraphCall):
             return _StaticBindings(task.body, declared_input_mutability(task.body.build_input_namespace())).outputs()
         if isinstance(task, BranchControl):
             return _merge(*(_StaticBindings(arm, inputs).outputs() for arm in task.branches))

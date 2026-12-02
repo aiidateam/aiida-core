@@ -13,8 +13,8 @@ import typing as t
 from aiida.engine import Forward, WorkChain, calcfunction, task
 from aiida.engine.processes.exit_code import ExitCode, ExitCodeEnum
 from aiida.engine.processes.graphs.lowering import graph
-from aiida.orm import Bool, Float, Int
-from tests.engine.processes.graphs.programs.tasks import combine_model
+from aiida.orm import Bool, Dict, Float, Int
+from tests.engine.processes.graphs.programs.tasks import combine_model, decrement, is_positive
 
 
 @calcfunction
@@ -130,6 +130,40 @@ def forward_declared(x: Int, y: Int) -> int:
 def forward_optional_namespace(bundle: t.Annotated[t.Any, Forward(optional_input_chain)]):
     """Return a forwarded namespace; an omitted optional field stays out of it."""
     return bundle
+
+
+class DynamicInputWorkChain(WorkChain):
+    """Return a node from an optional dynamic input namespace."""
+
+    @classmethod
+    def define(cls, spec) -> None:  # type: ignore[override]
+        super().define(spec)
+        spec.input_namespace('items', required=False, dynamic=True, valid_type=Dict)
+        spec.output('result', valid_type=Dict)
+        spec.outline(cls.forward_text)
+
+    def forward_text(self) -> None:
+        """Forward an undeclared field from the dynamic namespace."""
+        self.out('result', self.inputs['items']['text'])
+
+
+consume_dynamic_input = task(DynamicInputWorkChain)
+
+
+@graph
+def pack_text(text: Dict):
+    """Expose a single field as a namespace rather than as a leaf result."""
+    return {'bundle': {'text': text}}
+
+
+@graph
+def loop_into_dynamic_input(text: Dict, rounds: int) -> Dict:
+    """Wire a namespace carried by a loop to a dynamic process input."""
+    items = pack_text(text=text)
+    while is_positive(value=rounds):
+        items = pack_text(text=text)
+        rounds = decrement(value=rounds)
+    return consume_dynamic_input(items=items)
 
 
 class ChainErrors(ExitCodeEnum):

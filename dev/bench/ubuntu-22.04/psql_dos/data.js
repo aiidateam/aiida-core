@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796164367644,
+  "lastUpdate": 1796203473417,
   "repoUrl": "https://github.com/aiidateam/aiida-core",
   "xAxis": "id",
   "oneChartGroups": [],
@@ -152349,6 +152349,205 @@ window.BENCHMARK_DATA = {
             "range": "stddev: 0.0015296",
             "group": "node",
             "extra": "mean: 24.027 msec\nrounds: 100"
+          }
+        ]
+      },
+      {
+        "cpu": {
+          "speed": "0.00",
+          "cores": 4,
+          "physicalCores": 2,
+          "processors": 1
+        },
+        "extra": {
+          "pythonVersion": "3.10.22",
+          "metadata": "postgres:12.14, rabbitmq:3.8.14-management"
+        },
+        "commit": {
+          "id": "7c0b1bbc2e33068d8f234f71ef159d7a1eced70d",
+          "message": "♻️ `Container`: Use member terminology (#7831)\n\nCall contained nodes members in code, docs, and diagnostics. Keep\npersisted child_id fields unchanged for database and archive compatibility.",
+          "timestamp": "2026-12-02T10:16:54+01:00",
+          "url": "https://github.com/aiidateam/aiida-core/commit/7c0b1bbc2e33068d8f234f71ef159d7a1eced70d",
+          "distinct": true,
+          "tree_id": "182f6cb51a8c43c1dc2e5ff496462240b14c89fe"
+        },
+        "date": 1796203465677,
+        "benches": [
+          {
+            "name": "tests/benchmark/test_archive.py::test_export[no-objects]",
+            "value": 3.415653683004228,
+            "unit": "iter/sec",
+            "range": "stddev: 0.022667",
+            "group": "import-export",
+            "extra": "mean: 292.77 msec\nrounds: 12"
+          },
+          {
+            "name": "tests/benchmark/test_archive.py::test_export[with-objects]",
+            "value": 2.9699212707060294,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10732",
+            "group": "import-export",
+            "extra": "mean: 336.71 msec\nrounds: 12"
+          },
+          {
+            "name": "tests/benchmark/test_archive.py::test_import[no-objects]",
+            "value": 2.72181965747125,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10450",
+            "group": "import-export",
+            "extra": "mean: 367.40 msec\nrounds: 12"
+          },
+          {
+            "name": "tests/benchmark/test_archive.py::test_import[with-objects]",
+            "value": 2.662197113988968,
+            "unit": "iter/sec",
+            "range": "stddev: 0.11359",
+            "group": "import-export",
+            "extra": "mean: 375.63 msec\nrounds: 12"
+          },
+          {
+            "name": "tests/benchmark/test_archive.py::test_large_archive_export_benchmark",
+            "value": 0.6427332227899489,
+            "unit": "iter/sec",
+            "range": "stddev: 0.21154",
+            "group": "large-archive",
+            "extra": "mean: 1.5559 sec\nrounds: 3"
+          },
+          {
+            "name": "tests/benchmark/test_archive.py::test_large_archive_import_benchmark",
+            "value": 0.19654770642574865,
+            "unit": "iter/sec",
+            "range": "stddev: 0.044931",
+            "group": "large-archive",
+            "extra": "mean: 5.0878 sec\nrounds: 5"
+          },
+          {
+            "name": "tests/benchmark/test_engine.py::test_workchain_local[basic-loop]",
+            "value": 5.455330026224186,
+            "unit": "iter/sec",
+            "range": "stddev: 0.012587",
+            "group": "engine",
+            "extra": "mean: 183.31 msec\nrounds: 10"
+          },
+          {
+            "name": "tests/benchmark/test_engine.py::test_workchain_local[serial-wc-loop]",
+            "value": 1.1123493866054945,
+            "unit": "iter/sec",
+            "range": "stddev: 0.075037",
+            "group": "engine",
+            "extra": "mean: 899.00 msec\nrounds: 10"
+          },
+          {
+            "name": "tests/benchmark/test_engine.py::test_workchain_local[threaded-wc-loop]",
+            "value": 1.2081131224299222,
+            "unit": "iter/sec",
+            "range": "stddev: 0.15719",
+            "group": "engine",
+            "extra": "mean: 827.74 msec\nrounds: 10"
+          },
+          {
+            "name": "tests/benchmark/test_engine.py::test_workchain_local[serial-calcjob-loop]",
+            "value": 0.20777425792257756,
+            "unit": "iter/sec",
+            "range": "stddev: 0.21753",
+            "group": "engine",
+            "extra": "mean: 4.8129 sec\nrounds: 10"
+          },
+          {
+            "name": "tests/benchmark/test_engine.py::test_workchain_local[threaded-calcjob-loop]",
+            "value": 0.23820106440806688,
+            "unit": "iter/sec",
+            "range": "stddev: 0.32995",
+            "group": "engine",
+            "extra": "mean: 4.1981 sec\nrounds: 10"
+          },
+          {
+            "name": "tests/benchmark/test_engine.py::test_workchain_daemon[basic-loop]",
+            "value": 3.0451554076166363,
+            "unit": "iter/sec",
+            "range": "stddev: 0.055917",
+            "group": "engine",
+            "extra": "mean: 328.39 msec\nrounds: 10"
+          },
+          {
+            "name": "tests/benchmark/test_engine.py::test_workchain_daemon[serial-wc-loop]",
+            "value": 0.7737129395929395,
+            "unit": "iter/sec",
+            "range": "stddev: 0.072450",
+            "group": "engine",
+            "extra": "mean: 1.2925 sec\nrounds: 10"
+          },
+          {
+            "name": "tests/benchmark/test_engine.py::test_workchain_daemon[threaded-wc-loop]",
+            "value": 0.885444553885836,
+            "unit": "iter/sec",
+            "range": "stddev: 0.056614",
+            "group": "engine",
+            "extra": "mean: 1.1294 sec\nrounds: 10"
+          },
+          {
+            "name": "tests/benchmark/test_engine.py::test_workchain_daemon[serial-calcjob-loop]",
+            "value": 0.19010072140797504,
+            "unit": "iter/sec",
+            "range": "stddev: 0.16711",
+            "group": "engine",
+            "extra": "mean: 5.2604 sec\nrounds: 10"
+          },
+          {
+            "name": "tests/benchmark/test_engine.py::test_workchain_daemon[threaded-calcjob-loop]",
+            "value": 0.22228892048208726,
+            "unit": "iter/sec",
+            "range": "stddev: 0.10083",
+            "group": "engine",
+            "extra": "mean: 4.4986 sec\nrounds: 10"
+          },
+          {
+            "name": "tests/benchmark/test_nodes.py::test_store_backend",
+            "value": 398.49212979025646,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00031891",
+            "group": "node",
+            "extra": "mean: 2.5095 msec\nrounds: 239"
+          },
+          {
+            "name": "tests/benchmark/test_nodes.py::test_store",
+            "value": 164.9222983361055,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00062101",
+            "group": "node",
+            "extra": "mean: 6.0635 msec\nrounds: 115"
+          },
+          {
+            "name": "tests/benchmark/test_nodes.py::test_store_with_object",
+            "value": 85.21270428399063,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0022012",
+            "group": "node",
+            "extra": "mean: 11.735 msec\nrounds: 100"
+          },
+          {
+            "name": "tests/benchmark/test_nodes.py::test_delete_backend",
+            "value": 153.2801534381315,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00060168",
+            "group": "node",
+            "extra": "mean: 6.5240 msec\nrounds: 100"
+          },
+          {
+            "name": "tests/benchmark/test_nodes.py::test_delete",
+            "value": 43.388230065813865,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0022187",
+            "group": "node",
+            "extra": "mean: 23.048 msec\nrounds: 100"
+          },
+          {
+            "name": "tests/benchmark/test_nodes.py::test_delete_with_object",
+            "value": 38.550859676526706,
+            "unit": "iter/sec",
+            "range": "stddev: 0.049285",
+            "group": "node",
+            "extra": "mean: 25.940 msec\nrounds: 100"
           }
         ]
       }

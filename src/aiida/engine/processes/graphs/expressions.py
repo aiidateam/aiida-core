@@ -12,20 +12,24 @@ from __future__ import annotations
 
 import base64
 import binascii
+import inspect
 import math
 import operator
 import typing as t
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from enum import Enum
+from functools import cached_property
 
 from typing_extensions import assert_never
 
 from aiida.common.exceptions import GraphRuntimeError, GraphTypeCheckError
 from aiida.engine.processes.graphs.inputs import _at
 from aiida.engine.processes.graphs.shapes import LeafType, NamespaceType, ValueType, value_type_at
+from aiida.orm.nodes.data.bool import Bool
 from aiida.orm.nodes.data.float import Float
 from aiida.orm.nodes.data.int import Int
+from aiida.orm.nodes.data.str import Str
 
 Scalar: t.TypeAlias = bool | int | float | str | bytes | None
 
@@ -74,7 +78,106 @@ class BinaryOperation:
     right: ValueExpr
 
 
-ValueExpr: t.TypeAlias = Literal | Reference | BinaryOperation
+class InlineType(str, Enum):
+    """Builtin types whose members can be called inline."""
+
+    INT = 'int'
+
+
+@dataclass(frozen=True, kw_only=True)
+class MemberCall:
+    """Call a registered builtin member during expression evaluation."""
+
+    receiver_type: InlineType
+    member: str
+    receiver: ValueExpr | None
+    arguments: Mapping[str, ValueExpr] = field(default_factory=dict)
+
+    @property
+    def value_type(self) -> LeafType:
+        """Return the result type declared by the member registry."""
+        return LeafType(types=(_member_spec(self.member).result_type,))
+
+
+@dataclass(frozen=True, kw_only=True)
+class MemberAccess:
+    """Read a property, before or after its receiver is wired."""
+
+    member: str
+    receiver: ValueExpr
+
+
+ValueExpr: t.TypeAlias = Literal | Reference | BinaryOperation | MemberCall
+
+
+@dataclass(frozen=True, kw_only=True)
+class _MemberSpec:
+    implementation: Callable[..., object]
+    result_type: type
+    parameter_types: Mapping[str, type] = field(default_factory=dict)
+    on_type: bool = False
+
+    @cached_property
+    def signature(self) -> inspect.Signature:
+        if not self.parameter_types:
+            # A parameterless instance member may not expose an inspectable signature.
+            return inspect.Signature((inspect.Parameter('self', inspect.Parameter.POSITIONAL_ONLY),))
+        return inspect.signature(self.implementation)
+
+
+_INT_MEMBERS: dict[str, _MemberSpec] = {}
+_NATIVE_TYPES = {InlineType.INT: int}
+_NODE_TYPES = {int: Int, str: Str, bool: Bool}
+_T = t.TypeVar('_T')
+
+
+def member_receiver_type(value_type: ValueType) -> InlineType:
+    """Select a builtin interface from a receiver's declared type."""
+    if isinstance(value_type, LeafType) and value_type.types and all(kind in (int, Int) for kind in value_type.types):
+        return InlineType.INT
+    msg = 'member calls in graph expressions require an int receiver.'
+    raise GraphTypeCheckError(msg)
+
+
+def _member_spec(member: str) -> _MemberSpec:
+    if (spec := _INT_MEMBERS.get(member)) is not None:
+        return spec
+    msg = f'member `int.{member}` is not supported.'
+    raise GraphTypeCheckError(msg)
+
+
+def bind_member_arguments(
+    member: str, args: Sequence[_T], kwargs: Mapping[str, _T], *, has_receiver: bool
+) -> dict[str, _T]:
+    """Bind positional and keyword syntax to the builtin's parameter names."""
+    spec = _member_spec(member)
+    if not has_receiver and not spec.on_type:
+        msg = f'member `int.{member}` requires an integer instance.'
+        raise GraphTypeCheckError(msg)
+    signature = spec.signature
+    prefix = (None,) if not spec.on_type else ()
+    try:
+        bound = signature.bind(*prefix, *args, **kwargs)
+    except TypeError as exception:
+        msg = f'invalid arguments for member `{member}`: {exception}.'
+        raise GraphTypeCheckError(msg) from exception
+    if prefix:
+        del bound.arguments[next(iter(signature.parameters))]
+    return t.cast('dict[str, _T]', bound.arguments)
+
+
+def check_member_argument_types(member: str, arguments: Mapping[str, ValueType]) -> None:
+    """Check bound argument types against the member's declared parameter types."""
+    spec = _member_spec(member)
+    for name, value_type in arguments.items():
+        expected = spec.parameter_types[name]
+        if (
+            not isinstance(value_type, LeafType)
+            or not value_type.types
+            or any(kind not in (expected, _NODE_TYPES.get(expected, expected)) for kind in value_type.types)
+        ):
+            msg = f'member `int.{member}` argument `{name}` requires non-nullable `{expected.__name__}`.'
+            raise GraphTypeCheckError(msg)
 
 
 def _numeric_types(value_type: ValueType) -> tuple[type, ...]:
@@ -111,6 +214,13 @@ def infer_expression(expression: ValueExpr, scope: NamespaceType) -> LeafType:
         return value_type
     if isinstance(expression, BinaryOperation):
         return infer_binary_type(infer_expression(expression.left, scope), infer_expression(expression.right, scope))
+    if isinstance(expression, MemberCall):
+        if expression.receiver is not None:
+            member_receiver_type(infer_expression(expression.receiver, scope))
+        bind_member_arguments(expression.member, (), expression.arguments, has_receiver=expression.receiver is not None)
+        arguments = {name: infer_expression(argument, scope) for name, argument in expression.arguments.items()}
+        check_member_argument_types(expression.member, arguments)
+        return expression.value_type
     assert_never(expression)
 
 
@@ -128,6 +238,14 @@ def dump_expression(expression: ValueExpr) -> dict[str, object]:
             'operation': expression.operation.value,
             'left': dump_expression(expression.left),
             'right': dump_expression(expression.right),
+        }
+    if isinstance(expression, MemberCall):
+        return {
+            'kind': 'member_call',
+            'receiver_type': expression.receiver_type.value,
+            'member': expression.member,
+            'receiver': None if expression.receiver is None else dump_expression(expression.receiver),
+            'arguments': {name: dump_expression(value) for name, value in expression.arguments.items()},
         }
     assert_never(expression)
 
@@ -148,6 +266,26 @@ def load_expression(data: object) -> ValueExpr:
             return BinaryOperation(
                 operation=operation, left=load_expression(data['left']), right=load_expression(data['right'])
             )
+        if data.get('kind') == 'member_call' and 'receiver' in data:
+            try:
+                receiver_type = InlineType(data.get('receiver_type'))
+            except ValueError as exception:
+                msg = 'unsupported member receiver type.'
+                raise GraphTypeCheckError(msg) from exception
+            name, arguments = data.get('member'), data.get('arguments')
+            if (
+                isinstance(name, str)
+                and isinstance(arguments, Mapping)
+                and all(isinstance(key, str) for key in arguments)
+            ):
+                _member_spec(name)
+                receiver = data['receiver']
+                return MemberCall(
+                    receiver_type=receiver_type,
+                    member=name,
+                    receiver=None if receiver is None else load_expression(receiver),
+                    arguments={key: load_expression(value) for key, value in arguments.items()},
+                )
         if data.get('kind') == 'bytes' and isinstance(encoded := data.get('base64'), str):
             try:
                 return Literal(value=base64.b64decode(encoded, validate=True))
@@ -181,7 +319,35 @@ def evaluate_expression(expression: ValueExpr, scope: Mapping[str, object]) -> o
         except OverflowError as exception:
             msg = 'arithmetic result is outside the supported numeric range.'
             raise GraphRuntimeError(msg) from exception
+    if isinstance(expression, MemberCall):
+        spec = _member_spec(expression.member)
+        prefix: tuple[object, ...] = ()
+        if expression.receiver is not None:
+            receiver = _member_value(
+                evaluate_expression(expression.receiver, scope), _NATIVE_TYPES[expression.receiver_type]
+            )
+            if not spec.on_type:
+                prefix = (receiver,)
+        arguments = {
+            name: _member_value(evaluate_expression(value, scope), spec.parameter_types[name])
+            for name, value in expression.arguments.items()
+        }
+        try:
+            return spec.implementation(*prefix, **arguments)
+        except (OverflowError, ValueError) as exception:
+            msg = f'member `{expression.receiver_type.value}.{expression.member}` failed: {exception}'
+            raise GraphRuntimeError(msg) from exception
     assert_never(expression)
+
+
+def _member_value(value: object, expected: type) -> object:
+    """Unwrap only declared node equivalents and never dispatch on arbitrary objects."""
+    if type(value) is _NODE_TYPES.get(expected):
+        value = t.cast(Int | Str | Bool, value).value
+    if type(value) is not expected:
+        msg = f'member call expected `{expected.__name__}`, got `{type(value).__name__}`.'
+        raise GraphRuntimeError(msg)
+    return value
 
 
 def _number(value: object) -> int | float:

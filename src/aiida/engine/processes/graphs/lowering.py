@@ -35,10 +35,14 @@ from aiida.engine.processes.graphs.expressions import (
     BinaryOperation,
     BinaryOperator,
     Literal,
+    MemberCall,
     Reference,
     Scalar,
     ValueExpr,
+    bind_member_arguments,
+    check_member_argument_types,
     infer_binary_type,
+    member_receiver_type,
 )
 from aiida.engine.processes.graphs.inputs import _drops_none_value, _place
 from aiida.engine.processes.graphs.ir import (
@@ -1742,6 +1746,52 @@ def _lower_python_operator(state: _LoweringState, inputs: _ExpressionInputs, sou
     return _Operand(BinaryOperation(operation=operation, left=left.expression, right=right.expression), value_type)
 
 
+def _lower_call_expression(state: _LoweringState, inputs: _ExpressionInputs, source: ast.Call) -> _Reference | _Operand:
+    if isinstance(source.func, ast.Attribute):
+        split = _split_dotted(source)
+        if split is None or (
+            split[0] in state.names and not inspect.ismodule(state.definition.function.__globals__.get(split[0]))
+        ):
+            return _lower_member_call(state, inputs, source, source.func)
+    return _lower_process_call(state, source)
+
+
+def _lower_member_call(
+    state: _LoweringState,
+    inputs: _ExpressionInputs,
+    source: ast.Call,
+    target: ast.Attribute,
+) -> _Operand:
+    inputs.step_name(state)
+    try:
+        receiver = _lower_operand(state, inputs, target.value)
+    except GraphTypeCheckError as exception:
+        _reject(state, node=target, reason=str(exception))
+    try:
+        receiver_type = member_receiver_type(receiver.value_type)
+    except GraphTypeCheckError as exception:
+        _reject(state, node=target, reason=str(exception))
+    member = target.attr
+    keywords: dict[str, ast.expr] = {}
+    for keyword in source.keywords:
+        if keyword.arg is None or keyword.arg in keywords:
+            _reject(state, node=keyword, reason='member calls need explicit, unique keyword arguments')
+        keywords[keyword.arg] = keyword.value
+    try:
+        bound = bind_member_arguments(member, source.args, keywords, has_receiver=True)
+        arguments = {name: _lower_operand(state, inputs, node) for name, node in bound.items()}
+        check_member_argument_types(member, {name: item.value_type for name, item in arguments.items()})
+    except GraphTypeCheckError as exception:
+        _reject(state, node=source, reason=str(exception))
+    expression = MemberCall(
+        receiver_type=receiver_type,
+        member=member,
+        receiver=receiver.expression,
+        arguments={name: item.expression for name, item in arguments.items()},
+    )
+    return _Operand(expression, expression.value_type)
+
+
 def _lower_value(state: _LoweringState, expression: ast.expr, *, allow_call: bool = False) -> _Value:
     """Place any steps needed by the AST expression, or return an existing value."""
     inputs = _ExpressionInputs()
@@ -1766,7 +1816,7 @@ def _lower_expression(
 ) -> Literal | _Reference | _Operand:
     """Resolve an AST expression to a literal, graph endpoint, or evaluator operand."""
     if allow_call and isinstance(expression, ast.Call):
-        return _lower_process_call(state, expression)
+        return _lower_call_expression(state, inputs, expression)
     if isinstance(expression, ast.BinOp):
         return _lower_python_operator(state, inputs, expression)
     if isinstance(expression, ast.Name):

@@ -15,6 +15,7 @@ import binascii
 import inspect
 import math
 import operator
+import sys
 import typing as t
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -84,6 +85,9 @@ class InlineType(str, Enum):
     INT = 'int'
 
 
+INT_PROPERTIES: t.Final = frozenset({'denominator', 'imag', 'numerator', 'real'})
+
+
 @dataclass(frozen=True, kw_only=True)
 class MemberCall:
     """Call a registered builtin member during expression evaluation."""
@@ -101,13 +105,23 @@ class MemberCall:
 
 @dataclass(frozen=True, kw_only=True)
 class MemberAccess:
-    """Read a property, before or after its receiver is wired."""
+    """Read an integer property during expression evaluation."""
 
     member: str
     receiver: ValueExpr
 
+    def __post_init__(self) -> None:
+        if self.member not in INT_PROPERTIES:
+            msg = 'unsupported integer property.'
+            raise GraphTypeCheckError(msg)
 
-ValueExpr: t.TypeAlias = Literal | Reference | BinaryOperation | MemberCall
+    @property
+    def value_type(self) -> LeafType:
+        """Return the result type shared by the supported integer properties."""
+        return LeafType(types=(int,))
+
+
+ValueExpr: t.TypeAlias = Literal | Reference | BinaryOperation | MemberCall | MemberAccess
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -120,12 +134,41 @@ class _MemberSpec:
     @cached_property
     def signature(self) -> inspect.Signature:
         if not self.parameter_types:
-            # A parameterless instance member may not expose an inspectable signature.
+            # Builtins such as int.conjugate do not expose an inspectable signature.
             return inspect.Signature((inspect.Parameter('self', inspect.Parameter.POSITIONAL_ONLY),))
         return inspect.signature(self.implementation)
 
 
-_INT_MEMBERS: dict[str, _MemberSpec] = {}
+def _int_to_bytes(
+    value: int, /, length: int = 1, byteorder: t.Literal['little', 'big'] = 'big', *, signed: bool = False
+) -> bytes:
+    # Python 3.10 requires length and byteorder; graph expressions use the same defaults on every version.
+    return value.to_bytes(length, byteorder, signed=signed)
+
+
+def _int_from_bytes(bytes: bytes, byteorder: t.Literal['little', 'big'] = 'big', *, signed: bool = False) -> int:
+    return int.from_bytes(bytes, byteorder, signed=signed)
+
+
+_INT_MEMBERS = {
+    'as_integer_ratio': _MemberSpec(implementation=int.as_integer_ratio, result_type=tuple),
+    'bit_count': _MemberSpec(implementation=int.bit_count, result_type=int),
+    'bit_length': _MemberSpec(implementation=int.bit_length, result_type=int),
+    'conjugate': _MemberSpec(implementation=int.conjugate, result_type=int),
+    'from_bytes': _MemberSpec(
+        implementation=_int_from_bytes,
+        result_type=int,
+        parameter_types={'bytes': bytes, 'byteorder': str, 'signed': bool},
+        on_type=True,
+    ),
+    'to_bytes': _MemberSpec(
+        implementation=_int_to_bytes,
+        result_type=bytes,
+        parameter_types={'length': int, 'byteorder': str, 'signed': bool},
+    ),
+}
+if sys.version_info >= (3, 12):
+    _INT_MEMBERS['is_integer'] = _MemberSpec(implementation=int.is_integer, result_type=bool)
 _NATIVE_TYPES = {InlineType.INT: int}
 _NODE_TYPES = {int: Int, str: Str, bool: Bool}
 _T = t.TypeVar('_T')
@@ -142,7 +185,10 @@ def member_receiver_type(value_type: ValueType) -> InlineType:
 def _member_spec(member: str) -> _MemberSpec:
     if (spec := _INT_MEMBERS.get(member)) is not None:
         return spec
-    msg = f'member `int.{member}` is not supported.'
+    if member == 'is_integer':
+        msg = 'member `int.is_integer` requires Python 3.12 or later.'
+    else:
+        msg = f'member `int.{member}` is not supported.'
     raise GraphTypeCheckError(msg)
 
 
@@ -221,6 +267,9 @@ def infer_expression(expression: ValueExpr, scope: NamespaceType) -> LeafType:
         arguments = {name: infer_expression(argument, scope) for name, argument in expression.arguments.items()}
         check_member_argument_types(expression.member, arguments)
         return expression.value_type
+    if isinstance(expression, MemberAccess):
+        member_receiver_type(infer_expression(expression.receiver, scope))
+        return expression.value_type
     assert_never(expression)
 
 
@@ -246,6 +295,12 @@ def dump_expression(expression: ValueExpr) -> dict[str, object]:
             'member': expression.member,
             'receiver': None if expression.receiver is None else dump_expression(expression.receiver),
             'arguments': {name: dump_expression(value) for name, value in expression.arguments.items()},
+        }
+    if isinstance(expression, MemberAccess):
+        return {
+            'kind': 'int_property',
+            'member': expression.member,
+            'receiver': dump_expression(expression.receiver),
         }
     assert_never(expression)
 
@@ -286,6 +341,12 @@ def load_expression(data: object) -> ValueExpr:
                     receiver=None if receiver is None else load_expression(receiver),
                     arguments={key: load_expression(value) for key, value in arguments.items()},
                 )
+        if data.get('kind') == 'int_property' and 'receiver' in data:
+            member_property = data.get('member')
+            if not isinstance(member_property, str):
+                msg = 'unsupported integer property.'
+                raise GraphTypeCheckError(msg)
+            return MemberAccess(member=member_property, receiver=load_expression(data['receiver']))
         if data.get('kind') == 'bytes' and isinstance(encoded := data.get('base64'), str):
             try:
                 return Literal(value=base64.b64decode(encoded, validate=True))
@@ -337,6 +398,9 @@ def evaluate_expression(expression: ValueExpr, scope: Mapping[str, object]) -> o
         except (OverflowError, ValueError) as exception:
             msg = f'member `{expression.receiver_type.value}.{expression.member}` failed: {exception}'
             raise GraphRuntimeError(msg) from exception
+    if isinstance(expression, MemberAccess):
+        receiver = _member_value(evaluate_expression(expression.receiver, scope), int)
+        return getattr(receiver, expression.member)
     assert_never(expression)
 
 

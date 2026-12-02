@@ -32,9 +32,12 @@ from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.calcjobs import CalcJob
 from aiida.engine.processes.exit_code import ExitCodeEnum
 from aiida.engine.processes.graphs.expressions import (
+    INT_PROPERTIES,
     BinaryOperation,
     BinaryOperator,
+    InlineType,
     Literal,
+    MemberAccess,
     MemberCall,
     Reference,
     Scalar,
@@ -1748,6 +1751,14 @@ def _lower_python_operator(state: _LoweringState, inputs: _ExpressionInputs, sou
 
 def _lower_call_expression(state: _LoweringState, inputs: _ExpressionInputs, source: ast.Call) -> _Reference | _Operand:
     if isinstance(source.func, ast.Attribute):
+        parent = source.func.value
+        if (
+            isinstance(parent, ast.Name)
+            and parent.id == 'int'
+            and parent.id not in state.names
+            and state.definition.function.__globals__.get(parent.id, int) is int
+        ):
+            return _lower_member_call(state, inputs, source, source.func, on_int_type=True)
         split = _split_dotted(source)
         if split is None or (
             split[0] in state.names and not inspect.ismodule(state.definition.function.__globals__.get(split[0]))
@@ -1761,14 +1772,16 @@ def _lower_member_call(
     inputs: _ExpressionInputs,
     source: ast.Call,
     target: ast.Attribute,
+    *,
+    on_int_type: bool = False,
 ) -> _Operand:
     inputs.step_name(state)
     try:
-        receiver = _lower_operand(state, inputs, target.value)
+        receiver = None if on_int_type else _lower_operand(state, inputs, target.value)
     except GraphTypeCheckError as exception:
         _reject(state, node=target, reason=str(exception))
     try:
-        receiver_type = member_receiver_type(receiver.value_type)
+        receiver_type = InlineType.INT if receiver is None else member_receiver_type(receiver.value_type)
     except GraphTypeCheckError as exception:
         _reject(state, node=target, reason=str(exception))
     member = target.attr
@@ -1778,7 +1791,7 @@ def _lower_member_call(
             _reject(state, node=keyword, reason='member calls need explicit, unique keyword arguments')
         keywords[keyword.arg] = keyword.value
     try:
-        bound = bind_member_arguments(member, source.args, keywords, has_receiver=True)
+        bound = bind_member_arguments(member, source.args, keywords, has_receiver=receiver is not None)
         arguments = {name: _lower_operand(state, inputs, node) for name, node in bound.items()}
         check_member_argument_types(member, {name: item.value_type for name, item in arguments.items()})
     except GraphTypeCheckError as exception:
@@ -1786,7 +1799,7 @@ def _lower_member_call(
     expression = MemberCall(
         receiver_type=receiver_type,
         member=member,
-        receiver=receiver.expression,
+        receiver=None if receiver is None else receiver.expression,
         arguments={name: item.expression for name, item in arguments.items()},
     )
     return _Operand(expression, expression.value_type)
@@ -1798,7 +1811,7 @@ def _lower_value(state: _LoweringState, expression: ast.expr, *, allow_call: boo
     value = _lower_expression(state, inputs, expression, allow_call=allow_call)
     if isinstance(value, _Reference):
         return value
-    if isinstance(value, Literal):
+    if isinstance(value, Literal) and not isinstance(value.value, bytes):
         return value
     operand = inputs.read(state, value)
     instance = inputs.step_name(state)
@@ -1842,7 +1855,7 @@ def _lower_expression(
             value = ast.literal_eval(expression)
         except (ValueError, TypeError):
             _reject(state, node=expression, reason=_unsupported_reason(expression))
-        if value is None or isinstance(value, (int, float, str, bool)):
+        if value is None or isinstance(value, (int, float, str, bool, bytes)):
             try:
                 return Literal(value=value)
             except GraphTypeCheckError:
@@ -1871,6 +1884,15 @@ def _select_field(
         graph_input = isinstance(value, _Reference) and value.task is None
         if port == attr and not graph_input and not isinstance(value, Literal):
             return value
+        if isinstance(node, ast.Attribute):
+            try:
+                if attr in INT_PROPERTIES:
+                    receiver = inputs.read(state, value)
+                    member_receiver_type(receiver.value_type)
+                    member = MemberAccess(member=attr, receiver=receiver.expression)
+                    return _Operand(member, member.value_type)
+            except GraphTypeCheckError as exception:
+                _reject(state, node=node, reason=str(exception))
         if isinstance(value, Literal):
             msg = (
                 'field selection starts from a wire with declared fields; '

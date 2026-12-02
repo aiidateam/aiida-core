@@ -9,17 +9,41 @@
 """Expressions declarations shared by the graph behavior suites."""
 
 from aiida.engine.processes.graphs.lowering import graph
-from tests.engine.processes.graphs.programs.tasks import add
+from tests.engine.processes.graphs.programs.tasks import add, generic_add
 
 
-# rejected at lowering: every value needs a producing task.
 @graph
-def arithmetic_expression(value: int) -> int:
-    """Compute an input inline; every value needs a producing task."""
+def arithmetic_expression(value: int = 4) -> int:
+    """Compute a task argument inline."""
     return add(x=value + 1, y=2)
 
 
-# rejected at lowering: every value needs a producing task.
+@graph
+def mixed_expression(value: int) -> int:
+    """Compose nested Python operations with declared task calls in both directions."""
+    computed = 1 + 3 * add(x=value, y=2)
+    return add(x=computed - 2, y=add(x=1, y=2))
+
+
+@graph
+def generic_expression(value: int) -> int:
+    """Solve the generic return type from an argument containing a placement."""
+    return generic_add(a=1 + add(x=value, y=2), b=2)
+
+
+@graph
+def plain_output(value: int) -> int:
+    """Reject a graph output that would require a new provenance node."""
+    return value + 1
+
+
+@graph
+def invalid_operand(value: str) -> int:
+    """Reject unsupported operands during lowering, not after dispatch."""
+    return add(x=value + 1, y=2)
+
+
+# rejected at lowering: formatting has no inline operation yet.
 @graph
 def fstring_argument(value: int) -> int:
     """Format a string inline; every value needs a producing task."""

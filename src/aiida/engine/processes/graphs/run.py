@@ -18,15 +18,18 @@ from aiida.common.exceptions import GraphMaxIterationsError, GraphRuntimeError
 from aiida.common.links import LinkType
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.exit_code import ExitCode
+from aiida.engine.processes.generic.ports import UNSPECIFIED
 from aiida.engine.processes.graphs.bindings import (
     BindingMutability,
     check_write_permissions,
     declared_input_mutability,
+    expression_mutability,
     output_mutability,
     process_output_mutability,
     select_mutability,
     set_binding_mutability,
 )
+from aiida.engine.processes.graphs.expressions import evaluate_expression
 from aiida.engine.processes.graphs.inputs import _at, _drops_none_value, _place
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
@@ -34,6 +37,7 @@ from aiida.engine.processes.graphs.ir import (
     GraphCall,
     GraphIR,
     GraphStep,
+    InlineExpression,
     LoopControl,
     OutputTree,
     ProcessCall,
@@ -42,8 +46,8 @@ from aiida.engine.processes.graphs.ir import (
     _require_version,
     input_shapes_at,
 )
-from aiida.engine.processes.graphs.shapes import LeafShape, NamespaceShape
-from aiida.engine.processes.ports import PORT_NAMESPACE_SEPARATOR
+from aiida.engine.processes.graphs.shapes import LeafShape, LeafType, NamespaceShape
+from aiida.engine.processes.ports import PORT_NAMESPACE_SEPARATOR, _runtime_value
 from aiida.orm import EnumData, GraphNode, Node, from_aiida_type, load_node, to_aiida_type
 from aiida.orm.nodes.data.bool import Bool
 
@@ -125,16 +129,12 @@ def _regroup_returned(tree: dict[str, OutputTree], prefix: str, returned: dict[s
     return regrouped
 
 
-def _at_or_none(container: t.Any, path: str) -> t.Any:
-    """Read a value inside a namespace, or `None` where an optional source left it absent.
-
-    Input filling, loop entry, and output validation reject a missing
-    required value earlier, so a missing key marks an absent optional one.
-    """
+def _at_or_default(container: t.Any, path: str, *, default: object = None) -> t.Any:
+    """Read a value and distinguish an absent key from an explicit `None` when needed."""
     try:
         return _at(container, path)
     except KeyError:
-        return None
+        return default
 
 
 def _holds_member(task: BranchControl, condition: t.Any) -> bool:
@@ -358,6 +358,9 @@ class GraphRun:
         task = self.graph.task(name)
         if isinstance(task, TaskCall):
             return process_output_mutability(task)
+        if isinstance(task, InlineExpression):
+            _, mutability = self._bindings_for(task)
+            return {'result': expression_mutability(task.expression, mutability)}
         if name in self.passed:
             _, mutability = self._bindings_for(task)
             return mutability
@@ -379,9 +382,9 @@ class GraphRun:
             return regrouped
         assert isinstance(tree, Endpoint)
         if tree.task is None:
-            return _at_or_none(self.given, tree.port)
+            return _at_or_default(self.given, tree.port)
         if tree.task in self.passed:
-            return _at_or_none(self.passed[tree.task], tree.port)
+            return _at_or_default(self.passed[tree.task], tree.port)
         return self._produced_value(tree.task, tree.port)
 
     def to_dict(self) -> _GraphRunState:
@@ -427,12 +430,27 @@ class GraphRun:
             self._begin_branch(task, inputs, mutability, step)
         elif isinstance(task, LoopControl):
             self._begin_loop(task, inputs, mutability, step)
+        elif isinstance(task, InlineExpression):
+            self._evaluate_expression(task, inputs)
         else:
             assert isinstance(task, ProcessCall)
             for ports in task.input_ports():
                 check_write_permissions(ports, mutability, name, values=inputs)
             self.instances[name] = [name]
             step.begin(name, task, inputs, task.body if isinstance(task, GraphCall) else None)
+
+    def _evaluate_expression(self, step: InlineExpression, inputs: dict[str, t.Any]) -> None:
+        """Evaluate inline without dispatching a process or storing an output node."""
+        result_type = step.output_type.select('result')
+        assert isinstance(result_type, LeafType)
+        types = result_type.types
+        value = _runtime_value(types, evaluate_expression(step.expression, inputs))
+        if types is not None and not isinstance(value, types):
+            expected = ', '.join(kind.__name__ for kind in types)
+            msg = f'expression step `{step.name}` expected {expected}, got {type(value).__name__}.'
+            raise GraphRuntimeError(msg)
+        self.instances[step.name] = [step.name]
+        self.passed[step.name] = {'result': value}
 
     def _begin_branch(
         self, task: BranchControl, inputs: dict[str, t.Any], mutability: dict[str, BindingMutability], step: _Step
@@ -542,10 +560,13 @@ class GraphRun:
         for edge in self.graph.dependencies:
             if edge.target == task.name and edge.carried_between is not None:
                 source, target = edge.carried_between
+                default = UNSPECIFIED if isinstance(task, InlineExpression) else None
                 if edge.source in self.passed:
-                    value = _at_or_none(self.passed[edge.source], source)
+                    value = _at_or_default(self.passed[edge.source], source, default=default)
                 else:
-                    value = self._produced_value(edge.source, source)
+                    value = self._produced_value(edge.source, source, default=default)
+                if value is UNSPECIFIED:
+                    continue
                 if value is None and _drops_none(task, target):
                     # An absent arm on an optional input means the input is unwired.
                     continue
@@ -555,8 +576,8 @@ class GraphRun:
                 )
         return inputs, mutability
 
-    def _produced_value(self, name: str, path: str) -> t.Any:
-        """Return the value one task produced at a path, or `None` for an omitted output.
+    def _produced_value(self, name: str, path: str, *, default: object = None) -> t.Any:
+        """Return the value one task produced at a path, or the fallback for an omitted output.
 
         An empty path names the whole declared outputs namespace, resolved to
         a plain mapping so region inputs receive values instead of a link
@@ -572,7 +593,7 @@ class GraphRun:
         values = {key: outputs[key] for key, _ in task.output_type.fields if key in outputs}
         if isinstance(task, TaskCall) and 'error' not in values and self._is_mapped_failure(name):
             values['error'] = _error_member(task, node)
-        return _at_or_none(values, path)
+        return _at_or_default(values, path, default=default)
 
     def _produced_by(self, name: str) -> Node:
         """Return the node produced by the latest instance of one task."""

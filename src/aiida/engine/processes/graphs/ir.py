@@ -25,15 +25,25 @@ from aiida.common.exceptions import GraphTypeCheckError
 from aiida.common.lang import override
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.exit_code import ExitCode
+from aiida.engine.processes.graphs.expressions import (
+    PythonExpression,
+    dump_expression,
+    infer_expression,
+    load_expression,
+)
 from aiida.engine.processes.graphs.inputs import _port_for_shape, _shape_from_port
 from aiida.engine.processes.graphs.shapes import (
     LeafShape,
+    LeafType,
     NamespaceShape,
     NamespaceType,
     Shape,
+    ValueType,
     dump_shape,
     load_shape,
+    required_shape,
     shape_at,
+    value_type_at,
     value_type_of,
 )
 from aiida.engine.processes.ports import InputPort, OutputPort, PortNamespace, _infer_node_types
@@ -47,6 +57,7 @@ __all__ = (
     'GraphCall',
     'GraphIR',
     'GraphStep',
+    'InlineExpression',
     'LoopControl',
     'OutputTree',
     'ProcessCall',
@@ -60,7 +71,7 @@ __all__ = (
 _GRAPH_IR_VERSION: t.Final = '0.1'
 _TASK_IR_VERSION: t.Final = '0.1'
 _CONDITION_PORT: t.Final = 'condition'
-_StepKind: t.TypeAlias = t.Literal['process', 'graph', 'branch', 'loop']
+_StepKind: t.TypeAlias = t.Literal['process', 'graph', 'branch', 'loop', 'expression']
 
 
 def _require_version(version: object, supported: str, what: str) -> str:
@@ -201,10 +212,18 @@ def _input_ports_at(step: GraphStep, path: str) -> list[InputPort | PortNamespac
 
 
 def input_shapes_at(step: GraphStep, path: str) -> tuple[Shape, ...]:
-    """Find the native inputs of an evaluation or a control-flow region."""
+    """Find the boundary declarations of a dispatched control-flow region."""
     if not path or not isinstance(step, (BranchControl, LoopControl)):
         return ()
     return tuple(shape for namespace in step.input_shapes if (shape := shape_at(namespace, path)) is not None)
+
+
+def output_binding_at(step: GraphStep, path: str) -> Shape | ValueType | None:
+    """Read a result's declaration, or just its type if it has no port."""
+    if isinstance(step, InlineExpression):
+        return value_type_at(step.output_type, path)
+    assert isinstance(step, (ProcessCall, BranchControl, LoopControl))
+    return shape_at(step.output_shape, path)
 
 
 @dataclass(frozen=True)
@@ -569,13 +588,8 @@ class GraphStep(abc.ABC):
 
     @property
     @abc.abstractmethod
-    def output_shape(self) -> NamespaceShape:
-        """Describe the named results available to graph wiring."""
-
-    @property
     def output_type(self) -> NamespaceType:
-        """Project the results onto their value types, independent of boundary policies."""
-        return value_type_of(self.output_shape)
+        """Describe the types of the named results available to graph wiring."""
 
     def to_dict(self) -> dict[str, t.Any]:
         """Return the step without its kind-specific declaration."""
@@ -589,6 +603,14 @@ class GraphStep(abc.ABC):
             kind = data.get('kind')
             if kind == 'process':
                 return TaskCall(spec=TaskIR.from_dict(data['spec']), **common)
+            if kind == 'expression':
+                input_shape = load_shape(data['input_shape'])
+                if not isinstance(input_shape, NamespaceShape):
+                    msg = 'an expression step takes a namespace of inputs.'
+                    raise GraphTypeCheckError(msg)
+                return InlineExpression(
+                    expression=load_expression(data['expression']), input_type=value_type_of(input_shape), **common
+                )
             body = GraphIR.from_dict(data['body']) if kind in ('graph', 'branch', 'loop') else None
             if kind == 'graph':
                 if body is None:
@@ -638,6 +660,11 @@ class ProcessCall(GraphStep):
 
     @property
     @override
+    def output_type(self) -> NamespaceType:
+        """Project the process output ports onto their value types."""
+        return value_type_of(self.output_shape)
+
+    @property
     def output_shape(self) -> NamespaceShape:
         """Describe results available from the declared process outputs."""
         shape = _shape_from_port(self.output_ports())
@@ -713,8 +740,13 @@ class BranchControl(GraphStep):
 
     @property
     @override
+    def output_type(self) -> NamespaceType:
+        """Return the value types of the merged bindings."""
+        return value_type_of(self.output_shape)
+
+    @property
     def output_shape(self) -> NamespaceShape:
-        """Describe the merged bindings; both arms must agree on their contract."""
+        """Describe the merged bindings; both bodies must agree on their contract."""
         return self.body.output_shape
 
     @override
@@ -750,6 +782,11 @@ class LoopControl(GraphStep):
 
     @property
     @override
+    def output_type(self) -> NamespaceType:
+        """Return the value types of the carried bindings."""
+        return value_type_of(self.output_shape)
+
+    @property
     def output_shape(self) -> NamespaceShape:
         """Describe the bindings available once iteration stops."""
         return self.body.output_shape
@@ -762,6 +799,40 @@ class LoopControl(GraphStep):
             'body': self.body.to_dict(),
             'condition_port': self.condition_port,
             'max_iterations': self.max_iterations,
+        }
+
+
+@dataclass(frozen=True, kw_only=True)
+class InlineExpression(GraphStep):
+    """A pure expression evaluated inline by the scheduler, never as a child process."""
+
+    KIND: t.ClassVar[_StepKind] = 'expression'
+    expression: PythonExpression
+    input_type: NamespaceType = field(default_factory=NamespaceType)
+
+    def __post_init__(self) -> None:
+        """Reject invalid expressions before wiring the step into a graph."""
+        _ = self._result_type
+
+    @cached_property
+    def _result_type(self) -> LeafType:
+        """Infer the type of the result from the expression and its inputs."""
+        return infer_expression(self.expression, self.input_type)
+
+    @property
+    @override
+    def output_type(self) -> NamespaceType:
+        """Return the native type of the ``result`` slot."""
+        return NamespaceType(fields=(('result', self._result_type),))
+
+    @override
+    def to_dict(self) -> dict[str, t.Any]:
+        """Return the step with its serializable expression and contracts."""
+        return {
+            **super().to_dict(),
+            'expression': dump_expression(self.expression),
+            # The template format predates type-only expression slots.
+            'input_shape': dump_shape(required_shape(self.input_type)),
         }
 
 
@@ -882,21 +953,27 @@ class GraphIR:
                 fields=tuple((name, self._output_binding(child, f'{path}.{name}')) for name, child in source.items())
             )
         step = None
+        origin: Shape | ValueType | None
         if source.task is None:
-            namespace = self.input_shape
+            origin = shape_at(self.input_shape, source.port)
         else:
             try:
                 step = self.task(source.task)
             except KeyError as exception:
                 msg = f'graph output `{path}` refers to unknown task `{source.task}`.'
                 raise GraphTypeCheckError(msg) from exception
-            namespace = step.output_shape
-        origin = shape_at(namespace, source.port)
-        if not isinstance(origin, LeafShape):
+            origin = output_binding_at(step, source.port)
+        if not isinstance(origin, (LeafShape, LeafType)):
             msg = f'graph output `{path}` must reference a declared leaf.'
             raise GraphTypeCheckError(msg)
         types = origin.types
-        required = origin.required and (step is not None if types is None else type(None) not in types)
+        if isinstance(step, InlineExpression) and (
+            not types or not all(issubclass(kind, Data) or kind is type(None) for kind in types)
+        ):
+            msg = f'graph output `{path}` cannot return a plain inline value; return a stored node from a task.'
+            raise GraphTypeCheckError(msg)
+        present = isinstance(origin, LeafType) or origin.required
+        required = present and (step is not None if types is None else type(None) not in types)
         top = path.split('.', maxsplit=1)[0]
         if hint := self.output_typehints.get(top):
             types = tuple(kind for declared in hint for kind in _infer_node_types(declared))

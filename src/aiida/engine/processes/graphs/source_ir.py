@@ -13,11 +13,14 @@ from __future__ import annotations
 import typing as t
 from dataclasses import dataclass
 
+from aiida.engine.processes.graphs.expressions import Literal
+
 if t.TYPE_CHECKING:
     import ast
 
+    from aiida.engine.processes.graphs.expressions import BinaryOperator
     from aiida.engine.processes.graphs.ir import GraphIR, TaskIR
-    from aiida.engine.processes.graphs.shapes import ValueType
+    from aiida.engine.processes.graphs.shapes import LeafType, ValueType
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -38,14 +41,14 @@ class FieldSelection:
     value_type: ValueType
 
 
-Scalar: t.TypeAlias = bool | int | float | str | None
-
-
 @dataclass(frozen=True, kw_only=True)
-class Literal:
-    """A statically supplied scalar argument."""
+class PythonOperation:
+    """A Python operation whose operands may contain declared process calls."""
 
-    value: Scalar
+    operator: BinaryOperator
+    left: Expression
+    right: Expression
+    value_type: LeafType
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -74,7 +77,7 @@ class ProcessCallExpression:
     value_type: ValueType
 
 
-Expression: t.TypeAlias = Literal | BindingReference | FieldSelection | ProcessCallExpression
+Expression: t.TypeAlias = Literal | BindingReference | FieldSelection | PythonOperation | ProcessCallExpression
 
 
 @dataclass(frozen=True, kw_only=True)

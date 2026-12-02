@@ -111,6 +111,26 @@ def value_type_of(shape: Shape) -> ValueType:
     return NamespaceType(fields=tuple((name, value_type_of(child)) for name, child in shape.fields))
 
 
+def required_shape(value_type: ValueType) -> Shape:
+    """Declare a value at a boundary that is guaranteed to supply it."""
+    if isinstance(value_type, LeafType):
+        return LeafShape(types=value_type.types)
+    return NamespaceShape(fields=tuple((name, required_shape(child)) for name, child in value_type.fields))
+
+
+def value_type_at(scope: NamespaceType, path: str) -> ValueType | None:
+    """Find a value type at a dotted path without any notion of absence."""
+    value_type: ValueType = scope
+    for segment in path.split('.') if path else ():
+        if not isinstance(value_type, NamespaceType):
+            return None
+        try:
+            value_type = value_type.select(segment)
+        except KeyError:
+            return None
+    return value_type
+
+
 def input_guarantees_value(shape: Shape) -> bool:
     """Return whether launch preparation supplies a value even if the caller omits it."""
     return shape.required or shape.default is not UNSPECIFIED
@@ -124,17 +144,20 @@ def input_field(namespace: NamespaceShape, name: str) -> Shape:
     return replace(child, required=False, default=UNSPECIFIED)
 
 
-def shape_at(scope: NamespaceShape, path: str) -> Shape | None:
-    """Find a declared value or namespace, accounting for optional ancestors."""
+def shape_at(scope: NamespaceShape, path: str, *, use_input_defaults: bool = False) -> Shape | None:
+    """Find a declaration, accounting for ancestor presence and input defaults if applicable."""
     shape: Shape = scope
     for segment in path.split('.') if path else ():
         if not isinstance(shape, NamespaceShape):
             return None
         try:
-            child = shape.select(segment)
+            if use_input_defaults:
+                shape = input_field(shape, segment)
+            else:
+                child = shape.select(segment)
+                shape = child if shape.required or not child.required else replace(child, required=False)
         except KeyError:
             return None
-        shape = child if shape.required or not child.required else replace(child, required=False)
     return shape
 
 

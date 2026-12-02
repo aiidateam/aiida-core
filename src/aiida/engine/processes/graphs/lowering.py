@@ -31,6 +31,15 @@ from aiida.common.links import validate_link_label
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.calcjobs import CalcJob
 from aiida.engine.processes.exit_code import ExitCodeEnum
+from aiida.engine.processes.graphs.expressions import (
+    BinaryOperation,
+    BinaryOperator,
+    Literal,
+    PythonExpression,
+    Reference,
+    Scalar,
+    infer_binary_type,
+)
 from aiida.engine.processes.graphs.inputs import _drops_none_value, _place
 from aiida.engine.processes.graphs.ir import (
     _CONDITION_PORT,
@@ -40,6 +49,7 @@ from aiida.engine.processes.graphs.ir import (
     GraphCall,
     GraphIR,
     GraphStep,
+    InlineExpression,
     LoopControl,
     OutputTree,
     Route,
@@ -56,8 +66,10 @@ from aiida.engine.processes.graphs.shapes import (
     Shape,
     ValueType,
     input_field,
+    input_guarantees_value,
     json_default,
     namespace_shape_for,
+    required_shape,
     shape_for_annotation,
     value_type_of,
 )
@@ -68,9 +80,8 @@ from aiida.engine.processes.graphs.source_ir import (
     Expression,
     FieldSelection,
     InputBinding,
-    Literal,
     ProcessCallExpression,
-    Scalar,
+    PythonOperation,
 )
 from aiida.engine.processes.graphs.tasks import (
     CalcJobTaskHandle,
@@ -231,12 +242,17 @@ class _Reference:
 
     task: str | None  # None denotes a graph input.
     port: str
-    shape: Shape
+    shape: Shape | LeafType
 
     @property
     def value_type(self) -> ValueType:
         """Ignore boundary policies when typing a read of this value."""
-        return value_type_of(self.shape)
+        return self.shape if isinstance(self.shape, LeafType) else value_type_of(self.shape)
+
+    @property
+    def boundary_shape(self) -> Shape:
+        """Declare the reference as an input of a dispatched child region."""
+        return required_shape(self.shape) if isinstance(self.shape, LeafType) else self.shape
 
 
 _Value: t.TypeAlias = _Reference | Scalar
@@ -874,7 +890,7 @@ def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
             )
             _reject(state, node=statement, reason=msg)
         selected = first.child.names[first.name]
-        second = _passthrough_arm(state, name=first.name, port=selected.port, shape=selected.shape)
+        second = _passthrough_arm(state, name=first.name, port=selected.port, shape=selected.boundary_shape)
     _check_arms_agree(state, statement=statement, first=first, second=second)
     port = _merge_port(first, second)
     if port is not None:
@@ -1107,8 +1123,9 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
             )
             _reject(state, node=statement, reason=msg)
         child.inputs.setdefault(name, [])
-        child.input_shapes[name] = state.names[name].shape
-        child.names[name] = _Reference(None, port=name, shape=state.names[name].shape)
+        shape = state.names[name].boundary_shape
+        child.input_shapes[name] = shape
+        child.names[name] = _Reference(None, port=name, shape=shape)
     if condition not in assigned:
         msg = 'without an update the loop never ends; ' + 'update the check inside the loop body instead'
         _reject(state, node=statement, reason=msg)
@@ -1210,14 +1227,15 @@ def _collect_region_inputs(state: _LoweringState, statements: list[ast.stmt]) ->
             )
             _reject(state, node=reads[name], reason=msg)
         child.inputs[name] = []
-        shape = state.names[name].shape
+        shape = state.names[name].boundary_shape
         child.input_shapes[name] = shape
         child.names[name] = _Reference(None, port=name, shape=shape)
     for name in sorted(assigned):
         if name in state.names:
             child.inputs.setdefault(name, [])
-            child.input_shapes[name] = state.names[name].shape
-            child.names[name] = _Reference(None, port=name, shape=state.names[name].shape)
+            shape = state.names[name].boundary_shape
+            child.input_shapes[name] = shape
+            child.names[name] = _Reference(None, port=name, shape=shape)
     return child
 
 
@@ -1692,7 +1710,7 @@ def _bind_input(state: _LoweringState, *, path: str, expression: ast.expr, shape
         assert isinstance(checked, dict)
         yield InputBinding(path=path, value=checked)
         return
-    yield InputBinding(path=path, value=_bind_expression(state, expression))
+    yield InputBinding(path=path, value=_bind_expression(state, expression, allow_call=True))
 
 
 def _emit_expression(state: _LoweringState, expression: Expression) -> _Value:
@@ -1703,9 +1721,79 @@ def _emit_expression(state: _LoweringState, expression: Expression) -> _Value:
         return state.names[expression.name]
     if isinstance(expression, ProcessCallExpression):
         return _place_process_expression(state, expression)
-    parent = _emit_expression(state, expression.parent)
-    assert isinstance(parent, _Reference) and isinstance(parent.shape, NamespaceShape)
-    return _Reference(parent.task, port=expression.port, shape=input_field(parent.shape, expression.field))
+    if isinstance(expression, FieldSelection):
+        parent = _emit_expression(state, expression.parent)
+        assert isinstance(parent, _Reference) and isinstance(parent.shape, NamespaceShape)
+        return _Reference(parent.task, port=expression.port, shape=input_field(parent.shape, expression.field))
+    return _place_python_expression(state, expression)
+
+
+def _source_boundary(state: _LoweringState, expression: Expression) -> Shape | None:
+    """Find where a value can be absent, without attaching absence to its type."""
+    if isinstance(expression, BindingReference):
+        shape = state.names[expression.name].shape
+        return None if isinstance(shape, LeafType) else shape
+    if isinstance(expression, ProcessCallExpression):
+        return expression.target.result_shape
+    if isinstance(expression, FieldSelection):
+        parent = _source_boundary(state, expression.parent)
+        assert isinstance(parent, NamespaceShape)
+        return input_field(parent, expression.field)
+    return None
+
+
+def _operand_type(state: _LoweringState, expression: Expression) -> ValueType:
+    if (boundary := _source_boundary(state, expression)) is not None and not input_guarantees_value(boundary):
+        msg = 'an inline operand may be absent; use a value guaranteed to be present.'
+        raise GraphTypeCheckError(msg)
+    return _expression_type(expression)
+
+
+def _place_python_expression(state: _LoweringState, source: PythonOperation) -> _Reference:
+    """Keep Python operands in the same evaluator and capture results of process calls."""
+    instance = _claim_name(state, 'inline')
+    inputs: dict[str, ValueType] = {}
+    captures: dict[tuple[str | None, str], str] = {}
+
+    def inline(expression: Expression) -> PythonExpression:
+        if isinstance(expression, PythonOperation):
+            return BinaryOperation(
+                operation=expression.operator, left=inline(expression.left), right=inline(expression.right)
+            )
+        if isinstance(expression, Literal):
+            return expression
+        value = _emit_expression(state, expression)
+        assert isinstance(value, _Reference)
+        key = (value.task, value.port)
+        if key not in captures:
+            name = f'operand_{len(inputs)}'
+            captures[key] = name
+            inputs[name] = value.value_type
+            _wire(state, instance, name, value, {})
+        return Reference(path=captures[key])
+
+    step = InlineExpression(
+        name=instance, expression=inline(source), input_type=NamespaceType(fields=tuple(inputs.items()))
+    )
+    state.tasks.append(step)
+    return _Reference(instance, port='result', shape=step.output_type.select('result'))
+
+
+def _bind_python_operation(state: _LoweringState, source: ast.BinOp) -> PythonOperation:
+    operators: dict[type[ast.operator], BinaryOperator] = {
+        ast.Add: BinaryOperator.ADD,
+        ast.Sub: BinaryOperator.SUBTRACT,
+        ast.Mult: BinaryOperator.MULTIPLY,
+    }
+    if (operation := operators.get(type(source.op))) is None:
+        _reject(state, node=source, reason=_unsupported_reason(source))
+    left = _bind_expression(state, source.left, allow_call=True)
+    right = _bind_expression(state, source.right, allow_call=True)
+    try:
+        value_type = infer_binary_type(_operand_type(state, left), _operand_type(state, right))
+    except GraphTypeCheckError as exception:
+        _reject(state, node=source, reason=str(exception))
+    return PythonOperation(operator=operation, left=left, right=right, value_type=value_type)
 
 
 def _lower_value(state: _LoweringState, expression: ast.expr, *, allow_call: bool = False) -> _Value:
@@ -1717,6 +1805,8 @@ def _bind_expression(state: _LoweringState, expression: ast.expr, *, allow_call:
     """Build a typed source expression without placing any steps in the enclosing graph."""
     if allow_call and isinstance(expression, ast.Call):
         return _bind_process_expression(state, expression)
+    if isinstance(expression, ast.BinOp):
+        return _bind_python_operation(state, expression)
     if isinstance(expression, ast.Name):
         if expression.id not in state.names:
             msg = (
@@ -1740,14 +1830,13 @@ def _bind_expression(state: _LoweringState, expression: ast.expr, *, allow_call:
             _reject(state, node=expression, reason=_unsupported_reason(expression))
         if value is None or isinstance(value, (int, float, str, bool)):
             try:
-                json_default(value)
+                return Literal(value=value)
             except GraphTypeCheckError:
                 msg = (
                     'literals are saved with the graph, which only holds finite values; '
                     + 'inline numbers must be finite; compute non-finite values in tasks instead'
                 )
                 _reject(state, node=expression, reason=msg)
-            return Literal(value=value)
     _reject(state, node=expression, reason=_unsupported_reason(expression))
 
 
@@ -1771,8 +1860,10 @@ def _bind_field(state: _LoweringState, parent: ast.expr, attr: str, node: ast.AS
         port = state.names[expression.name].port
     elif isinstance(expression, FieldSelection):
         port = expression.port
-    else:
+    elif isinstance(expression, ProcessCallExpression):
         port = expression.target.result_port
+    else:
+        port = 'result'
     value_type = expression.value_type
     if not isinstance(value_type, NamespaceType):
         graph_input = isinstance(expression, BindingReference) and state.names[expression.name].task is None

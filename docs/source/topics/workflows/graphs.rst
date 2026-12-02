@@ -42,7 +42,7 @@ For workflows that pass data from step to step, graphs have these advantages ove
 Graph language
 --------------
 
-AiiDA reads the source of a ``@graph`` function and builds an intermediate representation from it: a JSON-serializable graph of tasks, their typed ports, and the dependencies between them.
+AiiDA reads the source of a ``@graph`` function and builds an intermediate representation from it: a JSON-serializable graph of process calls, inline computations, and the dependencies between them.
 The engine executes this intermediate representation.
 
 .. important::
@@ -55,6 +55,7 @@ The graph body supports:
 * ``name = task(...)`` assignments, with keyword or positional arguments; positional arguments follow the declared input order. Calling another graph works the same way.
 * Graph inputs and names bound on an earlier line, such as ``product`` in ``add(x=product, y=z)``, as arguments.
 * Literal numbers, strings, booleans, and ``None`` as arguments, such as ``y=1``.
+* Inline ``+``, ``-``, and ``*`` on non-nullable integers and finite floats, including declared task or subgraph results.
 * ``if``, with or without ``elif`` and ``else``, and ``while``, see :ref:`topics:workflows:graphs:control_flow`.
 * One final ``return`` of a name, a field, or a call, or of a ``dict`` of those, possibly nested, with literal string keys.
 * ``.key`` or ``['key']`` to select an output of a multi-output call or a field of a namespace input; ``.result`` on a single-output call is optional.
@@ -65,8 +66,13 @@ The graph body supports:
 * ``after=first`` or ``after=(first, second)`` to wait for earlier calls without passing their values.
 * A docstring as the first statement.
 
-Every call is assigned to a name, including calls to tasks without outputs; only ``return`` and the test of an ``if`` or ``while`` take a call directly.
+A call with a result can be used in an assignment, a return, an inline arithmetic expression, or as an argument to another declared call.
+A call without a result must still be assigned to a name.
 Each name is bound once; only ``if`` arms and ``while`` bodies rebind names bound before them.
+
+For example, ``return add(x=1 + add(x=x, y=2) * 3, y=0)`` schedules two task calls, with one inline computation between them.
+The computation produces a Python value inside the graph runner, not a child process or a new data node.
+A plain inline result can feed a task, but it cannot be returned as a graph output: the graph can only return existing nodes.
 Any other construct raises a ``GraphLanguageError`` naming its source line when the intermediate representation is built.
 For example, an inline comparison in an ``if`` condition:
 
@@ -88,13 +94,8 @@ fails with:
         if x > 0:
            ^
 
-Computations such as ``x > 0`` belong in tasks for three reasons:
-
-* **Provenance:** every data node in AiiDA is created by a calculation that records its inputs (see :ref:`topics:provenance:concepts`). The ``Bool`` result of ``x > 0`` computed inline would have no creator.
-* **Explicit tasks:** every calculation in the provenance graph is a call written in the graph body. Compiling ``x > 0`` into an implicit task would record a calculation absent from the source.
-* **Non-blocking execution:** tasks run as separate processes, on daemon workers when submitted. Inline code would run inside the graph process and could block it, and AiiDA cannot tell in advance how expensive an expression is.
-
-Instead, a task returning the check creates the node, and the ``if`` branches on it:
+Comparisons such as ``x > 0`` are not supported inline.
+Use a task to compute and record the check, then branch on the node it returns:
 
 .. code:: python
 

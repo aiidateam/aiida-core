@@ -17,14 +17,26 @@ from aiida.engine.processes.graphs.bindings import validate_binding_mutability
 from aiida.engine.processes.graphs.inputs import _shape_from_port
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
+    InlineExpression,
     LoopControl,
     OutputTree,
     ProcessCall,
     _input_ports_at,
     _port_at,
     input_shapes_at,
+    output_binding_at,
 )
-from aiida.engine.processes.graphs.shapes import LeafShape, NamespaceShape, Shape, shape_at
+from aiida.engine.processes.graphs.shapes import (
+    LeafShape,
+    LeafType,
+    NamespaceShape,
+    NamespaceType,
+    Shape,
+    ValueType,
+    input_guarantees_value,
+    shape_at,
+    value_type_at,
+)
 from aiida.engine.processes.ports import PortNamespace, _infer_node_types
 from aiida.orm.nodes.data.data import Data
 
@@ -80,6 +92,11 @@ def _validate_routed_input(graph: GraphIR, boundary: PortNamespace, name: str, r
         raise GraphTypeCheckError(msg)
     if _accepts_condition(task, route.port):
         return
+    if isinstance(task, InlineExpression):
+        source = shape_at(graph.input_shape, name, use_input_defaults=True)
+        assert source is not None
+        _check_value_types(source, _inline_input(task, route.port), f'graph input `{name}`', across_boundary=True)
+        return
     ports = _input_ports_at(task, route.port)
     shapes = input_shapes_at(task, route.port)
     if not ports and not shapes:
@@ -88,7 +105,7 @@ def _validate_routed_input(graph: GraphIR, boundary: PortNamespace, name: str, r
     for target in ports:
         _check_types(origin, target, f'graph input `{name}`')
     for shape in shapes:
-        _check_value_types(_shape_from_port(origin), shape, f'graph input `{name}`')
+        _check_value_types(_shape_from_port(origin), shape, f'graph input `{name}`', across_boundary=True)
 
 
 def _validate_dependencies(graph: GraphIR) -> None:
@@ -118,23 +135,46 @@ def _validate_edge(graph: GraphIR, edge: Dependency) -> None:
     _validate_binding_edge(source, target, *edge.carried_between)
 
 
+def _inline_input(step: InlineExpression, path: str) -> ValueType:
+    if not path or (value_type := value_type_at(step.input_type, path)) is None:
+        msg = f'dependency refers to unknown input `{step.name}.{path}`.'
+        raise GraphTypeCheckError(msg)
+    return value_type
+
+
 def _validate_binding_edge(source: GraphStep, target: GraphStep, source_path: str, target_path: str) -> None:
-    """Check region and evaluation wiring against shapes, not process port objects."""
-    origin = shape_at(source.output_shape, source_path)
-    if origin is None or (isinstance(origin, NamespaceShape) and _accepts_condition(target, target_path)):
+    """Check both boundary declarations and native value types."""
+    origin = output_binding_at(source, source_path)
+    if origin is None or (
+        isinstance(origin, (NamespaceShape, NamespaceType)) and _accepts_condition(target, target_path)
+    ):
         msg = f'dependency refers to unknown output `{source.name}.{source_path}`.'
         raise GraphTypeCheckError(msg)
     context = f'dependency `{source.name}` to `{target.name}`'
+    if isinstance(source, InlineExpression) or isinstance(target, InlineExpression):
+        context = f'dependency `{source.name}.{source_path}` to `{target.name}.{target_path}`'
     if _accepts_condition(target, target_path):
+        assert isinstance(target, BranchControl)
+        if target.condition_test == 'truthy' and isinstance(source, InlineExpression):
+            _check_value_types(origin, LeafType(types=(bool,)), context, across_boundary=False)
         return
-    shapes = input_shapes_at(target, target_path)
-    if isinstance(target, ProcessCall):
+    shapes: tuple[Shape | ValueType, ...]
+    if isinstance(target, InlineExpression):
+        shapes = (_inline_input(target, target_path),)
+    elif isinstance(target, ProcessCall):
         shapes = tuple(_shape_from_port(port) for port in _input_ports_at(target, target_path))
+    else:
+        shapes = input_shapes_at(target, target_path)
     if not shapes:
         msg = f'dependency refers to unknown input `{target.name}.{target_path}`.'
         raise GraphTypeCheckError(msg)
     for shape in shapes:
-        _check_value_types(origin, shape, context)
+        _check_value_types(
+            origin,
+            shape,
+            context,
+            across_boundary=not isinstance(source, InlineExpression) or not isinstance(target, InlineExpression),
+        )
 
 
 def _validate_region(task: GraphStep) -> None:
@@ -151,8 +191,8 @@ def _validate_region(task: GraphStep) -> None:
             raise GraphTypeCheckError(msg)
         first, second = (branch.output_shape for branch in task.branches)
         context = f'branch `{task.name}`'
-        _check_value_types(first, second, context)
-        _check_value_types(second, first, context)
+        _check_value_types(first, second, context, across_boundary=True)
+        _check_value_types(second, first, context, across_boundary=True)
     if isinstance(task, LoopControl) and type(task.max_iterations) is not int:
         msg = f'loop `{task.name}` needs an integer `max_iterations`.'
         raise GraphTypeCheckError(msg)
@@ -180,14 +220,16 @@ def _validate_output_tree(graph: GraphIR, tree: OutputTree, target: Shape, conte
         for name, child in target.fields:
             _validate_output_tree(graph, tree[name], child, f'{context}.{name}')
         return
+    origin: Shape | ValueType | None
     if tree.task is None:
-        scope = graph.input_shape
+        origin = shape_at(graph.input_shape, tree.port)
+        across_boundary = True
     else:
         step = graph.task(tree.task)
-        scope = step.output_shape
-    origin = shape_at(scope, tree.port)
-    assert isinstance(origin, LeafShape)
-    _check_value_types(origin, target, context)
+        origin = output_binding_at(step, tree.port)
+        across_boundary = not isinstance(step, InlineExpression)
+    assert isinstance(origin, (LeafShape, LeafType))
+    _check_value_types(origin, target, context, across_boundary=across_boundary)
 
 
 def _validate_acyclic(graph: GraphIR) -> None:
@@ -202,31 +244,46 @@ def _validate_acyclic(graph: GraphIR) -> None:
             del remaining[name]
 
 
-def _check_value_types(source: Shape, target: Shape, context: str) -> None:
+def _check_value_types(
+    source: Shape | ValueType, target: Shape | ValueType, context: str, *, across_boundary: bool
+) -> None:
     """Compare native alternatives before considering a port's node conversion."""
-    if isinstance(source, NamespaceShape) or isinstance(target, NamespaceShape):
-        if not isinstance(source, NamespaceShape) or not isinstance(target, NamespaceShape):
+    if (
+        isinstance(target, (LeafType, NamespaceType))
+        and isinstance(source, (LeafShape, NamespaceShape))
+        and not input_guarantees_value(source)
+    ):
+        msg = f'{context} may supply no value to an inline input.'
+        raise GraphTypeCheckError(msg)
+    if isinstance(source, (NamespaceShape, NamespaceType)) or isinstance(target, (NamespaceShape, NamespaceType)):
+        if not isinstance(source, (NamespaceShape, NamespaceType)) or not isinstance(
+            target, (NamespaceShape, NamespaceType)
+        ):
             msg = f'{context} has incompatible value and namespace shapes.'
             raise GraphTypeCheckError(msg)
         children = dict(source.fields)
         for name, child in target.fields:
             if name in children:
-                _check_value_types(children.pop(name), child, context)
-            elif child.required:
+                _check_value_types(children.pop(name), child, context, across_boundary=across_boundary)
+            elif isinstance(child, (LeafType, NamespaceType)) or child.required:
                 msg = f'{context} is missing required field `{name}`.'
                 raise GraphTypeCheckError(msg)
         if children:
             msg = f'{context} has unexpected fields {sorted(children)}.'
             raise GraphTypeCheckError(msg)
         return
-    if source.types is None or target.types is None or Data in source.types:
+    if source.types is None or target.types is None or (across_boundary and Data in source.types):
         return
     for kind in source.types:
-        if kind is type(None):
+        if (
+            kind is type(None)
+            and isinstance(target, LeafShape)
+            and (not target.required or (across_boundary and isinstance(source, LeafShape)))
+        ):
             continue
         if any(issubclass(kind, accepted) for accepted in target.types):
             continue
-        if any(
+        if across_boundary and any(
             issubclass(produced, accepted)
             for produced in _infer_node_types(kind)
             for declared in target.types

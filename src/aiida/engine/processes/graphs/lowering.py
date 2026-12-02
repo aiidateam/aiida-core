@@ -6501,6 +6501,8 @@ def _lower_input(
     `partial` binding, so wiring them again fails; namespace mappings still
     recurse, so disjoint fields merge and only repeated leaves fail.
     """
+    if isinstance(expression, ast.Constant) and expression.value is None and _drops_none_value(shape):
+        return
     if isinstance(expression, ast.Dict) and isinstance(shape, NamespaceShape):
         _place(given, path, {})
         seen: set[str] = set()

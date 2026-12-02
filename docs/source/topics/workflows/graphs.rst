@@ -599,6 +599,60 @@ The reserved ``after`` argument makes a task wait for another task without using
 ``after=(first, second)`` waits for both.
 Task functions cannot have a parameter named ``after``.
 
+Parallel maps over containers
+-----------------------------
+
+``parallel_map`` dispatches a unary task or graph for every element of an ``orm.DataList`` or every value of an ``orm.DataDict``.
+All items are dispatched before waiting for their results.
+The result has the same container kind, preserving list order or dictionary keys and insertion order.
+
+.. code:: python
+
+    from aiida import orm
+    from aiida.engine import graph, parallel_map, run, task
+
+    @task
+    def increment(value: int) -> int:
+        return value + 1
+
+    @graph
+    def increment_all(values: orm.DataList) -> orm.DataList:
+        mapped = parallel_map(increment, values)
+        return mapped
+
+    result = run(increment_all, values=orm.DataList([orm.Int(1), orm.Int(2)]))
+    assert [item.value for item in result['result']] == [2, 3]
+
+The mapped callable can also be a multi-step graph:
+
+.. code:: python
+
+    @graph
+    def increment_twice(value: int) -> int:
+        first = increment(value=value)
+        return increment(value=first)
+
+    @graph
+    def apply_graph(values: orm.DataList) -> orm.DataList:
+        return parallel_map(increment_twice, values)
+
+Each list element then runs its own child graph, including all of that graph's tasks.
+Graphs containing ``parallel_map`` can themselves be mapped over lists of lists.
+``parallel_map`` also works inside ``if`` branches and ``while`` bodies.
+
+The callable must declare exactly one data input and one data output, neither of which can be a namespace.
+The collection must be a wire annotated as ``DataList`` or ``DataDict``; plain Python lists and dictionaries are not owned containers.
+A task can produce the collection before it is mapped, and downstream tasks can consume the mapped result.
+Element types are checked when each child receives its input.
+Mapped ``CalcJob`` tasks and per-item metadata are not supported yet.
+
+Empty collections produce empty containers without dispatching any item tasks.
+A collector task takes the child outputs as provenance inputs and clones them into a new owned container.
+The graph returns the container without creating any data itself.
+If any item fails or omits its declared output, the graph fails with ``ERROR_TASK_FAILED`` and does not run the collector.
+Map progress is checkpointed, so restarting does not resubmit completed items.
+Like task calls, ``parallel_map`` accepts ``after=placement`` for explicit ordering.
+
 Provenance
 ----------
 
@@ -691,8 +745,8 @@ These are gaps in the current implementation, expected to be closed with further
 * **No dry runs:** graph metadata rejects ``dry_run``.
 * **No monitors yet:** ``CalcJob`` monitor mappings cannot be wired yet, since dictionary syntax only fills fixed namespaces.
 * **Local function tasks:** a function task runs in the interpreter that runs the graph, on a daemon worker when submitted. Running it on a remote computer is not yet supported.
-* **Serial loops:** a ``while`` runs one iteration at a time. Running a task over each item of a collection in parallel requires container data types, which are in development.
-* **No per-iteration outputs:** a graph output holds one node, so a loop cannot return one result per iteration, such as the trajectory of each relaxation step. A task can copy the values into one list node, without links to the original nodes. Container data types, in development, will hold the original nodes in one output.
+* **Serial loops:** a ``while`` runs one iteration at a time. Use ``parallel_map`` to run independent items of an owned container in parallel.
+* **No automatic per-iteration outputs:** a ``while`` loop does not collect intermediate results. For independent items, use ``parallel_map`` to collect the results in one container.
 * **No value validators:** port types are checked, and ``PortModel`` fields reject pydantic validators; check values inside a task.
 * **Source-only authoring:** graphs are written as Python source. A graphical editor is planned.
 

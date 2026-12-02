@@ -24,6 +24,7 @@ from aiida.engine.processes.graphs.ir import (
     GraphIR,
     GraphTask,
     LoopControl,
+    MapControl,
     OutputTree,
     ProcessTask,
     SubgraphTask,
@@ -168,6 +169,13 @@ class _StaticBindings:
             return _StaticBindings(task.body, declared_input_mutability(task.body.build_input_namespace())).outputs()
         if isinstance(task, BranchControl):
             return _merge(*(_StaticBindings(arm, inputs).outputs() for arm in task.branches))
+        if isinstance(task, MapControl):
+            if task.mapped_inputs.fields:
+                item_name = task.mapped_inputs.fields[0][0]
+                item_mutability = {item_name: select_mutability(inputs, 'collection')}
+                for ports in task.mapped_input_ports:
+                    check_write_permissions(ports, item_mutability, task.name)
+            return True
         if isinstance(task, LoopControl):
             # Future iterations may carry different bindings. Check the first
             # iteration now and let the scheduler check subsequent ones.

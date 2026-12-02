@@ -31,7 +31,7 @@ from aiida.engine.processes.graphs.ir import (
     ExprStep,
     GraphIR,
     ProcessTask,
-    Route,
+    Source,
 )
 from aiida.engine.processes.graphs.lowering import GraphHandle
 from aiida.engine.processes.graphs.process import GraphProcess
@@ -66,7 +66,7 @@ def test_nested_call_becomes_an_expression_dependency() -> None:
             right=Reference(path='operand_0'),
         ),
     )
-    assert Route(producer.name, port='x') in template.inputs['value']
+    assert Dependency(Source.GRAPH_INPUT, producer.name, 'value', 'x') in template.dependencies
     assert Dependency(producer.name, evaluation.name, 'result', 'operand_0') in template.dependencies
 
 
@@ -77,13 +77,13 @@ def test_expression_captures_a_repeated_input_once() -> None:
     assert isinstance(producer, ProcessTask)
     assert isinstance(evaluation, ExprStep)
     assert [dependency for dependency in template.dependencies if dependency.target == evaluation.name] == [
+        Dependency(Source.GRAPH_INPUT, evaluation.name, 'value', 'operand_0'),
         Dependency(producer.name, evaluation.name, 'result', 'operand_1'),
     ]
     assert isinstance(evaluation.expression, BinaryOperation)
     assert evaluation.expression.left == Reference(path='operand_0')
     assert isinstance(evaluation.expression.right, BinaryOperation)
     assert evaluation.expression.right.right == Reference(path='operand_0')
-    assert Route(evaluation.name, port='operand_0') in template.inputs['value']
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -245,7 +245,7 @@ def test_evaluation_checks_finite_results() -> None:
             operation=BinaryOperator.MULTIPLY, left=Literal(value=1e300), right=Literal(value=1e300)
         ),
     )
-    template = GraphIR(steps=(step,), inputs={}, outputs={}, input_declaration=PortNamespaceDeclaration())
+    template = GraphIR(steps=(step,), outputs={}, input_declaration=PortNamespaceDeclaration())
     with pytest.raises(GraphRuntimeError, match='requires finite int or float'):
         GraphRun(template, given={}).step()
 
@@ -267,8 +267,10 @@ def _alias_graph() -> GraphIR:
             ),
             ProcessTask(name='doubled', spec=tasks.add._task_spec, inputs={'y': 2}),
         ),
-        dependencies=(Dependency(source='alias', target='doubled', source_port='result', target_port='x'),),
-        inputs={'x': (Route(task='alias', port='value'),)},
+        dependencies=(
+            Dependency(Source.GRAPH_INPUT, 'alias', 'x', 'value'),
+            Dependency(source='alias', target='doubled', source_port='result', target_port='x'),
+        ),
         outputs={'result': Endpoint(task='doubled', port='result')},
         input_declaration=PortNamespaceDeclaration(fields=(('x', LeafPortDeclaration(types=(int,))),)),
         identifier='test:expression-alias',
@@ -283,7 +285,6 @@ def _literal_graph() -> GraphIR:
             ProcessTask(name='doubled', spec=tasks.add._task_spec, inputs={'y': 2}),
         ),
         dependencies=(Dependency(source='five', target='doubled', source_port='result', target_port='x'),),
-        inputs={},
         outputs={'result': Endpoint(task='doubled', port='result')},
         input_declaration=PortNamespaceDeclaration(fields=()),
         identifier='test:expression-literal',
@@ -331,7 +332,6 @@ def test_expression_result_type_checks_wiring(value: str | bytes) -> None:
                 ProcessTask(name='doubled', spec=tasks.add._task_spec, inputs={'y': 2}),
             ),
             dependencies=(Dependency(source='text', target='doubled', source_port='result', target_port='x'),),
-            inputs={},
             outputs={},
             input_declaration=PortNamespaceDeclaration(),
         )
@@ -349,7 +349,6 @@ def _native_chain(target_type: type) -> GraphIR:
             ),
         ),
         dependencies=(Dependency(source='literal', target='copy', source_port='result', target_port='value'),),
-        inputs={},
         outputs={},
         input_declaration=PortNamespaceDeclaration(),
     )
@@ -381,7 +380,6 @@ def test_plain_expression_cannot_be_graph_output(value: int | bytes) -> None:
     with pytest.raises(GraphTypeCheckError, match='cannot return a plain Python value'):
         GraphIR(
             steps=(ExprStep(name='five', expression=Literal(value=value)),),
-            inputs={},
             outputs={'result': Endpoint(task='five', port='result')},
             input_declaration=PortNamespaceDeclaration(),
         )
@@ -395,7 +393,7 @@ def test_inline_distinguishes_none_from_absence() -> None:
     )
     template = GraphIR(
         steps=(alias,),
-        inputs={'value': (Route(task='alias', port='value'),)},
+        dependencies=(Dependency(Source.GRAPH_INPUT, 'alias', 'value', 'value'),),
         outputs={},
         input_declaration=PortNamespaceDeclaration(fields=(('value', LeafPortDeclaration(types=(type(None),))),)),
     )
@@ -414,7 +412,6 @@ def test_omittable_input_cannot_feed_inline_evaluation() -> None:
         GraphIR(
             steps=template.steps,
             dependencies=template.dependencies,
-            inputs=template.inputs,
             outputs=template.outputs,
             input_declaration=PortNamespaceDeclaration(
                 fields=(('x', LeafPortDeclaration(types=(int,), required=False)),)
@@ -435,7 +432,7 @@ def test_field_default_does_not_fill_omitted_namespace() -> None:
     with pytest.raises(GraphTypeCheckError, match='may supply no value to an expression input'):
         GraphIR(
             steps=(alias,),
-            inputs={'settings.value': (Route(task='alias', port='value'),)},
+            dependencies=(Dependency(Source.GRAPH_INPUT, 'alias', 'settings.value', 'value'),),
             outputs={},
             input_declaration=PortNamespaceDeclaration(fields=(('settings', settings),)),
         )
@@ -481,7 +478,7 @@ def test_expression_can_return_existing_node() -> None:
     shape = PortNamespaceDeclaration(fields=(('value', LeafPortDeclaration(types=(orm.Int,))),))
     template = GraphIR(
         steps=(ExprStep(name='alias', expression=Reference(path='value'), input_type=value_type_of(shape)),),
-        inputs={'value': (Route(task='alias', port='value'),)},
+        dependencies=(Dependency(Source.GRAPH_INPUT, 'alias', 'value', 'value'),),
         outputs={'result': Endpoint(task='alias', port='result')},
         input_declaration=shape,
         identifier='test:expression-node-alias',
@@ -505,8 +502,10 @@ def test_expression_alias_preserves_readonly() -> None:
                 ),
                 ProcessTask(name='do', spec=expand._task_spec),
             ),
-            dependencies=(Dependency(source='alias', target='do', source_port='result', target_port='structure'),),
-            inputs={'structure': (Route(task='alias', port='structure'),)},
+            dependencies=(
+                Dependency(Source.GRAPH_INPUT, 'alias', 'structure', 'structure'),
+                Dependency(source='alias', target='do', source_port='result', target_port='structure'),
+            ),
             outputs={'result': Endpoint(task='do', port='result')},
             input_declaration=PortNamespaceDeclaration(
                 fields=(('structure', LeafPortDeclaration(types=(orm.StructureData,))),)

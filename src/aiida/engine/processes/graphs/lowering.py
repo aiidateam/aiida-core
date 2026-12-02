@@ -35,16 +35,22 @@ from aiida.engine.processes.graphs.expressions import (
     INT_PROPERTIES,
     BinaryOperation,
     BinaryOperator,
+    Comparison,
+    ComparisonOperator,
     InlineType,
     Literal,
     MemberAccess,
     MemberCall,
     Reference,
     Scalar,
+    UnaryOperation,
+    UnaryOperator,
     ValueExpr,
     bind_member_arguments,
     check_member_argument_types,
-    infer_binary_type,
+    infer_arithmetic_type,
+    infer_comparison_type,
+    infer_unary_type,
     member_receiver_type,
 )
 from aiida.engine.processes.graphs.inputs import _drops_none_value, _place
@@ -59,7 +65,7 @@ from aiida.engine.processes.graphs.ir import (
     GraphStep,
     LoopControl,
     OutputTree,
-    Route,
+    Source,
     TaskCall,
     TaskIR,
 )
@@ -100,9 +106,9 @@ R = t.TypeVar('R')
 # Value forms the language rejects, with the guidance each carries. The key sets
 # are the unsupported list; anything missing here reports the generic fallback.
 _VALUE_REJECTIONS: dict[tuple[type[ast.expr], ...], str] = {
-    (ast.BoolOp, ast.Compare): (
-        'operators compute a new value, which only a task can create and record; '
-        + 'put this check in a task and use its result instead'
+    (ast.BoolOp,): (
+        'boolean `and` and `or` decide which operand runs, so eagerly evaluating both '
+        + 'could speculatively run process calls; put this check in a task and use its result instead'
     ),
     (ast.IfExp,): 'an inline conditional evaluates Python instead of branching; write this as if and else instead',
     (ast.NamedExpr,): 'bindings must stay visible as wires; give it a name on its own line before the if instead',
@@ -306,7 +312,6 @@ class _LoweringState:
     stack: tuple[str, ...]
     tasks: list[GraphStep] = field(default_factory=list)
     dependencies: list[Dependency] = field(default_factory=list)
-    inputs: dict[str, list[Route]] = field(default_factory=dict)
     input_shapes: dict[str, PortDeclaration] = field(default_factory=dict)
     names: dict[str, _Reference] = field(default_factory=dict)
     used: Counter[str] = field(default_factory=Counter)
@@ -537,7 +542,6 @@ def _declare_graph_inputs(state: _LoweringState, function: ast.FunctionDef) -> P
     defaults = _parameter_defaults(state, function=function)
     boundary = namespace_shape_for(state.definition.hints, tuple(arg.arg for arg in parameters), defaults=defaults)
     for arg in parameters:
-        state.inputs[arg.arg] = []
         shape = boundary.select(arg.arg)
         state.input_shapes[arg.arg] = shape
         state.names[arg.arg] = _Reference(None, port=arg.arg, shape=shape)
@@ -602,7 +606,6 @@ def _lower_function(state: _LoweringState) -> GraphIR:
     return GraphIR(
         steps=tuple(state.tasks),
         dependencies=tuple(state.dependencies),
-        inputs={name: tuple(targets) for name, targets in state.inputs.items()},
         outputs=outputs,
         identifier=state.key,
         output_typehints=output_typehints,
@@ -862,7 +865,6 @@ def _single_assign_target(statement: ast.stmt) -> str | None:
 def _passthrough_arm(state: _LoweringState, *, name: str, port: str, shape: PortDeclaration) -> _Arm:
     """Lower a missing `else` arm to a region passing the prior binding through."""
     child = _LoweringState(state.definition, stack=state.stack)
-    child.inputs[name] = []
     child.input_shapes[name] = shape
     child.names[name] = _Reference(None, port=name, shape=shape)
     if isinstance(shape, PortNamespaceDeclaration):
@@ -1087,7 +1089,7 @@ def _check_arms_agree(state: _LoweringState, statement: ast.If, first: _Arm, sec
             + 'both sides must share one new name instead'
         )
         _reject(state, node=statement, reason=msg)
-    if _CONDITION_PORT in first.body.inputs or _CONDITION_PORT in second.body.inputs:
+    if _CONDITION_PORT in first.body.input_names or _CONDITION_PORT in second.body.input_names:
         msg = (
             'the condition travels on a reserved port, so a body input with that name would collide; '
             + 'condition conflicts with a branch input; rename one of them'
@@ -1101,7 +1103,7 @@ def _wire_branch_inputs(
     """Wire the condition and the region inputs into a branch step."""
     given: dict[str, _CapturedValue] = {}
     _wire(state, instance=instance, port=_CONDITION_PORT, value=_lower_value(state, test), given=given)
-    read = {path.split('.')[0] for side in (first, second) for path in side.child.inputs}
+    read = first.child.input_shapes.keys() | second.child.input_shapes.keys()
     for name in sorted(read):
         _wire(state, instance=instance, port=name, value=state.names[name], given=given)
     return given
@@ -1152,7 +1154,6 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
                 + f'set {name!r} before the loop instead'
             )
             _reject(state, node=statement, reason=msg)
-        child.inputs.setdefault(name, [])
         shape = state.names[name].boundary_shape
         child.input_shapes[name] = shape
         child.names[name] = _Reference(None, port=name, shape=shape)
@@ -1256,13 +1257,11 @@ def _collect_region_inputs(state: _LoweringState, statements: list[ast.stmt]) ->
                 + f'{name!r} is not known here; assign it before the branch or loop instead'
             )
             _reject(state, node=reads[name], reason=msg)
-        child.inputs[name] = []
         shape = state.names[name].boundary_shape
         child.input_shapes[name] = shape
         child.names[name] = _Reference(None, port=name, shape=shape)
     for name in sorted(assigned):
         if name in state.names:
-            child.inputs.setdefault(name, [])
             shape = state.names[name].boundary_shape
             child.input_shapes[name] = shape
             child.names[name] = _Reference(None, port=name, shape=shape)
@@ -1273,25 +1272,9 @@ def _route_region(
     state: _LoweringState, child: _LoweringState, instance: str, given: dict[str, _CapturedValue]
 ) -> None:
     """Route the enclosing values a nested region reads."""
-    for name in child.inputs:
-        base, _, sub = name.partition('.')
-        if base not in state.names:
-            continue
-        value = state.names[base]
-        if sub:
-            value = _select_subpath(value, sub)
-        _wire(state, instance=instance, port=name, value=value, given=given)
-
-
-def _select_subpath(value: _Reference, sub: str) -> _Reference:
-    """Carry a dotted read into a region, selecting each segment."""
-    port = f'{value.port}.{sub}' if value.port else sub
-    shape = value.shape
-    for segment in sub.split('.'):
-        # Dotted region inputs arrive through `_select_field`, so the base shape is a namespace.
-        assert isinstance(shape, PortNamespaceDeclaration)
-        shape = input_field(shape, segment)
-    return _Reference(value.task, port=port, shape=shape)
+    for name in child.input_shapes:
+        if name in state.names:
+            _wire(state, instance=instance, port=name, value=state.names[name], given=given)
 
 
 def _bind_call_condition(state: _LoweringState, test: ast.Call) -> ast.Name:
@@ -1314,7 +1297,6 @@ def _lower_region_body(state: _LoweringState, outputs: dict[str, _Reference]) ->
     return GraphIR(
         steps=tuple(state.tasks),
         dependencies=tuple(state.dependencies),
-        inputs={name: tuple(targets) for name, targets in state.inputs.items()},
         outputs=endpoints,
         input_declaration=PortNamespaceDeclaration(fields=tuple(state.input_shapes.items())),
     )
@@ -1643,15 +1625,14 @@ def _wire(
     instance: str,
     port: str,
     value: _Value,
-    given: dict[str, t.Any],
+    given: dict[str, _CapturedValue],
 ) -> None:
-    """Route a literal, input, or task output into a graph step."""
+    """Store a literal input or add a value dependency from a graph input or step output."""
     if isinstance(value, Literal):
         _place(given, port, value.value)
-    elif value.task is None:
-        state.inputs.setdefault(value.port, []).append(Route(instance, port=port))
     else:
-        state.dependencies.append(Dependency(value.task, target=instance, source_port=value.port, target_port=port))
+        source = Source.GRAPH_INPUT if value.task is None else value.task
+        state.dependencies.append(Dependency(source, target=instance, source_port=value.port, target_port=port))
 
 
 def _lower_input(
@@ -1730,23 +1711,77 @@ def _lower_operand(
     return inputs.read(state, _lower_expression(state, inputs, expression, allow_call=allow_call))
 
 
-def _lower_python_operator(state: _LoweringState, inputs: _ExpressionInputs, source: ast.BinOp) -> _Operand:
-    """Lower a supported numeric operation directly to an evaluator node."""
-    operators: dict[type[ast.operator], BinaryOperator] = {
-        ast.Add: BinaryOperator.ADD,
-        ast.Sub: BinaryOperator.SUBTRACT,
-        ast.Mult: BinaryOperator.MULTIPLY,
-    }
-    if (operation := operators.get(type(source.op))) is None:
-        _reject(state, node=source, reason=_unsupported_reason(source))
+_COMPARISON_SYNTAX: t.Final = {
+    ast.Lt: ComparisonOperator.LT,
+    ast.LtE: ComparisonOperator.LTE,
+    ast.Gt: ComparisonOperator.GT,
+    ast.GtE: ComparisonOperator.GTE,
+    ast.Eq: ComparisonOperator.EQ,
+    ast.NotEq: ComparisonOperator.NE,
+    ast.Is: ComparisonOperator.IS,
+    ast.IsNot: ComparisonOperator.IS_NOT,
+}
+
+
+def _lower_python_operator(
+    state: _LoweringState, inputs: _ExpressionInputs, source: ast.BinOp | ast.UnaryOp | ast.Compare
+) -> _Operand:
+    """Lower binary, unary, comparison, and chained comparison syntax."""
     inputs.step_name(state)
     try:
+        if isinstance(source, ast.BinOp):
+            binary_operators: dict[type[ast.operator], BinaryOperator] = {
+                ast.Add: BinaryOperator.ADD,
+                ast.Sub: BinaryOperator.SUBTRACT,
+                ast.Mult: BinaryOperator.MULTIPLY,
+                ast.FloorDiv: BinaryOperator.FLOOR_DIVIDE,
+                ast.Mod: BinaryOperator.MODULO,
+                ast.Div: BinaryOperator.TRUE_DIVIDE,
+                ast.Pow: BinaryOperator.POWER,
+                ast.BitAnd: BinaryOperator.BIT_AND,
+                ast.BitOr: BinaryOperator.BIT_OR,
+                ast.BitXor: BinaryOperator.BIT_XOR,
+                ast.LShift: BinaryOperator.LSHIFT,
+                ast.RShift: BinaryOperator.RSHIFT,
+            }
+            if isinstance(source.op, ast.MatMult):
+                msg = 'matrix multiplication is not supported in graph expressions; compute it in a task instead'
+                _reject(state, node=source, reason=msg)
+            if (operation := binary_operators.get(type(source.op))) is None:
+                _reject(state, node=source, reason=_unsupported_reason(source))
+            left = _lower_operand(state, inputs, source.left)
+            right = _lower_operand(state, inputs, source.right)
+            return _Operand(
+                BinaryOperation(operation=operation, left=left.expression, right=right.expression),
+                infer_arithmetic_type(operation, left.value_type, right.value_type),
+            )
+        if isinstance(source, ast.UnaryOp):
+            unary_operators: dict[type[ast.unaryop], UnaryOperator] = {
+                ast.UAdd: UnaryOperator.POS,
+                ast.USub: UnaryOperator.NEG,
+            }
+            if (unary := unary_operators.get(type(source.op))) is None:
+                _reject(state, node=source, reason=_unsupported_reason(source))
+            operand = _lower_operand(state, inputs, source.operand)
+            return _Operand(
+                UnaryOperation(operation=unary, operand=operand.expression), infer_unary_type(unary, operand.value_type)
+            )
+        if len(source.ops) > 1:
+            msg = (
+                'chained comparisons decide how many operands run, so eagerly evaluating every side '
+                'could speculatively run process calls; compare two values at a time instead'
+            )
+            _reject(state, node=source, reason=msg)
+        if (comparison := _COMPARISON_SYNTAX.get(type(source.ops[0]))) is None:
+            _reject(state, node=source, reason=_unsupported_reason(source))
         left = _lower_operand(state, inputs, source.left)
-        right = _lower_operand(state, inputs, source.right)
-        value_type = infer_binary_type(left.value_type, right.value_type)
+        right = _lower_operand(state, inputs, source.comparators[0])
+        return _Operand(
+            Comparison(operation=comparison, left=left.expression, right=right.expression),
+            infer_comparison_type(comparison, left.value_type, right.value_type),
+        )
     except GraphTypeCheckError as exception:
         _reject(state, node=source, reason=str(exception))
-    return _Operand(BinaryOperation(operation=operation, left=left.expression, right=right.expression), value_type)
 
 
 def _lower_call_expression(state: _LoweringState, inputs: _ExpressionInputs, source: ast.Call) -> _Reference | _Operand:
@@ -1830,7 +1865,22 @@ def _lower_expression(
     """Resolve an AST expression to a literal, graph endpoint, or evaluator operand."""
     if allow_call and isinstance(expression, ast.Call):
         return _lower_call_expression(state, inputs, expression)
-    if isinstance(expression, ast.BinOp):
+    if isinstance(expression, (ast.BinOp, ast.Compare)):
+        return _lower_python_operator(state, inputs, expression)
+    if isinstance(expression, ast.UnaryOp):
+        try:
+            folded: object = ast.literal_eval(expression)
+        except (ValueError, TypeError, SyntaxError):
+            return _lower_python_operator(state, inputs, expression)
+        if folded is None or isinstance(folded, (int, float, str, bool, bytes)):
+            try:
+                return Literal(value=folded)
+            except GraphTypeCheckError:
+                msg = (
+                    'numeric literals in graph expressions must be finite because they are saved with the graph; '
+                    + 'compute non-finite values in tasks instead'
+                )
+                _reject(state, node=expression, reason=msg)
         return _lower_python_operator(state, inputs, expression)
     if isinstance(expression, ast.Name):
         if expression.id not in state.names:
@@ -1850,7 +1900,7 @@ def _lower_expression(
     ):
         value = _lower_expression(state, inputs, expression.value, allow_call=allow_call)
         return _select_field(state, inputs, value, expression.slice.value, expression)
-    if isinstance(expression, (ast.Constant, ast.UnaryOp)):
+    if isinstance(expression, ast.Constant):
         try:
             value = ast.literal_eval(expression)
         except (ValueError, TypeError):

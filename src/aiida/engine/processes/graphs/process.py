@@ -45,23 +45,25 @@ def _serialize_graph_inputs(graph: GraphIR, given: Mapping[str, t.Any]) -> dict[
     error = namespace.validate(runtime)
     if error is not None:
         raise GraphValidationError(error)
-    for name, targets in graph.inputs.items():
+    for edge in graph.dependencies:
+        if isinstance(edge.source, str):
+            continue
+        name, path = edge.source_port, edge.target_port
         try:
             value = _at(serialized, name)
         except KeyError:
             continue
-        for task, path in targets:
-            for port in _input_ports_at(graph.task(task), path):
-                prepared_value = port.prepare(value).runtime
-                if isinstance(port, PortNamespace):
-                    if prepared_value is not None and not isinstance(prepared_value, Mapping):
-                        msg = f'process input `{task}.{path}` expects a namespace.'
-                        raise GraphValidationError(msg)
-                    error = port.validate(prepared_value)
-                else:
-                    error = port.validate(prepared_value)
-                if error is not None:
-                    raise GraphValidationError(error)
+        for port in _input_ports_at(graph.task(edge.target), path):
+            prepared_value = port.prepare(value).runtime
+            if isinstance(port, PortNamespace):
+                if prepared_value is not None and not isinstance(prepared_value, Mapping):
+                    msg = f'process input `{edge.target}.{path}` expects a namespace.'
+                    raise GraphValidationError(msg)
+                error = port.validate(prepared_value)
+            else:
+                error = port.validate(prepared_value)
+            if error is not None:
+                raise GraphValidationError(error)
     return serialized
 
 

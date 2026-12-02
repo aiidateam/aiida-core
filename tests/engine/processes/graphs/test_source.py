@@ -8,7 +8,6 @@
 ###########################################################################
 """Build-only contracts for straight-line source graphs."""
 
-import copy
 import importlib
 import json
 import re
@@ -19,7 +18,7 @@ import pytest
 
 from aiida.common.exceptions import GraphError, GraphLanguageError, GraphTypeCheckError, MissingRequiredInputsError
 from aiida.engine.processes.graphs.inputs import _prepare_graph_inputs
-from aiida.engine.processes.graphs.ir import Dependency, Endpoint, GraphIR, LoopControl, Route, TaskIR
+from aiida.engine.processes.graphs.ir import Dependency, Endpoint, GraphIR, LoopControl, Source, TaskIR
 from aiida.engine.processes.graphs.lowering import GraphHandle
 from aiida.engine.processes.graphs.shapes import load_shape
 from tests.engine.processes.graphs.programs import (
@@ -48,9 +47,18 @@ def test_build_does_not_invoke_graph_or_task_bodies(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(tasks.add.process_class, '_func', staticmethod(fail))
     spec = calls.chain.build()
     assert spec.task_names == ('add', 'add_2')
-    assert spec.dependencies == (Dependency('add', 'add_2', 'result', 'x'),)
-    assert spec.inputs == {'x': (('add', 'x'),), 'y': (('add', 'y'), ('add_2', 'y'))}
-    assert GraphIR.from_dict(spec.to_dict()).to_dict() == spec.to_dict()
+    assert spec.dependencies == (
+        Dependency(Source.GRAPH_INPUT, 'add', 'x', 'x'),
+        Dependency(Source.GRAPH_INPUT, 'add', 'y', 'y'),
+        Dependency(Source.GRAPH_INPUT, 'add_2', 'y', 'y'),
+        Dependency('add', 'add_2', 'result', 'x'),
+    )
+    assert spec.predecessors('add') == set()
+    assert spec.predecessors('add_2') == {'add'}
+    stored = spec.to_dict()
+    assert stored['inputs'] == {'x': [['add', 'x']], 'y': [['add', 'y'], ['add_2', 'y']]}
+    assert stored['dependencies'] == [Dependency('add', 'add_2', 'result', 'x').to_dict()]
+    assert GraphIR.from_dict(stored) == spec
 
 
 def test_signed_literals_keep_their_sign() -> None:
@@ -233,8 +241,7 @@ def test_defaulted_none_falls_back_to_default() -> None:
         pytest.param(statements.assert_statement, 'move it into a task', id='assert'),
         pytest.param(branches.early_return, 'only calls, branches, and loops belong here', id='early-return'),
         pytest.param(branches.match_statement, 'end the graph with a return', id='match'),
-        pytest.param(branches.boolean_condition, 'put this check in a task', id='boolop'),
-        pytest.param(branches.compare_condition, 'put this check in a task', id='compare'),
+        pytest.param(branches.boolean_condition, 'speculatively run process calls', id='boolop'),
         pytest.param(branches.inline_conditional, 'as if and else', id='ifexp'),
         pytest.param(branches.walrus_condition, 'on its own line', id='walrus'),
     ],
@@ -475,6 +482,16 @@ def test_failing_default_factory_rejected() -> None:
         shape_for_annotation(int, default=boom)
 
 
+def test_cyclic_and_invalid_dependencies() -> None:
+    spec = calls.chain.build()
+    with pytest.raises(GraphTypeCheckError, match='contain a cycle between'):
+        replace(spec, dependencies=(*spec.dependencies, Dependency('add_2', 'add', 'result', 'x')))
+    with pytest.raises(GraphTypeCheckError, match='must name both ports as strings'):
+        Dependency('add', 'add_2', source_port='result', target_port=None)  # type: ignore[arg-type]
+    with pytest.raises(GraphTypeCheckError, match='graph-input dependency must name an input port'):
+        Dependency(Source.GRAPH_INPUT, 'add', source_port='', target_port='x')
+
+
 def test_duplicate_task_names_name_the_duplicates() -> None:
     """Duplicate step names fail naming every duplicated name."""
     spec = calls.chain.build()
@@ -484,12 +501,13 @@ def test_duplicate_task_names_name_the_duplicates() -> None:
 
 
 def test_boundary_mismatch_names_expected_and_received() -> None:
-    """A boundary declaring the wrong inputs fails naming both sides."""
-    spec = calls.chain.build()
-    expected = sorted(spec.build_input_namespace().keys())
+    """Stored input routes must agree with the declared graph boundary."""
+    stored = calls.chain.build().to_dict()
+    expected = sorted(stored['inputs'])
     received = sorted([*expected, 'zzz'])
+    stored['inputs']['zzz'] = []
     with pytest.raises(GraphTypeCheckError, match=re.escape(f'expected {expected}, received {received}')):
-        replace(spec, inputs={**spec.inputs, 'zzz': ()})
+        GraphIR.from_dict(stored)
 
 
 @pytest.mark.parametrize(
@@ -498,13 +516,18 @@ def test_boundary_mismatch_names_expected_and_received() -> None:
         pytest.param(
             lambda spec: replace(
                 spec,
-                inputs={
-                    name: tuple(Route('missing', route.port) for route in routes)
-                    for name, routes in spec.inputs.items()
-                },
+                dependencies=(*spec.dependencies, Dependency(Source.GRAPH_INPUT, 'missing', 'x', 'x')),
             ),
             'unknown task',
             id='input',
+        ),
+        pytest.param(
+            lambda spec: replace(
+                spec,
+                dependencies=(*spec.dependencies, Dependency(Source.GRAPH_INPUT, 'add', 'missing', 'x')),
+            ),
+            'unknown graph input',
+            id='input-source',
         ),
         pytest.param(
             lambda spec: replace(
@@ -533,17 +556,13 @@ def test_invalid_endpoint_fails_validation(mutate, message) -> None:
         mutate(spec)
 
 
-def test_mutated_nested_inputs_fail_port_validation() -> None:
-    """Mutating a nested body past its boundary fails validation naming the task."""
-    from aiida.engine.processes.graphs.ir import SubgraphTask
-    from aiida.engine.processes.graphs.validate import validate_graph
-
-    spec = copy.deepcopy(calls.nested.build())
-    task = spec.task('chain')
-    assert isinstance(task, SubgraphTask)
-    task.body.inputs['zzz'] = ()
-    with pytest.raises(GraphTypeCheckError, match='task `chain` declares ports'):
-        validate_graph(spec)
+def test_stored_nested_input_routes_must_match_boundary() -> None:
+    """The stored routes and shape must agree at a nested boundary too."""
+    stored = calls.nested.build().to_dict()
+    call = next(step for step in stored['tasks'] if step['name'] == 'chain')
+    call['body']['inputs']['zzz'] = []
+    with pytest.raises(GraphTypeCheckError, match='graph boundary namespace must declare exactly the graph inputs'):
+        GraphIR.from_dict(stored)
 
 
 def test_dunder_main_function_gets_identifier() -> None:

@@ -478,7 +478,7 @@ class GraphRun:
         step.begin(
             task.name,
             task,
-            {key: value for key, value in inputs.items() if key in taken.inputs},
+            {key: value for key, value in inputs.items() if key in taken.input_names},
             taken,
             mutability=mutability,
         )
@@ -537,7 +537,7 @@ class GraphRun:
         step.begin(
             instance,
             task,
-            {name: value for name, value in inputs.items() if name in task.body.inputs},
+            {name: value for name, value in inputs.items() if name in task.body.input_names},
             task.body,
             mutability=mutability,
         )
@@ -551,35 +551,24 @@ class GraphRun:
 
         inputs = copy(task.inputs)
         mutability: dict[str, BindingMutability] = {}
-        for name, targets in self.graph.inputs.items():
-            try:
-                value = _at(self.given, name)
-            except KeyError:
-                continue
-            for target, port in targets:
-                if target == task.name:
-                    if value is None and _drops_none(task, port):
-                        # An explicit `None` on an optional input leaves the input unwired.
-                        continue
-                    _place(inputs, port, value)
-                    set_binding_mutability(mutability, port, select_mutability(self.mutability, name))
         for edge in self.graph.dependencies:
-            if edge.target == task.name:
-                source, target = edge.source_port, edge.target_port
+            if edge.target != task.name:
+                continue
+            source, target = edge.source_port, edge.target_port
+            if isinstance(edge.source, str):
                 default = UNSPECIFIED if isinstance(task, ExprStep) else None
                 if edge.source in self.passed:
                     value = _at_or_default(self.passed[edge.source], source, default=default)
                 else:
                     value = self._produced_value(edge.source, source, default=default)
-                if value is UNSPECIFIED:
-                    continue
-                if value is None and _drops_none(task, target):
-                    # An absent arm on an optional input means the input is unwired.
-                    continue
-                _place(inputs, target, value)
-                set_binding_mutability(
-                    mutability, target, select_mutability(self._step_output_mutability(edge.source), source)
-                )
+                origin = self._step_output_mutability(edge.source)
+            else:
+                value = _at_or_default(self.given, source, default=UNSPECIFIED)
+                origin = self.mutability
+            if value is UNSPECIFIED or (value is None and _drops_none(task, target)):
+                continue
+            _place(inputs, target, value)
+            set_binding_mutability(mutability, target, select_mutability(origin, source))
         return inputs, mutability
 
     def _produced_value(self, name: str, path: str, *, default: object = None) -> t.Any:

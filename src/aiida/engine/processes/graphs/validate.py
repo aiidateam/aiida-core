@@ -21,6 +21,7 @@ from aiida.engine.processes.graphs.ir import (
     LoopControl,
     OutputTree,
     ProcessCall,
+    Source,
     _input_ports_at,
     _port_at,
     input_shapes_at,
@@ -41,7 +42,7 @@ from aiida.engine.processes.ports import PortNamespace, _infer_node_types
 from aiida.orm.nodes.data.data import Data
 
 if t.TYPE_CHECKING:
-    from aiida.engine.processes.graphs.ir import Dependency, GraphIR, GraphStep, Route
+    from aiida.engine.processes.graphs.ir import Dependency, GraphIR, GraphStep
 
 
 def validate_graph(graph: GraphIR) -> None:
@@ -51,8 +52,11 @@ def validate_graph(graph: GraphIR) -> None:
         msg = f'task names must be unique; duplicated: {", ".join(duplicates)}.'
         raise GraphTypeCheckError(msg)
     boundary = graph.build_input_namespace()
-    _validate_inputs(graph, boundary)
-    _validate_dependencies(graph)
+    for edge in graph.dependencies:
+        if edge.source is Source.GRAPH_INPUT:
+            _validate_graph_input(graph, boundary, edge)
+        else:
+            _validate_edge(graph, edge)
     for task in graph.steps:
         if isinstance(task, ProcessCall):
             try:
@@ -67,13 +71,6 @@ def validate_graph(graph: GraphIR) -> None:
     validate_binding_mutability(graph, boundary)
 
 
-def _validate_inputs(graph: GraphIR, boundary: PortNamespace) -> None:
-    """Check that routed graph inputs name known task inputs of compatible types."""
-    for name, targets in graph.inputs.items():
-        for route in targets:
-            _validate_routed_input(graph, boundary, name, route)
-
-
 def _task_at(graph: GraphIR, name: str, context: str) -> GraphStep:
     """Return the named task, raising a diagnostic for dangling references."""
     try:
@@ -83,24 +80,25 @@ def _task_at(graph: GraphIR, name: str, context: str) -> GraphStep:
         raise GraphTypeCheckError(msg) from exception
 
 
-def _validate_routed_input(graph: GraphIR, boundary: PortNamespace, name: str, route: Route) -> None:
-    """Check that one routed graph input names a known task input of compatible type."""
-    task = _task_at(graph, route.task, f'input `{name}`')
+def _validate_graph_input(graph: GraphIR, boundary: PortNamespace, edge: Dependency) -> None:
+    """Check that a graph input connects to a known step input of compatible type."""
+    name, path = edge.source_port, edge.target_port
+    task = _task_at(graph, edge.target, f'input `{name}`')
     origin = _port_at(boundary, name)
     if origin is None:
         msg = f'input `{name}` refers to unknown graph input.'
         raise GraphTypeCheckError(msg)
-    if _accepts_condition(task, route.port):
+    if _accepts_condition(task, path):
         return
     if isinstance(task, ExprStep):
         source = shape_at(graph.input_declaration, name, use_input_defaults=True)
         assert source is not None
-        _check_value_types(source, _inline_input(task, route.port), f'graph input `{name}`', across_boundary=True)
+        _check_value_types(source, _inline_input(task, path), f'graph input `{name}`', across_boundary=True)
         return
-    ports = _input_ports_at(task, route.port)
-    shapes = input_shapes_at(task, route.port)
+    ports = _input_ports_at(task, path)
+    shapes = input_shapes_at(task, path)
     if not ports and not shapes:
-        msg = f'input `{name}` refers to unknown input `{route.task}.{route.port}`.'
+        msg = f'input `{name}` refers to unknown input `{edge.target}.{path}`.'
         raise GraphTypeCheckError(msg)
     for target in ports:
         _check_types(origin, target, f'graph input `{name}`')
@@ -108,14 +106,9 @@ def _validate_routed_input(graph: GraphIR, boundary: PortNamespace, name: str, r
         _check_value_types(_shape_from_port(origin), shape, f'graph input `{name}`', across_boundary=True)
 
 
-def _validate_dependencies(graph: GraphIR) -> None:
-    """Check that dependencies connect known outputs to compatible inputs."""
-    for edge in graph.dependencies:
-        _validate_edge(graph, edge)
-
-
 def _validate_edge(graph: GraphIR, edge: Dependency) -> None:
     """Check that one dependency connects a known output to compatible inputs."""
+    assert isinstance(edge.source, str)
     source = _task_at(graph, edge.source, 'dependency')
     target = _task_at(graph, edge.target, 'dependency')
     if isinstance(source, ProcessCall) and isinstance(target, ProcessCall):
@@ -178,7 +171,7 @@ def _validate_binding_edge(source: GraphStep, target: GraphStep, source_path: st
 def _validate_region(task: GraphStep) -> None:
     """Check that control-flow bodies agree on their condition and outputs."""
     if isinstance(task, BranchControl):
-        if task.condition_port in task.body.inputs or task.condition_port in task.otherwise.inputs:
+        if task.condition_port in task.body.input_names or task.condition_port in task.otherwise.input_names:
             msg = f'branch `{task.name}` condition conflicts with a body input.'
             raise GraphTypeCheckError(msg)
         if task.body.outputs.keys() != task.otherwise.outputs.keys():
@@ -196,7 +189,7 @@ def _validate_region(task: GraphStep) -> None:
         raise GraphTypeCheckError(msg)
     if isinstance(task, LoopControl) and (
         task.condition_port not in task.body.outputs
-        or task.condition_port not in task.body.inputs
+        or task.condition_port not in task.body.input_names
         or task.max_iterations < 1
     ):
         msg = (

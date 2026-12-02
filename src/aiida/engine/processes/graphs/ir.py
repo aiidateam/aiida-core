@@ -18,6 +18,7 @@ import typing as t
 from collections.abc import Mapping
 from copy import copy, deepcopy
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from functools import cached_property
 
 from aiida.common import _callables as callables
@@ -62,7 +63,7 @@ __all__ = (
     'OutputTree',
     'ProcessCall',
     'ProcessTask',
-    'Route',
+    'Source',
     'SubgraphTask',
     'TaskCall',
     'TaskIR',
@@ -502,11 +503,10 @@ def _load_declared(data: Mapping[str, t.Any] | None) -> PortNamespaceDeclaration
     return shape
 
 
-class Route(t.NamedTuple):
-    """A graph input routed to one task input port."""
+class Source(Enum):
+    """A dependency source that is not a step in the graph."""
 
-    task: str
-    port: str
+    GRAPH_INPUT = auto()
 
 
 @dataclass(frozen=True)
@@ -532,9 +532,9 @@ class Endpoint:
 
 @dataclass(frozen=True)
 class Dependency:
-    """A dependency connecting a task output port to a task input port."""
+    """A connection from a graph input or step to a task input port."""
 
-    source: str
+    source: str | Source
     target: str
     source_port: str
     target_port: str
@@ -544,11 +544,14 @@ class Dependency:
         if not isinstance(self.source_port, str) or not isinstance(self.target_port, str):  # type: ignore[redundant-expr]
             msg = 'a dependency must name both ports as strings.'  # type: ignore[unreachable]
             raise GraphTypeCheckError(msg)
+        if self.source is Source.GRAPH_INPUT and not self.source_port:
+            msg = 'a graph-input dependency must name an input port as its source.'
+            raise GraphTypeCheckError(msg)
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, str | None]:
         """Return the dependency as task and port names."""
         return {
-            'source': self.source,
+            'source': None if self.source is Source.GRAPH_INPUT else self.source,
             'target': self.target,
             'source_port': self.source_port,
             'target_port': self.target_port,
@@ -559,7 +562,7 @@ class Dependency:
         """Rebuild a dependency from its serialized form."""
         try:
             return cls(
-                source=data['source'],
+                source=Source.GRAPH_INPUT if data['source'] is None else data['source'],
                 target=data['target'],
                 source_port=data['source_port'],
                 target_port=data['target_port'],
@@ -882,7 +885,6 @@ class GraphIR:
     steps: tuple[GraphStep, ...]
     input_declaration: PortNamespaceDeclaration
     dependencies: tuple[Dependency, ...] = ()
-    inputs: dict[str, tuple[Route, ...]] = field(default_factory=dict)
     outputs: dict[str, OutputTree] = field(default_factory=dict)
     identifier: str | None = None
     version: str = _GRAPH_IR_VERSION
@@ -892,7 +894,19 @@ class GraphIR:
         # Imported here: validation reads this module's port helpers at runtime.
         from aiida.engine.processes.graphs.validate import validate_graph
 
+        # Keep boundary bindings first, as in the stored representation and input assembly.
+        boundary = sorted(
+            (edge for edge in self.dependencies if edge.source is Source.GRAPH_INPUT),
+            key=lambda edge: edge.source_port,
+        )
+        internal = (edge for edge in self.dependencies if isinstance(edge.source, str))
+        object.__setattr__(self, 'dependencies', (*boundary, *internal))
         validate_graph(self)
+
+    @property
+    def input_names(self) -> tuple[str, ...]:
+        """Return the declared graph inputs, including inputs not connected to a step."""
+        return tuple(name for name, _ in self.input_declaration.fields)
 
     @property
     def task_names(self) -> tuple[str, ...]:
@@ -911,14 +925,6 @@ class GraphIR:
         """Construct process ports for the declared graph input shape."""
         namespace = _port_for_shape('inputs', self.input_declaration)
         assert isinstance(namespace, PortNamespace)
-        if namespace.keys() != {name.split('.')[0] for name in self.inputs}:
-            expected = sorted(namespace.keys())
-            received = sorted({name.split('.')[0] for name in self.inputs})
-            msg = (
-                'the graph boundary namespace must declare exactly the graph inputs; '
-                f'expected {expected}, received {received}.'
-            )
-            raise GraphTypeCheckError(msg)
         return namespace
 
     @property
@@ -981,14 +987,22 @@ class GraphIR:
 
     def predecessors(self, name: str) -> set[str]:
         """Return the tasks one step directly depends on."""
-        return {edge.source for edge in self.dependencies if edge.target == name}
+        return {edge.source for edge in self.dependencies if edge.target == name and isinstance(edge.source, str)}
 
     def to_dict(self) -> dict[str, t.Any]:
         """Return the graph template without live classes."""
+        # The persisted format keeps graph-input connections separate from step dependencies.
+        inputs: dict[str, list[list[str]]] = {name: [] for name in self.input_names}
+        dependencies = []
+        for edge in self.dependencies:
+            if edge.source is Source.GRAPH_INPUT:
+                inputs.setdefault(edge.source_port, []).append([edge.target, edge.target_port])
+            else:
+                dependencies.append(edge.to_dict())
         return {
             'tasks': [task.to_dict() for task in self.steps],
-            'dependencies': [edge.to_dict() for edge in self.dependencies],
-            'inputs': {name: [list(route) for route in targets] for name, targets in self.inputs.items()},
+            'dependencies': dependencies,
+            'inputs': inputs,
             'outputs': {name: _dump_output_tree(source) for name, source in self.outputs.items()},
             'identifier': self.identifier,
             'version': self.version,
@@ -1012,13 +1026,26 @@ class GraphIR:
         if not isinstance(boundary, PortNamespaceDeclaration):
             msg = 'the graph boundary must be a namespace.'
             raise GraphTypeCheckError(msg)
+        inputs = data.get('inputs', {})
+        expected = {name for name, _ in boundary.fields}
+        received = {name.split('.', maxsplit=1)[0] for name in inputs}
+        if expected != received:
+            msg = (
+                'the graph boundary namespace must declare exactly the graph inputs; '
+                f'expected {sorted(expected)}, received {sorted(received)}.'
+            )
+            raise GraphTypeCheckError(msg)
         return cls(
             input_declaration=boundary,
             steps=steps,
-            dependencies=tuple(Dependency.from_dict(edge) for edge in data.get('dependencies', ())),
-            inputs={
-                name: tuple(Route(*target) for target in targets) for name, targets in data.get('inputs', {}).items()
-            },
+            dependencies=(
+                *(
+                    Dependency(Source.GRAPH_INPUT, target, name, port)
+                    for name, targets in inputs.items()
+                    for target, port in targets
+                ),
+                *(Dependency.from_dict(edge) for edge in data.get('dependencies', ())),
+            ),
             outputs={name: _load_output_tree(source) for name, source in data.get('outputs', {}).items()},
             identifier=data.get('identifier'),
             version=version,

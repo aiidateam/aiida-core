@@ -69,15 +69,13 @@ def set_binding_mutability(inputs: dict[str, BindingMutability], path: str, muta
 def wired_input_mutability(
     graph: GraphIR, task: GraphStep, given: BindingMutability, output: Callable[[str], BindingMutability]
 ) -> dict[str, BindingMutability]:
-    """Follow graph routes and dependencies alongside the corresponding values."""
+    """Follow graph dependencies alongside the corresponding values."""
     inputs: dict[str, BindingMutability] = {}
-    for name, routes in graph.inputs.items():
-        for route in routes:
-            if route.task == task.name:
-                set_binding_mutability(inputs, route.port, select_mutability(given, name))
     for edge in graph.dependencies:
         if edge.target == task.name:
-            set_binding_mutability(inputs, edge.target_port, select_mutability(output(edge.source), edge.source_port))
+            source, target = edge.source_port, edge.target_port
+            origin = output(edge.source) if isinstance(edge.source, str) else given
+            set_binding_mutability(inputs, target, select_mutability(origin, source))
     return inputs
 
 
@@ -92,11 +90,19 @@ def expression_mutability(expression: ValueExpr, inputs: BindingMutability) -> B
     """Return the write permission of an evaluated expression leaf."""
     from typing_extensions import assert_never
 
-    from aiida.engine.processes.graphs.expressions import BinaryOperation, Literal, MemberAccess, MemberCall, Reference
+    from aiida.engine.processes.graphs.expressions import (
+        BinaryOperation,
+        Comparison,
+        Literal,
+        MemberAccess,
+        MemberCall,
+        Reference,
+        UnaryOperation,
+    )
 
     if isinstance(expression, Reference):
         return select_mutability(inputs, expression.path)
-    if isinstance(expression, (BinaryOperation, Literal, MemberAccess, MemberCall)):
+    if isinstance(expression, (BinaryOperation, Comparison, Literal, MemberAccess, MemberCall, UnaryOperation)):
         return True
     assert_never(expression)
 

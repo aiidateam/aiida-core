@@ -57,11 +57,14 @@ def _emit_node(node: str, name: str, lines: list[str], seen: set[str]) -> None:
 
 def _render_body(spec: GraphIR, prefix: tuple[str, ...], lines: list[str], seen: set[str]) -> None:
     """Draw one template level: inputs, steps, wiring, and nested bodies."""
-    for name, targets in spec.inputs.items():
-        node = _node_id(*prefix, 'in', name)
-        _emit_node(node, name, lines, seen)
-        for route in targets:
-            lines.append(_edge(node, _node_id(*prefix, route.task), route.port))
+    for name in spec.input_names:
+        _emit_node(_node_id(*prefix, 'in', name), name, lines, seen)
+    for edge in spec.dependencies:
+        if not isinstance(edge.source, str):
+            source, target = edge.source_port, edge.target_port
+            node = _node_id(*prefix, 'in', source)
+            _emit_node(node, source, lines, seen)
+            lines.append(_edge(node, _node_id(*prefix, edge.target), target))
     for task in spec.steps:
         ident = _node_id(*prefix, task.name)
         name_label = _label('/'.join((*prefix, task.name)))
@@ -72,18 +75,20 @@ def _render_body(spec: GraphIR, prefix: tuple[str, ...], lines: list[str], seen:
                 (task.otherwise, (*prefix, task.name, 'otherwise')),
             )
             for region, region_prefix in regions:
-                for name in region.inputs:
+                for name in region.input_names:
                     region_node = _node_id(*region_prefix, 'in', name)
                     _emit_node(region_node, name, lines, seen)
                     lines.append(f'    {ident} --> {region_node}')
                 _render_body(region, region_prefix, lines, seen)
         elif isinstance(task, (GraphCall, LoopControl)):
-            for name in task.body.inputs:
+            for name in task.body.input_names:
                 region_node = _node_id(*prefix, task.name, 'in', name)
                 _emit_node(region_node, name, lines, seen)
                 lines.append(f'    {ident} --> {region_node}')
             _render_body(task.body, (*prefix, task.name), lines, seen)
     for edge in spec.dependencies:
+        if not isinstance(edge.source, str):
+            continue
         lines.append(
             _edge(
                 _node_id(*prefix, edge.source),

@@ -139,7 +139,9 @@ def read_ownership(
 
     source_parents = {node_id: owner_id for node_id, _, owner_id in nodes if owner_id is not None}
     parents = {
-        child: owner for child, owner in source_parents.items() if not project_selection or ids is None or owner in ids
+        member_id: owner
+        for member_id, owner in source_parents.items()
+        if not project_selection or ids is None or owner in ids
     }
     state = Ownership(
         parents=parents,
@@ -152,31 +154,31 @@ def read_ownership(
     kinds = {node_id: container_kind_for(node_type) for node_id, node_type in state.types.items()}
 
     members: dict[int, list[Member]] = defaultdict(list)
-    seen_children: set[int] = set()
-    for _, owner, child, position, key, child_type, parent in edges:
-        if project_selection and ids is not None and owner not in ids and parent == owner and child in ids:
-            seen_children.add(child)
+    seen_members: set[int] = set()
+    for _, owner, member, position, key, member_type, parent in edges:
+        if project_selection and ids is not None and owner not in ids and parent == owner and member in ids:
+            seen_members.add(member)
             continue
         reference = parent is None
         if (
             kinds.get(owner) is None
-            or child in seen_children
-            or (not is_data_node_type(child_type) if reference else parent != owner)
+            or member in seen_members
+            or (not is_data_node_type(member_type) if reference else parent != owner)
         ):
-            msg = f'Incomplete or inconsistent ownership edge {owner} -> {child}.'
+            msg = f'Incomplete or inconsistent ownership edge {owner} -> {member}.'
             raise IntegrityError(msg)
         validate_membership_spec(
-            owner_node_type=state.types[owner], child_node_type=child_type, position=position, key=key
+            owner_node_type=state.types[owner], child_node_type=member_type, position=position, key=key
         )
-        seen_children.add(child)
-        if ids is not None and child not in ids:
+        seen_members.add(member)
+        if ids is not None and member not in ids:
             if not project_selection:
-                msg = f'Incomplete ownership edge {owner} -> {child}.'
+                msg = f'Incomplete ownership edge {owner} -> {member}.'
                 raise IntegrityError(msg)
             state.omitted_members.add(owner)
             continue
-        members[owner].append(Member(child, position, key, child_type if reference else None))
-    if source_parents.keys() - seen_children:
+        members[owner].append(Member(member, position, key, member_type if reference else None))
+    if source_parents.keys() - seen_members:
         msg = 'Owned nodes are missing membership rows.'
         raise IntegrityError(msg)
 

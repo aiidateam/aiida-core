@@ -114,7 +114,7 @@ You can also store a member first, but the container will then treat it as an al
     ModificationNotAllowed: DataList with pk 1 is stored and its membership is immutable
 
 Once stored, membership cannot change.
-Owned children are already stored as part of the subtree and can be reloaded with :py:func:`~aiida.orm.load_node`:
+Owned members are already stored as part of the subtree and can be reloaded with :py:func:`~aiida.orm.load_node`:
 
 .. code-block:: ipython
 
@@ -148,7 +148,7 @@ If the member is unstored, recording the calculation stores the member but not i
 Querying container contents
 ===========================
 
-:py:class:`~aiida.orm.QueryBuilder` joins containers to their immediate children with ``with_members``, and children back to their owner with ``with_owner``:
+:py:class:`~aiida.orm.QueryBuilder` joins containers to their direct members with ``with_members``, and members back to their containing container with ``with_owner``:
 
 .. code-block:: python
 
@@ -162,9 +162,9 @@ Querying container contents
     )
 
 Membership ``position`` (lists) and ``key`` (dicts) are available as edge filters.
-The child class filters the join independently of any sibling types.
-Each join matches one child; separate joins may match different children.
-QueryBuilder does not follow these joins recursively, reaching grandchildren takes one join per level.
+The member class filters the join independently of the types of other members.
+Each join matches one member; separate joins may match different members.
+QueryBuilder does not follow these joins recursively; reaching nested members takes one join per level.
 
 Following ownership in graph walks
 ==================================
@@ -207,10 +207,10 @@ Deletion
 ========
 
 By default, deletion follows ownership downwards, in addition to the ordinary provenance traversal rules.
-Membership alone does not select a member's owner or siblings for deletion.
+Membership alone does not select a member's container or other members of that container for deletion.
 For calculation inputs and outputs, ordinary provenance rules can select calculations that consumed or created the member, and their outputs.
 Use ``--no-contains-forward`` to stop following membership during deletion; members not selected by other rules survive as standalone nodes with the same UUIDs.
-Nested members retain their own children, and referenced nodes are not selected for deletion merely because their container is deleted.
+Nested containers retain their own members, and referenced nodes are not selected for deletion merely because their container is deleted.
 Preview the deletion, which reports detachment and changes to surviving containers, before confirming:
 
 .. code-block:: console
@@ -244,4 +244,4 @@ For container inputs, both list order and dictionary insertion order affect the 
 When a calculation reuses a cached result, it gets a fresh copy of each output container and its members.
 - The container set is closed: ``DataList`` and ``DataDict`` cannot be subclassed and no custom container types are supported.
 - Slicing a ``DataList`` raises ``TypeError``.
-- Querying is limited to immediate membership joins as described above; there is no recursive traversal and no container-specific aggregation.
+- Querying is limited to direct membership joins as described above; there is no recursive traversal and no container-specific aggregation.

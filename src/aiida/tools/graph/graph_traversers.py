@@ -75,9 +75,9 @@ class _MembershipRule(Operation):
         for source, target, *edge in query.iterall():
             new_ids.add(target)
             if self._track_edges:
-                owner, child = (source, target) if self._forward else (target, source)
+                owner, member = (source, target) if self._forward else (target, source)
                 position, key = edge
-                self.memberships.add(MembershipEdge(owner, child, position, key))
+                self.memberships.add(MembershipEdge(owner, member, position, key))
 
         result.nodes.add_entities(new_ids)
         return result
@@ -262,11 +262,11 @@ def traverse_graph(
 
     :param missing_callback: A callback to handle missing starting_pks or if None raise NotExistent
 
-    ``LinkType.CONTAINS`` may be passed in ``links_forward`` (owner -> child via
-    ``with_members``) and/or ``links_backward`` (child -> owner via ``with_owner``).
+    ``LinkType.CONTAINS`` may be passed in ``links_forward`` (owner -> member via
+    ``with_members``) and/or ``links_backward`` (member -> owner via ``with_owner``).
     When ``get_links`` is ``True`` and ``CONTAINS`` is requested, the result also contains
     ``memberships``, the set of traversed :class:`MembershipEdge` (always oriented
-    owner -> child), even if empty. Otherwise the key is omitted and the result keeps
+    owner -> member), even if empty. Otherwise the key is omitted and the result keeps
     its previous shape. Provenance links are reported separately under ``links``.
     """
     from numpy import inf

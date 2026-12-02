@@ -47,12 +47,12 @@ Storage invariants
 ==================
 
 * **Keep the edge and the owner reference in sync.**
-  For an owned member, write the membership row and the child's ``owner_id`` in the same transaction.
-  For a referenced member, write the edge but leave the child standalone.
-  A child can appear in at most one membership row, even as a reference.
+  For an owned member, write the membership row and the member's ``owner_id`` in the same transaction.
+  For a referenced member, write the edge but leave the member standalone.
+  A member can appear in at most one membership row, even as a reference.
 * **Keep containment acyclic.**
   Foreign keys check that the endpoints exist; the storage layer checks that the owner is a supported container, that the member is data or a nested container, and that the edge does not create a cycle.
-  Uniqueness constraints catch concurrent claims on the same child, but the cycle check is not a concurrency guarantee.
+  Uniqueness constraints catch concurrent claims on the same member, but the cycle check is not a concurrency guarantee.
   If a caller needs that guarantee, it must serialize conflicting writes.
 * **Read members in stored position order.**
   List members have no key; dictionary keys are literal strings, not process port labels.
@@ -79,12 +79,12 @@ Storing a subtree
 =================
 
 After validation, the ORM writes repository files and passes backend entities, positions, and keys to ``aiida.storage.ownership.store_container_subtree``.
-The storage function writes node rows in child-first order and then writes membership rows in one transaction.
+Within one transaction, the storage function writes owned member node rows before their container rows, then writes the membership rows.
 Leaf rows go through ``BackendNode.store``; container rows go through ``BackendNode.store_container`` within the same transaction.
 For a calculation output, the transaction also writes ``CREATE`` links to the root and each newly owned descendant.
 Only the root appears as an output port.
 
-If an enclosing transaction rolls back, a callback restores the retained Python objects to their unstored state, even if a caller inspects a child before the root.
+If an enclosing transaction rolls back, a callback restores the retained Python objects to their unstored state, even if a caller inspects a member before the root.
 Callbacks from successful savepoints move to the enclosing transaction; callbacks from failed savepoints run immediately after rollback.
 Recovery does not restore pending incoming provenance links that were cleared after storage, so retrying the store without re-adding those links can lose them.
 Repository writes are not rolled back; storage maintenance can reclaim unreferenced files.
@@ -123,7 +123,7 @@ Queries and archives
 QueryBuilder joins immediate members with ``with_members`` and immediate containers with ``with_owner``.
 Both joins expose ``position`` and ``key`` for edge filters and projections.
 ``with_incoming`` and ``with_outgoing`` include immediate membership as well as provenance links.
-On PostgreSQL, equality lookups by membership ``child_id`` can use a hash index; the unique B-tree enforces one membership per child, including references.
+On PostgreSQL, equality lookups by membership ``child_id`` can use a hash index; the unique B-tree enforces one membership per member, including references.
 
 Archive export follows membership upward to include ancestor containers.
 Set ``contains_forward=True`` (CLI ``--contains-forward``) to also follow membership downward.

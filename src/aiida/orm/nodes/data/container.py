@@ -73,7 +73,7 @@ def stored_owner_id(node: Node) -> int | None:
 
 
 def is_owned(node: Node) -> bool:
-    """Return whether ``node`` is an owned container child.
+    """Return whether ``node`` is an owned container member.
 
     Stored ownership is authoritative: a retained member handle can outlive
     its owner when the owner is deleted with detachment enabled.
@@ -121,13 +121,13 @@ class DataContainer(Data):
         """Return the membership kind of this container (``'list'``/``'dict'``)."""
         raise NotImplementedError
 
-    def _owns(self, child: Node) -> bool:
-        return getattr(child, '_container_owner', None) is self
+    def _owns(self, member: Node) -> bool:
+        return getattr(member, '_container_owner', None) is self
 
     # -- in-memory membership primitives (implemented by subclasses) --
 
     @abstractmethod
-    def _materialize_child(self, key: str | None, child: Node) -> None:
+    def _materialize_member(self, key: str | None, member: Node) -> None:
         """Record a copied or reloaded member (``key`` is ``None`` for lists)."""
         raise NotImplementedError
 
@@ -138,16 +138,16 @@ class DataContainer(Data):
         return [
             (
                 key,
-                self._owns(child) if stored else not child.is_stored,
-                child.base.caching._compute_hash(ignore_errors=False),
+                self._owns(member) if stored else not member.is_stored,
+                member.base.caching._compute_hash(ignore_errors=False),
             )
-            for key, child in self._iter_positioned()
+            for key, member in self._iter_positioned()
         ]
 
     # -- loading / materialization --
 
     def _read_storage_records(self) -> list[tuple[int, str | None, int, str, bool]] | None:
-        """Return ``(position, key, child_id, child_node_type, owned)`` tuples in iteration order.
+        """Return ``(position, key, member_id, member_node_type, owned)`` tuples in iteration order.
 
         Return ``None`` if the backend does not support ownership.
         """
@@ -176,26 +176,26 @@ class DataContainer(Data):
                 .order_by(membership_model.position)
                 .all()
             )
-            child_ids = [edge.child_id for edge in edge_rows]
-            child_rows = session.query(node_model).filter(node_model.id.in_(child_ids)).all() if child_ids else []
-        by_id = {row.id: row for row in child_rows}
+            member_ids = [edge.child_id for edge in edge_rows]
+            member_rows = session.query(node_model).filter(node_model.id.in_(member_ids)).all() if member_ids else []
+        by_id = {row.id: row for row in member_rows}
         edges: list[tuple[int, str | None, int, str, bool]] = []
         for edge in edge_rows:
-            child_row = by_id.get(edge.child_id)
-            if child_row is None:
-                msg = f'membership edge of container {self.pk} references missing child {edge.child_id}'
+            member_row = by_id.get(edge.child_id)
+            if member_row is None:
+                msg = f'membership edge of container {self.pk} references missing member {edge.child_id}'
                 raise exceptions.IntegrityError(msg)
-            edges.append((edge.position, edge.key, edge.child_id, child_row.node_type, child_row.owner_id == self.pk))
+            edges.append((edge.position, edge.key, edge.child_id, member_row.node_type, member_row.owner_id == self.pk))
         return edges
 
     @staticmethod
-    def _require_element_plugin(child_node_type: str) -> None:
+    def _require_element_plugin(member_node_type: str) -> None:
         """Require the real plugin for typed access without mistaking a genuine base ``Data`` for a fallback."""
         from aiida.orm.nodes.data.data import Data as BaseData
 
-        if child_node_type == BaseData.class_node_type:
+        if member_node_type == BaseData.class_node_type:
             return
-        base_path, _, _ = child_node_type.rpartition('.')
+        base_path, _, _ = member_node_type.rpartition('.')
         base_path = base_path.rpartition('.')[0]
         if not base_path.startswith('data.'):
             return
@@ -206,27 +206,27 @@ class DataContainer(Data):
             load_entry_point('aiida.data', base_path.removeprefix('data.'))
         except MissingEntryPointError as exc:
             msg = (
-                f'cannot load container element of type `{child_node_type}`: '
+                f'cannot load container element of type `{member_node_type}`: '
                 f'the corresponding data plugin is not available: {exc}'
             )
             raise MissingEntryPointError(msg) from exc
 
-    def _load_stored_child(self, child_id: int, child_node_type: str) -> Node:
+    def _load_stored_member(self, member_id: int, member_node_type: str) -> Node:
         """Load a typed member from this container's backend."""
         from aiida.orm import QueryBuilder
         from aiida.orm.nodes.node import Node as OrmNode
 
-        self._require_element_plugin(child_node_type)
-        builder = QueryBuilder(backend=self.backend).append(OrmNode, filters={'id': child_id}, tag='child')
+        self._require_element_plugin(member_node_type)
+        builder = QueryBuilder(backend=self.backend).append(OrmNode, filters={'id': member_id}, tag='member')
         try:
-            child = builder.first(flat=True)
+            member = builder.first(flat=True)
         except Exception as exc:
-            msg = f'persisted container child id {child_id} could not be loaded: {exc}'
+            msg = f'persisted container member {member_id} could not be loaded: {exc}'
             raise exceptions.IntegrityError(msg) from exc
-        if child is None or not isinstance(child, Data):
-            msg = f'persisted container child id {child_id} is not an ownable node'
+        if member is None or not isinstance(member, Data):
+            msg = f'persisted container member {member_id} is not an ownable node'
             raise exceptions.IntegrityError(msg)
-        return child
+        return member
 
     def _ensure_materialized(self) -> None:
         """Refresh a stored handle when deletion or archive import changes its membership."""
@@ -240,12 +240,12 @@ class DataContainer(Data):
         edges = self._read_storage_records()
         if edges is None:
             return
-        children = [(key, self._load_stored_child(pk, node_type), owned) for _, key, pk, node_type, owned in edges]
+        members = [(key, self._load_stored_member(pk, node_type), owned) for _, key, pk, node_type, owned in edges]
         self._container_entries.clear()
-        for key, child, owned in children:
+        for key, member, owned in members:
             if owned:
-                child._container_owner = self  # type: ignore[attr-defined]
-            self._materialize_child(key, child)
+                member._container_owner = self  # type: ignore[attr-defined]
+            self._materialize_member(key, member)
         self._container_materialized = True
         self._container_membership_mtime = mtime
 
@@ -298,9 +298,9 @@ class DataContainer(Data):
         cloned._container_materialized = True
         ancestors.add(self.uuid)
         try:
-            for key, child in self._iter_positioned():
-                child_copy = child._clone_subtree(ancestors) if isinstance(child, DataContainer) else child.clone()
-                cloned._materialize_child(key, child_copy)
+            for key, member in self._iter_positioned():
+                member_copy = member._clone_subtree(ancestors) if isinstance(member, DataContainer) else member.clone()
+                cloned._materialize_member(key, member_copy)
         finally:
             ancestors.remove(self.uuid)
         return cloned
@@ -320,41 +320,41 @@ class DataContainer(Data):
         def visit(node: Node) -> None:
             visiting.add(node.uuid)
             if isinstance(node, DataContainer):
-                for _, child in node._iter_positioned():
-                    if child.uuid in visiting:
-                        msg = f'container ownership cycle detected at node {child.uuid}'
+                for _, member in node._iter_positioned():
+                    if member.uuid in visiting:
+                        msg = f'container ownership cycle detected at node {member.uuid}'
                         raise exceptions.IntegrityError(msg)
-                    if child.uuid in owners:
+                    if member.uuid in owners:
                         msg = (
-                            f'node {child.uuid} has multiple memberships in the proposed tree '
-                            f'(containers {owners[child.uuid]} and {node.uuid}); use an explicit clone to repeat it'
+                            f'node {member.uuid} has multiple memberships in the proposed tree '
+                            f'(containers {owners[member.uuid]} and {node.uuid}); use an explicit clone to repeat it'
                         )
                         raise exceptions.IntegrityError(msg)
-                    owners[child.uuid] = node.uuid
-                    if node._validate_member_for_store(child):
+                    owners[member.uuid] = node.uuid
+                    if node._validate_member_for_store(member):
                         continue
-                    visit(child)
+                    visit(member)
             visiting.remove(node.uuid)
             ordered.append(node)
 
         visit(self)
         return ordered
 
-    def _validate_member_for_store(self, child: Node) -> bool:
+    def _validate_member_for_store(self, member: Node) -> bool:
         """Validate a draft membership and return whether it is a stored reference."""
-        if child.backend.profile.uuid != self.backend.profile.uuid:
+        if member.backend.profile.uuid != self.backend.profile.uuid:
             msg = 'all nodes of a container subtree must share the same storage backend'
             raise exceptions.ValidationError(msg)
-        if child.is_stored:
-            if is_owned(child):
-                msg = f'node {child.uuid} is already owned by another container; insert an explicit clone instead'
+        if member.is_stored:
+            if is_owned(member):
+                msg = f'node {member.uuid} is already owned by another container; insert an explicit clone instead'
                 raise exceptions.IntegrityError(msg)
-            if isinstance(child, DataContainer):
-                msg = f'cannot insert stored node {child.uuid} here; insert an explicit clone instead'
+            if isinstance(member, DataContainer):
+                msg = f'cannot insert stored node {member.uuid} here; insert an explicit clone instead'
                 raise exceptions.IntegrityError(msg)
             return True
-        if child.base.links.incoming_cache:
-            msg = 'provenance links targeting owned container children are not supported'
+        if member.base.links.incoming_cache:
+            msg = 'provenance links targeting owned container members are not supported'
             raise exceptions.ValidationError(msg)
         return False
 
@@ -385,7 +385,7 @@ class DataContainer(Data):
 
     @abstractmethod
     def _iter_positioned(self) -> Iterator[tuple[str | None, Node]]:
-        """Yield ``(key, child)`` pairs in persisted position order (``key`` is ``None`` for lists)."""
+        """Yield ``(key, member)`` pairs in persisted position order (``key`` is ``None`` for lists)."""
         raise NotImplementedError
 
     def _container_store_specs(self, subtree: list[Node]) -> list[OwnedContainerSpec]:
@@ -398,9 +398,9 @@ class DataContainer(Data):
                 owner=container.backend_entity,
                 members=[
                     ownership_contract.OwnedMemberSpec(
-                        entity=child.backend_entity, position=position, key=key, reference=child.uuid not in to_store
+                        entity=member.backend_entity, position=position, key=key, reference=member.uuid not in to_store
                     )
-                    for position, (key, child) in enumerate(container._iter_positioned())
+                    for position, (key, member) in enumerate(container._iter_positioned())
                 ],
                 kind=container._container_kind,
             )
@@ -437,7 +437,7 @@ class DataContainer(Data):
         if self.is_stored:
             return self
         if getattr(self, '_container_owner', None) is not None:
-            msg = 'owned container children cannot be stored independently; store the ownership root instead'
+            msg = 'owned container members cannot be stored independently; store the ownership root instead'
             raise exceptions.ModificationNotAllowed(msg)
         self._validate_storability()
         self._validate()
@@ -480,9 +480,9 @@ class DataContainer(Data):
 
         for node in subtree:
             if isinstance(node, DataContainer):
-                for _, child in node._iter_positioned():
-                    if id(child) in snapshot:
-                        child._container_owner = node  # type: ignore[attr-defined]
+                for _, member in node._iter_positioned():
+                    if id(member) in snapshot:
+                        member._container_owner = node  # type: ignore[attr-defined]
         self.base.links.incoming_cache = []
         self.base.caching.rehash()
         self._container_membership_mtime = self.mtime
@@ -520,13 +520,13 @@ class DataList(DataContainer, t.Generic[_Member]):
         super().initialize()
         self._container_entries: list[Node] = []
 
-    def _materialize_child(self, key: str | None, child: Node) -> None:
-        self._container_entries.append(child)
+    def _materialize_member(self, key: str | None, member: Node) -> None:
+        self._container_entries.append(member)
 
     def _iter_positioned(self) -> Iterator[tuple[None, Node]]:
         self._ensure_materialized()
-        for child in self._container_entries:
-            yield None, child
+        for member in self._container_entries:
+            yield None, member
 
     def __len__(self) -> int:
         self._ensure_materialized()
@@ -584,10 +584,10 @@ class DataList(DataContainer, t.Generic[_Member]):
             msg = f'list indices must be integers, got {type(index).__name__}'
             raise TypeError(msg)
         self._require_mutable()
-        child = self._validate_member(source)
+        member = self._validate_member(source)
         size = len(self._container_entries)
         position = max(0, min(index + size if index < 0 else index, size))
-        self._container_entries.insert(position, child)
+        self._container_entries.insert(position, member)
 
     def pop(self, index: int = -1) -> Node:
         """Remove and return the draft member unchanged."""
@@ -598,14 +598,14 @@ class DataList(DataContainer, t.Generic[_Member]):
         """Move the element at ``index`` to ``new_index``, shifting the elements in between."""
         self._require_mutable()
         old = self._normalize_index(index)
-        child = self._container_entries.pop(old)
+        member = self._container_entries.pop(old)
         size = len(self._container_entries)
         if isinstance(new_index, bool) or not isinstance(new_index, int):
             msg = f'list indices must be integers, got {type(new_index).__name__}'
             raise TypeError(msg)
         target = new_index + size + 1 if new_index < 0 else new_index
         target = max(0, min(target, size))
-        self._container_entries.insert(target, child)
+        self._container_entries.insert(target, member)
 
     def clear(self) -> None:
         """Remove all draft memberships."""
@@ -650,9 +650,9 @@ class DataDict(DataContainer, t.Generic[_Member]):
             raise TypeError(msg)
         return key
 
-    def _materialize_child(self, key: str | None, child: Node) -> None:
+    def _materialize_member(self, key: str | None, member: Node) -> None:
         assert key is not None
-        self._container_entries[key] = child
+        self._container_entries[key] = member
 
     def _iter_positioned(self) -> Iterator[tuple[str, Node]]:
         self._ensure_materialized()
@@ -708,7 +708,7 @@ class DataDict(DataContainer, t.Generic[_Member]):
         self._container_entries.clear()
 
     def get(self, key: str, default: t.Any | None = None) -> t.Any:  # type: ignore[override]
-        """Return the owned child for ``key`` or ``default`` if the key is absent."""
+        """Return the member for ``key`` or ``default`` if the key is absent."""
         self._check_key(key)
         self._ensure_materialized()
         return self._container_entries.get(key, default)

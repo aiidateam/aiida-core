@@ -13,7 +13,7 @@ from __future__ import annotations
 import typing as t
 from dataclasses import dataclass
 
-from aiida.engine.processes.graphs.expressions import Literal, MemberCall
+from aiida.engine.processes.graphs.expressions import Literal, MemberAccess, MemberCall
 
 if t.TYPE_CHECKING:
     import ast
@@ -78,7 +78,13 @@ class ProcessCallExpression:
 
 
 Expression: t.TypeAlias = (
-    Literal | BindingReference | FieldSelection | PythonOperation | MemberCall['Expression'] | ProcessCallExpression
+    Literal
+    | BindingReference
+    | FieldSelection
+    | PythonOperation
+    | MemberCall['Expression']
+    | MemberAccess['Expression']
+    | ProcessCallExpression
 )
 
 

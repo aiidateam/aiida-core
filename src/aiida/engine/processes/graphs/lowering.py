@@ -32,9 +32,12 @@ from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.calcjobs import CalcJob
 from aiida.engine.processes.exit_code import ExitCodeEnum
 from aiida.engine.processes.graphs.expressions import (
+    INT_PROPERTIES,
     BinaryOperation,
     BinaryOperator,
+    InlineType,
     Literal,
+    MemberAccess,
     MemberCall,
     PythonExpression,
     Reference,
@@ -1720,7 +1723,8 @@ def _bind_input(state: _LoweringState, *, path: str, expression: ast.expr, shape
 def _emit_expression(state: _LoweringState, expression: Expression) -> _Value:
     """Emit only the scheduling boundaries the bound expression needs."""
     if isinstance(expression, Literal):
-        return expression.value
+        # Byte literals use the expression codec, not the captured JSON input mapping.
+        return _place_python_expression(state, expression) if isinstance(expression.value, bytes) else expression.value
     if isinstance(expression, BindingReference):
         return state.names[expression.name]
     if isinstance(expression, ProcessCallExpression):
@@ -1753,7 +1757,9 @@ def _operand_type(state: _LoweringState, expression: Expression) -> ValueType:
     return _expression_type(expression)
 
 
-def _place_python_expression(state: _LoweringState, source: PythonOperation | MemberCall[Expression]) -> _Reference:
+def _place_python_expression(
+    state: _LoweringState, source: PythonOperation | MemberAccess[Expression] | MemberCall[Expression] | Literal
+) -> _Reference:
     """Keep Python operands in the same evaluator and capture results of process calls."""
     instance = _claim_name(state, 'inline')
     inputs: dict[str, ValueType] = {}
@@ -1771,6 +1777,8 @@ def _place_python_expression(state: _LoweringState, source: PythonOperation | Me
                 receiver=None if expression.receiver is None else inline(expression.receiver),
                 arguments={name: inline(value) for name, value in expression.arguments.items()},
             )
+        if isinstance(expression, MemberAccess):
+            return MemberAccess(member=expression.member, receiver=inline(expression.receiver))
         if isinstance(expression, Literal):
             return expression
         value = _emit_expression(state, expression)
@@ -1811,6 +1819,14 @@ def _bind_python_operation(state: _LoweringState, source: ast.BinOp) -> PythonOp
 
 def _bind_call_expression(state: _LoweringState, source: ast.Call) -> ProcessCallExpression | MemberCall[Expression]:
     if isinstance(source.func, ast.Attribute):
+        parent = source.func.value
+        if (
+            isinstance(parent, ast.Name)
+            and parent.id == 'int'
+            and parent.id not in state.names
+            and state.definition.function.__globals__.get(parent.id, int) is int
+        ):
+            return _bind_member_call(state, source, source.func, on_int_type=True)
         split = _split_dotted(source)
         if split is None or (
             split[0] in state.names and not inspect.ismodule(state.definition.function.__globals__.get(split[0]))
@@ -1819,10 +1835,12 @@ def _bind_call_expression(state: _LoweringState, source: ast.Call) -> ProcessCal
     return _bind_process_expression(state, source)
 
 
-def _bind_member_call(state: _LoweringState, source: ast.Call, target: ast.Attribute) -> MemberCall[Expression]:
-    receiver = _bind_expression(state, target.value, allow_call=True)
+def _bind_member_call(
+    state: _LoweringState, source: ast.Call, target: ast.Attribute, *, on_int_type: bool = False
+) -> MemberCall[Expression]:
+    receiver = None if on_int_type else _bind_expression(state, target.value, allow_call=True)
     try:
-        receiver_type = member_receiver_type(_operand_type(state, receiver))
+        receiver_type = InlineType.INT if receiver is None else member_receiver_type(_operand_type(state, receiver))
     except GraphTypeCheckError as exception:
         _reject(state, node=target, reason=str(exception))
 
@@ -1834,7 +1852,7 @@ def _bind_member_call(state: _LoweringState, source: ast.Call, target: ast.Attri
             _reject(state, node=keyword, reason='inline members need explicit, unique keyword arguments')
         keywords[keyword.arg] = _bind_expression(state, keyword.value, allow_call=True)
     try:
-        arguments = bind_member_arguments(member, positional, keywords, has_receiver=True)
+        arguments = bind_member_arguments(member, positional, keywords, has_receiver=receiver is not None)
         check_member_argument_types(member, {name: _operand_type(state, value) for name, value in arguments.items()})
     except GraphTypeCheckError as exception:
         _reject(state, node=source, reason=str(exception))
@@ -1873,7 +1891,7 @@ def _bind_expression(state: _LoweringState, expression: ast.expr, *, allow_call:
             value = ast.literal_eval(expression)
         except (ValueError, TypeError):
             _reject(state, node=expression, reason=_unsupported_reason(expression))
-        if value is None or isinstance(value, (int, float, str, bool)):
+        if value is None or isinstance(value, (int, float, str, bool, bytes)):
             try:
                 return Literal(value=value)
             except GraphTypeCheckError:
@@ -1896,11 +1914,6 @@ def _unsupported_reason(expression: ast.expr) -> str:
 def _bind_field(state: _LoweringState, parent: ast.expr, attr: str, node: ast.AST, *, allow_call: bool) -> Expression:
     """Check a field against the source expression's contract before it is placed."""
     expression = _bind_expression(state, parent, allow_call=allow_call)
-    if isinstance(expression, Literal):
-        msg = (
-            'field selection starts from a wire with declared fields; ' + 'pick a task output or an input group instead'
-        )
-        _reject(state, node=node, reason=msg)
     if isinstance(expression, BindingReference):
         port = state.names[expression.name].port
     elif isinstance(expression, FieldSelection):
@@ -1909,11 +1922,23 @@ def _bind_field(state: _LoweringState, parent: ast.expr, attr: str, node: ast.AS
         port = expression.target.result_port
     else:
         port = 'result'
-    value_type = expression.value_type
+    value_type = _expression_type(expression)
     if not isinstance(value_type, NamespaceType):
         graph_input = isinstance(expression, BindingReference) and state.names[expression.name].task is None
-        if port == attr and not graph_input:
+        if port == attr and not graph_input and not isinstance(expression, Literal):
             return expression
+        if isinstance(node, ast.Attribute) and attr in INT_PROPERTIES:
+            try:
+                member_receiver_type(_operand_type(state, expression))
+            except GraphTypeCheckError as exception:
+                _reject(state, node=node, reason=str(exception))
+            return MemberAccess(member=attr, receiver=expression)
+        if isinstance(expression, Literal):
+            msg = (
+                'field selection starts from a wire with declared fields; '
+                + 'pick a task output or an input group instead'
+            )
+            _reject(state, node=node, reason=msg)
         msg = 'a single stored value has no fields to select; use the value directly instead'
         _reject(state, node=node, reason=msg)
     path = f'{port}.{attr}' if port else attr

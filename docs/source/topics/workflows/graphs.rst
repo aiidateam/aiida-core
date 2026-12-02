@@ -56,6 +56,14 @@ The graph body supports:
 * Graph inputs and names bound on an earlier line, such as ``product`` in ``add(x=product, y=z)``, as arguments.
 * Literal numbers, strings, booleans, and ``None`` as arguments, such as ``y=1``.
 * Inline ``+``, ``-``, and ``*`` on non-nullable integers and finite floats, including declared task or subgraph results.
+* Inline integer methods: ``as_integer_ratio()``, ``bit_count()``, ``bit_length()``, ``conjugate()``, and ``to_bytes(length=1, byteorder='big', signed=False)``.
+  The ``is_integer()`` method is available on Python 3.12 and later.
+  The ``real``, ``imag``, ``numerator``, and ``denominator`` properties are also available.
+  Use ``int.from_bytes(data, byteorder='big', signed=False)`` to decode a ``bytes`` value, including a bytes literal or the result of ``to_bytes()``.
+  Unlike Python's full interface, inline calls do not accept arbitrary objects implementing conversion protocols.
+  The tuple from ``as_integer_ratio()`` is a native value; graph syntax does not yet support indexing or unpacking it.
+  For example, ``add(x=(value + 1).bit_count(), y=0)`` computes the task argument without launching a child process for the method call.
+  Value-dependent errors, such as an integer not fitting in the requested byte length, are reported at runtime.
 * ``if``, with or without ``elif`` and ``else``, and ``while``, see :ref:`topics:workflows:graphs:control_flow`.
 * One final ``return`` of a name, a field, or a call, or of a ``dict`` of those, possibly nested, with literal string keys.
 * ``.key`` or ``['key']`` to select an output of a multi-output call or a field of a namespace input; ``.result`` on a single-output call is optional.

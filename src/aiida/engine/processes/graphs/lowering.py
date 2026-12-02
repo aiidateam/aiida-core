@@ -35,10 +35,14 @@ from aiida.engine.processes.graphs.expressions import (
     BinaryOperation,
     BinaryOperator,
     Literal,
+    MemberCall,
     PythonExpression,
     Reference,
     Scalar,
+    bind_member_arguments,
+    check_member_argument_types,
     infer_binary_type,
+    member_receiver_type,
 )
 from aiida.engine.processes.graphs.inputs import _drops_none_value, _place
 from aiida.engine.processes.graphs.ir import (
@@ -1749,7 +1753,7 @@ def _operand_type(state: _LoweringState, expression: Expression) -> ValueType:
     return _expression_type(expression)
 
 
-def _place_python_expression(state: _LoweringState, source: PythonOperation) -> _Reference:
+def _place_python_expression(state: _LoweringState, source: PythonOperation | MemberCall[Expression]) -> _Reference:
     """Keep Python operands in the same evaluator and capture results of process calls."""
     instance = _claim_name(state, 'inline')
     inputs: dict[str, ValueType] = {}
@@ -1759,6 +1763,13 @@ def _place_python_expression(state: _LoweringState, source: PythonOperation) -> 
         if isinstance(expression, PythonOperation):
             return BinaryOperation(
                 operation=expression.operator, left=inline(expression.left), right=inline(expression.right)
+            )
+        if isinstance(expression, MemberCall):
+            return MemberCall(
+                receiver_type=expression.receiver_type,
+                member=expression.member,
+                receiver=None if expression.receiver is None else inline(expression.receiver),
+                arguments={name: inline(value) for name, value in expression.arguments.items()},
             )
         if isinstance(expression, Literal):
             return expression
@@ -1776,7 +1787,9 @@ def _place_python_expression(state: _LoweringState, source: PythonOperation) -> 
         name=instance, expression=inline(source), input_type=NamespaceType(fields=tuple(inputs.items()))
     )
     state.tasks.append(step)
-    return _Reference(instance, port='result', shape=step.output_type.select('result'))
+    result_type = step.output_type.select('result')
+    assert isinstance(result_type, LeafType)
+    return _Reference(instance, port='result', shape=result_type)
 
 
 def _bind_python_operation(state: _LoweringState, source: ast.BinOp) -> PythonOperation:
@@ -1796,6 +1809,38 @@ def _bind_python_operation(state: _LoweringState, source: ast.BinOp) -> PythonOp
     return PythonOperation(operator=operation, left=left, right=right, value_type=value_type)
 
 
+def _bind_call_expression(state: _LoweringState, source: ast.Call) -> ProcessCallExpression | MemberCall[Expression]:
+    if isinstance(source.func, ast.Attribute):
+        split = _split_dotted(source)
+        if split is None or (
+            split[0] in state.names and not inspect.ismodule(state.definition.function.__globals__.get(split[0]))
+        ):
+            return _bind_member_call(state, source, source.func)
+    return _bind_process_expression(state, source)
+
+
+def _bind_member_call(state: _LoweringState, source: ast.Call, target: ast.Attribute) -> MemberCall[Expression]:
+    receiver = _bind_expression(state, target.value, allow_call=True)
+    try:
+        receiver_type = member_receiver_type(_operand_type(state, receiver))
+    except GraphTypeCheckError as exception:
+        _reject(state, node=target, reason=str(exception))
+
+    member = target.attr
+    positional = [_bind_expression(state, value, allow_call=True) for value in source.args]
+    keywords: dict[str, Expression] = {}
+    for keyword in source.keywords:
+        if keyword.arg is None or keyword.arg in keywords:
+            _reject(state, node=keyword, reason='inline members need explicit, unique keyword arguments')
+        keywords[keyword.arg] = _bind_expression(state, keyword.value, allow_call=True)
+    try:
+        arguments = bind_member_arguments(member, positional, keywords, has_receiver=True)
+        check_member_argument_types(member, {name: _operand_type(state, value) for name, value in arguments.items()})
+    except GraphTypeCheckError as exception:
+        _reject(state, node=source, reason=str(exception))
+    return MemberCall(receiver_type=receiver_type, member=member, receiver=receiver, arguments=arguments)
+
+
 def _lower_value(state: _LoweringState, expression: ast.expr, *, allow_call: bool = False) -> _Value:
     """Bind a complete expression before lowering it to a literal or a wire."""
     return _emit_expression(state, _bind_expression(state, expression, allow_call=allow_call))
@@ -1804,7 +1849,7 @@ def _lower_value(state: _LoweringState, expression: ast.expr, *, allow_call: boo
 def _bind_expression(state: _LoweringState, expression: ast.expr, *, allow_call: bool = False) -> Expression:
     """Build a typed source expression without placing any steps in the enclosing graph."""
     if allow_call and isinstance(expression, ast.Call):
-        return _bind_process_expression(state, expression)
+        return _bind_call_expression(state, expression)
     if isinstance(expression, ast.BinOp):
         return _bind_python_operation(state, expression)
     if isinstance(expression, ast.Name):

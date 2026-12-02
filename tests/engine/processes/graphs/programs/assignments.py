@@ -74,3 +74,45 @@ def input_reassignment(value: int) -> int:
     """Rebind a graph input; inputs are fixed at launch."""
     value = add(x=value, y=1)
     return value
+
+
+@graph
+def literal_binding(value: int) -> int:
+    """Bind a finite scalar literal, then wire it into a task."""
+    step = 1
+    return add(x=value, y=step)
+
+
+@graph
+def nullable_literal(value: int) -> int:
+    """Bind `None`, then branch on its presence."""
+    nothing = None
+    if nothing is None:
+        chosen = add(x=value, y=1)
+    else:
+        chosen = add(x=value, y=2)
+    return chosen
+
+
+@graph
+def literal_string(value: int) -> int:
+    """Bind a string literal, then consume it inline."""
+    greeting = 'hi'
+    count = len(greeting)
+    return add(x=value, y=count)
+
+
+# rejected at lowering: literals are saved with the graph, which only holds finite values.
+@graph
+def nonfinite_literal_binding(value: int) -> int:
+    """Bind a non-finite literal; inline numbers must be finite."""
+    step = 1e999
+    return add(x=value, y=step)
+
+
+# rejected at lowering: graphs return existing nodes rather than creating data.
+@graph
+def literal_direct_return() -> int:
+    """Return a bound literal; route computed values through a task instead."""
+    step = 42
+    return step

@@ -584,3 +584,13 @@ def literal_mismatched(value: int, flag: bool) -> int:
     else:
         chosen = 'zero'
     return chosen
+
+
+@graph
+def literal_none_arm(value: int | None = None, flag: bool = True) -> int | None:
+    """Branch between a `None` literal and a nullable input."""
+    if flag:
+        chosen = None
+    else:
+        chosen = value
+    return chosen

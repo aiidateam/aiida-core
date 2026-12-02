@@ -3579,7 +3579,11 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
         assert isinstance(value, ast.JoinedStr)
         ref = _materialize_fstring(state, value)
     else:
-        ref = _lower_alias(state, value)
+        found, scalar = _scalar_literal_value(value)
+        if found:
+            ref = _place_scalar_literal(state, value, scalar)
+        else:
+            ref = _lower_alias(state, value)
     for name in names:
         state.names[name] = ref
     return names[0]
@@ -3647,6 +3651,41 @@ def _lower_augassign(state: _LoweringState, statement: ast.AugAssign, *, rebind:
     return _lower_assignment(state, synthetic, rebind=True)
 
 
+def _scalar_literal_value(node: ast.expr) -> tuple[bool, t.Any]:
+    """Return `(True, value)` for a finite scalar literal, or `(False, None)` otherwise.
+
+    A string literal binds like any other scalar, and `None` is a literal: both lower
+    to an inline literal step, so the value stays visible to scheduling. Only exact
+    `None`, `bool`, `int`, `float`, and `str` constants count; collections and other
+    objects still belong in tasks. Signed numbers parse as `UnaryOp`, so `-1` folds
+    here the same way call arguments already fold it.
+    """
+    if isinstance(node, ast.Constant) and (node.value is None or type(node.value) in (bool, int, float, str)):
+        return True, node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        try:
+            value = ast.literal_eval(node)
+        except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+            return False, None
+        if value is None or type(value) in (bool, int, float, str):
+            return True, value
+    return False, None
+
+
+def _place_scalar_literal(state: _LoweringState, node: ast.expr, value: t.Any) -> _Reference:
+    """Place one finite scalar literal as an inline literal step."""
+    try:
+        expression = literal(value)
+    except GraphTypeCheckError:
+        msg = (
+            'literals are saved with the graph, which only holds finite values; '
+            + 'inline numbers must be finite; compute non-finite values in tasks instead'
+        )
+        _reject(state, node=node, reason=msg)
+    kind = type(None) if value is None else type(value)
+    return _place_expression(state, expression=expression, captures={}, kind=kind)
+
+
 def _lower_alias(state: _LoweringState, value: ast.expr) -> _Reference:
     """Lower a non-call assignment value to its wire, rejecting plain values."""
     reference = _lower_value(state, value)
@@ -3662,17 +3701,17 @@ def _lower_alias(state: _LoweringState, value: ast.expr) -> _Reference:
 def _lower_literal_arm(child: _LoweringState, statement: ast.stmt) -> tuple[str, _Reference] | None:
     """Bind one scalar literal branch arm to an inline literal step, or return `None`.
 
-    Only branch arms take literals: the taken side still runs an expression step,
-    so the value stays visible to scheduling and provenance. Straight-line code
-    keeps rejecting plain values through `_lower_alias`.
+    Branch arms take finite scalar literals (including `None`): the taken side still
+    runs an expression step, so the value stays visible to scheduling and provenance.
     """
     if (
         not isinstance(statement, ast.Assign)
         or len(statement.targets) != 1
         or not isinstance(statement.targets[0], ast.Name)
-        or not isinstance(statement.value, ast.Constant)
-        or type(statement.value.value) not in (bool, int, float, str)
     ):
+        return None
+    found, value = _scalar_literal_value(statement.value)
+    if not found:
         return None
     name = statement.targets[0].id
     if name in child.partials:
@@ -3681,16 +3720,7 @@ def _lower_literal_arm(child: _LoweringState, statement: ast.stmt) -> tuple[str,
             + 'declare the `partial` before the branch and use it in the arm instead'
         )
         _reject(state=child, node=statement, reason=msg)
-    value = statement.value.value
-    try:
-        expression = literal(value)
-    except GraphTypeCheckError:
-        msg = (
-            'literals are saved with the graph, which only holds finite values; '
-            + 'inline numbers must be finite; compute non-finite values in tasks instead'
-        )
-        _reject(state=child, node=statement.value, reason=msg)
-    placed = _place_expression(child, expression=expression, captures={}, kind=type(value))
+    placed = _place_scalar_literal(child, statement.value, value)
     child.names[name] = placed
     return name, placed
 
@@ -4283,8 +4313,10 @@ def _is_inline_binding(state: _LoweringState, value: ast.expr) -> bool:
         return not isinstance(_peek_shape(state, value.value), NamespaceShape)
     if isinstance(value, ast.Subscript):
         return not isinstance(_peek_shape(state, value.value), NamespaceShape)
+    found, _ = _scalar_literal_value(value)
     return (
-        _is_arithmetic(value)
+        found
+        or _is_arithmetic(value)
         or _is_bool_expr(value)
         or _is_ifexp(value)
         or _is_dictcomp(value)

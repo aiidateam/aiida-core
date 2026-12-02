@@ -234,6 +234,8 @@ def test_defaulted_none_falls_back_to_default() -> None:
         pytest.param(parameters.variadic_parameters, 'list each input separately', id='variadic'),
         pytest.param(parameters.infinite_default, 'finite JSON', id='infinite-default'),
         pytest.param(ports.literal_return, 'return a task output or graph input', id='literal'),
+        pytest.param(assignments.nonfinite_literal_binding, 'inline numbers must be finite', id='nonfinite-binding'),
+        pytest.param(assignments.literal_direct_return, 'pass the value to a task', id='literal-direct'),
         pytest.param(ports.make_config, "unregistered call 'Configuration'", id='make-config'),
         pytest.param(ports.missing_final_return, 'end the graph with a return', id='missing-return'),
         pytest.param(ports.nonfinite_dict_value, 'finite JSON', id='nonfinite-dict'),

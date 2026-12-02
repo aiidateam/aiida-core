@@ -241,29 +241,40 @@ def test_rejected_source_syntax_fails_during_build(declaration: GraphHandle, mes
         declaration.build()
 
 
-def test_nested_graph_builds_subgraph_task() -> None:
-    from aiida.engine.processes.graphs.ir import SubgraphTask
+def test_nested_graph_builds_process_call() -> None:
+    from aiida.engine.processes.graphs.ir import GraphCall, ProcessCall
 
     spec = calls.nested_multiply_add.build()
-    assert isinstance(spec.steps[0], SubgraphTask)
-    assert spec.steps[0].body.identifier == f'{calls.__name__}:multiply_add'
+    call = spec.steps[0]
+    assert issubclass(GraphCall, ProcessCall)
+    assert isinstance(call, GraphCall)
+    assert call.body.identifier == f'{calls.__name__}:multiply_add'
 
 
-def test_branches_build_control_tasks() -> None:
-    from aiida.engine.processes.graphs.ir import BranchControl
+def test_branches_expose_region_bindings() -> None:
+    from aiida.engine.processes.graphs.ir import BranchControl, ProcessCall
 
     spec = branches.external_choice.build()
-    assert isinstance(spec.steps[0], BranchControl)
-    assert set(spec.steps[0].body.outputs) == {'result'}
-    assert set(spec.steps[0].otherwise.outputs) == {'result'}
+    branch = spec.steps[0]
+    assert isinstance(branch, BranchControl)
+    assert not isinstance(branch, ProcessCall)
+    assert not hasattr(branch, 'input_ports')
+    assert branch.input_shapes == (branch.body.input_declaration, branch.otherwise.input_declaration)
+    assert branch.output_shape == branch.body.output_shape == branch.otherwise.output_shape
+    assert set(branch.body.outputs) == {'result'}
+    assert GraphIR.from_dict(spec.to_dict()).to_dict() == spec.to_dict()
 
 
-def test_loops_build_control_tasks() -> None:
-    from aiida.engine.processes.graphs.ir import LoopControl
+def test_loops_expose_carried_bindings() -> None:
+    from aiida.engine.processes.graphs.ir import LoopControl, ProcessCall
 
     spec = loops.countdown.build()
-    assert isinstance(spec.steps[0], LoopControl)
-    assert set(spec.steps[0].body.outputs) == {'value', 'condition'}
+    loop = spec.steps[0]
+    assert isinstance(loop, LoopControl)
+    assert not isinstance(loop, ProcessCall)
+    assert not hasattr(loop, 'output_ports')
+    assert loop.input_shapes == (loop.body.input_declaration,)
+    assert {name for name, _ in loop.output_shape.fields} == {'value', 'condition'}
     called = loops.countdown_call.build()
     assert isinstance(called.steps[1], LoopControl)
     assert set(called.steps[1].body.outputs) == {'value', 'condition'}

@@ -45,6 +45,7 @@ from aiida.engine.processes.graphs.expressions import (
     IsMember,
     IsNone,
     ListComprehension,
+    Literal,
     Reference,
     Slice,
     UnaryOperation,
@@ -2367,13 +2368,27 @@ def _lower_sum_call(
         msg = 'attributes on the iteration variable are not supported; use the variable directly instead.'
         _reject(state, node=node, reason=msg)
     source = node.args[0]
-    if not isinstance(source, (ast.Name, ast.Attribute, ast.Subscript)):
-        msg = '`sum()` aggregates a `list` graph input or an earlier map; bind it on its own line first.'
-        _reject(state, node=source, reason=msg)
-    reference = _lower_value(state, source)
-    assert isinstance(reference, _Reference)
-    kind = _sum_source_kind(state, source, reference)
-    args: list[Expression] = [ref(_capture_wire(captures, reference))]
+    if isinstance(source, (ast.List, ast.Dict)):
+        found = _collection_literal(state, source)
+        assert found is not None
+        source_literal, container, element = found
+        if container != 'list':
+            msg = '`sum()` aggregates a `list` of numbers, not `dict`.'
+            _reject(state, node=source, reason=msg)
+        kinds = set(element.types or ())
+        if kinds != {int} and kinds != {float}:
+            msg = '`sum()` aggregates `int` or `float` lists; put other collections in a task instead.'
+            _reject(state, node=source, reason=msg)
+        kind = next(iter(kinds))
+        args: list[Expression] = [source_literal]
+    else:
+        if not isinstance(source, (ast.Name, ast.Attribute, ast.Subscript)):
+            msg = '`sum()` aggregates a `list` graph input or an earlier map; bind it on its own line first.'
+            _reject(state, node=source, reason=msg)
+        reference = _lower_value(state, source)
+        assert isinstance(reference, _Reference)
+        kind = _sum_source_kind(state, source, reference)
+        args = [ref(_capture_wire(captures, reference))]
     if len(node.args) == 2:
         args.append(_lower_sum_start(state, node.args[1], kind, item, captures))
     elif kind is float:
@@ -2428,6 +2443,11 @@ def _lower_len_operand(
         except GraphTypeCheckError:
             msg = 'inline strings must be JSON values; build longer text in a task instead.'
             _reject(state, node=node, reason=msg)
+    if isinstance(node, (ast.List, ast.Dict)):
+        found = _collection_literal(state, node)
+        assert found is not None
+        target_literal, _, _ = found
+        return target_literal
     if _is_lower_call(node):
         assert isinstance(node, ast.Call)
         expression, _ = _lower_lower_call(state, node, item, captures)
@@ -2661,15 +2681,130 @@ def _index_position_kind(state: _LoweringState, node: ast.AST, shape: Shape) -> 
             _reject(state, node=node, reason=msg)
 
 
+_LITERAL_SCALARS: t.Final = (bool, int, float, str)
+"""Exact scalar types a collection literal may hold; `bool` stays distinct from `int`."""
+
+
+def _collection_literal(
+    state: _LoweringState, node: ast.expr
+) -> tuple[Literal, t.Literal['list'] | t.Literal['dict'], LeafShape] | None:
+    """Lower a nonempty homogeneous scalar list/dict literal, or return `None`.
+
+    Collection literals only run inside collection expressions (indexing, slicing,
+    `len`, `sum`, and comprehension sources), so the member type must be known
+    statically: every element shares one exact scalar type, mappings key on `str`,
+    and unpacking never runs. Anything else is rejected with its working alternative.
+    """
+    if isinstance(node, ast.List):
+        if not node.elts:
+            msg = (
+                'collection literals carry their member type, so they cannot be empty; '
+                + 'pass a `list[T]` input or task output instead'
+            )
+            _reject(state, node=node, reason=msg)
+        for elt in node.elts:
+            if isinstance(elt, ast.Starred):
+                msg = (
+                    'collection literals list every element, so they take no unpacking; '
+                    + 'list each element literally instead'
+                )
+                _reject(state, node=elt, reason=msg)
+            if not isinstance(elt, ast.Constant) or type(elt.value) not in _LITERAL_SCALARS:
+                msg = (
+                    'collection literals hold `int`, `float`, `str`, or `bool` constants; '
+                    + 'compute other values in a task instead'
+                )
+                _reject(state, node=elt, reason=msg)
+        kinds = {type(elt.value) for elt in node.elts if isinstance(elt, ast.Constant)}
+        if len(kinds) != 1:
+            msg = (
+                'collection literals hold one scalar type; '
+                + 'use one type per literal or compute the mix in a task instead'
+            )
+            _reject(state, node=node, reason=msg)
+        kind = next(iter(kinds))
+        try:
+            return (
+                literal([elt.value for elt in node.elts if isinstance(elt, ast.Constant)]),
+                'list',
+                LeafShape(types=(kind,)),
+            )
+        except GraphTypeCheckError:
+            msg = (
+                'literals are saved with the graph, which only holds finite values; '
+                + 'inline numbers must be finite; compute non-finite values in tasks instead'
+            )
+            _reject(state, node=node, reason=msg)
+    if isinstance(node, ast.Dict):
+        if not node.keys:
+            msg = (
+                'collection literals carry their member type, so they cannot be empty; '
+                + 'pass a `dict[str, T]` input or task output instead'
+            )
+            _reject(state, node=node, reason=msg)
+        for key in node.keys:
+            if key is None:
+                msg = (
+                    'collection literals list every entry, so they take no unpacking; '
+                    + 'list each entry literally instead'
+                )
+                _reject(state, node=node, reason=msg)
+            if not isinstance(key, ast.Constant) or type(key.value) is not str:
+                msg = (
+                    'mapping literals key on `str` constants; '
+                    + 'compute dynamic keys in a task instead'
+                )
+                _reject(state, node=key, reason=msg)
+        for value in node.values:
+            if not isinstance(value, ast.Constant) or type(value.value) not in _LITERAL_SCALARS:
+                msg = (
+                    'collection literals hold `int`, `float`, `str`, or `bool` constants; '
+                    + 'compute other values in a task instead'
+                )
+                _reject(state, node=value, reason=msg)
+        kinds = {type(value.value) for value in node.values if isinstance(value, ast.Constant)}
+        if len(kinds) != 1:
+            msg = (
+                'collection literals hold one scalar type; '
+                + 'use one type per literal or compute the mix in a task instead'
+            )
+            _reject(state, node=node, reason=msg)
+        kind = next(iter(kinds))
+        mapping = {
+            key.value: value.value
+            for key, value in zip(node.keys, node.values, strict=True)
+            if isinstance(key, ast.Constant) and isinstance(value, ast.Constant)
+        }
+        try:
+            return literal(mapping), 'dict', LeafShape(types=(kind,))
+        except GraphTypeCheckError:
+            msg = (
+                'literals are saved with the graph, which only holds finite values; '
+                + 'inline numbers must be finite; compute non-finite values in tasks instead'
+            )
+            _reject(state, node=node, reason=msg)
+    return None
+
+
 def _lower_list_index(
     state: _LoweringState,
     node: ast.Subscript,
     captures: dict[str, _Reference],
 ) -> tuple[Index, type[int] | type[float] | type[str] | type[bool]]:
     """Lower one integer subscript over a typed list to an `Index` expression."""
-    target_ref = _lower_value(state, node.value)
-    assert isinstance(target_ref, _Reference)
-    element = _list_element_shape(state, node.value, target_ref.shape)
+    if isinstance(node.value, (ast.List, ast.Dict)):
+        found = _collection_literal(state, node.value)
+        assert found is not None
+        target_literal, container, element = found
+        if container != 'list':
+            msg = 'indexing a list reads `list` collections, not `dict`.'
+            _reject(state, node=node.value, reason=msg)
+        target_expr: Expression = target_literal
+    else:
+        target_ref = _lower_value(state, node.value)
+        assert isinstance(target_ref, _Reference)
+        element = _list_element_shape(state, node.value, target_ref.shape)
+        target_expr = ref(_capture_wire(captures, target_ref))
     index_node = node.slice
     if isinstance(index_node, ast.Constant) and type(index_node.value) is int:
         index_expr: Expression = literal(index_node.value)
@@ -2694,7 +2829,6 @@ def _lower_list_index(
             msg = 'indexing a list needs an `int` index.'
             _reject(state, node=index_node, reason=msg)
         index_expr = inline
-    target_expr = ref(_capture_wire(captures, target_ref))
     element_types = element.types or ()
     from aiida.orm import Bool as _Bool
     from aiida.orm import Float as _Float
@@ -2727,9 +2861,19 @@ def _lower_dict_index(
     captures: dict[str, _Reference],
 ) -> tuple[Index, type[int] | type[float] | type[str] | type[bool]]:
     """Lower one string-key subscript over a typed mapping to an `Index` expression."""
-    target_ref = _lower_value(state, node.value)
-    assert isinstance(target_ref, _Reference)
-    element = _dict_element_shape(state, node.value, target_ref.shape)
+    if isinstance(node.value, (ast.List, ast.Dict)):
+        found = _collection_literal(state, node.value)
+        assert found is not None
+        target_literal, container, element = found
+        if container != 'dict':
+            msg = 'indexing a dict reads `dict` collections, not `list`.'
+            _reject(state, node=node.value, reason=msg)
+        target_expr: Expression = target_literal
+    else:
+        target_ref = _lower_value(state, node.value)
+        assert isinstance(target_ref, _Reference)
+        element = _dict_element_shape(state, node.value, target_ref.shape)
+        target_expr = ref(_capture_wire(captures, target_ref))
     index_node = node.slice
     if isinstance(index_node, ast.Constant) and type(index_node.value) is str:
         index_expr: Expression = literal(index_node.value)
@@ -2740,7 +2884,6 @@ def _lower_dict_index(
         index_expr = ref(_capture_wire(captures, index_ref))
     else:
         index_expr = _lower_str_operand(state, index_node, None, captures)
-    target_expr = ref(_capture_wire(captures, target_ref))
     element_types = element.types or ()
     from aiida.orm import Bool as _Bool
     from aiida.orm import Float as _Float
@@ -2776,6 +2919,10 @@ def _materialize_dict_index(state: _LoweringState, node: ast.Subscript) -> _Refe
 
 def _materialize_collection_index(state: _LoweringState, node: ast.Subscript) -> _Reference:
     """Evaluate one wire-keyed subscript, solving list versus dict from the target contract."""
+    if isinstance(node.value, ast.List):
+        return _materialize_list_index(state, node)
+    if isinstance(node.value, ast.Dict):
+        return _materialize_dict_index(state, node)
     target_ref = _lower_value(state, node.value)
     assert isinstance(target_ref, _Reference)
     shape = target_ref.shape
@@ -2840,7 +2987,7 @@ def _materialize_comprehension(state: _LoweringState, node: ast.ListComp) -> _Re
     if not isinstance(generator.target, ast.Name):
         msg = 'only a simple name takes each element; unpack or match elements in a task instead.'
         _reject(state, node=node, reason=msg)
-    if not isinstance(generator.iter, ast.Name):
+    if not isinstance(generator.iter, (ast.Name, ast.List)):
         if isinstance(generator.iter, ast.Call):
             msg = 'calls hide a call site; put the collection on its own line before mapping over it.'
         else:
@@ -2857,14 +3004,26 @@ def _materialize_comprehension(state: _LoweringState, node: ast.ListComp) -> _Re
         if isinstance(child, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             msg = 'maps do not nest inline; put the inner map on its own line first.'
             _reject(state, node=child, reason=msg)
-    source = _lower_value(state, generator.iter)
-    if not isinstance(source, _Reference):
-        msg = 'mapping needs a `list` input or an earlier comprehension; pass the collection by name instead.'
-        _reject(state, node=generator.iter, reason=msg)
-    assert isinstance(source, _Reference)
-    source_kind = _comprehension_source_kind(state, generator.iter, source)
+    source_expr: Expression
     captures: dict[str, _Reference] = {}
-    source_placeholder = _capture_wire(captures, source)
+    if isinstance(generator.iter, ast.List):
+        found = _collection_literal(state, generator.iter)
+        assert found is not None
+        source_literal, _, literal_element = found
+        literal_kinds = set(literal_element.types or ())
+        if literal_kinds != {int} and literal_kinds != {float}:
+            msg = 'comprehensions map numbers, not `str`; put string maps in a task instead.'
+            _reject(state, node=generator.iter, reason=msg)
+        source_kind = t.cast('type[int] | type[float]', next(iter(literal_kinds)))
+        source_expr = source_literal
+    else:
+        source = _lower_value(state, generator.iter)
+        if not isinstance(source, _Reference):
+            msg = 'mapping needs a `list` input or an earlier comprehension; pass the collection by name instead.'
+            _reject(state, node=generator.iter, reason=msg)
+        assert isinstance(source, _Reference)
+        source_kind = _comprehension_source_kind(state, generator.iter, source)
+        source_expr = ref(_capture_wire(captures, source))
     item_binding: _InlineItem = (target, _COMPREHENSION_ITEM, source_kind)
     filters = _lower_comprehension_filters(state, list(generator.ifs), item_binding, captures)
     element, element_kind = _lower_inline_expression(state, node.elt, item=item_binding, captures=captures)
@@ -2874,7 +3033,7 @@ def _materialize_comprehension(state: _LoweringState, node: ast.ListComp) -> _Re
     # `is` does not narrow `type[...]` unions; the rejection above settled the `str` case.
     expression = ListComprehension(
         element=element,
-        source=ref(source_placeholder),
+        source=source_expr,
         item=_COMPREHENSION_ITEM,
         kind=t.cast('type[int] | type[float]', element_kind),
         source_kind=source_kind,
@@ -2950,14 +3109,26 @@ def _materialize_dictcomp(state: _LoweringState, node: ast.DictComp) -> _Referen
     if not isinstance(node.key, ast.Name) or node.key.id != key_target.id:
         msg = 'dict comprehension keys stay under their bound name; key on the bound key instead.'
         _reject(state, node=node.key, reason=msg)
-    source = _lower_value(state, call.func.value)
-    if not isinstance(source, _Reference):
-        msg = 'dict comprehensions rebuild a `dict` input; pass the mapping by name instead.'
-        _reject(state, node=generator.iter, reason=msg)
-    assert isinstance(source, _Reference)
-    source_kind = _dictcomp_source_kind(state, generator.iter, source)
+    source_expr: Expression
     captures: dict[str, _Reference] = {}
-    source_placeholder = _capture_wire(captures, source)
+    if isinstance(call.func.value, ast.Dict):
+        dict_found = _collection_literal(state, call.func.value)
+        assert dict_found is not None
+        dict_literal, _, dict_element = dict_found
+        dict_kinds = set(dict_element.types or ())
+        if dict_kinds != {int} and dict_kinds != {float}:
+            msg = 'dict comprehensions map numbers, not `str`; put string maps in a task instead.'
+            _reject(state, node=generator.iter, reason=msg)
+        source_kind = t.cast('type[int] | type[float]', next(iter(dict_kinds)))
+        source_expr = dict_literal
+    else:
+        source = _lower_value(state, call.func.value)
+        if not isinstance(source, _Reference):
+            msg = 'dict comprehensions rebuild a `dict` input; pass the mapping by name instead.'
+            _reject(state, node=generator.iter, reason=msg)
+        assert isinstance(source, _Reference)
+        source_kind = _dictcomp_source_kind(state, generator.iter, source)
+        source_expr = ref(_capture_wire(captures, source))
     value_binding: _InlineItem = (value_target.id, _COMPREHENSION_ITEM, source_kind)
     filters = _lower_comprehension_filters(state, list(generator.ifs), value_binding, captures)
     value_expr, value_kind = _lower_inline_expression(state, node.value, item=value_binding, captures=captures)
@@ -2967,7 +3138,7 @@ def _materialize_dictcomp(state: _LoweringState, node: ast.DictComp) -> _Referen
     expression = DictComprehension(
         key=ref(_COMPREHENSION_KEY),
         value=value_expr,
-        source=ref(source_placeholder),
+        source=source_expr,
         key_item=_COMPREHENSION_KEY,
         value_item=_COMPREHENSION_ITEM,
         kind=t.cast('type[int] | type[float]', value_kind),
@@ -2984,7 +3155,7 @@ def _is_slice(node: ast.expr) -> bool:
     return isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice)
 
 
-def _slice_target_shape(state: _LoweringState, node: ast.AST, shape: Shape) -> tuple[type, LeafShape | None]:
+def _slice_target_shape(state: _LoweringState, node: ast.AST, shape: Shape) -> tuple[type[list] | type[str], LeafShape | None]:
     """Return the result container and preserved member of a slice target."""
     from aiida.orm import Str as _Str
     from aiida.orm.nodes.data.container import DataList as _DataList
@@ -3065,10 +3236,22 @@ def _lower_slice(
 ) -> tuple[Slice, type[list] | type[str], LeafShape | None]:
     """Lower one slice over a typed list (keeping `T`) or a `str`."""
     assert isinstance(node.slice, ast.Slice)
-    target_ref = _lower_value(state, node.value)
-    assert isinstance(target_ref, _Reference)
-    kind, element = _slice_target_shape(state, node.value, target_ref.shape)
-    target_expr = ref(_capture_wire(captures, target_ref))
+    kind: type[list] | type[str]
+    element: LeafShape | None
+    if isinstance(node.value, (ast.List, ast.Dict)):
+        found = _collection_literal(state, node.value)
+        assert found is not None
+        target_literal, container, literal_element = found
+        if container != 'list':
+            msg = 'slicing reads `list` and `str` collections, not `dict`.'
+            _reject(state, node=node.value, reason=msg)
+        target_expr: Expression = target_literal
+        kind, element = list, literal_element
+    else:
+        target_ref = _lower_value(state, node.value)
+        assert isinstance(target_ref, _Reference)
+        kind, element = _slice_target_shape(state, node.value, target_ref.shape)
+        target_expr = ref(_capture_wire(captures, target_ref))
     lower = _lower_slice_bound(state, node.slice.lower, captures)
     upper = _lower_slice_bound(state, node.slice.upper, captures)
     step = _lower_slice_bound(state, node.slice.step, captures)
@@ -6708,6 +6891,8 @@ def _lower_value(
         and isinstance(expression.slice, ast.Constant)
         and isinstance(expression.slice.value, str)
     ):
+        if isinstance(expression.value, (ast.List, ast.Dict)):
+            return _materialize_dict_index(state, expression)
         parent = _lower_value(state, expression.value, allow_call=allow_call)
         assert isinstance(parent, _Reference)
         if isinstance(parent.shape, NamespaceShape):

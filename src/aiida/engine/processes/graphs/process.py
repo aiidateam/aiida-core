@@ -20,7 +20,7 @@ from aiida.common.lang import override
 from aiida.common.processes import ProcessState
 from aiida.engine.processes.exit_code import ExitCode
 from aiida.engine.processes.graphs.inputs import _at, _prepare_graph_inputs
-from aiida.engine.processes.graphs.ir import GraphIR, ProcessTask, _input_ports_at
+from aiida.engine.processes.graphs.ir import GraphIR, TaskCall, _input_ports_at
 from aiida.engine.processes.graphs.run import GraphRun, _GraphRunState, _Start
 from aiida.engine.processes.graphs.tasks import _merge_task_metadata, _needs_metadata
 from aiida.engine.processes.ports import PortNamespace
@@ -33,7 +33,7 @@ __all__ = ('GraphProcess',)
 
 
 def _serialize_graph_inputs(graph: GraphIR, given: Mapping[str, t.Any]) -> dict[str, t.Any]:
-    """Prepare launch inputs and validate them against the graph boundary and every consumer."""
+    """Validate the graph's launch inputs and inputs routed directly to process calls."""
     namespace = graph.build_input_namespace()
     prepared = _prepare_graph_inputs(namespace, given, graph.identifier)
     serialized = namespace.serialize(prepared)
@@ -52,7 +52,14 @@ def _serialize_graph_inputs(graph: GraphIR, given: Mapping[str, t.Any]) -> dict[
             continue
         for task, path in targets:
             for port in _input_ports_at(graph.task(task), path):
-                error = port.validate(port.prepare(value).runtime)
+                prepared_value = port.prepare(value).runtime
+                if isinstance(port, PortNamespace):
+                    if prepared_value is not None and not isinstance(prepared_value, Mapping):
+                        msg = f'process input `{task}.{path}` expects a namespace.'
+                        raise GraphValidationError(msg)
+                    error = port.validate(prepared_value)
+                else:
+                    error = port.validate(prepared_value)
                 if error is not None:
                     raise GraphValidationError(error)
     return serialized
@@ -194,7 +201,7 @@ class GraphProcess(Process):
             process_class = GraphProcess
             inputs = self._launch_inputs(start.body, start.inputs, task_metadata=self._stored_task_metadata() or None)
             inputs[self._GRAPH] = self._stored_body(start.body, inputs[self._GRAPH])
-        elif isinstance(start.task, ProcessTask):
+        elif isinstance(start.task, TaskCall):
             process_class, inputs = start.task.spec.process_class, start.inputs
         else:
             msg = f'unsupported task `{start.task.name}`.'

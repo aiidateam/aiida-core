@@ -10,7 +10,7 @@
 
 import re
 
-from aiida.engine.processes.graphs.ir import BodyTask, BranchControl, GraphIR, OutputTree
+from aiida.engine.processes.graphs.ir import BranchControl, GraphCall, GraphIR, LoopControl, OutputTree
 
 __all__ = ('to_mermaid',)
 
@@ -77,7 +77,7 @@ def _render_body(spec: GraphIR, prefix: tuple[str, ...], lines: list[str], seen:
                     _emit_node(region_node, name, lines, seen)
                     lines.append(f'    {ident} --> {region_node}')
                 _render_body(region, region_prefix, lines, seen)
-        elif isinstance(task, BodyTask):
+        elif isinstance(task, (GraphCall, LoopControl)):
             for name in task.body.inputs:
                 region_node = _node_id(*prefix, task.name, 'in', name)
                 _emit_node(region_node, name, lines, seen)

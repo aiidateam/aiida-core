@@ -6,7 +6,7 @@
 # For further information on the license, see the LICENSE.txt file        #
 # For further information please visit http://www.aiida.net               #
 ###########################################################################
-"""Native value contracts for graph references, independent of process ports."""
+"""Native value types and separate declarations for process boundaries."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import math
 import operator
 import typing as t
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from aiida.common.exceptions import GraphLanguageError, GraphTypeCheckError
 from aiida.common.loaders import get_object_loader
@@ -40,8 +40,32 @@ __all__ = (
 
 
 @dataclass(frozen=True, kw_only=True)
+class LeafType:
+    """The types of one present value, independent of any input or output port."""
+
+    types: tuple[type, ...] | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class NamespaceType:
+    """The value types of the named fields of a namespace."""
+
+    fields: tuple[tuple[str, ValueType], ...] = ()
+
+    def select(self, name: str) -> ValueType:
+        """Return the type of a declared field."""
+        for field_name, value_type in self.fields:
+            if name == field_name:
+                return value_type
+        raise KeyError(name)
+
+
+ValueType: t.TypeAlias = LeafType | NamespaceType
+
+
+@dataclass(frozen=True, kw_only=True)
 class _PortDeclarationFields:
-    """Requiredness, documentation and defaults shared by graph value contracts."""
+    """Requiredness, documentation and defaults of a declaration used to build ports."""
 
     required: bool = True
     help: str | None = None
@@ -71,6 +95,48 @@ class PortNamespaceDeclaration(_PortDeclarationFields):
 
 
 PortDeclaration: t.TypeAlias = LeafPortDeclaration | PortNamespaceDeclaration
+
+
+@t.overload
+def value_type_of(shape: LeafPortDeclaration) -> LeafType: ...
+
+
+@t.overload
+def value_type_of(shape: PortNamespaceDeclaration) -> NamespaceType: ...
+
+
+def value_type_of(shape: PortDeclaration) -> ValueType:
+    """Project a boundary declaration onto its value type without its port policies."""
+    if isinstance(shape, LeafPortDeclaration):
+        return LeafType(types=shape.types)
+    return NamespaceType(fields=tuple((name, value_type_of(child)) for name, child in shape.fields))
+
+
+def input_guarantees_value(shape: PortDeclaration) -> bool:
+    """Return whether launch preparation supplies a value even if the caller omits it."""
+    return shape.required or shape.default is not UNSPECIFIED
+
+
+def input_field(namespace: PortNamespaceDeclaration, name: str) -> PortDeclaration:
+    """Resolve an input field, whose default only applies when its namespace is present."""
+    child = namespace.select(name)
+    if input_guarantees_value(namespace):
+        return child
+    return replace(child, required=False, default=UNSPECIFIED)
+
+
+def declaration_at(scope: PortNamespaceDeclaration, path: str) -> PortDeclaration | None:
+    """Find a declared value or namespace, accounting for optional ancestors."""
+    shape: PortDeclaration = scope
+    for segment in path.split('.') if path else ():
+        if not isinstance(shape, PortNamespaceDeclaration):
+            return None
+        try:
+            child = shape.select(segment)
+        except KeyError:
+            return None
+        shape = child if shape.required or not child.required else replace(child, required=False)
+    return shape
 
 
 def _is_type_var(annotation: object) -> bool:

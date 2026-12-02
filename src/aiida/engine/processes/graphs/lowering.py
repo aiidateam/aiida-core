@@ -3428,9 +3428,9 @@ def _lower_arm(state: _LoweringState, statements: list[ast.stmt]) -> _Arm:
         return _Arm(name, child=child, body=_lower_region_body(child, {reference.port: reference}), alias=True)
     elif isinstance(statement, ast.AugAssign):
         _lower_augassign(child, statement, rebind=True)
-        target = _single_assign_target(statement)
-        assert target is not None
-        reference = child.names[target]
+        assert isinstance(statement.target, ast.Name)
+        name = statement.target.id
+        reference = child.names[name]
     else:
         name = _lower_assignment(child, statement=statement, rebind=True)
         if name in child.partials:

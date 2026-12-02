@@ -27,7 +27,7 @@ from aiida.orm.entities import EntityTypes
 from aiida.orm.implementation import StorageBackend
 from aiida.orm.querybuilder import QueryBuilder
 from aiida.repository import Repository
-from aiida.storage.ownership import WritableOwnershipBackend, merge_membership
+from aiida.storage.ownership import OwnershipBackend, merge_membership
 from aiida.tools.archive._ownership import Ownership, read_ownership
 from aiida.tools.archive.abstract import ArchiveFormatAbstract
 from aiida.tools.archive.common import entity_type_to_orm
@@ -530,7 +530,7 @@ def _validate_ownership_agreement(
     except IntegrityError as exc:
         msg = f'Invalid or conflicting ownership: {exc}'
         raise ImportValidationError(msg) from exc
-    if archive.containers and not isinstance(backend_to, WritableOwnershipBackend):
+    if archive.containers and not isinstance(backend_to, OwnershipBackend):
         msg = 'The destination storage does not support merging owned containers.'
         raise ImportValidationError(msg)
     if reused_ids:
@@ -552,7 +552,7 @@ def _import_ownership(backend: StorageBackend, ownership: Ownership, ids: dict[i
 
     if not ownership.containers:
         return
-    assert isinstance(backend, WritableOwnershipBackend)  # Checked before writing archive nodes.
+    assert isinstance(backend, OwnershipBackend)  # Checked before writing archive nodes.
     for owner, state in ownership.containers.items():
         if not state.members:
             continue

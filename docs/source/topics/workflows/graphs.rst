@@ -480,6 +480,23 @@ Undeclared failures, exceptions, and outputs missing from a completed task keep 
 A task without ``Result`` keeps its behavior too: returning an ``ExitCode`` exits the child with that status.
 ``Err`` accepts a member or its ``ExitCode`` value, formatted to fill a message template; anything else fails the task itself, as do bare returns from a ``Result`` task.
 
+A graph may declare failures the same way, with a ``Result`` return annotation.
+The final ``return`` wraps the outputs in ``Ok``, and an early ``return Err(Member)`` guards the body:
+
+.. code:: python
+
+    @graph
+    def guarded_divide(numerator: float, denominator: float) -> Result[float, DivisionErrors]:
+        if denominator == 0:
+            return Err(DivisionErrors.ZERO_DENOMINATOR)
+        outcome = divide(numerator=numerator, denominator=denominator)
+        return Ok(outcome.value)
+
+A guard takes no ``else``: the taken guard fails the graph with the declared status before dispatching later placements, while a passed guard completes empty so ordered placements still run.
+Guard failures checkpoint with the run state and validate against the graph error enums, and the final ``return`` must wrap its outputs in ``Ok``.
+A calling graph captures the failure with ``.catch()``: ``value, error = guarded_divide(numerator=numerator, denominator=denominator).catch()`` replays the child outputs as the value and synthesizes the declared member as the error, so a failed child no longer fails the parent.
+``.catch()`` on a graph without declared failures stays rejected.
+
 Error enums need unique positive statuses with string messages; statuses must not clash with the engine exit codes.
 
 Process classes cannot annotate their returns, so a ``CalcJob`` or ``WorkChain`` task declares its failures with ``errors``.

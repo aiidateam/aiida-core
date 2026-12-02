@@ -49,8 +49,8 @@ def test_querybuilder_data_includes_containers(aiida_profile_clean):
     DataList([Int(2)]).store()
     DataDict({'a': Int(3)}).store()
 
-    # Owned children are ``DbNode`` rows too, so they match data queries as well: one standalone ``Int`` plus
-    # two containers plus their two owned ``Int`` children.
+    # Owned members are ``DbNode`` rows too, so they match data queries as well: one standalone ``Int`` plus
+    # two containers plus their two owned ``Int`` members.
     assert QueryBuilder().append(Data).count() == 5
     containers = QueryBuilder().append(DataContainer, project='*').all(flat=True)
     assert len(containers) == 2
@@ -74,7 +74,7 @@ def test_querybuilder_data_subclass_excludes_containers(aiida_profile_clean):
     Int(1).store()
     DataList([Int(2)]).store()
 
-    # The owned ``Int`` child matches too, but no container ever matches a ``Data`` subclass query.
+    # The owned ``Int`` member matches too, but no container ever matches a ``Data`` subclass query.
     assert QueryBuilder().append(Int).count() == 2
     assert {type(node) for (node,) in QueryBuilder().append(Int, project='*').all()} == {Int}
     assert QueryBuilder().append(Str).count() == 0
@@ -131,7 +131,7 @@ def test_calcfunction_container_output(aiida_profile_clean):
     assert set(outputs) == {'result'}
     assert isinstance(outputs['result'], DataList)
     assert outputs['result'].uuid == results.uuid
-    # The stored container plus its two owned children are all data-node rows.
+    # The stored container plus its two owned members are all data-node rows.
     assert QueryBuilder().append(Data).count() == 3
 
 
@@ -229,8 +229,8 @@ def test_container_return_links_roll_back_together() -> None:
     assert workflow.base.links.get_outgoing(link_type=LinkType.RETURN).all() == []
 
 
-def test_calcfunction_explicitly_cloned_child_output(aiida_profile_clean):
-    """A calculation can explicitly clone an owned child as a new output."""
+def test_calcfunction_explicitly_cloned_member_output(aiida_profile_clean):
+    """A calculation can explicitly clone an owned member as a new output."""
     from aiida.engine import calcfunction
 
     @calcfunction
@@ -246,31 +246,31 @@ def test_calcfunction_explicitly_cloned_child_output(aiida_profile_clean):
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-def test_calcfunction_accepts_owned_child_input() -> None:
+def test_calcfunction_accepts_owned_member_input() -> None:
     """Link the original owned node without adding its container as an input."""
     from aiida.common.links import LinkType
     from aiida.engine import calcfunction
     from aiida.tools import delete_nodes
 
     container = DataList([Int(1)]).store()
-    child = container[0]
+    member = container[0]
 
     @calcfunction
     def copy_input(x):
         return x.clone()
 
-    result, calculation = copy_input.run_get_node(child)
-    assert result.value == child.value
-    assert calculation.inputs.x.uuid == child.uuid
-    assert calculation.base.links.get_incoming(link_type=LinkType.INPUT_CALC).all_nodes() == [child]
-    assert delete_nodes([container.pk]) == ({container.pk, child.pk, calculation.pk, result.pk}, False)
+    result, calculation = copy_input.run_get_node(member)
+    assert result.value == member.value
+    assert calculation.inputs.x.uuid == member.uuid
+    assert calculation.base.links.get_incoming(link_type=LinkType.INPUT_CALC).all_nodes() == [member]
+    assert delete_nodes([container.pk]) == ({container.pk, member.pk, calculation.pk, result.pk}, False)
     assert delete_nodes([container.pk], contains_forward=False) == ({container.pk}, False)
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 @pytest.mark.parametrize('port', ['nested.value', 'literal__value'])
-def test_calcfunction_rejects_owned_child_output(port):
-    """Calculations cannot return an owned child directly, including from a nested port."""
+def test_calcfunction_rejects_owned_member_output(port):
+    """Calculations cannot return an owned member directly, including from a nested port."""
     from aiida.common.exceptions import InvalidOperation
     from aiida.engine import calcfunction
 
@@ -279,13 +279,13 @@ def test_calcfunction_rejects_owned_child_output(port):
         return {port: container[0]}
 
     container = DataList([Int(7)]).store()
-    with pytest.raises(InvalidOperation, match=r'cannot return an owned container child.*clone\(\)'):
+    with pytest.raises(InvalidOperation, match=r'cannot return an owned container member.*clone\(\)'):
         first(container)
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-def test_workfunction_rejects_owned_child_output():
-    """Workfunctions must return the container, not an owned child."""
+def test_workfunction_rejects_owned_member_output():
+    """Workfunctions must return the container, not an owned member."""
     from aiida.common.exceptions import InvalidOperation
     from aiida.engine import workfunction
 
@@ -294,5 +294,5 @@ def test_workfunction_rejects_owned_child_output():
         return container[0]
 
     container = DataList([Int(1)]).store()
-    with pytest.raises(InvalidOperation, match='cannot return an owned container child'):
+    with pytest.raises(InvalidOperation, match='cannot return an owned container member'):
         first(container)

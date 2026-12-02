@@ -533,7 +533,7 @@ class Graph:
         memberships: Iterable[MembershipEdge],
         annotate_links: LinkAnnotateType,
     ) -> None:
-        """Draw ownership edges in their stored owner-to-child direction."""
+        """Draw membership edges in their stored container-to-member direction."""
         for edge in memberships:
             label = edge.key if edge.key is not None else str(edge.position)
             link_pair = LinkPair(LinkType.CONTAINS, label)

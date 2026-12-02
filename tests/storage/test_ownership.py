@@ -102,7 +102,7 @@ class TestEligibility:
             validate_membership_spec(owner_node_type=FLOAT_TYPE, child_node_type=FLOAT_TYPE, position=0, key=None)
 
     def test_membership_spec_rejects_non_data_child(self):
-        with pytest.raises(exceptions.IntegrityError, match='Ineligible child'):
+        with pytest.raises(exceptions.IntegrityError, match='Ineligible member'):
             validate_membership_spec(
                 owner_node_type=LIST_OWNER_TYPE, child_node_type=PROCESS_TYPE, position=0, key=None
             )
@@ -308,7 +308,7 @@ class TestAtomicAttach:
         specs = _specs([code])
         specs[0]['reference'] = reference
 
-        with pytest.raises(exceptions.IntegrityError, match=r'Ineligible child.*non-code data nodes'):
+        with pytest.raises(exceptions.IntegrityError, match=r'Ineligible member.*non-code data nodes'):
             ownership.attach_membership(backend, owner.pk, specs)
 
     def test_mixed_types_persisted(self, backend):
@@ -380,7 +380,7 @@ class TestAtomicAttach:
         owner, _ = _make_graph(child_types=())
         proc = Data().store()
         backend.bulk_update(EntityTypes.NODE, [{'id': proc.pk, 'node_type': PROCESS_TYPE}])
-        with pytest.raises(exceptions.IntegrityError, match='Ineligible child'):
+        with pytest.raises(exceptions.IntegrityError, match='Ineligible member'):
             ownership.attach_membership(
                 backend, owner.pk, [{'child_id': proc.pk, 'child_node_type': PROCESS_TYPE, 'position': 0, 'key': None}]
             )

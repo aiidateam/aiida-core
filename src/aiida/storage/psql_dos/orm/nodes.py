@@ -444,10 +444,10 @@ class SqlaNodeCollection(BackendNodeCollection):
         owned_by = getattr(row, 'owner_id', None)
         if owned_by is not None:
             msg = (
-                f'Cannot delete node {pk} directly: it is an owned container child (owned by '
+                f'Cannot delete node {pk} directly: it is an owned container member (owned by '
                 f'{owned_by}). Expand the request to the full ownership unit '
                 '(ownership root plus complete subtree) and delete it with explicit approval; '
-                'owned children cannot be deleted independently.'
+                'owned members cannot be deleted independently.'
             )
             raise exceptions.IntegrityError(msg)
         members = session.query(membership_model).filter(membership_model.owner_id == pk).count()

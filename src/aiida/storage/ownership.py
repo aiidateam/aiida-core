@@ -8,8 +8,8 @@
 ###########################################################################
 """Enforce container ownership in the storage layer.
 
-Membership records containment, not computational provenance. Owned children
-are part of their container's lifecycle; referenced children remain independent.
+Membership records containment, not computational provenance. Owned members
+are part of their container's lifecycle; referenced members remain independent.
 The SQL backends share these rules so writes that bypass the ORM, such as archive
 imports, enforce the same ownership invariants.
 
@@ -139,7 +139,7 @@ def validate_membership_spec(
         msg = f'Ineligible owner node type: {owner_node_type!r}. Only containers may own nodes.'
         raise IntegrityError(msg)
     if not is_ownable_node_type(child_node_type):
-        msg = f'Ineligible child node type: {child_node_type!r}. Only non-code data nodes may be container members.'
+        msg = f'Ineligible member node type: {child_node_type!r}. Only non-code data nodes may be container members.'
         raise IntegrityError(msg)
     if not isinstance(position, int) or isinstance(position, bool) or position < 0:
         msg = f'Invalid membership position: {position!r}. Position must be an integer >= 0.'
@@ -203,22 +203,22 @@ def validate_ownership_graph(
 
     seen_positions: set[int] = set()
     seen_keys: set[str] = set()
-    child_ids: list[int] = []
+    member_ids: list[int] = []
     for spec in members:
         try:
-            child_id = spec['child_id']
-            child_node_type = spec['child_node_type']
+            member_id = spec['child_id']
+            member_node_type = spec['child_node_type']
             position = spec['position']
             key = spec.get('key')
         except KeyError as exc:
             msg = f'Membership spec missing field: {exc}.'
             raise IntegrityError(msg) from exc
-        if child_id == owner_id:
+        if member_id == owner_id:
             msg = f'Ownership cycle: node {owner_id} cannot own itself.'
             raise IntegrityError(msg)
         validate_membership_spec(
             owner_node_type=owner_node_type,
-            child_node_type=child_node_type,
+            child_node_type=member_node_type,
             position=position,
             key=key,
         )
@@ -246,45 +246,45 @@ def validate_ownership_graph(
                 msg = f'Duplicate membership key {key!r} for owner {owner_id}.'
                 raise IntegrityError(msg)
             seen_keys.add(key)
-        if spec.get('reference', False) and not is_data_node_type(child_node_type):
-            msg = f'Reference target {child_id} must be a standalone data node, not a container.'
+        if spec.get('reference', False) and not is_data_node_type(member_node_type):
+            msg = f'Reference target {member_id} must be a standalone data node, not a container.'
             raise IntegrityError(msg)
-        child_ids.append(child_id)
+        member_ids.append(member_id)
 
-    if len(set(child_ids)) != len(child_ids):
-        msg = f'Exclusive ownership violation: duplicate child in membership insert for owner {owner_id}.'
+    if len(set(member_ids)) != len(member_ids):
+        msg = f'Exclusive ownership violation: duplicate member in membership insert for owner {owner_id}.'
         raise IntegrityError(msg)
 
-    # Cross-check live database state: children must exist, be data nodes
+    # Cross-check live database state: members must exist, be data nodes
     # matching the spec types, and currently be standalone (owner_id NULL)
     # with no pre-existing membership row.
-    rows = _node_rows_by_id(session, node_model, set(child_ids) | {owner_id})
+    rows = _node_rows_by_id(session, node_model, set(member_ids) | {owner_id})
     if owner_id not in rows:
         msg = f'Owner node {owner_id} does not exist.'
         raise IntegrityError(msg)
     for spec in members:
-        child_id = spec['child_id']
-        row = rows.get(child_id)
+        member_id = spec['child_id']
+        row = rows.get(member_id)
         if row is None:
-            msg = f'Child node {child_id} does not exist.'
+            msg = f'Member node {member_id} does not exist.'
             raise IntegrityError(msg)
         if getattr(row, 'node_type') != spec['child_node_type']:
             msg = (
-                f'Child node {child_id} type {getattr(row, "node_type")!r} disagrees with '
+                f'Member node {member_id} type {getattr(row, "node_type")!r} disagrees with '
                 f'spec type {spec["child_node_type"]!r}.'
             )
             raise IntegrityError(msg)
         if getattr(row, 'owner_id') is not None:
             msg = (
-                f'Exclusive ownership violation: child {child_id} is already owned '
+                f'Exclusive ownership violation: member {member_id} is already owned '
                 f'by node {getattr(row, "owner_id")}. Ownership cannot be transferred in place.'
             )
             raise IntegrityError(msg)
-        existing = session.query(membership_model).filter(membership_model.child_id == child_id).one_or_none()
+        existing = session.query(membership_model).filter(membership_model.child_id == member_id).one_or_none()
         if existing is not None:
             msg = (
-                f'Agreement violation: child {child_id} already has a membership row '
-                f'from owner {existing.owner_id}. One membership row per owned child.'
+                f'Agreement violation: member {member_id} already has a membership row '
+                f'from owner {existing.owner_id}. One membership row per owned member.'
             )
             raise IntegrityError(msg)
 
@@ -299,7 +299,7 @@ def validate_ownership_graph(
             raise IntegrityError(msg)
 
     # Acyclicity: walk stored ownership edges upward from the owner; no
-    # candidate child may be an ancestor of the owner.
+    # candidate member may be an ancestor of the owner.
     ancestors: set[int] = set()
     cursor: int | None = owner_id
     while cursor is not None:
@@ -315,8 +315,8 @@ def validate_ownership_graph(
             msg = f'Ownership cycle detected above node {owner_id}.'
             raise IntegrityError(msg)
         ancestors.add(parent)
-        if parent in child_ids:
-            msg = f'Ownership cycle: child {parent} is an ancestor of owner {owner_id}.'
+        if parent in member_ids:
+            msg = f'Ownership cycle: member {parent} is an ancestor of owner {owner_id}.'
             raise IntegrityError(msg)
         cursor = parent
 
@@ -360,7 +360,7 @@ def _expand_owned_members(session: Session, node_model: t.Any, membership_model:
     expanded = targets.copy()
     frontier = targets
     while frontier:
-        children = (
+        members = (
             session.query(membership_model.child_id)
             .join(node_model, node_model.id == membership_model.child_id)
             .filter(
@@ -368,7 +368,7 @@ def _expand_owned_members(session: Session, node_model: t.Any, membership_model:
                 node_model.owner_id == membership_model.owner_id,
             )
         )
-        frontier = {child_id for (child_id,) in children} - expanded
+        frontier = {member_id for (member_id,) in members} - expanded
         expanded.update(frontier)
     return expanded
 
@@ -390,15 +390,15 @@ def get_membership_deletion(
     if not ids:
         return MembershipDeletion()
     deleting_owner = _create_smarter_in_clause(session, membership_model.owner_id, ids)
-    deleting_child = _create_smarter_in_clause(session, membership_model.child_id, ids)
-    edited = session.query(membership_model.owner_id).filter(deleting_child, ~deleting_owner).distinct()
+    deleting_member = _create_smarter_in_clause(session, membership_model.child_id, ids)
+    edited = session.query(membership_model.owner_id).filter(deleting_member, ~deleting_owner).distinct()
     detached = (
         session.query(membership_model.child_id)
         .join(node_model, node_model.id == membership_model.child_id)
-        .filter(deleting_owner, ~deleting_child, node_model.owner_id == membership_model.owner_id)
+        .filter(deleting_owner, ~deleting_member, node_model.owner_id == membership_model.owner_id)
     )
     return MembershipDeletion(
-        detached=frozenset(child for (child,) in detached),
+        detached=frozenset(member for (member,) in detached),
         edited_containers=frozenset(owner for (owner,) in edited),
     )
 
@@ -593,7 +593,7 @@ def attach_membership(
 
     :param backend: SQL storage backend that supports ownership writes.
     :param owner_id: stored container ID.
-    :param members: proposed membership records; ``reference=True`` leaves a child standalone.
+    :param members: proposed membership records; ``reference=True`` leaves a member standalone.
     :param kind: expected kind, inferred from the owner's stored type if omitted.
     :raises IntegrityError: if the proposed membership violates ownership rules.
     """
@@ -664,8 +664,8 @@ def _write_membership(
                     msg = 'Membership keys cannot contain NUL characters.'
                     raise IntegrityError(msg)
             if not spec.get('reference', False):
-                child = session.query(node_model).filter(node_model.id == spec['child_id']).one()
-                child.owner_id = owner_id
+                member = session.query(node_model).filter(node_model.id == spec['child_id']).one()
+                member.owner_id = owner_id
             session.add(
                 membership_model(
                     owner_id=owner_id,
@@ -679,9 +679,9 @@ def _write_membership(
         session.flush()
 
 
-def _member_link_label(owner_uuid: str | UUID, child_uuid: str | UUID) -> str:
+def _member_link_label(owner_uuid: str | UUID, member_uuid: str | UUID) -> str:
     """Use UUIDs to preserve the link label when an archive remaps database IDs."""
-    return f'{CONTAINER_MEMBER_LINK_PREFIX}{owner_uuid}_{child_uuid}'.replace('-', '')
+    return f'{CONTAINER_MEMBER_LINK_PREFIX}{owner_uuid}_{member_uuid}'.replace('-', '')
 
 
 def _members_to_merge(session, node_model, membership_model, link_model, owner, members: list[dict]) -> list[dict]:
@@ -694,14 +694,14 @@ def _members_to_merge(session, node_model, membership_model, link_model, owner, 
         .join(node_model, node_model.id == membership_model.child_id)
         .filter(membership_model.owner_id == owner_id)
     )
-    by_child = {edge.child_id: (edge, parent, node_type) for edge, parent, node_type in rows}
-    occupied_positions = {edge.position for edge, _, _ in by_child.values()}
-    occupied_keys = {edge.key for edge, _, _ in by_child.values() if edge.key is not None}
+    by_member = {edge.child_id: (edge, parent, node_type) for edge, parent, node_type in rows}
+    occupied_positions = {edge.position for edge, _, _ in by_member.values()}
+    occupied_keys = {edge.key for edge, _, _ in by_member.values() if edge.key is not None}
     pending = []
     for spec in members:
-        child_id = spec['child_id']
-        if child_id in by_child:
-            edge, parent, node_type = by_child[child_id]
+        member_id = spec['child_id']
+        if member_id in by_member:
+            edge, parent, node_type = by_member[member_id]
             expected_parent = None if spec.get('reference', False) else owner_id
             if (edge.position, edge.key, parent, node_type) != (
                 spec['position'],
@@ -709,7 +709,7 @@ def _members_to_merge(session, node_model, membership_model, link_model, owner, 
                 expected_parent,
                 spec['child_node_type'],
             ):
-                msg = f'Container {owner_id} already has a different membership edge for node {child_id}.'
+                msg = f'Container {owner_id} already has a different membership edge for node {member_id}.'
                 raise IntegrityError(msg)
             continue
         if spec['position'] in occupied_positions or spec['key'] in occupied_keys:
@@ -739,8 +739,8 @@ def _members_to_merge(session, node_model, membership_model, link_model, owner, 
                 member_id = target_id
             elif link_type in input_types and target_id not in owned:
                 member_id = source_id
-            child_uuid = member_uuids.get(member_id)
-            if child_uuid is not None and label == _member_link_label(owner.uuid, child_uuid):
+            member_uuid = member_uuids.get(member_id)
+            if member_uuid is not None and label == _member_link_label(owner.uuid, member_uuid):
                 continue
             msg = 'Cannot adopt a node with existing provenance links as a container member.'
             raise IntegrityError(msg)

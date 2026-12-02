@@ -842,7 +842,7 @@ class Process(ProcessBase):
                     hint = 'call clone() explicitly to create an independent output'
                 else:
                     hint = 'return the whole standalone container instead'
-                msg = f'processes cannot return an owned container child ({output!r}); {hint}'
+                msg = f'processes cannot return an owned container member ({output!r}); {hint}'
                 raise exceptions.InvalidOperation(msg)
 
             if isinstance(self.node, orm.CalculationNode):

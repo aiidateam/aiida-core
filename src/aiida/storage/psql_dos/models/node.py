@@ -213,13 +213,13 @@ class DbLink(Base):
 
 
 class DbMembership(Base):
-    """Record a container's direct membership edge to an owned or referenced child.
+    """Record a container's direct membership edge to an owned or referenced member.
 
     ``position`` preserves list order or dict insertion order. ``key`` is null for
     list members and required for dict members.
 
-    For owned children, ``DbNode.owner_id`` is set atomically with the edge; for
-    referenced children, it remains null. The backend enforces these invariants,
+    For owned members, ``DbNode.owner_id`` is set atomically with the edge; for
+    referenced members, it remains null. The backend enforces these invariants,
     checks for cycles and rejects changes to stored membership. Deletion planning
     must explicitly include owned descendants.
     """
@@ -253,4 +253,4 @@ class DbMembership(Base):
     )
 
     def __str__(self):
-        return f'membership owner={self.owner_id} -> child={self.child_id} position={self.position} key={self.key}'
+        return f'membership owner={self.owner_id} -> member={self.child_id} position={self.position} key={self.key}'

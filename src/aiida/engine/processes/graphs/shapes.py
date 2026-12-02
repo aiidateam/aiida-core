@@ -44,6 +44,7 @@ class LeafType:
     """The types of one present value, independent of any input or output port."""
 
     types: tuple[type, ...] | None = None
+    element: ValueType | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -74,9 +75,10 @@ class _PortDeclarationFields:
 
 @dataclass(frozen=True, kw_only=True)
 class LeafPortDeclaration(_PortDeclarationFields):
-    """One value with optional valid types."""
+    """One value with optional valid types and an optional member contract."""
 
     types: tuple[type, ...] | None = None
+    element: PortDeclaration | None = None
     mutable: bool = False
 
 
@@ -108,14 +110,20 @@ def value_type_of(shape: PortNamespaceDeclaration) -> NamespaceType: ...
 def value_type_of(shape: PortDeclaration) -> ValueType:
     """Project a boundary declaration onto its value type without its port policies."""
     if isinstance(shape, LeafPortDeclaration):
-        return LeafType(types=shape.types)
+        return LeafType(
+            types=shape.types,
+            element=value_type_of(shape.element) if shape.element is not None else None,
+        )
     return NamespaceType(fields=tuple((name, value_type_of(child)) for name, child in shape.fields))
 
 
 def required_shape(value_type: ValueType) -> PortDeclaration:
     """Declare a value at a boundary that is guaranteed to supply it."""
     if isinstance(value_type, LeafType):
-        return LeafPortDeclaration(types=value_type.types)
+        return LeafPortDeclaration(
+            types=value_type.types,
+            element=required_shape(value_type.element) if value_type.element is not None else None,
+        )
     return PortNamespaceDeclaration(fields=tuple((name, required_shape(child)) for name, child in value_type.fields))
 
 
@@ -287,6 +295,44 @@ def _forwarded_shape(
     return _without_excluded(shape, exclude)
 
 
+def _element_shape(annotation: t.Any) -> PortDeclaration | None:
+    """Return the member contract of a `list[T]` or `dict[str, T]` declaration, if any."""
+    from aiida.orm.nodes.data.container import DataDict as _DataDict
+    from aiida.orm.nodes.data.container import DataList as _DataList
+
+    bare = _without_marks(annotation)
+    origin = t.get_origin(bare)
+    arguments = t.get_args(bare)
+    if origin is list and len(arguments) == 1:
+        return shape_for_annotation(arguments[0])
+    if origin is dict and len(arguments) == 2 and arguments[0] is str:
+        return shape_for_annotation(arguments[1])
+    if origin in (_DataList, _DataDict) and len(arguments) == 1:
+        return shape_for_annotation(arguments[0])
+    if origin is _DataDict and len(arguments) == 2 and arguments[0] is str:
+        # Tolerate a two-argument spelling; the container holds one member kind.
+        return shape_for_annotation(arguments[1])
+    return None
+
+
+def _container_types(annotation: t.Any) -> tuple[type, ...] | None:
+    """Return the container kind for typed collections, including `DataList`/`DataDict`."""
+    from aiida.orm.nodes.data.container import DataDict as _DataDict
+    from aiida.orm.nodes.data.container import DataList as _DataList
+
+    bare = _without_marks(annotation)
+    origin = t.get_origin(bare)
+    if origin is list:
+        return (list,)
+    if origin is dict:
+        return (dict,)
+    if origin is _DataList:
+        return (_DataList,)
+    if origin is _DataDict:
+        return (_DataDict,)
+    return None
+
+
 def shape_for_annotation(
     annotation: object,
     *,
@@ -313,8 +359,10 @@ def shape_for_annotation(
     annotation = _expanded_annotation(annotation)
     fields = _fields_of(annotation)
     if fields is None:
+        inferred = _infer_runtime_types(annotation) or _container_types(annotation)
         return LeafPortDeclaration(
-            types=_infer_runtime_types(annotation) or None,
+            types=inferred or None,
+            element=_element_shape(annotation),
             required=required,
             default=default,
             help=resolved_help,
@@ -385,6 +433,8 @@ def dump_shape(shape: PortDeclaration, *, defaults: bool = True) -> dict[str, t.
         )
         if shape.mutable:
             result['mutable'] = True
+        if shape.element is not None:
+            result['element'] = dump_shape(shape.element, defaults=defaults)
     elif isinstance(shape, PortNamespaceDeclaration):
         result.update(
             kind='namespace', fields={name: dump_shape(field, defaults=defaults) for name, field in shape.fields}
@@ -409,11 +459,13 @@ def load_shape(data: Mapping[str, t.Any]) -> PortDeclaration:
         if not isinstance(mutable, bool):
             msg = 'shape declarations require a boolean mutable flag.'
             raise GraphTypeCheckError(msg)
+        element_data = data.get('element')
         return LeafPortDeclaration(
             mutable=mutable,
             types=None
             if types is None
             else tuple(type(None) if kind is None else get_object_loader().load_object(kind) for kind in types),
+            element=load_shape(element_data) if element_data is not None else None,
             required=required,
             help=help,
             default=default,

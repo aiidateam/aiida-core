@@ -344,7 +344,7 @@ def nested_early_return(value: int, flag: bool, flip: bool) -> int:
 # rejected at lowering: `return` inside a loop body is not supported yet.
 @graph
 def loop_return(value: int, flag: bool) -> int:
-    """Return from a loop body; bind a result and return after the loop instead."""
+    """Return the running total from a loop body; the fallback returns it after the loop."""
     total = add(x=value, y=1)
     while is_positive(value=total):
         if flag:

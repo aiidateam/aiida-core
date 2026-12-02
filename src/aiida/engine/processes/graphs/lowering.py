@@ -2969,6 +2969,12 @@ def _collect_walrus(state: _LoweringState, node: ast.expr, collected: list[tuple
     if isinstance(node, ast.NamedExpr):
         node.value = _collect_walrus(state, node.value, collected)
         target = _walrus_target(node)
+        if target == '_':
+            msg = (
+                '`_` discards a value instead of binding it, so it cannot carry an assignment expression; '
+                + 'bind the value to a name instead'
+            )
+            _reject(state, node=node, reason=msg)
         collected.append((target, node.value))
         replacement = ast.Name(id=target, ctx=ast.Load())
         ast.copy_location(replacement, node)
@@ -3077,6 +3083,12 @@ def _lower_named_expr(state: _LoweringState, node: ast.NamedExpr) -> _Reference:
     evaluation order; the target itself always binds fresh, like a first assignment.
     """
     target = _walrus_target(node)
+    if target == '_':
+        msg = (
+            '`_` discards a value instead of binding it, so it cannot carry an assignment expression; '
+            + 'bind the value to a name instead'
+        )
+        _reject(state, node=node, reason=msg)
     value = _hoist_walrus(state, node.value)
     binding = ast.Assign(targets=[ast.Name(id=target, ctx=ast.Store())], value=value)
     ast.copy_location(binding, node)
@@ -3922,7 +3934,10 @@ def _lower_loop(
     if _find_loop_return(body, into_loops=False) is not None:
         found = _find_loop_return(body, into_loops=False)
         assert found is not None
-        msg = '`return` inside a loop body is not supported yet; bind a result and return after the loop instead'
+        msg = (
+            '`return` from a loop needs the loop at the top level to lead directly to one final `return` of a name; '
+            + 'bind a result and return after the loop instead'
+        )
         _reject(state, node=found, reason=msg)
     brk: str | None
     cont: str | None
@@ -4603,14 +4618,226 @@ def _bind_arm_returns(state: _LoweringState, arm: list[ast.stmt], ret: str) -> l
     return [nested]
 
 
+def _loop_return_value(state: _LoweringState, node: ast.Return) -> ast.expr:
+    """Return one loop-`return` value, rejecting bare and mapping returns like branch arms."""
+    if node.value is None:
+        msg = (
+            'graphs only pass along existing nodes, so a bare return with no value names nothing; '
+            + 'return must use task outputs, graph inputs, or mappings of them'
+        )
+        _reject(state, node=node, reason=msg)
+    assert node.value is not None
+    if isinstance(node.value, ast.Dict):
+        msg = (
+            'a loop `return` names one value per exit, so a mapping would hide which is which; '
+            + 'bind the fields first and return the mapping once at the end instead'
+        )
+        _reject(state, node=node.value, reason=msg)
+    return node.value
+
+
+def _loop_needs_test_bind(test: ast.expr) -> bool:
+    """Return whether a loop-return test would place work each time it lowers."""
+    return isinstance(test, ast.Call) or _is_computed_bool(test) or _is_ifexp(test)
+
+
+def _loop_return_bind(ret: str, value: ast.expr) -> ast.Assign:
+    """Build one `ret = value` binding for a loop-return exit."""
+    binding = ast.Assign(targets=[ast.Name(id=ret, ctx=ast.Store())], value=value)
+    ast.copy_location(binding, value)
+    ast.copy_location(binding.targets[0], value)
+    ast.fix_missing_locations(binding)
+    return binding
+
+
+def _loop_return_probe(test: ast.expr, testbind: str) -> tuple[ast.expr, ast.Assign | None]:
+    """Return a repeatable probe for a loop-return test, plus its one-time binding if needed.
+
+    Plain wires and branch-kind tests lower without placing work, so every guard
+    may read them directly. Anything else binds once up front, and the guards
+    share the bound wire instead of running the test three times.
+    """
+    if not _loop_needs_test_bind(test):
+        return test, None
+    binding = _loop_return_bind(testbind, test)
+    probe = ast.Name(id=testbind, ctx=ast.Load())
+    ast.copy_location(probe, test)
+    return probe, binding
+
+
+def _loop_return_exit(
+    state: _LoweringState, anchor: ast.AST, value: ast.expr, ret: str, returned: str, test: ast.expr | None
+) -> list[ast.stmt]:
+    """Build the statements exiting a loop with `value`: bind it, flag it, and break.
+
+    A direct `return` exits unconditionally; an `if` arm exits under copies of its
+    test, leaving later siblings to the break flag like any other jump.
+    """
+    bind = _loop_return_bind(ret, value)
+    flag = _loop_return_bind(returned, ast.Constant(value=True))
+    done = ast.Break()
+    for node in (bind, flag, done):
+        ast.copy_location(node, anchor)
+        ast.fix_missing_locations(node)
+    if test is None:
+        return [bind, flag, done]
+    exits: list[ast.stmt] = []
+    for template in (bind, flag, done):
+        guarded = ast.If(test=copy.deepcopy(test), body=[template], orelse=[])
+        ast.copy_location(guarded, anchor)
+        ast.copy_location(guarded.test, test)
+        ast.fix_missing_locations(guarded)
+        exits.append(guarded)
+    return exits
+
+
+def _desugar_loop_body_returns(
+    state: _LoweringState, body: list[ast.stmt], ret: str, returned: str, testbind: str
+) -> list[ast.stmt]:
+    """Rewrite `return` sites in one loop body to bindings plus a break.
+
+    A direct `return X` binds the return wire, sets the flag, and breaks. An `if`
+    whose taken arm returns does the same under copies of its test, keeping any
+    `else` work on the non-return path; an `if` returning on both sides binds each
+    side before flagging and breaking unconditionally. A return in the `else` arm
+    alone asks the author to test the exit first, and anything nested deeper keeps
+    the loop-return rejection, mirroring the branch-arm rules. Tests that would
+    place work bind once through `testbind` instead of running per guard.
+    """
+    out: list[ast.stmt] = []
+    for statement in body:
+        if isinstance(statement, ast.Return):
+            value = _loop_return_value(state, statement)
+            out.extend(_loop_return_exit(state, statement, value, ret, returned, test=None))
+            continue
+        if not isinstance(statement, ast.If):
+            out.append(statement)
+            continue
+        taken = statement.body
+        skipped = statement.orelse
+        takes = len(taken) == 1 and isinstance(taken[0], ast.Return)
+        skips = len(skipped) == 1 and isinstance(skipped[0], ast.Return)
+        if skips and not takes:
+            msg = (
+                'only the taken arm of an `if` can return from a loop; '
+                + 'test the exit first instead, like `if done: return ...`'
+            )
+            _reject(state, node=statement, reason=msg)
+        if (_holds_branch_return(taken) and not takes) or (_holds_branch_return(skipped) and not skips):
+            msg = (
+                'a `return` in a loop must sit directly in the body or in one `if` arm of the body; '
+                + 'flatten the test to the loop body instead'
+            )
+            _reject(state, node=statement, reason=msg)
+        if not takes:
+            out.append(statement)
+            continue
+        assert isinstance(taken[0], ast.Return)
+        first = _loop_return_value(state, taken[0])
+        if skips:
+            assert isinstance(skipped[0], ast.Return)
+            second = _loop_return_value(state, skipped[0])
+            pick = ast.If(
+                test=statement.test,
+                body=[_loop_return_bind(ret, first)],
+                orelse=[_loop_return_bind(ret, second)],
+            )
+            ast.copy_location(pick, statement)
+            ast.fix_missing_locations(pick)
+            out.append(pick)
+            flag = _loop_return_bind(returned, ast.Constant(value=True))
+            done = ast.Break()
+            for node in (flag, done):
+                ast.copy_location(node, statement)
+                ast.fix_missing_locations(node)
+            out.extend([flag, done])
+            continue
+        probe, binding = _loop_return_probe(statement.test, testbind)
+        if binding is not None:
+            out.append(binding)
+        guard = _loop_return_exit(state, statement, first, ret, returned, test=probe)
+        if skipped:
+            guard[0] = ast.If(test=probe, body=[_loop_return_bind(ret, first)], orelse=skipped)
+            ast.copy_location(guard[0], statement)
+            ast.fix_missing_locations(guard[0])
+        out.extend(guard)
+    return out
+
+
+def _desugar_loop_return(
+    state: _LoweringState, statements: list[ast.stmt], index: int
+) -> list[ast.stmt] | None:
+    """Rewrite a top-level loop-with-returns plus its fallback return, or return `None`.
+
+    `while`/`for` bodies holding `return` sites, followed by exactly one final
+    `return` of a plain name, become a pre-bound return wire and flag, the loop
+    with its exits rewritten to bindings plus `break`, and a post-loop branch
+    selecting the early value or the fallback. Anything else around the loop —
+    an `else`, trailing work, or a fallback that is not a plain name — keeps the
+    loop-return rejection.
+    """
+    loop = statements[index]
+    assert isinstance(loop, (ast.While, ast.For, ast.AsyncFor))
+    if loop.orelse:
+        return None
+    trailer = statements[index + 1 :]
+    if len(trailer) != 1 or not isinstance(trailer[0], ast.Return):
+        return None
+    fallback = trailer[0].value
+    if not isinstance(fallback, ast.Name):
+        msg = (
+            'a `return` from a loop falls back to one wire, so the final `return` must be a plain name; '
+            + 'bind the fallback to a name instead'
+        )
+        _reject(state, node=trailer[0], reason=msg)
+    assert isinstance(fallback, ast.Name)
+    taken = _assigned_names(statements)
+
+    def fresh(base: str) -> str:
+        name = base
+        count = 2
+        while name in taken:
+            name = f'{base}_{count}'
+            count += 1
+        taken.add(name)
+        return name
+
+    ret = fresh('loop_return')
+    returned = fresh('loop_returned')
+    result = fresh('loop_result')
+    testbind = fresh('loop_test')
+    body = _desugar_loop_body_returns(state, list(loop.body), ret, returned, testbind)
+    loop.body = body
+    select = ast.If(
+        test=ast.Name(id=returned, ctx=ast.Load()),
+        body=[_loop_return_bind(result, ast.Name(id=ret, ctx=ast.Load()))],
+        orelse=[_loop_return_bind(result, copy.deepcopy(fallback))],
+    )
+    ast.copy_location(select, loop)
+    ast.copy_location(select.test, loop)
+    ast.fix_missing_locations(select)
+    pre_return = _loop_return_bind(ret, fallback)
+    pre_flag = _loop_return_bind(returned, ast.Constant(value=False))
+    ast.copy_location(pre_flag, loop)
+    ast.fix_missing_locations(pre_flag)
+    final = ast.Return(value=ast.Name(id=result, ctx=ast.Load()))
+    ast.copy_location(final, trailer[0])
+    ast.fix_missing_locations(final)
+    return [pre_return, pre_flag, loop, select, final]
+
+
 def _desugar_early_returns(state: _LoweringState, statements: list[ast.stmt], ret: str) -> list[ast.stmt]:
-    """Rewrite top-level branch-arm early returns to bindings of one return wire.
+    """Rewrite top-level early returns to bindings, in branches and loops.
 
     An `if` whose taken arm returns (or every arm returns) binds the shared wire
     instead, and a single following `return` joins it as the other side; the caller
-    appends the final `return` of the wire. Anything else around a return — code
-    after it, longer trails, or returns nested any deeper — keeps its rejection,
-    since branch arms hold one statement and loops exit through their condition.
+    appends the final `return` of the wire. A top-level `while` or `for` holding
+    `return` sites, leading directly to one final `return` of a name, binds a
+    return wire and flag, exits through `break`, and selects the early value or
+    the fallback afterwards. Anything else around a return — code after it,
+    longer trails, returns nested any deeper, or loops that do not lead straight
+    to the final return — keeps its rejection, since branch arms hold one
+    statement and loops exit through their condition.
     """
     out: list[ast.stmt] = []
     index = 0
@@ -4627,13 +4854,17 @@ def _desugar_early_returns(state: _LoweringState, statements: list[ast.stmt], re
                 isinstance(statement, (ast.While, ast.For, ast.AsyncFor))
                 and _find_loop_return(statement.body, into_loops=False) is not None
             ):
-                found = _find_loop_return(statement.body, into_loops=False)
-                assert found is not None
-                msg = (
-                    '`return` inside a loop body is not supported yet; '
-                    + 'bind a result and return after the loop instead'
-                )
-                _reject(state, node=found, reason=msg)
+                desugared = _desugar_loop_return(state, statements, index)
+                if desugared is None:
+                    found = _find_loop_return(statement.body, into_loops=False)
+                    assert found is not None
+                    msg = (
+                        '`return` from a loop needs the loop to lead directly to one final `return` of a name; '
+                        + 'bind a result and return after the loop instead'
+                    )
+                    _reject(state, node=found, reason=msg)
+                out.extend(desugared)
+                return out
             out.append(statement)
             index += 1
             continue

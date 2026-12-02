@@ -9,6 +9,13 @@ The binding places like an assignment on its own line just before the enclosing 
 A `while` test rebinds its names every pass; bindings on paths that may not run (skipped `and`/`or` sides, conditional arms, per-item comprehension code, branch arms) stay local to that path.
 `:=` always introduces a fresh name and never rebinds: reuse `=` for the loop-carried update.
 
+### Graph early returns from loops
+
+A `while` or `for` body may `return` when the loop leads directly to one final `return` of a plain name.
+The exiting `return` may sit directly in the body or in the taken arm of one body-level `if`; it binds the return wire, sets a flag, and breaks, and a branch after the loop selects the early value or the fallback.
+Nothing may sit between the loop and the final `return`, and the fallback must stay a plain wire.
+The flag checkpoints as ordinary loop state, so a restart resumes behind the exit like behind a `break`.
+
 ### Graph postfix call modifiers
 
 Graph calls accept postfix modifiers: `add(...).alias('scf')` names a placement explicitly instead of numbering it, and `value, error = divide(...).catch()` captures both arms of a declared failure explicitly.

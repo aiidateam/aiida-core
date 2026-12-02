@@ -204,6 +204,18 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
         pytest.param(loops.countdown_call, {'value': 3}, {'result': 0}, id='loop-call'),
         pytest.param(loops.countdown_call, {'value': -2}, {'result': -2}, id='loop-call-zero'),
         pytest.param(loops.namespaced_loop, {'value': 3}, {'result': 0}, id='loop-namespaced'),
+        pytest.param(branches.loop_return, {'value': 2, 'flag': True}, {'result': 3}, id='loop-return-taken'),
+        pytest.param(branches.loop_return, {'value': 2, 'flag': False}, {'result': 0}, id='loop-return-drained'),
+        pytest.param(loops.loop_return_direct, {'value': 3}, {'result': 2}, id='loop-return-direct'),
+        pytest.param(loops.loop_return_direct, {'value': 0}, {'result': 0}, id='loop-return-direct-skipped'),
+        pytest.param(loops.loop_return_both, {'value': 2, 'flag': True}, {'result': 3}, id='loop-return-both-taken'),
+        pytest.param(loops.loop_return_both, {'value': 2, 'flag': False}, {'result': 2}, id='loop-return-both-else'),
+        pytest.param(
+            loops.loop_return_for, {'values': [5, 6], 'fallback': -1}, {'result': 5}, id='loop-return-for-first'
+        ),
+        pytest.param(
+            loops.loop_return_for, {'values': [], 'fallback': -1}, {'result': -1}, id='loop-return-for-empty'
+        ),
         pytest.param(branches.field_select_arm, {'value': 2, 'flag': True}, {'result': 5}, id='branch-field-true'),
         pytest.param(branches.field_select_arm, {'value': 2, 'flag': False}, {'result': 6}, id='branch-field-false'),
         pytest.param(branches.forward_pair, {'value': 2}, {'result': 11}, id='branch-namespace-forward'),

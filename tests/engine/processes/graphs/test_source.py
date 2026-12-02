@@ -247,9 +247,14 @@ def test_defaulted_none_falls_back_to_default() -> None:
         pytest.param(branches.dead_after_return, 'never runs', id='dead-after-return'),
         pytest.param(branches.early_return_trailing, 'one following `return`', id='early-return-trailing'),
         pytest.param(branches.nested_early_return, 'end its branch arm directly', id='nested-early-return'),
-        pytest.param(branches.loop_return, 'not supported yet', id='loop-return'),
         pytest.param(branches.boolean_condition, 'must be boolean', id='boolop'),
-        pytest.param(branches.walrus_condition, 'on its own line', id='walrus'),
+        pytest.param(branches.walrus_condition, 'discards a value', id='walrus'),
+        pytest.param(loops.loop_return_trailing, 'lead directly', id='loop-return-trailing'),
+        pytest.param(loops.loop_return_call_fallback, 'plain name', id='loop-return-call-fallback'),
+        pytest.param(loops.loop_return_nested, 'flatten the test', id='loop-return-nested'),
+        pytest.param(loops.loop_return_else_only, 'test the exit first', id='loop-return-else-only'),
+        pytest.param(loops.loop_return_nested_loop, 'lead directly', id='loop-return-nested-loop'),
+        pytest.param(loops.loop_return_mapping, 'bind the fields first', id='loop-return-mapping'),
     ],
 )
 def test_rejected_source_syntax_fails_during_build(declaration: GraphHandle, message: str) -> None:

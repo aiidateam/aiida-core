@@ -521,3 +521,102 @@ def while_else(value: int, condition: bool) -> int:
     else:
         total = add(x=total, y=1)
     return total
+
+
+@graph
+def loop_return_direct(value: int) -> int:
+    """Return the decremented total straight from the loop body."""
+    total = value
+    while is_positive(value=total):
+        total = decrement(value=total)
+        return total
+    return total
+
+
+@graph
+def loop_return_both(value: int, flag: bool) -> int:
+    """Return from either arm of a body-level branch."""
+    total = add(x=value, y=1)
+    while is_positive(value=total):
+        if flag:
+            return total
+        else:
+            return decrement(value=total)
+    return total
+
+
+@graph
+def loop_return_for(values: list[int], fallback: int) -> int:
+    """Return the first element straight from a `for` body."""
+    for item in values:
+        return item
+    return fallback
+
+
+# rejected at lowering: a `return` from a loop needs the loop to lead directly to one final `return`.
+@graph
+def loop_return_trailing(value: int) -> int:
+    """Return from a loop with work still to do; lead straight to the final `return` instead."""
+    total = value
+    while is_positive(value=total):
+        return total
+    total = add(x=total, y=1)
+    return total
+
+
+# rejected at lowering: a `return` from a loop falls back to one wire.
+@graph
+def loop_return_call_fallback(value: int) -> int:
+    """Return from a loop onto a call; bind the fallback to a name instead."""
+    total = value
+    while is_positive(value=total):
+        return total
+    return add(x=total, y=1)
+
+
+# rejected at lowering: a `return` in a loop must sit directly in the body or in one `if` arm.
+@graph
+def loop_return_nested(value: int, flag: bool) -> int:
+    """Return from a nested arm; flatten the test to the loop body instead."""
+    total = value
+    while is_positive(value=total):
+        if flag:
+            if is_positive(value=total):
+                return total
+        total = decrement(value=total)
+    return total
+
+
+# rejected at lowering: only the taken arm of an `if` can return from a loop.
+@graph
+def loop_return_else_only(value: int, flag: bool) -> int:
+    """Return from the `else` arm; test the exit first instead."""
+    total = value
+    while is_positive(value=total):
+        if flag:
+            total = decrement(value=total)
+        else:
+            return total
+    return total
+
+
+# rejected at lowering: a `return` from a loop needs the loop to lead directly to one final `return`.
+@graph
+def loop_return_nested_loop(value: int) -> int:
+    """Return across a nested loop boundary; return from the innermost loop instead."""
+    total = value
+    while is_positive(value=total):
+        while is_positive(value=total):
+            return total
+        total = decrement(value=total)
+    return total
+
+
+# rejected at lowering: a loop `return` names one value per exit.
+@graph
+def loop_return_mapping(value: int) -> int:
+    """Return a mapping from a loop; bind the fields first instead."""
+    total = value
+    while is_positive(value=total):
+        return {'total': total}
+    return total

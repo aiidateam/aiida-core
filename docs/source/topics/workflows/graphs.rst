@@ -688,8 +688,23 @@ A branch arm may end with ``return`` to exit the graph early, instead of binding
             return add(x=x, y=1)
         return add(x=x, y=2)
 
+.. code:: python
+
+    @graph
+    def find_positive(value: int, stop: bool) -> int:
+        total = add(x=value, y=1)
+        while is_positive(value=total):
+            if stop:
+                return total
+            total = decrement(value=total)
+        return total
+
+The exiting ``return`` may sit directly in the loop body or in the taken arm of one body-level ``if`` (on both sides, or with ``else`` work kept on the non-return path); it binds the return wire, sets a flag, and breaks, and a branch after the loop selects the early value or the fallback. The fallback ``return`` must be a plain name, and nothing may sit between the loop and the final ``return``. The flag checkpoints as ordinary loop state, so a restart resumes behind the exit like behind a ``break``. Returns nested any deeper, in an ``else`` arm alone, or in a loop that is not top level keep their rejection.
+
 The taken arm (or every arm, down an ``elif`` chain) binds one shared return wire behind the scenes, so the other side still returns once: test the exit in the taken arm, with a single ``return`` after the ``if`` for the other side, or return from every arm.
-Anything around a return — code after it, longer trails, mappings, or returns inside loops — keeps its rejection: bind a result and return after the loop instead.
+Anything else around a return — code after it, longer trails, mappings, or returns nested any deeper — keeps its rejection.
+
+A loop body may also end in ``return`` when the loop leads directly to one final ``return`` of a name, exiting the whole graph early:
 
 Explicit ordering
 -----------------

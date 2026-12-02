@@ -61,6 +61,7 @@ The graph body supports:
 * ``.key`` or ``['key']`` to select an output of a multi-output call or a field of a namespace input; ``.result`` on a single-output call is optional.
 * ``a, b = task(...)`` to bind every output of a multi-output call, in declaration order, outside branches; ``while`` and ``for`` bodies rebind unpacked names the same way.
 * ``x += 1`` (and ``-=``, ``*=``, ``//=``, ``%=``, ``/=``) to rebind a name bound before an ``if`` arm or ``while`` body through the supported inline arithmetic; straight-line names still bind once, and collection members never mutate in place.
+* ``(seen := task(...))`` to bind a wire with an assignment expression wherever the value runs unconditionally: on its own line, in a call argument, or in an ``if`` or ``while`` test; the name reads like any other wire afterwards, and a ``while`` test rebinds it every pass. Bindings on paths that may not run (skipped ``and``/``or`` sides, conditional arms, per-item comprehension code, branch arms) stay local to that path, so later lines cannot read a possibly unbound wire; ``:=`` always introduces a fresh name and never rebinds.
 * Calls through an imported module, such as ``my_module.add(...)``.
 * ``dict`` literals with string keys as arguments: for namespace ports, such as ``nodes={'text': text}``, and for ``dict`` ports when every value is a literal.
 * ``**bundle`` to spread a namespace-typed name across the ports of a call, see :ref:`topics:workflows:graphs:spreading`.
@@ -72,7 +73,7 @@ The graph body supports:
 * A docstring as the first statement.
 
 Every call is assigned to a name, including calls to tasks without outputs; ``return`` and the tests of ``if`` and ``while`` also take inline arithmetic, ordering comparisons, and calls directly.
-Each name is bound once; only ``if`` arms and ``while``/``for`` bodies rebind names bound before them, with plain or augmented (``+=`` and friends) assignment.
+Each name is bound once; only ``if`` arms and ``while``/``for`` bodies rebind names bound before them, with plain or augmented (``+=`` and friends) assignment. An assignment expression (``:=``) instead always binds a fresh name where it runs: it places like an assignment on its own line just before the enclosing statement, so the rest of that scope reads it as a wire.
 Any other construct raises a ``GraphLanguageError`` naming its source line when the intermediate representation is built.
 For example, an inline ordering comparison in an ``if`` condition just runs:
 

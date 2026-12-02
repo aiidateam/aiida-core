@@ -104,7 +104,10 @@ _VALUE_REJECTIONS: dict[tuple[type[ast.expr], ...], str] = {
         + 'put this check in a task and use its result instead'
     ),
     (ast.IfExp,): 'an inline conditional evaluates Python instead of branching; write this as if and else instead',
-    (ast.NamedExpr,): 'bindings must stay visible as wires; give it a name on its own line before the if instead',
+    (ast.NamedExpr,): (
+        '`:=` binds a wire where it runs, so it cannot sit inside an inline calculation; '
+        + 'bind the value on its own line first instead'
+    ),
     (ast.Subscript,): (
         'untyped subscripts cannot select statically; '
         + 'index a typed `list[T]`/`dict[str, T]`/`str` wire or slice it inline instead'
@@ -2928,6 +2931,182 @@ def _capture_wire(captures: dict[str, _Reference], reference: _Reference) -> str
     return placeholder
 
 
+def _walrus_target(node: ast.NamedExpr) -> str:
+    """Return the plain name an assignment expression binds."""
+    assert isinstance(node.target, ast.Name)
+    return node.target.id
+
+
+def _contains_walrus(node: ast.AST) -> bool:
+    """Return whether `node` holds an assignment expression."""
+    return any(isinstance(child, ast.NamedExpr) for child in ast.walk(node))
+
+
+def _reject_conditional_walrus(state: _LoweringState, node: ast.expr, *, where: str) -> None:
+    """Reject an assignment expression that may never run, naming where it sits.
+
+    Skipped boolean sides, conditional arms, and per-item comprehension code bind
+    only when that path runs, so no later statement may read the name. Failing here
+    keeps the wire from leaking as possibly unbound.
+    """
+    for child in ast.walk(node):
+        if isinstance(child, ast.NamedExpr):
+            msg = (
+                f'`:=` {where} only binds when that path runs, so later lines cannot read it; '
+                + 'bind the value on its own line before this statement instead'
+            )
+            _reject(state, node=child, reason=msg)
+
+
+def _collect_walrus(state: _LoweringState, node: ast.expr, collected: list[tuple[str, ast.expr]]) -> ast.expr:
+    """Rewrite unconditional `:=` bindings out of `node`, collecting them in evaluation order.
+
+    Each collected entry pairs the target name with its already rewritten value, so
+    placing the entries in order evaluates exactly what the enclosing statement would.
+    Conditional positions never bind: they fail above instead of leaking a possibly
+    unbound wire.
+    """
+    if isinstance(node, ast.NamedExpr):
+        node.value = _collect_walrus(state, node.value, collected)
+        target = _walrus_target(node)
+        collected.append((target, node.value))
+        replacement = ast.Name(id=target, ctx=ast.Load())
+        ast.copy_location(replacement, node)
+        return replacement
+    if isinstance(node, ast.BoolOp):
+        node.values[0] = _collect_walrus(state, node.values[0], collected)
+        for skipped in node.values[1:]:
+            _reject_conditional_walrus(state, skipped, where='on the skipped side of `and`/`or`')
+        return node
+    if isinstance(node, ast.IfExp):
+        node.test = _collect_walrus(state, node.test, collected)
+        _reject_conditional_walrus(state, node.body, where='in a conditional arm')
+        _reject_conditional_walrus(state, node.orelse, where='in a conditional arm')
+        return node
+    if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+        for generator in node.generators:
+            generator.iter = _collect_walrus(state, generator.iter, collected)
+            for condition in generator.ifs:
+                _reject_conditional_walrus(state, condition, where='in a comprehension filter')
+        _reject_conditional_walrus(state, node.elt, where='in a comprehension element')
+        return node
+    if isinstance(node, ast.DictComp):
+        for generator in node.generators:
+            generator.iter = _collect_walrus(state, generator.iter, collected)
+            for condition in generator.ifs:
+                _reject_conditional_walrus(state, condition, where='in a comprehension filter')
+        _reject_conditional_walrus(state, node.key, where='in a comprehension element')
+        _reject_conditional_walrus(state, node.value, where='in a comprehension element')
+        return node
+    if isinstance(node, ast.Call):
+        node.func = _collect_walrus(state, node.func, collected)
+        node.args = [_collect_walrus(state, arg, collected) for arg in node.args]
+        for keyword in node.keywords:
+            keyword.value = _collect_walrus(state, keyword.value, collected)
+        return node
+    if isinstance(node, ast.Compare):
+        node.left = _collect_walrus(state, node.left, collected)
+        node.comparators = [_collect_walrus(state, comparator, collected) for comparator in node.comparators]
+        return node
+    if isinstance(node, ast.BinOp):
+        node.left = _collect_walrus(state, node.left, collected)
+        node.right = _collect_walrus(state, node.right, collected)
+        return node
+    if isinstance(node, ast.UnaryOp):
+        node.operand = _collect_walrus(state, node.operand, collected)
+        return node
+    if isinstance(node, ast.Attribute):
+        node.value = _collect_walrus(state, node.value, collected)
+        return node
+    if isinstance(node, ast.Subscript):
+        node.value = _collect_walrus(state, node.value, collected)
+        node.slice = _collect_walrus(state, node.slice, collected)
+        return node
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        node.elts = [_collect_walrus(state, elt, collected) for elt in node.elts]
+        return node
+    if isinstance(node, ast.Starred):
+        node.value = _collect_walrus(state, node.value, collected)
+        return node
+    if isinstance(node, ast.Dict):
+        node.keys = [_collect_walrus(state, key, collected) if key is not None else None for key in node.keys]
+        node.values = [_collect_walrus(state, value, collected) for value in node.values]
+        return node
+    if isinstance(node, ast.JoinedStr):
+        node.values = [_collect_walrus(state, value, collected) for value in node.values]
+        return node
+    if isinstance(node, ast.FormattedValue):
+        node.value = _collect_walrus(state, node.value, collected)
+        if node.format_spec is not None:
+            walked = _collect_walrus(state, node.format_spec, collected)
+            assert isinstance(walked, ast.JoinedStr)
+            node.format_spec = walked
+        return node
+    return node
+
+
+def _place_walrus_binds(state: _LoweringState, collected: list[tuple[str, ast.expr]]) -> None:
+    """Lower collected `:=` bindings in evaluation order, like assignments on their own lines."""
+    for name, value in collected:
+        binding = ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=value)
+        ast.copy_location(binding, value)
+        ast.copy_location(binding.targets[0], value)
+        ast.fix_missing_locations(binding)
+        _lower_assignment(state, binding)
+
+
+def _hoist_walrus(state: _LoweringState, expression: ast.expr) -> ast.expr:
+    """Bind unconditionally evaluated `:=` targets, returning the rewritten expression.
+
+    Each binding places exactly as an assignment on its own line just before the
+    enclosing statement, so later statements read the name as an ordinary wire.
+    A binding always introduces a fresh name in its scope: rebinding stays spelled
+    with plain `=`. Names bound on paths that may not run never surface here;
+    those fail with their own diagnostic instead of leaking a possibly unbound wire.
+    """
+    collected: list[tuple[str, ast.expr]] = []
+    rewritten = _collect_walrus(state, expression, collected)
+    _place_walrus_binds(state, collected)
+    return rewritten
+
+
+def _lower_named_expr(state: _LoweringState, node: ast.NamedExpr) -> _Reference:
+    """Bind one `:=` target where it runs and return its wire.
+
+    The value first sheds its own nested bindings, so every name places in
+    evaluation order; the target itself always binds fresh, like a first assignment.
+    """
+    target = _walrus_target(node)
+    value = _hoist_walrus(state, node.value)
+    binding = ast.Assign(targets=[ast.Name(id=target, ctx=ast.Store())], value=value)
+    ast.copy_location(binding, node)
+    ast.copy_location(binding.targets[0], node.target)
+    ast.fix_missing_locations(binding)
+    _lower_assignment(state, binding)
+    return state.names[target]
+
+
+def _hoist_loop_test(state: _LoweringState, test: ast.expr) -> tuple[ast.expr, list[ast.stmt]]:
+    """Bind `while`-test `:=` targets once, returning the rewritten test and per-pass refreshes.
+
+    The test re-evaluates every pass, so each binding refreshes alongside the loop's
+    own condition update, unguarded by jump flags. The refreshes are plain assignments,
+    so they rebind the carried loop state like a hand-written update.
+    """
+    collected: list[tuple[str, ast.expr]] = []
+    rewritten = _collect_walrus(state, test, collected)
+    copies = [(name, copy.deepcopy(value)) for name, value in collected]
+    _place_walrus_binds(state, collected)
+    refreshes: list[ast.stmt] = []
+    for name, value in copies:
+        refresh = ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=value)
+        ast.copy_location(refresh, test)
+        ast.copy_location(refresh.targets[0], test)
+        ast.fix_missing_locations(refresh)
+        refreshes.append(refresh)
+    return rewritten, refreshes
+
+
 def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: bool = False) -> str:
     """Bind a call result or an existing reference to assignment targets."""
     if isinstance(statement, ast.AnnAssign):
@@ -2974,7 +3153,7 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
                 + 'assign each result a new name instead of reusing one'
             )
             _reject(state, node=statement, reason=msg)
-    value = statement.value
+    value = _hoist_walrus(state, statement.value)
     if isinstance(value, ast.Call) and _is_partial_call(state, value):
         if len(names) != 1:
             msg = (
@@ -2984,48 +3163,48 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
             _reject(state, node=statement, reason=msg)
         _bind_partial(state, name=names[0], node=value)
         return names[0]
-    if _is_lower_call(statement.value):
-        assert isinstance(statement.value, ast.Call)
-        ref = _materialize_builtin(state, statement.value, kind=str)
-    elif _is_startswith_call(statement.value):
-        assert isinstance(statement.value, ast.Call)
-        ref = _materialize_builtin(state, statement.value, kind=bool)
-    elif _is_len_call(statement.value):
-        assert isinstance(statement.value, ast.Call)
-        ref = _materialize_builtin(state, statement.value, kind=int)
-    elif _is_abs_call(statement.value):
-        assert isinstance(statement.value, ast.Call)
-        ref = _materialize_builtin(state, statement.value, kind=int)
-    elif _is_sum_call(statement.value):
-        assert isinstance(statement.value, ast.Call)
+    if _is_lower_call(value):
+        assert isinstance(value, ast.Call)
+        ref = _materialize_builtin(state, value, kind=str)
+    elif _is_startswith_call(value):
+        assert isinstance(value, ast.Call)
+        ref = _materialize_builtin(state, value, kind=bool)
+    elif _is_len_call(value):
+        assert isinstance(value, ast.Call)
+        ref = _materialize_builtin(state, value, kind=int)
+    elif _is_abs_call(value):
+        assert isinstance(value, ast.Call)
+        ref = _materialize_builtin(state, value, kind=int)
+    elif _is_sum_call(value):
+        assert isinstance(value, ast.Call)
         captures_sum: dict[str, _Reference] = {}
-        expression_sum, kind_sum = _lower_sum_call(state, statement.value, None, captures_sum)
+        expression_sum, kind_sum = _lower_sum_call(state, value, None, captures_sum)
         ref = _place_expression(state, expression=expression_sum, captures=captures_sum, kind=kind_sum)
-    elif _is_bytes_call(statement.value):
-        assert isinstance(statement.value, ast.Call)
+    elif _is_bytes_call(value):
+        assert isinstance(value, ast.Call)
         captures_bytes: dict[str, _Reference] = {}
-        expression_bytes, _ = _lower_bytes_call(state, statement.value, None, captures_bytes)
+        expression_bytes, _ = _lower_bytes_call(state, value, None, captures_bytes)
         ref = _place_expression(state, expression=expression_bytes, captures=captures_bytes, kind=bytes)
-    elif isinstance(statement.value, ast.Call):
-        ref = _lower_call(state, expression=statement.value)
-    elif _is_arithmetic(statement.value):
-        ref = _materialize_inline_expression(state, statement.value)
-    elif _is_bool_expr(statement.value):
-        ref = _materialize_bool_expr(state, statement.value)
-    elif _is_ifexp(statement.value):
-        assert isinstance(statement.value, ast.IfExp)
-        ref = _lower_ifexp(state, statement.value)
-    elif _is_dictcomp(statement.value):
-        assert isinstance(statement.value, ast.DictComp)
-        ref = _materialize_dictcomp(state, statement.value)
-    elif _is_comprehension(statement.value):
-        assert isinstance(statement.value, ast.ListComp)
-        ref = _materialize_comprehension(state, statement.value)
-    elif _is_fstring(statement.value):
-        assert isinstance(statement.value, ast.JoinedStr)
-        ref = _materialize_fstring(state, statement.value)
+    elif isinstance(value, ast.Call):
+        ref = _lower_call(state, expression=value)
+    elif _is_arithmetic(value):
+        ref = _materialize_inline_expression(state, value)
+    elif _is_bool_expr(value):
+        ref = _materialize_bool_expr(state, value)
+    elif _is_ifexp(value):
+        assert isinstance(value, ast.IfExp)
+        ref = _lower_ifexp(state, value)
+    elif _is_dictcomp(value):
+        assert isinstance(value, ast.DictComp)
+        ref = _materialize_dictcomp(state, value)
+    elif _is_comprehension(value):
+        assert isinstance(value, ast.ListComp)
+        ref = _materialize_comprehension(state, value)
+    elif _is_fstring(value):
+        assert isinstance(value, ast.JoinedStr)
+        ref = _materialize_fstring(state, value)
     else:
-        ref = _lower_alias(state, statement)
+        ref = _lower_alias(state, value)
     for name in names:
         state.names[name] = ref
     return names[0]
@@ -3080,7 +3259,9 @@ def _lower_augassign(state: _LoweringState, statement: ast.AugAssign, *, rebind:
             'a name cannot be reassigned at the graph level; ' + 'assign each result a new name instead of reusing one'
         )
         _reject(state, node=statement, reason=msg)
-    combined = ast.BinOp(left=ast.Name(id=name, ctx=ast.Load()), op=statement.op, right=statement.value)
+    combined = ast.BinOp(
+        left=ast.Name(id=name, ctx=ast.Load()), op=statement.op, right=_hoist_walrus(state, statement.value)
+    )
     ast.copy_location(combined, statement)
     ast.copy_location(combined.left, statement.target)
     ast.fix_missing_locations(combined)
@@ -3091,15 +3272,15 @@ def _lower_augassign(state: _LoweringState, statement: ast.AugAssign, *, rebind:
     return _lower_assignment(state, synthetic, rebind=True)
 
 
-def _lower_alias(state: _LoweringState, statement: ast.Assign) -> _Reference:
-    """Lower a non-call assignment to its wire, rejecting plain values."""
-    reference = _lower_value(state, statement.value)
+def _lower_alias(state: _LoweringState, value: ast.expr) -> _Reference:
+    """Lower a non-call assignment value to its wire, rejecting plain values."""
+    reference = _lower_value(state, value)
     if not isinstance(reference, _Reference):
         msg = (
             'only calls are recorded as work; plain values would run without leaving a trace; '
             + 'each line must call a task or graph instead'
         )
-        _reject(state, node=statement.value, reason=msg)
+        _reject(state, node=value, reason=msg)
     return reference
 
 
@@ -3119,6 +3300,9 @@ def _lower_unpack(state: _LoweringState, statement: ast.Assign, *, rebind: bool 
             + 'give each unpacked output a new name instead'
         )
         _reject(state, node=statement, reason=msg)
+    if _contains_walrus(statement.value):
+        msg = '`:=` binds one wire, but unpacking names every output of the call; ' + 'unpack the call directly instead'
+        _reject(state, node=statement.value, reason=msg)
     if not isinstance(statement.value, ast.Call):
         msg = (
             'only calls are recorded as work; plain values would run without leaving a trace; '
@@ -3394,6 +3578,9 @@ def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
             msg = 'loop tests decide between two sides, so they must be true or false.'
             _reject(state, node=test, reason=msg)
         test = ast.Name(id=cond, ctx=ast.Load())
+    # Bind `:=` names before the arms lower, so either side may read them; the test
+    # itself always runs, so every binding here is unconditional.
+    test = _hoist_walrus(state, test)
     condition_test: t.Literal['truthy', 'is_none', 'is_not_none', 'is_member', 'is_not_member'] = 'truthy'
     condition_member: tuple[str, str] | None = None
     if (none_test := _match_none_test(test)) is not None:
@@ -3729,6 +3916,9 @@ def _lower_loop(
     """Lower a while statement to a resumable loop control task."""
     body: list[ast.stmt] = list(statement.body)
     test: ast.expr = statement.test
+    # Bind `:=` names once up front and refresh them every pass: the test always
+    # runs, so every binding here is unconditional.
+    test, walrus_refresh = _hoist_loop_test(state, test)
     if _find_loop_return(body, into_loops=False) is not None:
         found = _find_loop_return(body, into_loops=False)
         assert found is not None
@@ -3752,6 +3942,8 @@ def _lower_loop(
         ast.fix_missing_locations(test)
     # The per-iteration update re-tests the wrapped condition, so a break keeps
     # clearing the check on every pass; without jumps this is the original test.
+    # Walrus refreshes run first so the re-test reads the new values.
+    body.extend(walrus_refresh)
     test_source = test
     if isinstance(test, ast.Call):
         test = _bind_call_condition(state, test=test)
@@ -3910,6 +4102,8 @@ def _lower_for(state: _LoweringState, statement: ast.For | ast.AsyncFor) -> None
         )
         _reject(state, node=statement, reason=msg)
     target: str = statement.target.id
+    # The collection evaluates once up front, so `:=` there binds unconditionally.
+    statement.iter = _hoist_walrus(state, statement.iter)
     if _is_range_call(statement.iter):
         _lower_for_range(state, statement)
         return
@@ -6020,6 +6214,8 @@ def _lower_value(
     state: _LoweringState, expression: ast.expr, *, allow_call: bool = False
 ) -> _Reference | int | float | str | bool | None:
     """Lower a value expression to a reference or literal."""
+    if isinstance(expression, ast.NamedExpr):
+        return _lower_named_expr(state, expression)
     if allow_call and isinstance(expression, ast.Call):
         return _lower_call(state, expression=expression)
     if isinstance(expression, ast.Name):

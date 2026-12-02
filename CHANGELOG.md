@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Graph assignment expressions
+
+Graph bodies accept `:=` assignment expressions wherever the value runs unconditionally: on its own line, in a call argument, or in an `if` or `while` test.
+The binding places like an assignment on its own line just before the enclosing statement, so later lines in the same scope read it as an ordinary wire.
+A `while` test rebinds its names every pass; bindings on paths that may not run (skipped `and`/`or` sides, conditional arms, per-item comprehension code, branch arms) stay local to that path.
+`:=` always introduces a fresh name and never rebinds: reuse `=` for the loop-carried update.
+
 ### Graph postfix call modifiers
 
 Graph calls accept postfix modifiers: `add(...).alias('scf')` names a placement explicitly instead of numbering it, and `value, error = divide(...).catch()` captures both arms of a declared failure explicitly.

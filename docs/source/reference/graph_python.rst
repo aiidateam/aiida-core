@@ -1,0 +1,176 @@
+.. _reference:graph_python:
+
+Inline Python expressions in graphs
+===================================
+
+A ``@graph`` body uses Python syntax, but AiiDA compiles it to a graph instead of executing it as Python.
+Inline expressions compute native values inside the graph runner without launching child processes.
+Module-level code and ``@task`` bodies still run as ordinary Python.
+
+This reference covers inline expressions only, including forms explored on ``origin/graph/python-inline`` and possible extensions beyond it.
+Prototype features are not available in the current implementation unless also listed as supported.
+Candidates are not implementation commitments or part of the next slice.
+For process calls, port declarations, and workflow control flow, see :ref:`topics:workflows:graphs`.
+
+Value types and boundaries
+--------------------------
+
+A port's declared type describes what can travel along a wire; it does not make every Python operation on that type available inline.
+A supported inline operation may compute a native value even when its input contract also admits an AiiDA node.
+For example, ``int.to_bytes()`` can read an integer operand and produce native ``bytes`` without creating a data node.
+
+.. list-table:: Value and port types
+   :header-rows: 1
+   :widths: 36 64
+
+   * - Type or annotation
+     - Role in a graph
+   * - ``int``, ``float``
+     - Numeric scalar ports and inline operands; inline floating-point literals, operands, and results must be finite.
+   * - ``bool``, ``str``
+     - Scalar ports and control values or text; a port contract alone does not enable inline boolean or string operations.
+   * - ``None``, ``T | None``, ``T | U``
+     - A present null and absence are separate concerns; an operator must accept all the declared operand alternatives.
+       A ``-> None`` return annotation declares no outputs.
+   * - ``bytes`` and native tuples
+     - ``to_bytes()`` and ``as_integer_ratio()`` can produce native values without storing a data node.
+       Durable binary data needs a node such as ``orm.SinglefileData``, and the tuple has no inline indexing or unpacking yet.
+   * - ``list[T]``, ``dict[str, T]``
+     - Collection-valued ports; the prototype carries the element type for inline indexing, comprehensions, and iteration where supported.
+       JSON-compatible collections store as ``orm.List`` or ``orm.Dict``.
+   * - Collections of data nodes
+     - Typed collections of nodes use owned ``orm.DataList`` or ``orm.DataDict`` containers.
+       Inline member access to those containers was explored in the prototype.
+   * - ``orm.List``, ``orm.Dict``, ``orm.DataList``, ``orm.DataDict``, and other ``DataNode`` subtypes
+     - Wire nodes through compatible ports; an unparameterized collection node does not declare a member contract, and plugin classes do not automatically enable their methods inline.
+   * - Enum members
+     - Can be represented by ``EnumData``; the prototype supports inline tests against declared error members.
+
+A declared port namespace is not a dictionary-valued leaf or an inline model constructor.
+A native inline result can feed a compatible task input, but returning it directly cannot turn it into a new graph output node.
+
+Before adding support for an operation, answer three questions separately:
+
+* **Source and types:** Can we recognize the syntax, resolve the operation, and check operand and result types before a task runs?
+* **Execution and restart:** Can we execute the operation without arbitrary dispatch and restore live values without changing their meaning?
+* **Provenance:** Does the result stay inside the runner, or can it cross a task or graph boundary using an existing port contract?
+
+Inline-only values need not have a port representation.
+For example, a ``frozenset[T]`` could support membership without crossing a process boundary, and a read-only ``memoryview`` over immutable bytes could be consumed within an expression.
+Neither is supported; keeping a view live across a checkpoint would also require a representation that restores a view rather than plain ``bytes``.
+
+Syntax inventory
+----------------
+
+The prototype column records forms explored, not the full Python semantics of each form.
+The candidates column lists compatible directions that still need typing, evaluation, and checkpoint rules.
+
+.. list-table:: Inline expression syntax
+   :header-rows: 1
+   :widths: 17 26 34 23
+
+   * - Area
+     - Supported
+     - Also explored in the prototype
+     - Further candidates
+   * - Bindings
+     - Use inline results as task arguments or bind them to a name.
+     - Standalone finite scalar bindings and ``:=`` with path-sensitive scope.
+     - Unpacking native values of known shape, such as fixed tuples.
+   * - Arithmetic
+     - Numeric ``+``, ``-``, and ``*``.
+     - Unary ``+`` and ``-``, ``//``, ``%``, finite true division, and mixed ``bool + int`` in either order.
+     - Powers, bitwise operations, shifts, and matrix multiplication with explicit operand and result rules.
+   * - Comparisons and logic
+     - Already computed boolean values can control branches and loops.
+     - Numeric ordering and equality, boolean equality, nullable ``is None`` tests, declared error-member tests, ``not``, short-circuit boolean ``and`` and ``or``, and conditional expressions.
+     - Chained comparisons, typed membership, truth tests, and operand-returning boolean expressions with a checked result contract.
+   * - Text
+     - String literals, wires, and mapping keys.
+     - Concatenation, selected string methods, and f-strings over native scalars with allowlisted format specs.
+     - More formatting specs or conversions with defined native semantics.
+   * - Literals and displays
+     - Finite scalar and ``None`` literals, byte literals in inline expressions, and supported dict displays for port namespaces or literal mappings.
+     - Typed list and dict literals inside collection expressions.
+     - Standalone list and dict expressions with known element types.
+   * - Access and updates
+     - Declared field selection and integer properties ``real``, ``imag``, ``numerator``, and ``denominator``.
+     - Typed list indexing and dict lookup, list and string slices, scalar node ``.value``, and owned collection member reads.
+     - Updates that produce new typed collections instead of mutating an aliased object.
+   * - Collections
+     - Collections can be wired through declared ports.
+     - List maps and dict rebuilds with ``mapping.items()``, typed captures, and comprehension filters.
+     - General typed iteration sources such as ``range(...)`` in comprehensions.
+   * - Free functions
+     - No general builtin calls inline; a declared process call can supply an operand.
+     - Selected typed builtins: ``len`` on strings and typed collections, ``abs`` on integers, ``sum`` on numeric collections, and ``bytes`` with allowlisted encodings.
+     - Additional registered builtins with explicit signatures and result types.
+   * - Methods
+     - Integer ``as_integer_ratio()``, ``bit_count()``, ``bit_length()``, ``conjugate()``, ``to_bytes()``, and ``int.from_bytes()``.
+       ``is_integer()`` requires Python 3.12 or later.
+     - ``str.lower()``, ``str.startswith(prefix)``, and ``mapping.items()`` within a comprehension.
+     - Other methods with explicit contracts, such as ``dict.get()``.
+
+Unrestricted ``eval``, ``exec``, runtime imports, and user-defined dispatch cannot be lowered to a known graph.
+File I/O, open handles, and other live resources belong in a task or an explicit engine feature with a lifecycle and restart contract.
+
+Lessons from the prototype
+--------------------------
+
+The problem was not the number of features in the inventory.
+It was implementing some features as exceptions in several compiler paths rather than extending the contract those paths share.
+The prototype surfaced several examples:
+
+* **Methods and builtins were recognized by name in too many places.** ``lower`` and ``startswith`` have separate AST recognizers and lowering functions, and their names also appear in the expression loader and evaluator.
+  ``len``, ``abs``, ``sum``, and ``bytes`` similarly share a call node but still use a fixed name list and scattered signature checks.
+  For ordinary calls, put the name, signature, result type, and implementation in one registry keyed by the resolved receiver type and member name, or by the resolved builtin for free functions.
+  Each context should consume the resulting typed expression, not recognize the method again.
+* **Expression typing depended on the surrounding syntax.** F-string interpolation explicitly recognized ``str.lower()``, and adding arithmetic to comprehensions required a separate fix to recognize the local loop variable in an operand path.
+  Formatting, arithmetic, conditions, and call arguments should consume a typed operand from the same expression binder with the appropriate lexical scope.
+  An f-string still needs its own format rules, but it should not need a list of methods that can produce the formatted value.
+* **Collection typing had more than one source of truth.** The prototype added an element contract to ``LeafShape`` after collection consumers had begun re-reading annotations, and kept fallbacks in some paths.
+  Carry the element type once from the declared or inferred collection type so indexing, aggregation, and iteration can reuse it.
+  ``mapping.items()`` restricted to a dict comprehension is a useful experiment, but it is not support for a general registered method returning items.
+
+Do not force every inline form into a call registry: ``and``, ``or``, and conditional expressions decide which operands run at all.
+They need explicit evaluation rules, unlike an ordinary scalar member call.
+
+Next slice: one inline string method
+------------------------------------
+
+.. note::
+
+   This is a design target, not an example that runs on the current implementation.
+
+Allow one registered string operation between two tasks:
+
+.. code-block:: python
+
+   from aiida.engine import graph, task
+
+
+   @task
+   def read_label() -> str:
+       return 'Ready'
+
+
+   @task
+   def is_ready(label: str) -> bool:
+       return label == 'ready'
+
+
+   @graph
+   def check_label() -> bool:
+       return is_ready(label=read_label().lower())
+
+Support ``str.lower()`` on non-nullable ``str`` operands, with no arguments and a native ``str`` result.
+Use the existing member-call expression and port contract; do not add a ``lower`` branch to the binder, loader, or evaluator.
+Other string methods, operators, f-strings, and new expression or checkpoint formats remain outside this slice, even though they are in the inventory.
+
+The slice is done when:
+
+* ``build()`` accepts the example and rejects an unknown name, invalid arguments, and a non-string or nullable receiver at the source expression.
+* The saved graph IR round-trips with the dependency on ``read_label``.
+* Normal execution runs only the two declared tasks, and the graph returns the node from ``is_ready`` rather than the native string.
+* Resuming with the inline string live at a checkpoint passes the same value to ``is_ready`` without rerunning ``read_label``.
+* Adding another registered string method would not require new name checks in the binder, serializer, or evaluator.

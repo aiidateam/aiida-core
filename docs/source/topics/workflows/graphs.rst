@@ -62,7 +62,6 @@ The graph body supports:
 * Calls through an imported module, such as ``my_module.add(...)``.
 * ``dict`` literals with string keys as arguments: for namespace ports, such as ``nodes={'text': text}``, and for ``dict`` ports when every value is a literal.
 * ``**bundle`` to spread a namespace-typed name across the ports of a call, see :ref:`topics:workflows:graphs:spreading`.
-* ``after=first`` or ``after=(first, second)`` to wait for earlier calls without passing their values.
 * A docstring as the first statement.
 
 Every call is assigned to a name, including calls to tasks without outputs; only ``return`` and the test of an ``if`` or ``while`` take a call directly.
@@ -579,25 +578,6 @@ A tested name must be rebound in the body; a tested call runs again after every 
 Each iteration runs as a numbered child graph process.
 A loop that never runs leaves its names at their values from before the loop, as in Python.
 A loop still running after 1000 iterations fails the graph process.
-
-Explicit ordering
------------------
-
-The reserved ``after`` argument makes a task wait for another task without using its output:
-
-.. code:: python
-
-    @task
-    def prepare(x: int) -> None:
-        ...
-
-    @graph
-    def ordered(x: int) -> int:
-        prepared = prepare(x=x)
-        return add(x=x, y=1, after=prepared)
-
-``after=(first, second)`` waits for both.
-Task functions cannot have a parameter named ``after``.
 
 Provenance
 ----------

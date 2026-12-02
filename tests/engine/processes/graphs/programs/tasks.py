@@ -214,12 +214,6 @@ def mismatched_beta(value: int) -> Beta:
 
 
 @task
-def prepare(value: int) -> None:
-    """Order downstream tasks after this one."""
-    return None
-
-
-@task
 def fail_always(x: int) -> int:
     """Raise unconditionally, for failure propagation."""
     raise ValueError('deliberately failed')
@@ -265,11 +259,6 @@ def kwargs_function(**kwargs: t.Any) -> int:  # rejected at decoration
 def args_function(*args: int) -> int:  # rejected at decoration
     """Reject functions with positional spillover at decoration."""
     return args[0]
-
-
-def after_parameter(x: int, after: int = 0) -> int:  # rejected at decoration
-    """Reserve `after` for ordering; it cannot be a task parameter."""
-    return x
 
 
 @task

@@ -25,7 +25,7 @@ def _label(text: str) -> str:
     return text.replace('\\', '\\\\').replace('"', "'").replace('|', '/')
 
 
-def _edge(source: str, target: str, label: str = '') -> str:
+def _edge(source: str, target: str, label: str) -> str:
     """Return one flowchart edge, without a label for region inputs."""
     if label:
         return f'    {source} -->|{_label(label)}| {target}'
@@ -37,8 +37,8 @@ def to_mermaid(spec: GraphIR) -> str:
 
     Steps render flat with path-prefixed ids, so nested regions need no
     subgraph semantics: region inputs hang off their control task, and nested
-    outputs render one node per leaf. Ordering edges without ports render without
-    labels; literal task inputs leave no wiring behind, so they do not render.
+    outputs render one node per leaf. Literal task inputs leave no wiring
+    behind, so they do not render.
 
     :param spec: the graph template to draw.
     :return: the flowchart source, pasteable into issues, reviews, and docs.
@@ -84,16 +84,13 @@ def _render_body(spec: GraphIR, prefix: tuple[str, ...], lines: list[str], seen:
                 lines.append(f'    {ident} --> {region_node}')
             _render_body(task.body, (*prefix, task.name), lines, seen)
     for edge in spec.dependencies:
-        if edge.source_port is None or edge.target_port is None:
-            lines.append(_edge(_node_id(*prefix, edge.source), _node_id(*prefix, edge.target)))
-        else:
-            lines.append(
-                _edge(
-                    _node_id(*prefix, edge.source),
-                    _node_id(*prefix, edge.target),
-                    f'{edge.source_port} -> {edge.target_port}',
-                )
+        lines.append(
+            _edge(
+                _node_id(*prefix, edge.source),
+                _node_id(*prefix, edge.target),
+                f'{edge.source_port} -> {edge.target_port}',
             )
+        )
     if not prefix:
         for name, tree in spec.outputs.items():
             _render_output(tree, (name,), lines)

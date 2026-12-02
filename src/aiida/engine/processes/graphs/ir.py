@@ -525,27 +525,21 @@ class Endpoint:
 
 @dataclass(frozen=True)
 class Dependency:
-    """A value dependency, or an ordering dependency with neither port named."""
+    """A dependency connecting a task output port to a task input port."""
 
     source: str
     target: str
-    source_port: str | None = None
-    target_port: str | None = None
+    source_port: str
+    target_port: str
 
     def __post_init__(self) -> None:
-        if (self.source_port is None) != (self.target_port is None):
-            msg = 'a dependency must name both ports, or neither port for explicit ordering.'
+        # Deserialized data can violate the constructor's annotations.
+        if not isinstance(self.source_port, str) or not isinstance(self.target_port, str):  # type: ignore[redundant-expr]
+            msg = 'a dependency must name both ports as strings.'  # type: ignore[unreachable]
             raise GraphTypeCheckError(msg)
 
-    @property
-    def carried_between(self) -> tuple[str, str] | None:
-        """Return the valued ports, or `None` for an ordering dependency."""
-        if self.source_port is None or self.target_port is None:
-            return None
-        return self.source_port, self.target_port
-
-    def to_dict(self) -> dict[str, str | None]:
-        """Return the dependency as task names with optional ports."""
+    def to_dict(self) -> dict[str, str]:
+        """Return the dependency as task and port names."""
         return {
             'source': self.source,
             'target': self.target,
@@ -560,8 +554,8 @@ class Dependency:
             return cls(
                 source=data['source'],
                 target=data['target'],
-                source_port=data.get('source_port'),
-                target_port=data.get('target_port'),
+                source_port=data['source_port'],
+                target_port=data['target_port'],
             )
         except KeyError as exception:
             msg = f'malformed dependency declaration; missing key {exception}.'

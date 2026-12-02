@@ -23,7 +23,6 @@ from tests.engine.processes.graphs.programs.tasks import (
     is_positive,
     maybe_add,
     multiply,
-    prepare,
     read_nested_count,
 )
 
@@ -53,28 +52,6 @@ def diamond(x: int) -> int:
     left = add(x=x, y=1)
     right = add(x=x, y=2)
     return add(x=left, y=right)
-
-
-@graph
-def ordered(x: int) -> int:
-    """Order a task call with `after`."""
-    first = prepare(value=x)
-    return add(x=x, y=1, after=first)
-
-
-@graph
-def ordered_named(value: int) -> int:
-    """Order on a task; the bare return takes the single output."""
-    prepared = prepare(value=value)
-    return add(x=value, y=1, after=prepared)
-
-
-@graph
-def multiple_ordered(x: int) -> int:
-    """Order a task after two other calls."""
-    first = prepare(value=x)
-    second = prepare(value=x)
-    return add(x=x, y=1, after=(first, second))
 
 
 @graph()

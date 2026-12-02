@@ -4960,6 +4960,8 @@ def _is_par_map_call(state: _LoweringState, node: ast.Call) -> bool:
 
     try:
         if isinstance(node.func, ast.Attribute):
+            if _split_dotted(node) is None:
+                return False
             target, _ = _resolve_dotted(state, expression=node)
             return target is _par_map
         if isinstance(node.func, ast.Name):

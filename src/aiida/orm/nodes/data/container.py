@@ -460,7 +460,7 @@ class DataContainer(Data):
         from aiida.storage import ownership
 
         backend = self.backend
-        if not isinstance(backend, ownership.WritableOwnershipBackend):
+        if not isinstance(backend, ownership.OwnershipBackend):
             msg = 'this storage backend does not support owned data containers'
             raise exceptions.InvalidOperation(msg)
         snapshot = self._snapshot_subtree(subtree)

@@ -47,8 +47,8 @@ __all__ = (
     'LIST_NODE_TYPE',
     'OwnedContainerSpec',
     'OwnedMemberSpec',
+    'OwnershipBackend',
     'OwnershipWriteModels',
-    'WritableOwnershipBackend',
     'assert_no_provenance_link_to_owned',
     'attach_membership',
     'container_kind_for',
@@ -561,7 +561,7 @@ class OwnershipWriteModels(t.NamedTuple):
 
 
 @t.runtime_checkable
-class WritableOwnershipBackend(t.Protocol):
+class OwnershipBackend(t.Protocol):
     """SQLAlchemy backend capability required by ownership writes."""
 
     def get_ownership_write_models(self) -> OwnershipWriteModels:
@@ -585,7 +585,7 @@ class WritableOwnershipBackend(t.Protocol):
 
 
 def attach_membership(
-    backend: WritableOwnershipBackend, owner_id: int, members: list[dict], *, kind: ContainerKind | None = None
+    backend: OwnershipBackend, owner_id: int, members: list[dict], *, kind: ContainerKind | None = None
 ) -> None:
     """Write membership edges and their owner references in one transaction.
 
@@ -600,9 +600,7 @@ def attach_membership(
     _write_membership(backend, owner_id, members, kind=kind, merge=False)
 
 
-def merge_membership(
-    backend: WritableOwnershipBackend, owner_id: int, members: list[dict], *, kind: ContainerKind
-) -> None:
+def merge_membership(backend: OwnershipBackend, owner_id: int, members: list[dict], *, kind: ContainerKind) -> None:
     """Add missing archived edges without changing existing membership.
 
     :param backend: SQL storage backend that supports ownership writes.
@@ -615,7 +613,7 @@ def merge_membership(
 
 
 def _write_membership(
-    backend: WritableOwnershipBackend,
+    backend: OwnershipBackend,
     owner_id: int,
     members: list[dict],
     *,
@@ -769,7 +767,7 @@ class OwnedContainerSpec:
 
 
 def store_container_subtree(
-    backend: WritableOwnershipBackend,
+    backend: OwnershipBackend,
     entities: Sequence[BackendNode],
     containers: Sequence[OwnedContainerSpec],
     root_links: Sequence[LinkTriple] | None = None,
@@ -834,7 +832,7 @@ def store_container_subtree(
 
 
 def store_container_input_links(
-    backend: WritableOwnershipBackend,
+    backend: OwnershipBackend,
     *,
     process_id: int,
     container_ids: set[int],
@@ -847,7 +845,7 @@ def store_container_input_links(
     )
 
 
-def store_container_return_links(backend: WritableOwnershipBackend, *, workflow_id: int, container_id: int) -> None:
+def store_container_return_links(backend: OwnershipBackend, *, workflow_id: int, container_id: int) -> None:
     """Record member returns in the transaction that links the container to the workflow."""
     # Port links do not replace member links: outputs can be emitted in separate steps.
     models = backend.get_ownership_write_models()
@@ -868,7 +866,7 @@ def store_container_return_links(backend: WritableOwnershipBackend, *, workflow_
 
 
 def _store_container_member_links(
-    backend: WritableOwnershipBackend,
+    backend: OwnershipBackend,
     *,
     process_id: int,
     container_ids: set[int],

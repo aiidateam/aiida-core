@@ -230,9 +230,7 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
         pytest.param(
             loops.loop_return_for, {'values': [5, 6], 'fallback': -1}, {'result': 5}, id='loop-return-for-first'
         ),
-        pytest.param(
-            loops.loop_return_for, {'values': [], 'fallback': -1}, {'result': -1}, id='loop-return-for-empty'
-        ),
+        pytest.param(loops.loop_return_for, {'values': [], 'fallback': -1}, {'result': -1}, id='loop-return-for-empty'),
         pytest.param(branches.field_select_arm, {'value': 2, 'flag': True}, {'result': 5}, id='branch-field-true'),
         pytest.param(branches.field_select_arm, {'value': 2, 'flag': False}, {'result': 6}, id='branch-field-false'),
         pytest.param(branches.forward_pair, {'value': 2}, {'result': 11}, id='branch-namespace-forward'),
@@ -957,9 +955,7 @@ def test_for_resumes_from_checkpoint(monkeypatch: pytest.MonkeyPatch) -> None:
     iteration.set_process_state('finished')
     iteration.set_exit_status(0)
     monkeypatch.setattr(run_module, 'load_node', lambda _pk: iteration)
-    monkeypatch.setattr(
-        run_module, '_returned', lambda _node: {'total': 1, 'for_index': 1, 'for_condition': True}
-    )
+    monkeypatch.setattr(run_module, '_returned', lambda _node: {'total': 1, 'for_index': 1, 'for_condition': True})
     state.completed(f'{loop.name}_iteration_0', 112)
     resumed = GraphRun.from_dict(spec, given={'values': [1, 2, 3]}, data=state.to_dict())
     assert [start.instance for start in resumed.step().starts] == [f'{loop.name}_iteration_1']

@@ -328,9 +328,7 @@ def test_int_operands_rejected() -> None:
         pytest.param(
             scalar_batch1.nested_conditional, {'value': 5, 'flag': True, 'flip': False}, 7, id='nested-true-false'
         ),
-        pytest.param(
-            scalar_batch1.nested_conditional, {'value': 5, 'flag': False, 'flip': True}, 8, id='nested-false'
-        ),
+        pytest.param(scalar_batch1.nested_conditional, {'value': 5, 'flag': False, 'flip': True}, 8, id='nested-false'),
     ],
 )
 def test_conditional_runs(declaration, inputs, expected) -> None:

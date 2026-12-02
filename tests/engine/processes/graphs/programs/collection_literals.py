@@ -157,7 +157,7 @@ def reject_nested() -> int:
 @graph
 def reject_unpack(values: list[int]) -> int:
     """Collection literals list every element, so they take no unpacking."""
-    return echo_int(value=[*values][0])
+    return echo_int(value=[*values][0])  # noqa: RUF015 - single-element slice is rejected
 
 
 @graph
@@ -181,7 +181,7 @@ def reject_dict_index_mismatch() -> int:
 @graph
 def reject_list_index_mismatch() -> int:
     """Indexing a dict reads `dict` collections, not `list`."""
-    return echo_int(value=[1, 2]['a'])
+    return echo_int(value=[1, 2]['a'])  # noqa: RUF016 - list indexed by `str` is rejected
 
 
 @graph
@@ -193,7 +193,7 @@ def reject_sum_str() -> int:
 @graph
 def reject_comprehension_str() -> int:
     """Comprehensions map numbers, not `str`."""
-    return sum_list(values=[x for x in ['a', 'b']])
+    return sum_list(values=[x for x in ['a', 'b']])  # noqa: C416 - string comprehension is rejected
 
 
 @graph

@@ -2376,7 +2376,7 @@ def _lower_sum_call(
             msg = '`sum()` aggregates a `list` of numbers, not `dict`.'
             _reject(state, node=source, reason=msg)
         kinds = set(element.types or ())
-        if kinds != {int} and kinds != {float}:
+        if kinds not in ({int}, {float}):
             msg = '`sum()` aggregates `int` or `float` lists; put other collections in a task instead.'
             _reject(state, node=source, reason=msg)
         kind = next(iter(kinds))
@@ -2750,10 +2750,7 @@ def _collection_literal(
                 )
                 _reject(state, node=node, reason=msg)
             if not isinstance(key, ast.Constant) or type(key.value) is not str:
-                msg = (
-                    'mapping literals key on `str` constants; '
-                    + 'compute dynamic keys in a task instead'
-                )
+                msg = 'mapping literals key on `str` constants; ' + 'compute dynamic keys in a task instead'
                 _reject(state, node=key, reason=msg)
         for value in node.values:
             if not isinstance(value, ast.Constant) or type(value.value) not in _LITERAL_SCALARS:
@@ -3011,7 +3008,7 @@ def _materialize_comprehension(state: _LoweringState, node: ast.ListComp) -> _Re
         assert found is not None
         source_literal, _, literal_element = found
         literal_kinds = set(literal_element.types or ())
-        if literal_kinds != {int} and literal_kinds != {float}:
+        if literal_kinds not in ({int}, {float}):
             msg = 'comprehensions map numbers, not `str`; put string maps in a task instead.'
             _reject(state, node=generator.iter, reason=msg)
         source_kind = t.cast('type[int] | type[float]', next(iter(literal_kinds)))
@@ -3116,7 +3113,7 @@ def _materialize_dictcomp(state: _LoweringState, node: ast.DictComp) -> _Referen
         assert dict_found is not None
         dict_literal, _, dict_element = dict_found
         dict_kinds = set(dict_element.types or ())
-        if dict_kinds != {int} and dict_kinds != {float}:
+        if dict_kinds not in ({int}, {float}):
             msg = 'dict comprehensions map numbers, not `str`; put string maps in a task instead.'
             _reject(state, node=generator.iter, reason=msg)
         source_kind = t.cast('type[int] | type[float]', next(iter(dict_kinds)))
@@ -3155,7 +3152,9 @@ def _is_slice(node: ast.expr) -> bool:
     return isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice)
 
 
-def _slice_target_shape(state: _LoweringState, node: ast.AST, shape: Shape) -> tuple[type[list] | type[str], LeafShape | None]:
+def _slice_target_shape(
+    state: _LoweringState, node: ast.AST, shape: Shape
+) -> tuple[type[list] | type[str], LeafShape | None]:
     """Return the result container and preserved member of a slice target."""
     from aiida.orm import Str as _Str
     from aiida.orm.nodes.data.container import DataList as _DataList

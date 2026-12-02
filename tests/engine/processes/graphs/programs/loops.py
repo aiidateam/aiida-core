@@ -219,7 +219,7 @@ def augassign_member(value: int) -> int:
 @graph
 def augassign_unknown(value: int) -> int:
     """Update a name with no earlier binding; assign it first instead."""
-    missing += 1
+    missing += 1  # noqa: F841, F821 - unbound augmented target is rejected
     return add(x=value, y=1)
 
 
@@ -271,7 +271,7 @@ def for_else(values: list[int]) -> int:
     total = add(x=0, y=0)
     for item in values:
         total = add(x=total, y=item)
-    else:
+    else:  # noqa: PLW0120 - `for`/`else` without `break` is rejected
         total = add(x=total, y=1)
     return total
 
@@ -302,7 +302,7 @@ def for_rebind(values: list[int]) -> int:
     """Rebind the iterated collection; rebind a copy instead."""
     total = add(x=0, y=0)
     for item in values:
-        values = values
+        values = values  # noqa: PLW0127 - rebinding the iterated collection is rejected
         total = add(x=total, y=item)
     return total
 
@@ -397,7 +397,7 @@ def range_shadow() -> int:
     """Reuse a bound name as the range position; bind the position to a new name instead."""
     i = add(x=0, y=0)
     for i in range(3):
-        i = add(x=i, y=1)
+        i = add(x=i, y=1)  # noqa: PLW2901 - rebinding the range position is rejected
     return i
 
 
@@ -407,7 +407,7 @@ def range_rebind() -> int:
     """Rebind the range position in the body; bind progress to a new name instead."""
     total = add(x=0, y=0)
     for i in range(3):
-        i = add(x=total, y=1)
+        i = add(x=total, y=1)  # noqa: PLW2901 - rebinding the range position is rejected
         total = add(x=total, y=i)
     return total
 
@@ -518,7 +518,7 @@ def while_else(value: int, condition: bool) -> int:
     while condition:
         total = decrement(value=total)
         condition = is_positive(value=total)
-    else:
+    else:  # noqa: PLW0120 - `while`/`else` without `break` is rejected
         total = add(x=total, y=1)
     return total
 

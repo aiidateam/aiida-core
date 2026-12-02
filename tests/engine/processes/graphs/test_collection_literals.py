@@ -80,9 +80,7 @@ def test_collection_literal_json_roundtrip() -> None:
         pytest.param(collection_literals.reject_dict_index_mismatch, 'reads `list`', id='dict-as-list'),
         pytest.param(collection_literals.reject_list_index_mismatch, 'reads `dict`', id='list-as-dict'),
         pytest.param(collection_literals.reject_sum_str, 'aggregates `int` or `float`', id='sum-str'),
-        pytest.param(
-            collection_literals.reject_comprehension_str, 'map numbers, not `str`', id='comprehension-str'
-        ),
+        pytest.param(collection_literals.reject_comprehension_str, 'map numbers, not `str`', id='comprehension-str'),
         pytest.param(collection_literals.reject_bare_literal, 'declared inputs', id='bare'),
     ],
 )

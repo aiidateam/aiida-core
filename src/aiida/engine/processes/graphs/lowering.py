@@ -5413,14 +5413,31 @@ def _check_catch_target(state: _LoweringState, expression: ast.Call) -> None:
         name = _call_target_name(state, expression=core)
         target = _registered_target(state, expression=core, name=name)
     if isinstance(target, GraphHandle):
-        msg = (
-            'graphs handle their own failures, so `.catch()` takes a `Result` task; '
-            + 'handle failures inside the graph instead'
-        )
-        _reject(state, node=expression, reason=msg)
-    if not target._task_spec.exit_codes:
+        try:
+            _, graph_codes = _result_contract(target._definition.hints.get('return'))
+        except GraphTypeCheckError:
+            graph_codes = {}
+        if not graph_codes:
+            msg = (
+                'graphs handle their own failures, so `.catch()` takes a `Result` task; '
+                + 'handle failures inside the graph instead'
+            )
+            _reject(state, node=expression, reason=msg)
+    elif not target._task_spec.exit_codes:
         msg = 'only tasks declaring failures capture them; unpack without `.catch()` instead'
         _reject(state, node=expression, reason=msg)
+
+
+def _captured_shape(value_shape: Shape) -> NamespaceShape:
+    """Return the `value` and `error` arms capturing a declared subgraph failure."""
+    from aiida.orm import EnumData
+
+    return NamespaceShape(
+        fields=(
+            ('value', value_shape),
+            ('error', LeafShape(types=(EnumData,), required=False)),
+        )
+    )
 
 
 def _call_target_name(state: _LoweringState, expression: ast.expr) -> str:
@@ -6237,10 +6254,19 @@ def _lower_call(state: _LoweringState, expression: ast.expr, *, unpack: bool = F
         instance = _claim_name(state, name=name, node=expression)
     if isinstance(target, GraphHandle):
         body: GraphIR = _lower_graph(target, stack=state.stack)
-        task: ProcessTask | SubgraphTask = SubgraphTask(name=instance, inputs={}, body=body)
+        task: ProcessTask | SubgraphTask = SubgraphTask(name=instance, inputs={}, body=body, capture_error=catch)
         inputs: NamespaceShape = body.input_shape
-        result_port: str = body.result_port
-        result_shape: Shape = body.result_shape
+        result_port: str
+        result_shape: Shape
+        if catch:
+            value_shape = body.result_shape
+            if isinstance(value_shape, LeafShape):
+                value_shape = replace(value_shape, required=False)
+            result_port = ''
+            result_shape = _captured_shape(value_shape)
+        else:
+            result_port = body.result_port
+            result_shape = body.result_shape
     else:
         spec = target._task_spec
         if isinstance(target, CalcJobTaskHandle):

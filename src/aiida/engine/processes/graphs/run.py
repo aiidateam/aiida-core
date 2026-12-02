@@ -148,9 +148,10 @@ def _holds_member(task: BranchControl, condition: t.Any) -> bool:
     return actual is expected
 
 
-def _error_member(task: ProcessTask, node: Node) -> t.Any:
-    """Return the declared member matching a failed process task's exit status."""
-    for identifier in task.spec.error_enums:
+def _error_member(task: ProcessTask | SubgraphTask, node: Node) -> t.Any:
+    """Return the declared member matching a failed task or captured subgraph exit status."""
+    identifiers = task.spec.error_enums if isinstance(task, ProcessTask) else task.body.error_enums
+    for identifier in identifiers:
         kind = get_object_loader().load_object(identifier)
         for member in kind:
             if member.value.status == node.exit_status:
@@ -329,23 +330,28 @@ class GraphRun:
 
         Function tasks store the declared member on an `error` output. Process
         tasks cannot gain outputs, so their declaration matches the child exit
-        status alone; the member is synthesized when the arm is read.
+        status alone; the member is synthesized when the arm is read. A captured
+        subgraph matches its declared exit codes the same way.
         """
         node = load_node(pk)
         if node.is_finished_ok:
             return True
         task = self.graph.task(name)
-        if not isinstance(task, ProcessTask) or not task.spec.exit_codes or not node.is_failed:
+        if isinstance(task, ProcessTask):
+            codes, enums = task.spec.exit_codes, task.spec.error_enums
+        elif isinstance(task, SubgraphTask) and task.capture_error:
+            codes, enums = task.body.exit_codes, task.body.error_enums
+        else:
+            return False
+        if not codes or not node.is_failed:
             return False
         if 'error' not in node.outputs:
-            return bool(task.spec.error_enums) and node.exit_status in {
-                code.status for code in task.spec.exit_codes.values()
-            }
+            return bool(enums) and node.exit_status in {code.status for code in codes.values()}
         error = node.outputs['error']
         if not isinstance(error, EnumData):
             return False
         value: ExitCode = error.get_member().value
-        return value in task.spec.exit_codes.values() and value.status == node.exit_status
+        return value in codes.values() and value.status == node.exit_status
 
     def _is_mapped_failure(self, name: str) -> bool:
         """Return whether the latest instance of a finished task failed with a declared error mapping.
@@ -797,11 +803,38 @@ class GraphRun:
         """
         node = self._produced_by(name)
         task = self.graph.task(name)
+        if isinstance(task, SubgraphTask) and task.capture_error:
+            return self._produced_captured_value(task, path)
         outputs = node.outputs
         values = {key: outputs[key] for key in task.output_ports() if key in outputs}
-        if isinstance(task, ProcessTask) and 'error' not in values and self._is_mapped_failure(name):
+        if (
+            'error' not in values
+            and self._is_mapped_failure(name)
+            and (isinstance(task, ProcessTask) or (isinstance(task, SubgraphTask) and task.capture_error))
+        ):
             values['error'] = _error_member(task, node)
         return _at_or_none(values, path)
+
+    def _produced_captured_value(self, task: SubgraphTask, path: str) -> t.Any:
+        """Return one captured arm of a subgraph: the child outputs as `value`, the member as `error`.
+
+        The child stores its own output names, so the `value` arm replays them
+        from the child; the `error` arm synthesizes the declared member when the
+        child failed with a declared status, and stays absent otherwise.
+        """
+        node = self._produced_by(task.name)
+        head, _, rest = path.partition('.')
+        if head == 'error':
+            if rest or not node.is_failed:
+                return None
+            assert node.pk is not None
+            return _error_member(task, node) if self._has_result(task.name, node.pk) else None
+        if node.is_failed:
+            return None
+        child_port = task.body.result_port
+        child_path = f'{child_port}.{rest}' if child_port and rest else child_port or rest
+        child_outputs = {key: node.outputs[key] for key in task.body.build_output_namespace() if key in node.outputs}
+        return _at_or_none(child_outputs, child_path)
 
     def _produced_by(self, name: str) -> Node:
         """Return the node produced by the latest instance of one task."""

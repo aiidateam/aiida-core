@@ -406,3 +406,14 @@ def guarded_else(numerator: float, denominator: float) -> Result[float, Division
         return Err(DivisionErrors.ZERO_DENOMINATOR)
     outcome = divide(numerator=numerator, denominator=denominator)
     return Ok(outcome.value)
+
+
+@graph
+def catch_guarded(numerator: float, denominator: float) -> float:
+    """Catch a declared subgraph failure; recovery reads the synthesized member."""
+    value, error = guarded_divide(numerator=numerator, denominator=denominator).catch()
+    if error is None:
+        selected = value
+    else:
+        selected = recover_zero(error=error)
+    return selected

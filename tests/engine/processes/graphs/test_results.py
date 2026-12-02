@@ -816,3 +816,34 @@ def test_result_graph_guard_fails_with_declared_status(
     assert dict(outputs) == {}
     calls = node.base.links.get_outgoing(node_class=CalculationNode, link_type=LinkType.CALL).nested()
     assert not calls
+
+
+def test_caught_subgraph_ir_round_trip() -> None:
+    """A `.catch()` on a declared subgraph stores its capture flag through a round trip."""
+    from aiida.engine.processes.graphs.ir import SubgraphTask
+
+    spec = results.catch_guarded.build()
+    placed = next(entry for entry in spec.tasks if isinstance(entry, SubgraphTask))
+    assert isinstance(placed, SubgraphTask)
+    assert placed.capture_error
+    assert set(placed.output_ports()) == {'value', 'error'}
+    assert GraphIR.from_dict(json.loads(json.dumps(spec.to_dict()))).to_dict() == spec.to_dict()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    ('inputs', 'expected', 'child_status'),
+    [
+        pytest.param({'numerator': 1.0, 'denominator': 2.0}, 0.5, 0, id='caught-ok'),
+        pytest.param({'numerator': 1.0, 'denominator': 0.0}, 0.0, 410, id='caught-guard'),
+    ],
+)
+def test_caught_subgraph_recovers_declared_failure(
+    inputs: dict[str, t.Any], expected: float, child_status: int
+) -> None:
+    """A captured subgraph failure recovers inside the parent; the child keeps its status."""
+    outputs, node = run_get_node(results.catch_guarded, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+    children = node.base.links.get_outgoing(node_class=WorkflowNode, link_type=LinkType.CALL).nested()
+    assert sorted(child.exit_status for child in children.values()) == sorted((0, child_status))

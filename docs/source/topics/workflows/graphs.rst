@@ -80,8 +80,10 @@ Each name is bound once; only ``if`` arms and ``while`` bodies rebind names boun
 For example, ``return add(x=1 + add(x=x, y=2) * 3, y=0)`` schedules two task calls, with one inline computation between them.
 The computation produces a Python value inside the graph runner, not a child process or a new data node.
 A plain inline result can feed a task, but it cannot be returned as a graph output: the graph can only return existing nodes.
-Any other construct raises a ``GraphLanguageError`` naming its source line when the intermediate representation is built.
-For example, an inline comparison in an ``if`` condition:
+See :ref:`reference:graph_python` for the supported Python expressions and their operand types.
+Unsupported syntax raises a ``GraphLanguageError`` naming its source line when the intermediate representation is built.
+
+A graph can also use a comparison directly as the condition of an ``if``:
 
 .. code:: python
 
@@ -93,31 +95,8 @@ For example, an inline comparison in an ``if`` condition:
             chosen = add(x=x, y=2)
         return chosen
 
-fails with:
-
-.. code:: text
-
-    GraphLanguageError my_module.py:3:8: my_module:choose_by_sign: operators compute a new value, which only a task can create and record; put this check in a task and use its result instead
-        if x > 0:
-           ^
-
-Comparisons such as ``x > 0`` are not supported inline.
-Use a task to compute and record the check, then branch on the node it returns:
-
-.. code:: python
-
-    @task
-    def is_positive(x: int) -> bool:
-        return x > 0
-
-    @graph
-    def choose_by_sign(x: int) -> int:
-        positive = is_positive(x=x)
-        if positive:
-            chosen = add(x=x, y=1)
-        else:
-            chosen = add(x=x, y=2)
-        return chosen
+The runner evaluates ``x > 0`` to a Python boolean without launching a task for the comparison.
+Only the selected branch runs its ``add`` task, and the graph returns that task's output node.
 
 Launching
 ---------

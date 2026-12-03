@@ -74,9 +74,6 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
         pytest.param(call_programs.multiply_add, {'x': 2, 'y': 3, 'z': 4}, {'result': 10}, id='multiply-add'),
         pytest.param(call_programs.nested_multiply_add, {'x': 2, 'y': 3, 'z': 4}, {'result': 11}, id='nested-graph'),
         pytest.param(call_programs.diamond, {'x': 2}, {'result': 7}, id='diamond'),
-        pytest.param(call_programs.ordered, {'x': 2}, {'result': 3}, id='ordering-without-output'),
-        pytest.param(call_programs.ordered_named, {'value': 2}, {'result': 3}, id='ordering-named'),
-        pytest.param(call_programs.multiple_ordered, {'x': 2}, {'result': 3}, id='ordering-on-two'),
         pytest.param(call_programs.chain, {'x': 2, 'y': 3}, {'result': 8}, id='chain'),
         pytest.param(call_programs.spread_bundle, {'bundle': {'x': 2, 'y': 3}}, {'result': 5}, id='spread'),
         pytest.param(
@@ -637,12 +634,6 @@ def test_task_can_run_without_retrievable_source(monkeypatch: pytest.MonkeyPatch
     assert result.value == 4
 
 
-def test_task_after_kwarg_rejected_outside_graphs() -> None:
-    """`after` orders graph steps; direct task calls reject it."""
-    with pytest.raises(GraphError, match='orders graph steps'):
-        tasks.add(x=1, y=1, after='x')
-
-
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_zero_iteration_loop_returns_initial_state() -> None:
     """A never-entered loop returns its initial state like the equivalent Python loop."""
@@ -872,17 +863,6 @@ def test_task_failure_does_not_dispatch_downstream() -> None:
     assert node.exit_status == 400
     assert outputs == {}
     assert len(node.called) == 1
-
-
-@pytest.mark.usefixtures('aiida_profile_clean')
-def test_ordering_is_a_scheduler_dependency() -> None:
-    state = GraphRun(call_programs.ordered.build(), given={'x': Int(2)})
-    assert [start.instance for start in state.step().starts] == ['prepare']
-    _, completed = tasks.prepare.run_get_node(value=2)
-    assert completed.pk is not None
-    state.started('prepare', completed.pk)
-    state.completed('prepare', completed.pk)
-    assert [start.instance for start in state.step().starts] == ['add']
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')

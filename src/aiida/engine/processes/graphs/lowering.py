@@ -1538,23 +1538,10 @@ def _spread_keywords(
     return expanded
 
 
-def _wire_after(state: _LoweringState, instance: str, keyword: ast.keyword) -> None:
-    """Wire ordering edges from an `after` argument."""
-    ordered: list[ast.expr] = (
-        keyword.value.elts if isinstance(keyword.value, (ast.Tuple, ast.List)) else [keyword.value]
-    )
-    for predecessor in ordered:
-        reference = _lower_value(state, expression=predecessor)
-        if not isinstance(reference, _Reference) or reference.task is None:
-            msg = 'ordering edges connect graph steps, not values; ' + 'after needs a task from an earlier line instead'
-            _reject(state, node=predecessor, reason=msg)
-        state.dependencies.append(Dependency(reference.task, target=instance))
-
-
 def _lower_keywords(
     state: _LoweringState, instance: str, name: str, inputs: NamespaceShape, keywords: list[ast.keyword]
 ) -> dict[str, _CapturedValue]:
-    """Wire one call's arguments to literals, references, and ordering edges."""
+    """Wire one call's arguments to literals and references."""
     given: dict[str, _CapturedValue] = {}
     seen: set[str] = set()
     for keyword in keywords:
@@ -1564,9 +1551,6 @@ def _lower_keywords(
             msg = 'one port takes one value; ' + f'duplicate input {port!r}; pass it once'
             _reject(state, node=keyword, reason=msg)
         seen.add(port)
-        if port == 'after':
-            _wire_after(state, instance=instance, keyword=keyword)
-            continue
         try:
             shape = inputs.select(port)
         except KeyError:
@@ -1604,9 +1588,7 @@ def _is_routed(state: _LoweringState, instance: str, path: str) -> bool:
     if any(path == entry or path.startswith(f'{entry}.') for entry in routed):
         return True
     return any(
-        edge.target == instance
-        and edge.target_port is not None
-        and (edge.target_port == path or path.startswith(f'{edge.target_port}.'))
+        edge.target == instance and (edge.target_port == path or path.startswith(f'{edge.target_port}.'))
         for edge in state.dependencies
     )
 

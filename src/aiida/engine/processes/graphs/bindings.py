@@ -74,9 +74,8 @@ def wired_input_mutability(
             if route.task == task.name:
                 set_binding_mutability(inputs, route.port, select_mutability(given, name))
     for edge in graph.dependencies:
-        if edge.target == task.name and edge.carried_between is not None:
-            source, target = edge.carried_between
-            set_binding_mutability(inputs, target, select_mutability(output(edge.source), source))
+        if edge.target == task.name:
+            set_binding_mutability(inputs, edge.target_port, select_mutability(output(edge.source), edge.source_port))
     return inputs
 
 

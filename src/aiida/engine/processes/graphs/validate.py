@@ -76,19 +76,17 @@ def _validate_routed_input(graph: GraphIR, boundary: PortNamespace, name: str, r
 
 
 def _validate_dependencies(graph: GraphIR) -> None:
-    """Check that valued dependencies connect known outputs to compatible inputs."""
+    """Check that dependencies connect known outputs to compatible inputs."""
     for edge in graph.dependencies:
         _validate_edge(graph, edge)
 
 
 def _validate_edge(graph: GraphIR, edge: Dependency) -> None:
-    """Check that one valued dependency connects a known output to compatible inputs."""
+    """Check that one dependency connects a known output to compatible inputs."""
     source = _task_at(graph, edge.source, 'dependency')
     target = _task_at(graph, edge.target, 'dependency')
-    if edge.carried_between is None:
-        return
-    origin = _port_at(source.output_ports(), edge.source_port or '')
-    ports = _input_ports_at(target, edge.target_port or '')
+    origin = _port_at(source.output_ports(), edge.source_port)
+    ports = _input_ports_at(target, edge.target_port)
     if origin is None:
         msg = f'dependency refers to unknown output `{edge.source}.{edge.source_port}`.'
         raise GraphTypeCheckError(msg)
@@ -223,17 +221,17 @@ def _check_namespaces(source: PortNamespace, target: PortNamespace, context: str
             raise GraphTypeCheckError(msg)
 
 
-def _accepts_region(task: GraphTask, port: str | None) -> bool:
+def _accepts_region(task: GraphTask, port: str) -> bool:
     """Return whether a graph step wires a whole namespace into a control-flow region.
 
     Branch and loop bodies select fields from region inputs themselves, so the
     enclosing graph routes the whole namespace instead of one leaf.
     Task-to-task edges accept whole namespaces only into matching namespaces.
     """
-    return isinstance(task, (BranchControl, LoopControl)) and port is not None and port != task.condition_port
+    return isinstance(task, (BranchControl, LoopControl)) and port != task.condition_port
 
 
-def _accepts_condition(task: GraphTask, port: str | None) -> bool:
+def _accepts_condition(task: GraphTask, port: str) -> bool:
     """Return whether a branch wires its synthetic condition outside declared inputs.
 
     Graph-input-wired conditions bypass lowering-time type checks (the input's declared

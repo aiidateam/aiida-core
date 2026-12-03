@@ -538,8 +538,8 @@ class GraphRun:
                     _place(inputs, port, value)
                     set_binding_mutability(mutability, port, select_mutability(self.mutability, name))
         for edge in self.graph.dependencies:
-            if edge.target == task.name and edge.carried_between is not None:
-                source, target = edge.carried_between
+            if edge.target == task.name:
+                source, target = edge.source_port, edge.target_port
                 if edge.source in self.passed:
                     value = _at_or_none(self.passed[edge.source], source)
                 else:

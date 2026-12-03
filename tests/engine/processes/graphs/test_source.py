@@ -385,14 +385,6 @@ def test_mismatched_branch_types_fail_during_build() -> None:
         branches.mismatched_type_branches.build()
 
 
-def test_ordering_dependency_carries_no_value() -> None:
-    """An `after` dependency orders graph steps without wiring an output value."""
-    specification = calls.ordered_named.build()
-    assert [(edge.source, edge.target, edge.source_port, edge.target_port) for edge in specification.dependencies] == [
-        ('prepare', 'add', None, None)
-    ]
-
-
 def test_incompatible_boundary_types_fail_during_build() -> None:
     with pytest.raises(GraphTypeCheckError, match='incompatible types'):
         ports.wrong_type.build()
@@ -447,7 +439,6 @@ def test_malformed_declarations_name_the_missing_key() -> None:
         load_shape({'kind': 'leaf'})
     with pytest.raises(GraphTypeCheckError, match='malformed shape declaration'):
         load_shape({'kind': 'namespace', 'required': True})
-    assert Dependency.from_dict({'source': 'add', 'target': 'add_2', 'bogus': 1}) == Dependency('add', 'add_2')
     with pytest.raises(GraphTypeCheckError, match='malformed dependency declaration'):
         Dependency.from_dict({'source': 'add'})
     with pytest.raises(GraphTypeCheckError, match='malformed endpoint declaration'):
@@ -467,14 +458,6 @@ def test_failing_default_factory_rejected() -> None:
 
     with pytest.raises(GraphTypeCheckError, match='default factory failed'):
         shape_for_annotation(int, default=boom)
-
-
-def test_cyclic_and_invalid_ordering_dependencies() -> None:
-    spec = calls.chain.build()
-    with pytest.raises(GraphTypeCheckError, match='contain a cycle between'):
-        replace(spec, dependencies=(*spec.dependencies, Dependency('add_2', 'add')))
-    with pytest.raises(GraphTypeCheckError, match='both ports'):
-        Dependency('add', 'add_2', source_port='result')
 
 
 def test_duplicate_task_names_name_the_duplicates() -> None:
@@ -509,7 +492,9 @@ def test_boundary_mismatch_names_expected_and_received() -> None:
             id='input',
         ),
         pytest.param(
-            lambda spec: replace(spec, dependencies=(*spec.dependencies, Dependency('missing', spec.task_names[0]))),
+            lambda spec: replace(
+                spec, dependencies=(*spec.dependencies, Dependency('missing', spec.task_names[0], 'result', 'x'))
+            ),
             'unknown task',
             id='dependency',
         ),
@@ -579,7 +564,6 @@ def test_dunder_main_task_round_trips_through_pickle() -> None:
         pytest.param(tasks.args_function, GraphTypeCheckError, 'fixed inputs', id='args'),
         pytest.param(DummyProcess, GraphTypeCheckError, 'a `CalcJob` subclass', id='process-class'),
         pytest.param(tasks.calc_addition, GraphTypeCheckError, 'undecorated function', id='process-function'),
-        pytest.param(tasks.after_parameter, GraphTypeCheckError, 'reserved for source graph', id='after-parameter'),
     ],
 )
 def test_task_registration_rejects_excluded_contracts(target, exception, message) -> None:

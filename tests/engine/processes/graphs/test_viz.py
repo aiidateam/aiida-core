@@ -85,12 +85,6 @@ pytestmark = pytest.mark.presto
             ['in__config_settings_count'],
             id='passthrough',
         ),
-        pytest.param(
-            calls.ordered.build(),
-            ['in__x -->|x| add', 'prepare --> add', 'add -->|result| out__result'],
-            ['prepare -->|'],
-            id='after',
-        ),
     ],
 )
 def test_renders_wirings(declaration, present: list[str], absent: list[str]) -> None:

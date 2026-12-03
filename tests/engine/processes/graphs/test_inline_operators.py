@@ -12,9 +12,8 @@ Covers :mod:`tests.engine.processes.graphs.programs.inline_operators`: eager una
 signs, ``+,-,*,//,%,/`` on finite numerics, ``+`` between strings, ``bool + int``
 in either order, integer-only powers, bitwise operators, and shifts, numeric
 ordering and equality, boolean and string equality, and ``is``/``is not`` against
-``None``. Every form lowers to the shared operator binder (no per-operator
-branches in loading or evaluation), round-trips through JSON IR, runs only its
-declared tasks while returning the consuming task's node, and keeps a live native
+``None``. Every form lowers to the shared operator binder (no per-operator branches
+in loading or evaluation), runs only its declared tasks, and keeps a live native
 result across a scheduler checkpoint without re-running its producer.
 """
 
@@ -176,9 +175,6 @@ def test_branch_on_inline_comparison() -> None:
         pytest.param(inline_operators.int_str_compare, 'two numeric, two bool, or two string', id='int-str-eq'),
         pytest.param(inline_operators.int_bool_compare, 'two numeric, two bool, or two string', id='int-bool-eq'),
         pytest.param(inline_operators.matrix_multiply, 'matrix multiplication has no inline contract', id='matmul'),
-        pytest.param(inline_operators.chained_compare, 'chained comparisons', id='chained'),
-        pytest.param(inline_operators.boolean_and, 'speculatively run process calls', id='and'),
-        pytest.param(inline_operators.boolean_or, 'speculatively run process calls', id='or'),
         pytest.param(inline_operators.identity_member, 'only support `None`', id='is-literal'),
     ],
 )

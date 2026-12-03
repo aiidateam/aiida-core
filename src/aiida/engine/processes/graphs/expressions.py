@@ -99,6 +99,13 @@ class ComparisonOperator(str, Enum):
     IS_NOT = 'is_not'
 
 
+class BooleanOperator(str, Enum):
+    """Stable names for the short-circuit boolean operations."""
+
+    AND = 'and'
+    OR = 'or'
+
+
 @dataclass(frozen=True, kw_only=True)
 class BinaryOperation:
     """Apply an operator to two Python expressions without scheduling either operand."""
@@ -123,6 +130,47 @@ class Comparison:
     operation: ComparisonOperator
     left: PythonExpression
     right: PythonExpression
+
+
+@dataclass(frozen=True, kw_only=True)
+class ComparisonChain:
+    """Evaluate each operand once, stopping on the first false comparison."""
+
+    operations: tuple[ComparisonOperator, ...]
+    operands: tuple[PythonExpression, ...]
+
+    def __post_init__(self) -> None:
+        if len(self.operations) < 2 or len(self.operands) != len(self.operations) + 1:
+            msg = 'invalid inline comparison chain.'
+            raise GraphTypeCheckError(msg)
+
+
+@dataclass(frozen=True, kw_only=True)
+class NotOperation:
+    """Negate a strict boolean operand, evaluating it exactly once."""
+
+    operand: PythonExpression
+
+
+@dataclass(frozen=True, kw_only=True)
+class BooleanOperation:
+    """Combine two strict booleans, evaluating the right side only when needed."""
+
+    operation: BooleanOperator
+    left: PythonExpression
+    right: PythonExpression
+
+
+@dataclass(frozen=True, kw_only=True)
+class Conditional:
+    """Select one of two pure branches on a strict boolean condition.
+
+    Only the taken branch evaluates, so short-circuited inline failures never run.
+    """
+
+    condition: PythonExpression
+    body: PythonExpression
+    orelse: PythonExpression
 
 
 class InlineType(str, Enum):
@@ -177,6 +225,10 @@ PythonExpression: t.TypeAlias = (
     | BinaryOperation
     | UnaryOperation
     | Comparison
+    | ComparisonChain
+    | NotOperation
+    | BooleanOperation
+    | Conditional
     | MemberCall['PythonExpression']
     | MemberAccess['PythonExpression']
 )
@@ -245,7 +297,8 @@ _MEMBERS: dict[tuple[InlineType, str], _MemberSpec] = {
     **{(InlineType.STR, name): spec for name, spec in _STR_MEMBERS.items()},
 }
 _NATIVE_TYPES = {InlineType.INT: int, InlineType.STR: str}
-_NODE_TYPES = {int: Int, str: Str, bool: Bool}
+_NODE_TYPES = {int: Int, float: Float, str: Str, bool: Bool}
+_SCALAR_TYPES: dict[type, type] = {node: native for native, node in _NODE_TYPES.items()}
 _T = t.TypeVar('_T')
 
 
@@ -467,6 +520,38 @@ def infer_comparison_type(operation: ComparisonOperator, left: ValueType, right:
     assert_never(operation)
 
 
+def _strict_bool_native(value_type: ValueType) -> None:
+    """Require a non-nullable boolean leaf, accepting `bool` and `Bool` alike."""
+    kinds = _native_alternatives(value_type)
+    if tuple(kinds) != (bool,):
+        msg = 'inline boolean operations require non-nullable bool operands.'
+        raise GraphTypeCheckError(msg)
+
+
+def infer_not_type(operand: ValueType) -> LeafType:
+    """Check a `not` operand and derive its boolean result type."""
+    _strict_bool_native(operand)
+    return LeafType(types=(bool,))
+
+
+def infer_boolean_type(operation: BooleanOperator, left: ValueType, right: ValueType) -> LeafType:
+    """Check both sides of `and`/`or` and derive the native boolean result type."""
+    _strict_bool_native(left)
+    _strict_bool_native(right)
+    return LeafType(types=(bool,))
+
+
+def infer_conditional_type(condition: ValueType, body: ValueType, orelse: ValueType) -> LeafType:
+    """Unify both arms to a single non-nullable native scalar type."""
+    _strict_bool_native(condition)
+    if isinstance(body, LeafType) and isinstance(orelse, LeafType) and body.types and orelse.types:
+        kinds = {_SCALAR_TYPES.get(kind, kind) for kind in (*body.types, *orelse.types)}
+        if len(kinds) == 1 and kinds <= {int, float, bool, str, bytes}:
+            return LeafType(types=tuple(kinds))
+    msg = 'inline conditional branches must share a common non-nullable scalar type.'
+    raise GraphTypeCheckError(msg)
+
+
 def infer_expression(expression: PythonExpression, scope: NamespaceType) -> LeafType:
     """Infer the type of the present value produced by a successful evaluation."""
     if isinstance(expression, Literal):
@@ -493,6 +578,25 @@ def infer_expression(expression: PythonExpression, scope: NamespaceType) -> Leaf
             expression.operation,
             infer_expression(expression.left, scope),
             infer_expression(expression.right, scope),
+        )
+    if isinstance(expression, ComparisonChain):
+        types = tuple(infer_expression(operand, scope) for operand in expression.operands)
+        for index, operation in enumerate(expression.operations):
+            infer_comparison_type(operation, types[index], types[index + 1])
+        return LeafType(types=(bool,))
+    if isinstance(expression, NotOperation):
+        return infer_not_type(infer_expression(expression.operand, scope))
+    if isinstance(expression, BooleanOperation):
+        return infer_boolean_type(
+            expression.operation,
+            infer_expression(expression.left, scope),
+            infer_expression(expression.right, scope),
+        )
+    if isinstance(expression, Conditional):
+        return infer_conditional_type(
+            infer_expression(expression.condition, scope),
+            infer_expression(expression.body, scope),
+            infer_expression(expression.orelse, scope),
         )
     if isinstance(expression, MemberCall):
         if expression.receiver is not None:
@@ -544,6 +648,28 @@ def dump_expression(expression: PythonExpression) -> dict[str, object]:
             'left': dump_expression(expression.left),
             'right': dump_expression(expression.right),
         }
+    if isinstance(expression, ComparisonChain):
+        return {
+            'kind': 'comparison_chain',
+            'operations': [operation.value for operation in expression.operations],
+            'operands': [dump_expression(operand) for operand in expression.operands],
+        }
+    if isinstance(expression, NotOperation):
+        return {'kind': 'not', 'operand': dump_expression(expression.operand)}
+    if isinstance(expression, BooleanOperation):
+        return {
+            'kind': 'boolean',
+            'operation': expression.operation.value,
+            'left': dump_expression(expression.left),
+            'right': dump_expression(expression.right),
+        }
+    if isinstance(expression, Conditional):
+        return {
+            'kind': 'conditional',
+            'condition': dump_expression(expression.condition),
+            'body': dump_expression(expression.body),
+            'orelse': dump_expression(expression.orelse),
+        }
     if isinstance(expression, MemberCall):
         return {
             'kind': 'member_call',
@@ -592,6 +718,37 @@ def load_expression(data: object) -> PythonExpression:
                 raise GraphTypeCheckError(msg) from exception
             return Comparison(
                 operation=comparison, left=load_expression(data['left']), right=load_expression(data['right'])
+            )
+        if (
+            data.get('kind') == 'comparison_chain'
+            and isinstance(operations := data.get('operations'), list)
+            and isinstance(operands := data.get('operands'), list)
+        ):
+            try:
+                chain = tuple(ComparisonOperator(operation) for operation in operations)
+            except ValueError as exception:
+                msg = 'unsupported inline comparison operator.'
+                raise GraphTypeCheckError(msg) from exception
+            return ComparisonChain(operations=chain, operands=tuple(load_expression(operand) for operand in operands))
+        if data.get('kind') == 'not' and 'operand' in data:
+            return NotOperation(operand=load_expression(data['operand']))
+        if data.get('kind') == 'boolean' and 'left' in data and 'right' in data:
+            try:
+                boolean = BooleanOperator(data.get('operation'))
+            except ValueError as exception:
+                msg = 'unsupported inline boolean operator.'
+                raise GraphTypeCheckError(msg) from exception
+            return BooleanOperation(
+                operation=boolean, left=load_expression(data['left']), right=load_expression(data['right'])
+            )
+        if data.get('kind') == 'conditional' and 'condition' in data:
+            if 'body' not in data or 'orelse' not in data:
+                msg = f'malformed or unsupported inline expression: {data!r}.'
+                raise GraphTypeCheckError(msg)
+            return Conditional(
+                condition=load_expression(data['condition']),
+                body=load_expression(data['body']),
+                orelse=load_expression(data['orelse']),
             )
         if data.get('kind') == 'member_call' and 'receiver' in data:
             try:
@@ -653,6 +810,33 @@ def evaluate_expression(expression: PythonExpression, scope: Mapping[str, object
             evaluate_expression(expression.left, scope),
             evaluate_expression(expression.right, scope),
         )
+    if isinstance(expression, ComparisonChain):
+        previous = evaluate_expression(expression.operands[0], scope)
+        for operation, operand in zip(expression.operations, expression.operands[1:]):
+            following = evaluate_expression(operand, scope)
+            if not _evaluate_comparison(operation, previous, following):
+                return False
+            previous = following
+        return True
+    if isinstance(expression, NotOperation):
+        return not _strict_bool_value(evaluate_expression(expression.operand, scope))
+    if isinstance(expression, BooleanOperation):
+        left = _strict_bool_value(evaluate_expression(expression.left, scope))
+        if expression.operation is BooleanOperator.AND and not left:
+            return False
+        if expression.operation is BooleanOperator.OR and left:
+            return True
+        return _strict_bool_value(evaluate_expression(expression.right, scope))
+    if isinstance(expression, Conditional):
+        taken = _strict_bool_value(evaluate_expression(expression.condition, scope))
+        value = evaluate_expression(expression.body if taken else expression.orelse, scope)
+        kind = _SCALAR_TYPES.get(type(value), type(value))
+        if kind in (int, float):
+            return _number(value)
+        if kind in (str, bool, bytes):
+            return _member_value(value, kind)
+        msg = 'inline conditional requires a non-nullable scalar value.'
+        raise GraphRuntimeError(msg)
     if isinstance(expression, MemberCall):
         spec = _member_spec(expression.receiver_type, expression.member)
         prefix: tuple[object, ...] = ()
@@ -689,10 +873,20 @@ def evaluate_expression(expression: PythonExpression, scope: Mapping[str, object
     assert_never(expression)
 
 
+def _strict_bool_value(value: object) -> bool:
+    """Unwrap only boolean nodes without truthiness coercion."""
+    if type(value) is Bool:
+        return value.value
+    if type(value) is bool:
+        return value
+    msg = 'inline boolean operations require bool values.'
+    raise GraphRuntimeError(msg)
+
+
 def _member_value(value: object, expected: type) -> object:
     """Unwrap only declared node equivalents and never dispatch on arbitrary objects."""
     if type(value) is _NODE_TYPES.get(expected):
-        value = t.cast(Int | Str | Bool, value).value
+        value = t.cast(Int | Float | Str | Bool, value).value
     if type(value) is not expected:
         msg = f'inline member expected `{expected.__name__}`, got `{type(value).__name__}`.'
         raise GraphRuntimeError(msg)

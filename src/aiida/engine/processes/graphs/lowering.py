@@ -35,12 +35,17 @@ from aiida.engine.processes.graphs.expressions import (
     INT_PROPERTIES,
     BinaryOperation,
     BinaryOperator,
+    BooleanOperation,
+    BooleanOperator,
     Comparison,
+    ComparisonChain,
     ComparisonOperator,
+    Conditional,
     InlineType,
     Literal,
     MemberAccess,
     MemberCall,
+    NotOperation,
     PythonExpression,
     Reference,
     Scalar,
@@ -50,6 +55,8 @@ from aiida.engine.processes.graphs.expressions import (
     check_member_argument_types,
     infer_arithmetic_type,
     infer_comparison_type,
+    infer_conditional_type,
+    infer_not_type,
     infer_unary_type,
     member_receiver_type,
 )
@@ -94,7 +101,11 @@ from aiida.engine.processes.graphs.source_ir import (
     FieldSelection,
     InputBinding,
     ProcessCallExpression,
+    PythonBoolean,
     PythonComparison,
+    PythonComparisonChain,
+    PythonConditional,
+    PythonNot,
     PythonOperation,
     PythonUnaryOperation,
 )
@@ -117,12 +128,9 @@ R = t.TypeVar('R')
 
 # Value forms the language rejects, with the guidance each carries. The key sets
 # are the unsupported list; anything missing here reports the generic fallback.
+# Boolean `and`/`or`, `not`, ternaries, and chained comparisons lower through the
+# shared lazy binder below, so they are absent from this table.
 _VALUE_REJECTIONS: dict[tuple[type[ast.expr], ...], str] = {
-    (ast.BoolOp,): (
-        'boolean `and` and `or` decide which operand runs, so eagerly evaluating both '
-        + 'could speculatively run process calls; put this check in a task and use its result instead'
-    ),
-    (ast.IfExp,): 'an inline conditional evaluates Python instead of branching; write this as if and else instead',
     (ast.NamedExpr,): 'bindings must stay visible as wires; give it a name on its own line before the if instead',
     (ast.Subscript,): (
         'collections travel whole through ports and indexing is computation; '
@@ -1770,6 +1778,10 @@ def _place_python_expression(
     source: PythonOperation
     | PythonUnaryOperation
     | PythonComparison
+    | PythonComparisonChain
+    | PythonNot
+    | PythonBoolean
+    | PythonConditional
     | MemberAccess[Expression]
     | MemberCall[Expression]
     | Literal,
@@ -1789,6 +1801,23 @@ def _place_python_expression(
         if isinstance(expression, PythonComparison):
             return Comparison(
                 operation=expression.operator, left=inline(expression.left), right=inline(expression.right)
+            )
+        if isinstance(expression, PythonComparisonChain):
+            return ComparisonChain(
+                operations=expression.operations,
+                operands=tuple(inline(operand) for operand in expression.operands),
+            )
+        if isinstance(expression, PythonNot):
+            return NotOperation(operand=inline(expression.operand))
+        if isinstance(expression, PythonBoolean):
+            return BooleanOperation(
+                operation=expression.operator, left=inline(expression.left), right=inline(expression.right)
+            )
+        if isinstance(expression, PythonConditional):
+            return Conditional(
+                condition=inline(expression.condition),
+                body=inline(expression.body),
+                orelse=inline(expression.orelse),
             )
         if isinstance(expression, MemberCall):
             return MemberCall(
@@ -1820,10 +1849,66 @@ def _place_python_expression(
     return _Reference(instance, port='result', shape=result_type)
 
 
+_COMPARISON_SYNTAX: t.Final = {
+    ast.Lt: ComparisonOperator.LT,
+    ast.LtE: ComparisonOperator.LTE,
+    ast.Gt: ComparisonOperator.GT,
+    ast.GtE: ComparisonOperator.GTE,
+    ast.Eq: ComparisonOperator.EQ,
+    ast.NotEq: ComparisonOperator.NE,
+    ast.Is: ComparisonOperator.IS,
+    ast.IsNot: ComparisonOperator.IS_NOT,
+}
+"""Source spellings of the eager comparisons, shared by single and chained binds."""
+
+
+def _contains_process_call(expression: Expression) -> bool:
+    """Return whether an already-bound expression would dispatch a child process."""
+    if isinstance(expression, ProcessCallExpression):
+        return True
+    if isinstance(expression, FieldSelection):
+        return _contains_process_call(expression.parent)
+    if isinstance(expression, PythonOperation):
+        return _contains_process_call(expression.left) or _contains_process_call(expression.right)
+    if isinstance(expression, PythonUnaryOperation):
+        return _contains_process_call(expression.operand)
+    if isinstance(expression, PythonComparison):
+        return _contains_process_call(expression.left) or _contains_process_call(expression.right)
+    if isinstance(expression, PythonComparisonChain):
+        return any(_contains_process_call(operand) for operand in expression.operands)
+    if isinstance(expression, PythonNot):
+        return _contains_process_call(expression.operand)
+    if isinstance(expression, PythonBoolean):
+        return _contains_process_call(expression.left) or _contains_process_call(expression.right)
+    if isinstance(expression, PythonConditional):
+        return (
+            _contains_process_call(expression.condition)
+            or _contains_process_call(expression.body)
+            or _contains_process_call(expression.orelse)
+        )
+    if isinstance(expression, MemberCall):
+        receiver = expression.receiver is not None and _contains_process_call(expression.receiver)
+        return bool(receiver) or any(_contains_process_call(value) for value in expression.arguments.values())
+    if isinstance(expression, MemberAccess):
+        return _contains_process_call(expression.receiver)
+    return False
+
+
+def _require_pure_deferred(state: _LoweringState, node: ast.AST, expression: Expression) -> None:
+    """Reject a deferred arm that would speculatively dispatch a child process."""
+    if _contains_process_call(expression):
+        msg = (
+            'deferred inline arms run only when selected, so a call inside one would '
+            + 'speculatively dispatch a child process; bind the call on its own line first '
+            + 'and use its wire here instead'
+        )
+        _reject(state, node=node, reason=msg)
+
+
 def _bind_python_operator(
     state: _LoweringState, source: ast.BinOp | ast.UnaryOp | ast.Compare
-) -> PythonOperation | PythonUnaryOperation | PythonComparison:
-    """Bind binary, unary, and comparison syntax through one operand binder."""
+) -> PythonOperation | PythonUnaryOperation | PythonComparison | PythonComparisonChain | PythonNot:
+    """Bind binary, unary, comparison, and chained comparison syntax through one binder."""
     binary_operators: dict[type[ast.operator], BinaryOperator] = {
         ast.Add: BinaryOperator.ADD,
         ast.Sub: BinaryOperator.SUBTRACT,
@@ -1852,6 +1937,13 @@ def _bind_python_operator(
             _reject(state, node=source, reason=str(exception))
         return PythonOperation(operator=operation, left=left, right=right, value_type=value_type)
     if isinstance(source, ast.UnaryOp):
+        if isinstance(source.op, ast.Not):
+            operand = _bind_expression(state, source.operand, allow_call=True)
+            try:
+                value_type = infer_not_type(_operand_type(state, operand))
+            except GraphTypeCheckError as exception:
+                _reject(state, node=source, reason=str(exception))
+            return PythonNot(operand=operand, value_type=value_type)
         unary_operators: dict[type[ast.unaryop], UnaryOperator] = {
             ast.UAdd: UnaryOperator.POS,
             ast.USub: UnaryOperator.NEG,
@@ -1865,31 +1957,75 @@ def _bind_python_operator(
             _reject(state, node=source, reason=str(exception))
         return PythonUnaryOperation(operator=unary, operand=operand, value_type=value_type)
     assert isinstance(source, ast.Compare)
-    if len(source.ops) != 1 or len(source.comparators) != 1:
-        msg = (
-            'chained comparisons decide how many operands run, so eagerly evaluating every side '
-            + 'could speculatively run process calls; compare two values at a time instead'
-        )
-        _reject(state, node=source, reason=msg)
-    comparison_operators: dict[type[ast.cmpop], ComparisonOperator] = {
-        ast.Lt: ComparisonOperator.LT,
-        ast.LtE: ComparisonOperator.LTE,
-        ast.Gt: ComparisonOperator.GT,
-        ast.GtE: ComparisonOperator.GTE,
-        ast.Eq: ComparisonOperator.EQ,
-        ast.NotEq: ComparisonOperator.NE,
-        ast.Is: ComparisonOperator.IS,
-        ast.IsNot: ComparisonOperator.IS_NOT,
-    }
-    if (comparison := comparison_operators.get(type(source.ops[0]))) is None:
-        _reject(state, node=source, reason=_unsupported_reason(source))
-    left = _bind_expression(state, source.left, allow_call=True)
-    right = _bind_expression(state, source.comparators[0], allow_call=True)
+    if len(source.ops) == 1 and len(source.comparators) == 1:
+        if (comparison := _COMPARISON_SYNTAX.get(type(source.ops[0]))) is None:
+            _reject(state, node=source, reason=_unsupported_reason(source))
+        left = _bind_expression(state, source.left, allow_call=True)
+        right = _bind_expression(state, source.comparators[0], allow_call=True)
+        try:
+            value_type = infer_comparison_type(comparison, _operand_type(state, left), _operand_type(state, right))
+        except GraphTypeCheckError as exception:
+            _reject(state, node=source, reason=str(exception))
+        return PythonComparison(operator=comparison, left=left, right=right, value_type=value_type)
+    return _bind_chained_comparison(state, source)
+
+
+def _bind_chained_comparison(state: _LoweringState, source: ast.Compare) -> PythonComparisonChain:
+    """Bind a chain, permitting process calls only in the first two operands."""
+    operations: list[ComparisonOperator] = []
+    for operation in source.ops:
+        if (comparison := _COMPARISON_SYNTAX.get(type(operation))) is None or isinstance(
+            operation, (ast.Is, ast.IsNot)
+        ):
+            msg = 'chained inline comparisons support ordering and equality only; compare two values at a time instead'
+            _reject(state, node=source, reason=msg)
+        operations.append(comparison)
+    operands = tuple(
+        _bind_expression(state, operand, allow_call=True) for operand in (source.left, *source.comparators)
+    )
+    for deferred in operands[2:]:
+        _require_pure_deferred(state, source, deferred)
     try:
-        value_type = infer_comparison_type(comparison, _operand_type(state, left), _operand_type(state, right))
+        types = tuple(_operand_type(state, operand) for operand in operands)
+        for index, comparison in enumerate(operations):
+            infer_comparison_type(comparison, types[index], types[index + 1])
     except GraphTypeCheckError as exception:
         _reject(state, node=source, reason=str(exception))
-    return PythonComparison(operator=comparison, left=left, right=right, value_type=value_type)
+    return PythonComparisonChain(operations=tuple(operations), operands=operands, value_type=LeafType(types=(bool,)))
+
+
+def _bind_boolop(state: _LoweringState, source: ast.BoolOp) -> PythonBoolean:
+    """Bind `and`/`or` left-associatively, keeping every deferred side pure."""
+    operation = BooleanOperator.AND if isinstance(source.op, ast.And) else BooleanOperator.OR
+    bound = [_bind_expression(state, value, allow_call=True) for value in source.values]
+    try:
+        for expression in bound:
+            infer_not_type(_operand_type(state, expression))
+    except GraphTypeCheckError as exception:
+        _reject(state, node=source, reason=str(exception))
+    for deferred in bound[1:]:
+        _require_pure_deferred(state, source, deferred)
+    combined: Expression = bound[0]
+    for following in bound[1:]:
+        combined = PythonBoolean(operator=operation, left=combined, right=following, value_type=LeafType(types=(bool,)))
+    assert isinstance(combined, PythonBoolean)
+    return combined
+
+
+def _bind_ifexp(state: _LoweringState, source: ast.IfExp) -> PythonConditional:
+    """Bind a ternary with a possibly impure condition and pure deferred branches."""
+    condition = _bind_expression(state, source.test, allow_call=True)
+    body = _bind_expression(state, source.body, allow_call=True)
+    orelse = _bind_expression(state, source.orelse, allow_call=True)
+    _require_pure_deferred(state, source.body, body)
+    _require_pure_deferred(state, source.orelse, orelse)
+    try:
+        value_type = infer_conditional_type(
+            _operand_type(state, condition), _operand_type(state, body), _operand_type(state, orelse)
+        )
+    except GraphTypeCheckError as exception:
+        _reject(state, node=source, reason=str(exception))
+    return PythonConditional(condition=condition, body=body, orelse=orelse, value_type=value_type)
 
 
 def _bind_call_expression(state: _LoweringState, source: ast.Call) -> ProcessCallExpression | MemberCall[Expression]:
@@ -1949,6 +2085,10 @@ def _bind_expression(state: _LoweringState, expression: ast.expr, *, allow_call:
         return _bind_call_expression(state, expression)
     if isinstance(expression, (ast.BinOp, ast.Compare)):
         return _bind_python_operator(state, expression)
+    if isinstance(expression, ast.BoolOp):
+        return _bind_boolop(state, expression)
+    if isinstance(expression, ast.IfExp):
+        return _bind_ifexp(state, expression)
     if isinstance(expression, ast.UnaryOp):
         try:
             folded: object = ast.literal_eval(expression)

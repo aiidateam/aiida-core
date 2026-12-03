@@ -83,10 +83,11 @@ The candidates column lists compatible directions that still need typing, evalua
      -
      - Matrix multiplication with explicit operand and result rules.
    * - Comparisons and logic
-     - Single numeric ordering comparisons, numeric/boolean/string equality, and ``is None`` tests.
+     - Numeric ordering comparisons, numeric/boolean/string equality, and ``is None`` tests.
+       Ordering and equality chains, strict boolean ``not``, ``and`` and ``or``, and conditional expressions.
        Declared error-member tests in branches.
-     - ``not``, short-circuit boolean ``and`` and ``or``, and conditional expressions.
-     - Chained comparisons, typed membership, truth tests, and operand-returning boolean expressions with a checked result contract.
+     -
+     - Typed membership, truth tests, and operand-returning boolean expressions with a checked result contract.
    * - Text
      - String literals, wires, mapping keys, concatenation, ``str.lower()`` and ``str.startswith(prefix)``.
      - F-strings over native scalars with allowlisted format specs.
@@ -148,6 +149,16 @@ True division returns a float; other numeric operators return an integer for two
 Division by zero, non-finite numeric inputs or results, and out-of-range exponents or shift amounts fail at runtime.
 Ordering compares only numbers; equality accepts two numbers, two booleans, or two strings.
 Comparison results are native booleans, and arithmetic and comparison results can be restored from checkpoints without reevaluating their operands.
+
+Short-circuit expressions
+-------------------------
+
+``not``, ``and`` and ``or`` accept non-nullable boolean operands and produce native booleans, not the original operands.
+The condition of a ternary must be boolean, and both arms must have the same non-nullable scalar type (integer, float, boolean, string or bytes).
+A ternary unwraps scalar nodes and produces a native value of that type.
+A comparison chain evaluates each operand at most once and stops at the first false comparison.
+Expressions that may be skipped cannot contain process calls; use a previously bound wire or a workflow branch instead.
+Skipped inline operations cannot fail because they are not evaluated, and live computed results are saved normally at checkpoints.
 
 Registered string methods
 -------------------------

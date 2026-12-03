@@ -14,6 +14,7 @@ import typing as t
 from dataclasses import dataclass
 
 from aiida.engine.processes.graphs.expressions import (
+    BooleanOperator,
     ComparisonOperator,
     Literal,
     MemberAccess,
@@ -77,6 +78,43 @@ class PythonComparison:
 
 
 @dataclass(frozen=True, kw_only=True)
+class PythonComparisonChain:
+    """Comparisons whose operands after the second are deferred."""
+
+    operations: tuple[ComparisonOperator, ...]
+    operands: tuple[Expression, ...]
+    value_type: LeafType
+
+
+@dataclass(frozen=True, kw_only=True)
+class PythonNot:
+    """A boolean negation whose operand may contain a declared process call."""
+
+    operand: Expression
+    value_type: LeafType
+
+
+@dataclass(frozen=True, kw_only=True)
+class PythonBoolean:
+    """A short-circuit boolean operation with a pure deferred right side."""
+
+    operator: BooleanOperator
+    left: Expression
+    right: Expression
+    value_type: LeafType
+
+
+@dataclass(frozen=True, kw_only=True)
+class PythonConditional:
+    """A ternary with a possibly impure condition and pure deferred branches."""
+
+    condition: Expression
+    body: Expression
+    orelse: Expression
+    value_type: LeafType
+
+
+@dataclass(frozen=True, kw_only=True)
 class InputBinding:
     """Supply an expression, a literal mapping, or an explicitly omitted input."""
 
@@ -109,6 +147,10 @@ Expression: t.TypeAlias = (
     | PythonOperation
     | PythonUnaryOperation
     | PythonComparison
+    | PythonComparisonChain
+    | PythonNot
+    | PythonBoolean
+    | PythonConditional
     | MemberCall['Expression']
     | MemberAccess['Expression']
     | ProcessCallExpression

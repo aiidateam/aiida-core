@@ -204,7 +204,7 @@ def test_member_reports_value_dependent_failure() -> None:
         (expressions.unsupported_member, '__int__.*is not supported'),
         (expressions.invalid_member_arguments, 'invalid arguments for member'),
         (expressions.invalid_member_argument_type, r'`int.to_bytes` argument `length` requires non-nullable `int`'),
-        (expressions.invalid_property_receiver, 'member calls in graph expressions require an int receiver'),
+        (expressions.invalid_property_receiver, 'integer properties in graph expressions require an int receiver'),
         (expressions.invalid_class_member, 'requires an integer instance'),
         (expressions.invalid_from_bytes_argument, r'`int.from_bytes` argument `bytes` requires non-nullable `bytes`'),
     ],

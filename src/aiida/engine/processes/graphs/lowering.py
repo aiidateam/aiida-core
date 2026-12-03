@@ -1791,9 +1791,9 @@ def _lower_member_call(
             _reject(state, node=keyword, reason='member calls need explicit, unique keyword arguments')
         keywords[keyword.arg] = keyword.value
     try:
-        bound = bind_member_arguments(member, source.args, keywords, has_receiver=receiver is not None)
+        bound = bind_member_arguments(receiver_type, member, source.args, keywords, has_receiver=receiver is not None)
         arguments = {name: _lower_operand(state, inputs, node) for name, node in bound.items()}
-        check_member_argument_types(member, {name: item.value_type for name, item in arguments.items()})
+        check_member_argument_types(receiver_type, member, {name: item.value_type for name, item in arguments.items()})
     except GraphTypeCheckError as exception:
         _reject(state, node=source, reason=str(exception))
     expression = MemberCall(
@@ -1888,7 +1888,9 @@ def _select_field(
             try:
                 if attr in INT_PROPERTIES:
                     receiver = inputs.read(state, value)
-                    member_receiver_type(receiver.value_type)
+                    if member_receiver_type(receiver.value_type) is not InlineType.INT:
+                        msg = 'integer properties in graph expressions require an int receiver.'
+                        raise GraphTypeCheckError(msg)
                     member = MemberAccess(member=attr, receiver=receiver.expression)
                     return _Operand(member, member.value_type)
             except GraphTypeCheckError as exception:

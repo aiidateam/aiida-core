@@ -83,6 +83,7 @@ class InlineType(str, Enum):
     """Builtin types whose members can be called inline."""
 
     INT = 'int'
+    STR = 'str'
 
 
 INT_PROPERTIES: t.Final = frozenset({'denominator', 'imag', 'numerator', 'real'})
@@ -172,10 +173,32 @@ _INT_MEMBERS = {
 }
 if sys.version_info >= (3, 12):
     _INT_MEMBERS['is_integer'] = _MemberSpec(implementation=int.is_integer, result_type=bool)
+_STR_MEMBERS: dict[str, _MemberSpec] = {
+    'lower': _MemberSpec(
+        implementation=str.lower,
+        result_type=str,
+        # `str.lower` is inspectable, but keep the signature explicit like the other string members.
+        explicit_signature=inspect.Signature((inspect.Parameter('self', inspect.Parameter.POSITIONAL_ONLY),)),
+    ),
+    'startswith': _MemberSpec(
+        implementation=str.startswith,
+        result_type=bool,
+        parameter_types={'prefix': str},
+        # `str.startswith` exposes no inspectable signature and also accepts `start`/`end`;
+        # the inline contract is exactly one positional `prefix` with no keywords.
+        explicit_signature=inspect.Signature(
+            (
+                inspect.Parameter('self', inspect.Parameter.POSITIONAL_ONLY),
+                inspect.Parameter('prefix', inspect.Parameter.POSITIONAL_ONLY),
+            )
+        ),
+    ),
+}
 _MEMBERS: dict[tuple[InlineType, str], _MemberSpec] = {
     **{(InlineType.INT, name): spec for name, spec in _INT_MEMBERS.items()},
+    **{(InlineType.STR, name): spec for name, spec in _STR_MEMBERS.items()},
 }
-_NATIVE_TYPES = {InlineType.INT: int}
+_NATIVE_TYPES = {InlineType.INT: int, InlineType.STR: str}
 _NODE_TYPES = {int: Int, str: Str, bool: Bool}
 _T = t.TypeVar('_T')
 
@@ -184,7 +207,9 @@ def member_receiver_type(value_type: ValueType) -> InlineType:
     """Select a builtin interface from a receiver's declared type."""
     if isinstance(value_type, LeafType) and value_type.types and all(kind in (int, Int) for kind in value_type.types):
         return InlineType.INT
-    msg = 'member calls in graph expressions require an int receiver.'
+    if isinstance(value_type, LeafType) and value_type.types and all(kind in (str, Str) for kind in value_type.types):
+        return InlineType.STR
+    msg = 'member calls in graph expressions require a receiver with a supported builtin type (currently int, str).'
     raise GraphTypeCheckError(msg)
 
 

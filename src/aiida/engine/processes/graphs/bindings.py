@@ -100,6 +100,7 @@ def expression_mutability(expression: PythonExpression, inputs: BindingMutabilit
         BooleanOperation,
         Comparison,
         ComparisonChain,
+        Comprehension,
         Conditional,
         FormatValue,
         Literal,
@@ -112,6 +113,9 @@ def expression_mutability(expression: PythonExpression, inputs: BindingMutabilit
 
     if isinstance(expression, Reference):
         return select_mutability(inputs, expression.path)
+    if isinstance(expression, Comprehension):
+        # A result can contain aliases to members or captured nodes.
+        return False
     if isinstance(expression, Application):
         aliases = operation_spec(expression.name).aliases
         if aliases == 'receiver':

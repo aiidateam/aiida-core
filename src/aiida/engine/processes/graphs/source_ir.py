@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from aiida.engine.processes.graphs.expressions import (
     BooleanOperator,
     ComparisonOperator,
+    Comprehension,
     FormatValue,
     Literal,
     MemberAccess,
@@ -116,6 +117,22 @@ class PythonConditional:
 
 
 @dataclass(frozen=True, kw_only=True)
+class LocalBinding:
+    """A comprehension variable, not a graph wire."""
+
+    slot: str
+    value_type: LeafType
+
+
+@dataclass(frozen=True, kw_only=True)
+class BoundComprehension:
+    """A comprehension with its result type inferred at the source."""
+
+    body: Comprehension[Expression]
+    value_type: LeafType
+
+
+@dataclass(frozen=True, kw_only=True)
 class BoundApplication:
     """An eager registered operation with a checked result type."""
 
@@ -162,6 +179,8 @@ Expression: t.TypeAlias = (
     | PythonBoolean
     | PythonConditional
     | BoundApplication
+    | BoundComprehension
+    | LocalBinding
     | FormatValue['Expression']
     | MemberCall['Expression']
     | MemberAccess['Expression']

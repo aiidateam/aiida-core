@@ -29,6 +29,9 @@ pytestmark = pytest.mark.presto
         (inline_collections.aggregate, {'values': [1, 2, 3], 'mapping': {'x': -4}, 'text': 'abcde'}, 12),
         (inline_collections.displays, {'value': 2}, 7),
         (inline_collections.encoded, {'text': 'A', 'encoding': 'ascii'}, 65),
+        (inline_collections.mapped, {'values': [-1, 2, 3], 'factor': 3}, 17),
+        (inline_collections.rebuilt, {'mapping': {'X': 2, 'Y': 9}}, 5),
+        (inline_collections.ranged, {'size': 4}, 14),
     ],
 )
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -48,6 +51,7 @@ def test_collection_expressions(declaration: GraphHandle, given: dict[str, objec
         (inline_collections.untyped, 'known element type'),
         (inline_collections.wrong_index, 'integer index'),
         (inline_collections.bad_builtin, 'requires a non-nullable integer'),
+        (inline_collections.non_boolean_filter, 'require non-nullable bool'),
         (inline_collections.shadowed_len, 'both a wire and a declaration'),
     ],
 )
@@ -81,4 +85,24 @@ def test_collection_checkpoint() -> None:
     saved = _checkpoint_pickle.loads_unsafe(_checkpoint_pickle.dumps(payload))['run']
     restored = GraphRun.from_dict(template, given, saved)
     assert restored.passed['inline']['result'] == [3, 2, 1]
+    assert restored.step().starts == []
+
+
+def test_comprehension_shadowing_in_region() -> None:
+    """The list variable is lexical, not an assignment to the enclosing wire."""
+    template = inline_collections.scoped.build()
+    assert GraphIR.from_dict(json.loads(json.dumps(template.to_dict()))) == template
+
+
+def test_comprehension_result_survives_checkpoint() -> None:
+    """The mapped list stays native and can be reused after resumption."""
+    template = inline_collections.mapped.build()
+    given = {'values': [-1, 2, 3], 'factor': 3}
+    run = GraphRun(template, given=given)
+    [pending] = run.step().starts
+    assert pending.inputs == {'x': 15, 'y': 2}
+    payload = CheckpointPayload({'run': run.to_dict()})
+    saved = _checkpoint_pickle.loads_unsafe(_checkpoint_pickle.dumps(payload))['run']
+    restored = GraphRun.from_dict(template, given, saved)
+    assert restored.passed['inline']['result'] == [6, 9]
     assert restored.step().starts == []

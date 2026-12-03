@@ -103,9 +103,10 @@ The candidates column lists compatible directions that still need typing, evalua
      - Scalar node ``.value``.
      - Updates that produce new typed collections instead of mutating an aliased object.
    * - Collections
-     - Collections can be wired through declared ports.
-     - List maps and dict rebuilds with ``mapping.items()``, typed captures, and comprehension filters.
-     - General typed iteration sources such as ``range(...)`` in comprehensions.
+     - List and dict comprehensions with typed captures and boolean filters.
+       Iteration over typed lists, mapping keys, registered ``mapping.items()``, and ``range(...)``.
+     -
+     - Additional typed iteration sources.
    * - Free functions
      - Selected typed builtins: ``len`` on strings and typed collections, ``abs`` on integers, ``sum`` on numeric lists, and ``bytes`` with allowlisted encodings.
      -
@@ -114,7 +115,8 @@ The candidates column lists compatible directions that still need typing, evalua
      - Integer ``as_integer_ratio()``, ``bit_count()``, ``bit_length()``, ``conjugate()``, ``to_bytes()``, and ``int.from_bytes()``.
        ``is_integer()`` requires Python 3.12 or later.
        String ``lower()`` and ``startswith(prefix)``.
-     - ``mapping.items()`` within a comprehension.
+       Typed mapping ``items()``.
+     -
      - Other methods with explicit contracts, such as ``dict.get()``.
 
 Unrestricted ``eval``, ``exec``, runtime imports, and user-defined dispatch cannot be lowered to a known graph.
@@ -177,6 +179,17 @@ Builtins bind against the resolved Python builtin; merely naming a user function
 ``sum`` starts with integer zero and requires finite numbers; the result can be an integer even for a float list if it is empty.
 ``bytes`` permits only ``ascii``, ``utf-8`` and ``latin-1``, with strict encoding errors.
 Live native lists, dicts, and bytes use the same checkpoints as other inline results.
+
+Comprehensions
+--------------
+
+List and dict comprehensions support one synchronous iteration clause and any number of boolean filters.
+The target is a local name; a typed mapping's registered ``items()`` supplies two local names in a pair.
+Typed mappings iterate over their string keys by default, and ``range`` takes one to three integer arguments.
+Sources are limited to 100,000 entries per comprehension.
+Bodies and filters can use previously computed wires but cannot contain process calls.
+The runner evaluates only entries passing the filters, producing a new native list or dict.
+An items snapshot can be bound to a name and restored from a checkpoint; it is not a live view or a port type.
 
 Formatting
 ----------

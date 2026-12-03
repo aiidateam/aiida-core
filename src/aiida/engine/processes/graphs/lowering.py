@@ -41,6 +41,7 @@ from aiida.engine.processes.graphs.expressions import (
     Comparison,
     ComparisonChain,
     ComparisonOperator,
+    Comprehension,
     Conditional,
     FormatValue,
     InlineType,
@@ -56,6 +57,7 @@ from aiida.engine.processes.graphs.expressions import (
     bind_member_arguments,
     check_format_type,
     check_member_argument_types,
+    comprehension_result,
     infer_arithmetic_type,
     infer_comparison_type,
     infer_conditional_type,
@@ -63,7 +65,12 @@ from aiida.engine.processes.graphs.expressions import (
     infer_unary_type,
     member_receiver_type,
 )
-from aiida.engine.processes.graphs.inline_operations import builtin_operation, operation_spec
+from aiida.engine.processes.graphs.inline_operations import (
+    builtin_operation,
+    iteration_types,
+    method_operation,
+    operation_spec,
+)
 from aiida.engine.processes.graphs.inputs import _drops_none_value, _place
 from aiida.engine.processes.graphs.ir import (
     _CONDITION_PORT,
@@ -102,9 +109,11 @@ from aiida.engine.processes.graphs.source_ir import (
     Assignment,
     BindingReference,
     BoundApplication,
+    BoundComprehension,
     Expression,
     FieldSelection,
     InputBinding,
+    LocalBinding,
     ProcessCallExpression,
     PythonBoolean,
     PythonComparison,
@@ -141,7 +150,7 @@ _VALUE_REJECTIONS: dict[tuple[type[ast.expr], ...], str] = {
         'each input wires by name, so spreading a sequence hides which is which; '
         + 'cannot unpack here; list each input by name instead'
     ),
-    (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp): (
+    (ast.SetComp, ast.GeneratorExp): (
         'scatter over runtime data has no fixed list of call sites; write out one call per value instead'
     ),
     (ast.Lambda,): 'anonymous functions carry no importable declaration; write a task instead',
@@ -294,6 +303,7 @@ class _LoweringState:
     input_shapes: dict[str, Shape] = field(default_factory=dict)
     names: dict[str, _Reference] = field(default_factory=dict)
     used: Counter[str] = field(default_factory=Counter)
+    locals: Mapping[str, LocalBinding] = field(default_factory=dict)
 
     @property
     def key(self) -> str:
@@ -1177,8 +1187,26 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
 
 def _walk_region(statements: list[ast.stmt]) -> Iterator[ast.AST]:
     """Yield every node of each region statement, in order."""
+
+    def walk(node: ast.AST, local: frozenset[str]) -> Iterator[ast.AST]:
+        if isinstance(node, ast.Name) and node.id in local:
+            return
+        yield node
+        if isinstance(node, (ast.ListComp, ast.DictComp)):
+            for generator in node.generators:
+                yield from walk(generator.iter, local)
+                local = local.union(part.id for part in ast.walk(generator.target) if isinstance(part, ast.Name))
+                for condition in generator.ifs:
+                    yield from walk(condition, local)
+            members = (node.elt,) if isinstance(node, ast.ListComp) else (node.key, node.value)
+            for member in members:
+                yield from walk(member, local)
+        else:
+            for child in ast.iter_child_nodes(node):
+                yield from walk(child, local)
+
     for stmt in statements:
-        yield from ast.walk(stmt)
+        yield from walk(stmt, frozenset())
 
 
 def _assigned_names(statements: list[ast.stmt]) -> set[str]:
@@ -1748,6 +1776,7 @@ def _emit_expression(state: _LoweringState, expression: Expression) -> _Value:
         parent = _emit_expression(state, expression.parent)
         assert isinstance(parent, _Reference) and isinstance(parent.shape, NamespaceShape)
         return _Reference(parent.task, port=expression.port, shape=input_field(parent.shape, expression.field))
+    assert not isinstance(expression, LocalBinding), 'a comprehension variable must stay in its expression'
     return _place_python_expression(state, expression)
 
 
@@ -1782,6 +1811,7 @@ def _place_python_expression(
     | PythonBoolean
     | PythonConditional
     | BoundApplication
+    | BoundComprehension
     | FormatValue[Expression]
     | MemberAccess[Expression]
     | MemberCall[Expression]
@@ -1819,6 +1849,17 @@ def _place_python_expression(
                 condition=inline(expression.condition),
                 body=inline(expression.body),
                 orelse=inline(expression.orelse),
+            )
+        if isinstance(expression, LocalBinding):
+            return Reference(path=expression.slot)
+        if isinstance(expression, BoundComprehension):
+            body = expression.body
+            return Comprehension(
+                source=inline(body.source),
+                slots=body.slots,
+                filters=tuple(inline(item) for item in body.filters),
+                key=None if body.key is None else inline(body.key),
+                value=inline(body.value),
             )
         if isinstance(expression, BoundApplication):
             return Application(name=expression.name, operands=tuple(inline(item) for item in expression.operands))
@@ -1891,6 +1932,8 @@ def _contains_process_call(expression: Expression) -> bool:
             or _contains_process_call(expression.body)
             or _contains_process_call(expression.orelse)
         )
+    if isinstance(expression, BoundComprehension):
+        return _contains_process_call(expression.body.source)
     if isinstance(expression, BoundApplication):
         return any(_contains_process_call(item) for item in expression.operands)
     if isinstance(expression, FormatValue):
@@ -2053,12 +2096,13 @@ def _bind_call_expression(
     target = source.func
     scope = state.definition.function.__globals__
     candidate: object = None
-    if isinstance(target, ast.Name) and target.id not in state.names:
+    if isinstance(target, ast.Name) and target.id not in state.names and target.id not in state.locals:
         candidate = scope.get(target.id, getattr(builtins, target.id, None))
     elif (
         isinstance(target, ast.Attribute)
         and isinstance(target.value, ast.Name)
         and target.value.id not in state.names
+        and target.value.id not in state.locals
         and scope.get(target.value.id) is builtins
     ):
         candidate = getattr(builtins, target.attr, None)
@@ -2073,12 +2117,14 @@ def _bind_call_expression(
             isinstance(parent, ast.Name)
             and parent.id == 'int'
             and parent.id not in state.names
+            and parent.id not in state.locals
             and state.definition.function.__globals__.get(parent.id, int) is int
         ):
             return _bind_member_call(state, source, source.func, on_int_type=True)
         split = _split_dotted(source)
         if split is None or (
-            split[0] in state.names and not inspect.ismodule(state.definition.function.__globals__.get(split[0]))
+            split[0] in state.locals
+            or (split[0] in state.names and not inspect.ismodule(state.definition.function.__globals__.get(split[0])))
         ):
             return _bind_member_call(state, source, source.func)
     return _bind_process_expression(state, source)
@@ -2086,10 +2132,17 @@ def _bind_call_expression(
 
 def _bind_member_call(
     state: _LoweringState, source: ast.Call, target: ast.Attribute, *, on_int_type: bool = False
-) -> MemberCall[Expression]:
+) -> MemberCall[Expression] | BoundApplication:
     receiver = None if on_int_type else _bind_expression(state, target.value, allow_call=True)
     try:
-        receiver_type = InlineType.INT if receiver is None else member_receiver_type(_operand_type(state, receiver))
+        receiver_value_type = None if receiver is None else _operand_type(state, receiver)
+        operation = None if receiver_value_type is None else method_operation(receiver_value_type, target.attr)
+        if receiver is not None and operation is not None:
+            if source.keywords or any(isinstance(item, ast.Starred) for item in source.args):
+                _reject(state, node=source, reason='inline methods require explicit positional arguments')
+            operands = (receiver, *(_bind_expression(state, item, allow_call=True) for item in source.args))
+            return _bind_application(state, source, operation, operands)
+        receiver_type = InlineType.INT if receiver_value_type is None else member_receiver_type(receiver_value_type)
     except GraphTypeCheckError as exception:
         _reject(state, node=target, reason=str(exception))
 
@@ -2176,6 +2229,8 @@ def _bind_expression(state: _LoweringState, expression: ast.expr, *, allow_call:
                 _reject(state, node=expression, reason=msg)
         return _bind_python_operator(state, expression)
     if isinstance(expression, ast.Name):
+        if expression.id in state.locals:
+            return state.locals[expression.id]
         if expression.id not in state.names:
             msg = (
                 'names only exist after a call or an input introduces them; '
@@ -2189,6 +2244,8 @@ def _bind_expression(state: _LoweringState, expression: ast.expr, *, allow_call:
         return _bind_subscript(state, expression, allow_call=allow_call)
     if isinstance(expression, (ast.List, ast.Dict)):
         return _bind_display(state, expression, allow_call=allow_call)
+    if isinstance(expression, (ast.ListComp, ast.DictComp)):
+        return _bind_comprehension(state, expression)
     if isinstance(expression, (ast.Constant, ast.UnaryOp)):
         try:
             value = ast.literal_eval(expression)
@@ -2218,6 +2275,50 @@ def _bind_field(state: _LoweringState, parent: ast.expr, attr: str, node: ast.AS
     """Check a field against the source expression's contract before it is placed."""
     expression = _bind_expression(state, parent, allow_call=allow_call)
     return _select_bound_field(state, expression, attr, node)
+
+
+def _bind_comprehension(state: _LoweringState, source: ast.ListComp | ast.DictComp) -> BoundComprehension:
+    if len(source.generators) != 1 or source.generators[0].is_async:
+        _reject(state, node=source, reason='inline comprehensions support one synchronous iteration source')
+    generator = source.generators[0]
+    iterable = _bind_expression(state, generator.iter, allow_call=True)
+    target = generator.target
+    targets = target.elts if isinstance(target, ast.Tuple) else [target]
+    if not all(isinstance(item, ast.Name) for item in targets):
+        _reject(state, node=target, reason='inline comprehension targets must be plain names')
+    names = [item.id for item in targets if isinstance(item, ast.Name)]
+    try:
+        types = iteration_types(_operand_type(state, iterable))
+    except GraphTypeCheckError as exception:
+        _reject(state, node=generator.iter, reason=str(exception))
+    if len(types) != len(names) or len(set(names)) != len(names):
+        _reject(state, node=target, reason='inline comprehension targets must match the iteration member shape')
+    slots = tuple(f'local_{source.lineno}_{source.col_offset}_{index}' for index in range(len(names)))
+    bindings = {
+        name: LocalBinding(slot=slot, value_type=kind) for name, slot, kind in zip(names, slots, types, strict=True)
+    }
+    local = replace(state, locals={**state.locals, **bindings})
+
+    def pure(node: ast.expr) -> Expression:
+        value = _bind_expression(local, node, allow_call=True)
+        _require_pure_deferred(state, node, value)
+        return value
+
+    filters = tuple(pure(item) for item in generator.ifs)
+    key = pure(source.key) if isinstance(source, ast.DictComp) else None
+    value = pure(source.elt if isinstance(source, ast.ListComp) else source.value)
+    try:
+        for predicate in filters:
+            infer_not_type(_operand_type(local, predicate))
+        value_type = comprehension_result(
+            _operand_type(local, value), None if key is None else _operand_type(local, key)
+        )
+    except GraphTypeCheckError as exception:
+        _reject(state, node=source, reason=str(exception))
+    return BoundComprehension(
+        body=Comprehension(source=iterable, slots=slots, filters=filters, key=key, value=value),
+        value_type=value_type,
+    )
 
 
 def _bind_display(state: _LoweringState, source: ast.List | ast.Dict, *, allow_call: bool) -> BoundApplication:

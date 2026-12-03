@@ -26,7 +26,12 @@ from functools import cached_property
 from typing_extensions import assert_never
 
 from aiida.common.exceptions import GraphRuntimeError, GraphTypeCheckError
-from aiida.engine.processes.graphs.inline_operations import execute_operation, operation_spec
+from aiida.engine.processes.graphs.inline_operations import (
+    execute_operation,
+    iteration_rows,
+    iteration_types,
+    operation_spec,
+)
 from aiida.engine.processes.graphs.inputs import _at
 from aiida.engine.processes.graphs.shapes import LeafType, NamespaceType, ValueType, value_type_at
 from aiida.orm.nodes.data.bool import Bool
@@ -189,6 +194,22 @@ _Operand_co = t.TypeVar('_Operand_co', covariant=True)
 
 
 @dataclass(frozen=True, kw_only=True)
+class Comprehension(t.Generic[_Operand_co]):
+    """A pure map/filter over a single typed iterable with lexical slots."""
+
+    source: _Operand_co
+    slots: tuple[str, ...]
+    filters: tuple[_Operand_co, ...]
+    value: _Operand_co
+    key: _Operand_co | None = None
+
+    def __post_init__(self) -> None:
+        if len(set(self.slots)) != len(self.slots) or not all(slot.isidentifier() for slot in self.slots):
+            msg = 'invalid lexical slots in inline comprehension.'
+            raise GraphTypeCheckError(msg)
+
+
+@dataclass(frozen=True, kw_only=True)
 class Application(t.Generic[_Operand_co]):
     """An eager operation keyed by a registered identifier."""
 
@@ -252,6 +273,7 @@ PythonExpression: t.TypeAlias = (
     | NotOperation
     | BooleanOperation
     | Conditional
+    | Comprehension['PythonExpression']
     | Application['PythonExpression']
     | FormatValue['PythonExpression']
     | MemberCall['PythonExpression']
@@ -595,6 +617,19 @@ def check_format_type(spec: str, operand: ValueType) -> None:
         raise GraphTypeCheckError(msg)
 
 
+def comprehension_result(value: ValueType, key: ValueType | None) -> LeafType:
+    """Return the collection type for a checked comprehension body."""
+    if not isinstance(value, LeafType) or not value.types:
+        msg = 'inline comprehensions require a declared element type.'
+        raise GraphTypeCheckError(msg)
+    if key is not None and (
+        not isinstance(key, LeafType) or not key.types or any(kind not in (str, Str) for kind in key.types)
+    ):
+        msg = 'inline dict comprehensions require string keys.'
+        raise GraphTypeCheckError(msg)
+    return LeafType(types=(list if key is None else dict,), element=value)
+
+
 def infer_expression(expression: PythonExpression, scope: NamespaceType) -> LeafType:
     """Infer the type of the present value produced by a successful evaluation."""
     if isinstance(expression, Literal):
@@ -655,6 +690,18 @@ def infer_expression(expression: PythonExpression, scope: NamespaceType) -> Leaf
         arguments = {name: infer_expression(argument, scope) for name, argument in expression.arguments.items()}
         check_member_argument_types(expression.receiver_type, expression.member, arguments)
         return expression.value_type
+    if isinstance(expression, Comprehension):
+        members = iteration_types(infer_expression(expression.source, scope))
+        if len(members) != len(expression.slots) or set(expression.slots) & dict(scope.fields).keys():
+            msg = 'inline comprehension slots do not match the iteration source.'
+            raise GraphTypeCheckError(msg)
+        local = NamespaceType(fields=(*scope.fields, *zip(expression.slots, members, strict=True)))
+        for test in expression.filters:
+            infer_not_type(infer_expression(test, local))
+        return comprehension_result(
+            infer_expression(expression.value, local),
+            None if expression.key is None else infer_expression(expression.key, local),
+        )
     if isinstance(expression, Application):
         return operation_spec(expression.name).infer(
             tuple(infer_expression(item, scope) for item in expression.operands)
@@ -727,6 +774,15 @@ def dump_expression(expression: PythonExpression) -> dict[str, object]:
             'member': expression.member,
             'receiver': None if expression.receiver is None else dump_expression(expression.receiver),
             'arguments': {name: dump_expression(value) for name, value in expression.arguments.items()},
+        }
+    if isinstance(expression, Comprehension):
+        return {
+            'kind': 'comprehension',
+            'source': dump_expression(expression.source),
+            'slots': list(expression.slots),
+            'filters': [dump_expression(item) for item in expression.filters],
+            'value': dump_expression(expression.value),
+            'key': None if expression.key is None else dump_expression(expression.key),
         }
     if isinstance(expression, Application):
         return {
@@ -828,6 +884,21 @@ def load_expression(data: object) -> PythonExpression:
                     receiver=None if receiver is None else load_expression(receiver),
                     arguments={key: load_expression(value) for key, value in arguments.items()},
                 )
+        if (
+            data.get('kind') == 'comprehension'
+            and isinstance(slots := data.get('slots'), list)
+            and all(isinstance(slot, str) for slot in slots)
+            and isinstance(filters := data.get('filters'), list)
+            and {'source', 'value', 'key'} <= data.keys()
+        ):
+            key = data['key']
+            return Comprehension(
+                source=load_expression(data['source']),
+                slots=tuple(slots),
+                filters=tuple(load_expression(item) for item in filters),
+                value=load_expression(data['value']),
+                key=None if key is None else load_expression(key),
+            )
         if (
             data.get('kind') == 'application'
             and isinstance(application := data.get('name'), str)
@@ -934,6 +1005,8 @@ def evaluate_expression(expression: PythonExpression, scope: Mapping[str, object
         except (OverflowError, ValueError) as exception:
             msg = f'inline member `{expression.receiver_type.value}.{expression.member}` failed: {exception}'
             raise GraphRuntimeError(msg) from exception
+    if isinstance(expression, Comprehension):
+        return _evaluate_comprehension(expression, scope)
     if isinstance(expression, Application):
         return execute_operation(
             expression.name, tuple(evaluate_expression(item, scope) for item in expression.operands)
@@ -958,6 +1031,25 @@ def evaluate_expression(expression: PythonExpression, scope: Mapping[str, object
         receiver = _member_value(evaluate_expression(expression.receiver, scope), int)
         return getattr(receiver, expression.member)
     assert_never(expression)
+
+
+def _evaluate_comprehension(
+    expression: Comprehension[PythonExpression], scope: Mapping[str, object]
+) -> list[object] | dict[str, object]:
+    source = evaluate_expression(expression.source, scope)
+    result_list: list[object] = []
+    result_dict: dict[str, object] = {}
+    local = dict(scope)
+    for row in iteration_rows(source):
+        local.update(zip(expression.slots, row, strict=True))
+        if not all(_strict_bool_value(evaluate_expression(item, local)) for item in expression.filters):
+            continue
+        if expression.key is None:
+            result_list.append(evaluate_expression(expression.value, local))
+        else:
+            key = t.cast(str, _member_value(evaluate_expression(expression.key, local), str))
+            result_dict[key] = evaluate_expression(expression.value, local)
+    return result_list if expression.key is None else result_dict
 
 
 def _strict_bool_value(value: object) -> bool:

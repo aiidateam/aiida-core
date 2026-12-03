@@ -30,6 +30,14 @@ _INTS = (int, Int)
 _TEXT = (str, Str)
 _NUMBERS = (int, Int, float, Float)
 _ENCODINGS = frozenset({'ascii', 'utf-8', 'latin-1'})
+_ITERATION_LIMIT = 100_000
+
+
+@dataclass(frozen=True)
+class MappingItems:
+    """A checkpointable snapshot of a mapping's items, not a live Python view."""
+
+    entries: tuple[tuple[str, object], ...]
 
 
 @dataclass(frozen=True)
@@ -240,6 +248,65 @@ def _dict_display(values: tuple[object, ...]) -> dict[str, object]:
     return {_text(key): value for key, value in zip(values[::2], values[1::2], strict=True)}
 
 
+def _items_type(values: tuple[ValueType, ...]) -> LeafType:
+    _arity(values, 1)
+    return LeafType(types=(MappingItems,), element=_element(values[0], _DICTS))
+
+
+def _items(values: tuple[object, ...]) -> MappingItems:
+    mapping = _collection(values[0])
+    if isinstance(mapping, (dict, DataDict)):
+        _check_iteration_size(len(mapping))
+        return MappingItems(tuple(mapping.items()))
+    msg = 'inline items requires a dict.'
+    raise GraphRuntimeError(msg)
+
+
+def _range_type(values: tuple[ValueType, ...]) -> LeafType:
+    if not 1 <= len(values) <= 3 or not all(_accepts(value, _INTS) for value in values):
+        msg = 'inline range takes one to three integer arguments.'
+        raise GraphTypeCheckError(msg)
+    return LeafType(types=(range,), element=LeafType(types=(int,)))
+
+
+def _range(values: tuple[object, ...]) -> range:
+    return range(*map(_int, values))
+
+
+def iteration_types(value: ValueType) -> tuple[LeafType, ...]:
+    """Determine the lexical bindings for one member of a typed iteration source."""
+    if _accepts(value, _DICTS):
+        _element(value, _DICTS)
+        return (LeafType(types=(str,)),)
+    if _accepts(value, (MappingItems,)):
+        return (LeafType(types=(str,)), _element(value, (MappingItems,)))
+    return (_element(value, _LISTS + (range,)),)
+
+
+def _check_iteration_size(size: int) -> None:
+    if size > _ITERATION_LIMIT:
+        msg = f'inline iteration supports at most {_ITERATION_LIMIT} items.'
+        raise GraphRuntimeError(msg)
+
+
+def iteration_rows(value: object) -> t.Iterator[tuple[object, ...]]:
+    """Yield only built-in collection members or the declared owned equivalent."""
+    if type(value) is MappingItems:
+        _check_iteration_size(len(value.entries))
+        yield from value.entries
+        return
+    collection = value if type(value) is range else _collection(value)
+    if isinstance(collection, str):
+        msg = 'inline comprehensions require a typed collection or range.'
+        raise GraphRuntimeError(msg)
+    try:
+        _check_iteration_size(len(collection))
+    except OverflowError as exception:
+        msg = 'inline iteration source is too large.'
+        raise GraphRuntimeError(msg) from exception
+    yield from ((item,) for item in collection)
+
+
 _OPERATIONS = {
     'len': Operation(_len_type, _length, builtin=len),
     'abs': Operation(_abs_type, lambda args: abs(_int(args[0])), builtin=abs),
@@ -249,12 +316,25 @@ _OPERATIONS = {
     'slice': Operation(_slice_type, _slice, aliases='receiver'),
     'list_display': Operation(lambda args: _display_type(list, args), list, aliases='all'),
     'dict_display': Operation(_dict_display_type, _dict_display, aliases='all'),
+    'range': Operation(_range_type, _range, builtin=range),
+    'items': Operation(_items_type, _items, aliases='receiver'),
 }
 
 
 def builtin_operation(target: object) -> str | None:
     """Resolve by identity, including aliases without accepting shadowing callables."""
     return next((name for name, spec in _OPERATIONS.items() if spec.builtin is target and target is not None), None)
+
+
+_METHOD_OPERATIONS: dict[tuple[type, str], str] = {(kind, 'items'): 'items' for kind in _DICTS}
+
+
+def method_operation(receiver: ValueType, method: str) -> str | None:
+    """Resolve the same registered operation for every receiver alternative."""
+    if not isinstance(receiver, LeafType) or not receiver.types:
+        return None
+    operations = {_METHOD_OPERATIONS.get((kind, method)) for kind in receiver.types}
+    return next(iter(operations)) if len(operations) == 1 else None
 
 
 def operation_spec(name: str) -> Operation:

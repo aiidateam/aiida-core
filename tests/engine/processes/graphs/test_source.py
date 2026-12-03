@@ -21,7 +21,7 @@ from aiida.common.exceptions import GraphError, GraphLanguageError, GraphTypeChe
 from aiida.engine.processes.graphs.inputs import _prepare_graph_inputs
 from aiida.engine.processes.graphs.ir import Dependency, Endpoint, GraphIR, LoopControl, Route, TaskIR
 from aiida.engine.processes.graphs.lowering import GraphHandle
-from aiida.engine.processes.graphs.shapes import load_shape
+from aiida.engine.processes.graphs.port_declarations import load_declaration
 from tests.engine.processes.graphs.programs import (
     assignments,
     branches,
@@ -430,15 +430,15 @@ def test_spec_version_and_unknown_task_kind_rejection() -> None:
     with pytest.raises(GraphTypeCheckError, match='unsupported graph task kind'):
         GraphIR.from_dict(data)
     with pytest.raises(GraphTypeCheckError, match='Unknown graph value shape'):
-        load_shape({'kind': 'many', 'required': True})
+        load_declaration({'kind': 'many', 'required': True})
 
 
 def test_malformed_declarations_name_the_missing_key() -> None:
     """Corrupted templates fail as `GraphTypeCheckError`, not `KeyError` or `TypeError`."""
     with pytest.raises(GraphTypeCheckError, match='malformed shape declaration'):
-        load_shape({'kind': 'leaf'})
+        load_declaration({'kind': 'leaf'})
     with pytest.raises(GraphTypeCheckError, match='malformed shape declaration'):
-        load_shape({'kind': 'namespace', 'required': True})
+        load_declaration({'kind': 'namespace', 'required': True})
     with pytest.raises(GraphTypeCheckError, match='malformed dependency declaration'):
         Dependency.from_dict({'source': 'add'})
     with pytest.raises(GraphTypeCheckError, match='malformed endpoint declaration'):
@@ -451,13 +451,13 @@ def test_malformed_declarations_name_the_missing_key() -> None:
 
 def test_failing_default_factory_rejected() -> None:
     """A default factory that raises fails as `GraphTypeCheckError`."""
-    from aiida.engine.processes.graphs.shapes import shape_for_annotation
+    from aiida.engine.processes.graphs.port_declarations import declaration_for_annotation
 
     def boom() -> int:
         raise ValueError('nope')
 
     with pytest.raises(GraphTypeCheckError, match='default factory failed'):
-        shape_for_annotation(int, default=boom)
+        declaration_for_annotation(int, default=boom)
 
 
 def test_duplicate_task_names_name_the_duplicates() -> None:

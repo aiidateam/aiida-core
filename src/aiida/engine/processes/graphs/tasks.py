@@ -27,14 +27,14 @@ from aiida.engine.processes.exit_code import ExitCode, ExitCodeEnum
 from aiida.engine.processes.functions import FunctionProcessBase, P, ProcessFunctionType, process_function
 from aiida.engine.processes.generic.ports import UNSPECIFIED, Port
 from aiida.engine.processes.graphs.ir import TaskIR, TypevarPositions
-from aiida.engine.processes.graphs.results import Err, Ok, Result, _error_contract, _error_types, _result_contract
-from aiida.engine.processes.graphs.shapes import (
-    LeafShape,
-    NamespaceShape,
+from aiida.engine.processes.graphs.port_declarations import (
+    LeafPortDeclaration,
+    PortNamespaceDeclaration,
     _expanded_annotation,
     _forward_marker,
     _is_type_var,
 )
+from aiida.engine.processes.graphs.results import Err, Ok, Result, _error_contract, _error_types, _result_contract
 from aiida.engine.processes.port_model import (
     _as_port_model,
     _field_from_annotation,
@@ -55,7 +55,7 @@ if t.TYPE_CHECKING:
 __all__ = (
     'CalcJobTaskHandle',
     'FunctionTaskHandle',
-    'PortDeclaration',
+    'PortDeclarationMapping',
     'TaskProcess',
     'WorkChainTaskHandle',
 )
@@ -93,20 +93,22 @@ def _typevar_positions(function: Callable[..., t.Any]) -> tuple[TypevarPositions
     return inputs, output
 
 
-PortDeclaration: t.TypeAlias = Mapping[str, 'type[Data] | tuple[type[Data], ...] | PortDeclaration']
+PortDeclarationMapping: t.TypeAlias = Mapping[str, 'type[Data] | tuple[type[Data], ...] | PortDeclarationMapping']
 """Names and node types inside dynamic namespaces, nested like the namespaces they fill."""
 
 
-def _declared_shape(declaration: PortDeclaration | None, *, leaves: bool = False, path: str = '') -> NamespaceShape:
+def _declared_declaration(
+    declaration: PortDeclarationMapping | None, *, leaves: bool = False, path: str = ''
+) -> PortNamespaceDeclaration:
     """Return the static shape a dynamic-namespace declaration fixes, rejecting non-node types."""
-    fields: list[tuple[str, LeafShape | NamespaceShape]] = []
+    fields: list[tuple[str, LeafPortDeclaration | PortNamespaceDeclaration]] = []
     for name, value in (declaration or {}).items():
         location = f'{path}.{name}' if path else name
         if isinstance(value, Mapping):
             if leaves:
                 msg = f'declared output `{location}` is a namespace; task outputs are leaves with one node type each.'
                 raise GraphTypeCheckError(msg)
-            fields.append((name, _declared_shape(value, path=location)))
+            fields.append((name, _declared_declaration(value, path=location)))
             continue
         # Callers outside type checking pass arbitrary objects, so check every entry at runtime.
         given: tuple[object, ...] = value if isinstance(value, tuple) else (value,)
@@ -114,8 +116,8 @@ def _declared_shape(declaration: PortDeclaration | None, *, leaves: bool = False
         if not types or len(types) != len(given):
             msg = f'declared port `{location}` takes `Data` subclasses, not `{value!r}`.'
             raise GraphTypeCheckError(msg)
-        fields.append((name, LeafShape(types=types)))
-    return NamespaceShape(fields=tuple(fields))
+        fields.append((name, LeafPortDeclaration(types=types)))
+    return PortNamespaceDeclaration(fields=tuple(fields))
 
 
 def _declare_output_ports(return_annotation: t.Any, spec: ProcessSpec) -> None:
@@ -444,16 +446,16 @@ class CalcJobTaskHandle:
         self,
         process_class: type[CalcJob],
         *,
-        inputs: PortDeclaration | None = None,
-        outputs: PortDeclaration | None = None,
+        inputs: PortDeclarationMapping | None = None,
+        outputs: PortDeclarationMapping | None = None,
         exit_codes: Mapping[str, ExitCode] | None = None,
         error_enums: tuple[str, ...] | None = None,
     ) -> None:
         self._process_class: type[CalcJob] = process_class
         self._task_spec: TaskIR = TaskIR.from_process(
             process_class,
-            declared_inputs=_declared_shape(inputs),
-            declared_outputs=_declared_shape(outputs, leaves=True),
+            declared_inputs=_declared_declaration(inputs),
+            declared_outputs=_declared_declaration(outputs, leaves=True),
             exit_codes=exit_codes,
             error_enums=error_enums,
         )
@@ -498,16 +500,16 @@ class WorkChainTaskHandle:
         self,
         process_class: type[WorkChain],
         *,
-        inputs: PortDeclaration | None = None,
-        outputs: PortDeclaration | None = None,
+        inputs: PortDeclarationMapping | None = None,
+        outputs: PortDeclarationMapping | None = None,
         exit_codes: Mapping[str, ExitCode] | None = None,
         error_enums: tuple[str, ...] | None = None,
     ) -> None:
         self._process_class: type[WorkChain] = process_class
         self._task_spec: TaskIR = TaskIR.from_process(
             process_class,
-            declared_inputs=_declared_shape(inputs),
-            declared_outputs=_declared_shape(outputs, leaves=True),
+            declared_inputs=_declared_declaration(inputs),
+            declared_outputs=_declared_declaration(outputs, leaves=True),
             exit_codes=exit_codes,
             error_enums=error_enums,
         )
@@ -587,7 +589,7 @@ def _check_task_contract(
     function: type[CalcJob] | type[WorkChain] | Callable[..., t.Any],
     *,
     declares_ports: bool,
-    outputs: PortDeclaration | None = None,
+    outputs: PortDeclarationMapping | None = None,
     errors: type[ExitCodeEnum] | UnionType | None = None,
 ) -> None:
     """Reject task declarations the graph runtime cannot represent.
@@ -639,8 +641,8 @@ def _check_task_contract(
 def _build_task(
     function: type[CalcJob] | type[WorkChain] | Callable[P, R],
     *,
-    inputs: PortDeclaration | None = None,
-    outputs: PortDeclaration | None = None,
+    inputs: PortDeclarationMapping | None = None,
+    outputs: PortDeclarationMapping | None = None,
     errors: type[ExitCodeEnum] | UnionType | None = None,
 ) -> CalcJobTaskHandle | WorkChainTaskHandle | FunctionTaskHandle[P, R]:
     """Construct a task handle with static outputs and fixed graph inputs."""

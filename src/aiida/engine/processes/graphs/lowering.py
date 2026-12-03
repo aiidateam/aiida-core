@@ -45,20 +45,20 @@ from aiida.engine.processes.graphs.ir import (
     SubgraphTask,
     TaskIR,
 )
-from aiida.engine.processes.graphs.process import GraphProcess
-from aiida.engine.processes.graphs.shapes import (
+from aiida.engine.processes.graphs.port_declarations import (
     Forward,
-    LeafShape,
-    NamespaceShape,
-    Shape,
+    LeafPortDeclaration,
+    PortDeclaration,
+    PortNamespaceDeclaration,
+    declaration_for_annotation,
     json_default,
-    namespace_shape_for,
-    shape_for_annotation,
+    namespace_declaration_for,
 )
+from aiida.engine.processes.graphs.process import GraphProcess
 from aiida.engine.processes.graphs.tasks import (
     CalcJobTaskHandle,
     FunctionTaskHandle,
-    PortDeclaration,
+    PortDeclarationMapping,
     WorkChainTaskHandle,
     _build_task,
     _typevar_solution,
@@ -214,7 +214,7 @@ class _Reference:
 
     task: str | None  # None denotes a graph input.
     port: str
-    shape: Shape
+    shape: PortDeclaration
 
 
 _CapturedValue: t.TypeAlias = '_Reference | int | float | str | bool | dict[str, _CapturedValue] | None'
@@ -230,7 +230,7 @@ class _LoweringState:
     tasks: list[ProcessTask | SubgraphTask | BranchControl | LoopControl] = field(default_factory=list)
     dependencies: list[Dependency] = field(default_factory=list)
     inputs: dict[str, list[Route]] = field(default_factory=dict)
-    input_shapes: dict[str, Shape] = field(default_factory=dict)
+    input_declarations: dict[str, PortDeclaration] = field(default_factory=dict)
     names: dict[str, _Reference] = field(default_factory=dict)
     used: Counter[str] = field(default_factory=Counter)
 
@@ -257,8 +257,8 @@ class _Arm(t.NamedTuple):
 def task(  # type: ignore[overload-overlap]
     function: type[CalcJob],
     *,
-    inputs: PortDeclaration | None = None,
-    outputs: PortDeclaration | None = None,
+    inputs: PortDeclarationMapping | None = None,
+    outputs: PortDeclarationMapping | None = None,
     errors: type[ExitCodeEnum] | UnionType | None = None,
 ) -> CalcJobTaskHandle: ...
 
@@ -267,8 +267,8 @@ def task(  # type: ignore[overload-overlap]
 def task(  # type: ignore[overload-overlap]
     function: type[WorkChain],
     *,
-    inputs: PortDeclaration | None = None,
-    outputs: PortDeclaration | None = None,
+    inputs: PortDeclarationMapping | None = None,
+    outputs: PortDeclarationMapping | None = None,
     errors: type[ExitCodeEnum] | UnionType | None = None,
 ) -> WorkChainTaskHandle: ...
 
@@ -289,8 +289,8 @@ def task(
 def task(
     function: Callable[..., t.Any] | type[CalcJob] | type[WorkChain] | None = None,
     *,
-    inputs: PortDeclaration | None = None,
-    outputs: PortDeclaration | None = None,
+    inputs: PortDeclarationMapping | None = None,
+    outputs: PortDeclarationMapping | None = None,
     errors: type[ExitCodeEnum] | UnionType | None = None,
 ) -> t.Any:
     """Register an importable task with static ports and fixed graph inputs.
@@ -454,15 +454,17 @@ def _parameter_defaults(state: _LoweringState, function: ast.FunctionDef) -> dic
     return defaults
 
 
-def _declare_graph_inputs(state: _LoweringState, function: ast.FunctionDef) -> NamespaceShape:
+def _declare_graph_inputs(state: _LoweringState, function: ast.FunctionDef) -> PortNamespaceDeclaration:
     """Route every graph parameter to its input shape."""
     parameters = [*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs]
     defaults = _parameter_defaults(state, function=function)
-    boundary = namespace_shape_for(state.definition.hints, tuple(arg.arg for arg in parameters), defaults=defaults)
+    boundary = namespace_declaration_for(
+        state.definition.hints, tuple(arg.arg for arg in parameters), defaults=defaults
+    )
     for arg in parameters:
         state.inputs[arg.arg] = []
         shape = boundary.select(arg.arg)
-        state.input_shapes[arg.arg] = shape
+        state.input_declarations[arg.arg] = shape
         state.names[arg.arg] = _Reference(None, port=arg.arg, shape=shape)
     return boundary
 
@@ -529,7 +531,7 @@ def _lower_function(state: _LoweringState) -> GraphIR:
         outputs=outputs,
         identifier=state.key,
         output_typehints=output_typehints,
-        input_shape=boundary,
+        input_declaration=boundary,
     )
 
 
@@ -539,14 +541,14 @@ def _lower_outputs(
     """Lower the return statement to named endpoints and their type hints."""
     hints = state.definition.hints
     references = _lower_return(state, expression=result)
-    returned = shape_for_annotation(hints.get('return'))
+    returned = declaration_for_annotation(hints.get('return'))
     outputs: dict[str, OutputTree] = {name: _endpoint_tree(reference) for name, reference in references.items()}
     if len(outputs) == 1 and not isinstance(result, ast.Dict):
         outputs = {'result': next(iter(outputs.values()))}
     typehints: dict[str, tuple[type, ...]] = (
         {next(iter(outputs)): returned.types}
         if len(outputs) == 1
-        and isinstance(returned, LeafShape)
+        and isinstance(returned, LeafPortDeclaration)
         and returned.types
         and not isinstance(result, ast.Dict)
         and isinstance(next(iter(outputs.values())), Endpoint)
@@ -563,14 +565,14 @@ def _endpoint_tree(reference: _ReferenceTree) -> OutputTree:
     """
     if isinstance(reference, dict):
         return {name: _endpoint_tree(item) for name, item in reference.items()}
-    if isinstance(reference.shape, NamespaceShape):
+    if isinstance(reference.shape, PortNamespaceDeclaration):
         return {name: _endpoint_tree(field) for name, field in _fields(reference).items()}
     return Endpoint(task=reference.task, port=reference.port)
 
 
 def _fields(reference: _Reference) -> dict[str, _Reference]:
     """Return one reference per field of a namespace reference."""
-    assert isinstance(reference.shape, NamespaceShape)
+    assert isinstance(reference.shape, PortNamespaceDeclaration)
     prefix = f'{reference.port}.' if reference.port else ''
     return {
         name: _Reference(reference.task, port=f'{prefix}{name}', shape=shape) for name, shape in reference.shape.fields
@@ -585,12 +587,12 @@ def _lower_return(state: _LoweringState, expression: ast.expr) -> dict[str, _Ref
         return lowered
     reference = _lower_value(state, expression, allow_call=True)
     if not isinstance(reference, _Reference) or (
-        not reference.port and not isinstance(reference.shape, NamespaceShape)
+        not reference.port and not isinstance(reference.shape, PortNamespaceDeclaration)
     ):
         msg = 'graphs return existing nodes rather than creating data; ' + 'return a task output or graph input instead'
         _reject(state, node=expression, reason=msg)
     assert isinstance(reference, _Reference)
-    if isinstance(reference.shape, NamespaceShape):
+    if isinstance(reference.shape, PortNamespaceDeclaration):
         return {'result': reference}
     port = reference.port.split('.')[-1]
     return {port: reference}
@@ -637,7 +639,7 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
         _reject(state, node=statement, reason=msg)
     for name in names:
         if name in state.names and not rebind:
-            if name in state.input_shapes:
+            if name in state.input_declarations:
                 msg = (
                     'graph inputs are recorded once at launch and cannot be reassigned; '
                     + 'bind the result to a new name instead'
@@ -687,7 +689,7 @@ def _lower_unpack(state: _LoweringState, statement: ast.Assign, *, rebind: bool 
         )
         _reject(state, node=statement.value, reason=msg)
     ref: _Reference = _lower_call(state, expression=statement.value)
-    if not isinstance(ref.shape, NamespaceShape):
+    if not isinstance(ref.shape, PortNamespaceDeclaration):
         if len(names) == 1:
             state.names[names[0]] = ref
             return
@@ -696,7 +698,7 @@ def _lower_unpack(state: _LoweringState, statement: ast.Assign, *, rebind: bool 
             + 'this task has one output; assign it to one name instead'
         )
         _reject(state, node=statement.value, reason=msg)
-    fields: tuple[tuple[str, Shape], ...] = ref.shape.fields
+    fields: tuple[tuple[str, PortDeclaration], ...] = ref.shape.fields
     if len(names) != len(fields):
         msg = 'leaving ports unwired would drop declared outputs; ' + f'name all {len(fields)} outputs, one name each'
         _reject(state, node=statement, reason=msg)
@@ -718,7 +720,7 @@ def _lower_arm(state: _LoweringState, statements: list[ast.stmt]) -> _Arm:
     ):
         name = statement.targets[0].id
         outer = state.names[statement.value.id]  # _collect_region_inputs rejects unknown reads above
-        if isinstance(outer.shape, NamespaceShape):
+        if isinstance(outer.shape, PortNamespaceDeclaration):
             return _namespace_arm(child, name=name, value=child.names[statement.value.id], alias=True)
         # The outer port may be a dotted field path, so the region output takes the assigned name.
         child.names[name] = _Reference(None, port=name, shape=outer.shape)
@@ -736,7 +738,7 @@ def _lower_arm(state: _LoweringState, statements: list[ast.stmt]) -> _Arm:
         name = statement.targets[0].id
         field = _lower_value(child, statement.value)
         assert isinstance(field, _Reference)  # `_select_field` returns a reference or rejects
-        if isinstance(field.shape, NamespaceShape):
+        if isinstance(field.shape, PortNamespaceDeclaration):
             return _namespace_arm(child, name=name, value=field, alias=True)
         child.names[name] = _Reference(None, port=name, shape=field.shape)
         body = _lower_region_body(child, {name: _Reference(None, port=field.port, shape=field.shape)})
@@ -755,7 +757,7 @@ def _lower_arm(state: _LoweringState, statements: list[ast.stmt]) -> _Arm:
     elif isinstance(statement, ast.If):
         name = _lower_branch(child, statement=statement)
         reference = child.names[name]
-        if isinstance(reference.shape, NamespaceShape):
+        if isinstance(reference.shape, PortNamespaceDeclaration):
             return _namespace_arm(child, name=name, value=reference, alias=False)
         # A nested branch only forwards its exposed wire, so the enclosing
         # branch may rekey it like an alias arm when the other arm calls.
@@ -763,7 +765,7 @@ def _lower_arm(state: _LoweringState, statements: list[ast.stmt]) -> _Arm:
     else:
         name = _lower_assignment(child, statement=statement, rebind=True)
         reference = child.names[name]
-    if isinstance(reference.shape, NamespaceShape):
+    if isinstance(reference.shape, PortNamespaceDeclaration):
         return _namespace_arm(child, name=name, value=reference, alias=False)
     return _Arm(name, child=child, body=_lower_region_body(child, {reference.port: reference}))
 
@@ -780,7 +782,7 @@ def _namespace_arm(child: _LoweringState, *, name: str, value: _Reference, alias
 
 def _is_namespace_arm(arm: _Arm) -> bool:
     """Return whether an arm binds a namespace, so its fields sit at the region root."""
-    return isinstance(arm.child.names[arm.name].shape, NamespaceShape)
+    return isinstance(arm.child.names[arm.name].shape, PortNamespaceDeclaration)
 
 
 def _single_assign_target(statement: ast.stmt) -> str | None:
@@ -790,13 +792,13 @@ def _single_assign_target(statement: ast.stmt) -> str | None:
     return None
 
 
-def _passthrough_arm(state: _LoweringState, *, name: str, port: str, shape: Shape) -> _Arm:
+def _passthrough_arm(state: _LoweringState, *, name: str, port: str, shape: PortDeclaration) -> _Arm:
     """Lower a missing `else` arm to a region passing the prior binding through."""
     child = _LoweringState(state.definition, stack=state.stack)
     child.inputs[name] = []
-    child.input_shapes[name] = shape
+    child.input_declarations[name] = shape
     child.names[name] = _Reference(None, port=name, shape=shape)
-    if isinstance(shape, NamespaceShape):
+    if isinstance(shape, PortNamespaceDeclaration):
         return _namespace_arm(child, name=name, value=child.names[name], alias=False)
     return _Arm(name, child=child, body=_lower_region_body(child, {port: _Reference(None, port=name, shape=shape)}))
 
@@ -1084,7 +1086,7 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
             )
             _reject(state, node=statement, reason=msg)
         child.inputs.setdefault(name, [])
-        child.input_shapes[name] = state.names[name].shape
+        child.input_declarations[name] = state.names[name].shape
         child.names[name] = _Reference(None, port=name, shape=state.names[name].shape)
     if condition not in assigned:
         msg = 'without an update the loop never ends; ' + 'update the check inside the loop body instead'
@@ -1188,12 +1190,12 @@ def _collect_region_inputs(state: _LoweringState, statements: list[ast.stmt]) ->
             _reject(state, node=reads[name], reason=msg)
         child.inputs[name] = []
         shape = state.names[name].shape
-        child.input_shapes[name] = shape
+        child.input_declarations[name] = shape
         child.names[name] = _Reference(None, port=name, shape=shape)
     for name in sorted(assigned):
         if name in state.names:
             child.inputs.setdefault(name, [])
-            child.input_shapes[name] = state.names[name].shape
+            child.input_declarations[name] = state.names[name].shape
             child.names[name] = _Reference(None, port=name, shape=state.names[name].shape)
     return child
 
@@ -1218,7 +1220,7 @@ def _select_subpath(value: _Reference, sub: str) -> _Reference:
     shape = value.shape
     for segment in sub.split('.'):
         # Dotted region inputs arrive through `_select_field`, so the base shape is a namespace.
-        assert isinstance(shape, NamespaceShape)
+        assert isinstance(shape, PortNamespaceDeclaration)
         shape = shape.select(segment)
     return _Reference(value.task, port=port, shape=shape)
 
@@ -1245,7 +1247,7 @@ def _lower_region_body(state: _LoweringState, outputs: dict[str, _Reference]) ->
         dependencies=tuple(state.dependencies),
         inputs={name: tuple(targets) for name, targets in state.inputs.items()},
         outputs=endpoints,
-        input_shape=NamespaceShape(fields=tuple(state.input_shapes.items())),
+        input_declaration=PortNamespaceDeclaration(fields=tuple(state.input_declarations.items())),
     )
 
 
@@ -1377,7 +1379,7 @@ def _wired_type(value: t.Any) -> type | None:
     """Return the ORM type a wired value carries, or `None` without evidence."""
     if isinstance(value, _Reference):
         shape = value.shape
-        if not isinstance(shape, LeafShape) or not shape.types:
+        if not isinstance(shape, LeafPortDeclaration) or not shape.types:
             return None
         mapped = [_node_type(kind) for kind in shape.types]
         mapped = [kind for kind in mapped if kind is not None and kind is not type(None)]
@@ -1417,8 +1419,8 @@ def _solved_spec(
     if tainted or not kinds or any(kind != kinds[0] for kind in kinds):
         return spec
     merged = dict(spec.declared_outputs.fields)
-    merged[result_port] = LeafShape(types=(kinds[0],))
-    narrowed = NamespaceShape(fields=tuple(merged.items()))
+    merged[result_port] = LeafPortDeclaration(types=(kinds[0],))
+    narrowed = PortNamespaceDeclaration(fields=tuple(merged.items()))
     return replace(spec, declared_outputs=narrowed)
 
 
@@ -1433,18 +1435,18 @@ def _lower_call(state: _LoweringState, expression: ast.expr) -> _Reference:
     if isinstance(target, GraphHandle):
         body: GraphIR = _lower_graph(target, stack=state.stack)
         task: ProcessTask | SubgraphTask = SubgraphTask(name=instance, inputs={}, body=body)
-        inputs: NamespaceShape = body.input_shape
+        inputs: PortNamespaceDeclaration = body.input_declaration
         result_port: str = body.result_port
-        result_shape: Shape = body.result_shape
+        result_declaration: PortDeclaration = body.result_declaration
     else:
         spec = target._task_spec
         if isinstance(target, CalcJobTaskHandle):
-            names = [field for field, _ in spec.input_shape.fields]
+            names = [field for field, _ in spec.input_declaration.fields]
             assert 'metadata' not in names, 'CalcJob metadata must stay out of the graph contract'
         task = ProcessTask(name=instance, inputs={}, spec=spec)
-        inputs = spec.input_shape
+        inputs = spec.input_declaration
         result_port = spec.result_port
-        result_shape = spec.result_shape
+        result_declaration = spec.result_declaration
     keywords: list[ast.keyword] = _bind_positional(state, expression=expression, name=name, inputs=inputs)
     if isinstance(target, GraphHandle):
         given = _lower_keywords(state, instance=instance, name=name, inputs=inputs, keywords=keywords)
@@ -1455,7 +1457,7 @@ def _lower_call(state: _LoweringState, expression: ast.expr) -> _Reference:
         given = _lower_keywords(state, instance=instance, name=name, inputs=inputs, keywords=keywords)
         task = ProcessTask(name=instance, inputs=given, spec=narrowed)
         if narrowed is not spec:
-            result_shape = narrowed.result_shape
+            result_declaration = narrowed.result_declaration
     missing: list[str] = _missing_required_inputs(state, instance=instance, shape=inputs, given=task.inputs)
     if missing:
         msg = (
@@ -1464,11 +1466,11 @@ def _lower_call(state: _LoweringState, expression: ast.expr) -> _Reference:
         )
         _reject(state, node=expression, reason=msg)
     state.tasks.append(task)
-    return _Reference(instance, port=result_port, shape=result_shape)
+    return _Reference(instance, port=result_port, shape=result_declaration)
 
 
 def _bind_positional(
-    state: _LoweringState, expression: ast.Call, name: str, inputs: NamespaceShape
+    state: _LoweringState, expression: ast.Call, name: str, inputs: PortNamespaceDeclaration
 ) -> list[ast.keyword]:
     """Bind positional arguments through declared input order, like the explicit keywords."""
     if not expression.args:
@@ -1489,7 +1491,12 @@ def _bind_positional(
 
 
 def _spread_keywords(
-    state: _LoweringState, *, expression: ast.Call, name: str, inputs: NamespaceShape, keywords: list[ast.keyword]
+    state: _LoweringState,
+    *,
+    expression: ast.Call,
+    name: str,
+    inputs: PortNamespaceDeclaration,
+    keywords: list[ast.keyword],
 ) -> list[ast.keyword]:
     """Expand `**bundle` against the target contract; every wire must resolve exactly once."""
     explicit = {keyword.arg for keyword in keywords if keyword.arg is not None}
@@ -1501,7 +1508,7 @@ def _spread_keywords(
             continue
         label = keyword.value.id if isinstance(keyword.value, ast.Name) else '<value>'
         reference = _lower_value(state, keyword.value)
-        if not isinstance(reference, _Reference) or not isinstance(reference.shape, NamespaceShape):
+        if not isinstance(reference, _Reference) or not isinstance(reference.shape, PortNamespaceDeclaration):
             msg = (
                 'spreading copies a whole namespace wire by wire, so only a namespace-typed name spreads; '
                 + f'`{label}` is not a namespace; wire its ports one by one instead'
@@ -1539,7 +1546,7 @@ def _spread_keywords(
 
 
 def _lower_keywords(
-    state: _LoweringState, instance: str, name: str, inputs: NamespaceShape, keywords: list[ast.keyword]
+    state: _LoweringState, instance: str, name: str, inputs: PortNamespaceDeclaration, keywords: list[ast.keyword]
 ) -> dict[str, _CapturedValue]:
     """Wire one call's arguments to literals and references."""
     given: dict[str, _CapturedValue] = {}
@@ -1564,14 +1571,14 @@ def _lower_keywords(
 
 
 def _missing_required_inputs(
-    state: _LoweringState, instance: str, shape: NamespaceShape, given: t.Any, prefix: str = ''
+    state: _LoweringState, instance: str, shape: PortNamespaceDeclaration, given: t.Any, prefix: str = ''
 ) -> list[str]:
     """Return the required task inputs that are neither wired nor routed from graph inputs."""
     missing: list[str] = []
     mapping = given if isinstance(given, Mapping) else {}
     for field_name, child in shape.fields:
         path = f'{prefix}.{field_name}' if prefix else field_name
-        if isinstance(child, NamespaceShape):
+        if isinstance(child, PortNamespaceDeclaration):
             missing.extend(
                 _missing_required_inputs(
                     state, instance=instance, shape=child, given=mapping.get(field_name), prefix=path
@@ -1614,7 +1621,7 @@ def _lower_input(
     instance: str,
     path: str,
     expression: ast.expr,
-    shape: Shape,
+    shape: PortDeclaration,
     given: dict[str, _CapturedValue],
 ) -> None:
     """Expand dictionary syntax only for declared fixed input namespaces.
@@ -1624,7 +1631,7 @@ def _lower_input(
     """
     if isinstance(expression, ast.Constant) and expression.value is None and _drops_none_value(shape):
         return
-    if isinstance(expression, ast.Dict) and isinstance(shape, NamespaceShape):
+    if isinstance(expression, ast.Dict) and isinstance(shape, PortNamespaceDeclaration):
         _place(given, path, {})
         seen: set[str] = set()
         for key, value in zip(expression.keys, expression.values, strict=True):
@@ -1741,7 +1748,7 @@ def _select_field(
             'field selection starts from a wire with declared fields; ' + 'pick a task output or an input group instead'
         )
         _reject(state, node=node, reason=msg)
-    if not isinstance(reference.shape, NamespaceShape):
+    if not isinstance(reference.shape, PortNamespaceDeclaration):
         if reference.task is not None and reference.port == attr:
             return reference
         msg = 'a single stored value has no fields to select; use the value directly instead'

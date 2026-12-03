@@ -149,9 +149,7 @@ _VALUE_REJECTIONS: dict[tuple[type[ast.expr], ...], str] = {
 class GraphHandle(t.Generic[P, R]):
     """An importable source declaration that builds without executing its body."""
 
-    def __init__(
-        self, function: Callable[P, R], *, checkpoint: bool = True, helper: bool = False
-    ) -> None:
+    def __init__(self, function: Callable[P, R], *, checkpoint: bool = True, helper: bool = False) -> None:
         self.checkpoint: bool = checkpoint
         self.helper: bool = helper
         self._definition: _SourceDefinition = _SourceDefinition.capture(function)
@@ -456,9 +454,7 @@ def task(  # type: ignore[overload-overlap]
 
 
 @t.overload
-def task(
-    function: Callable[P, R], *, checkpoint: bool = True, helper: bool = False
-) -> FunctionTaskHandle[P, R]: ...
+def task(function: Callable[P, R], *, checkpoint: bool = True, helper: bool = False) -> FunctionTaskHandle[P, R]: ...
 
 
 @t.overload
@@ -503,9 +499,7 @@ def task(
         """Validate the importable task reference and construct its process wrapper."""
         if not inspect.isclass(target):
             _function_identifier(target)
-        return _build_task(
-            target, inputs=inputs, outputs=outputs, errors=errors, checkpoint=checkpoint, helper=helper
-        )
+        return _build_task(target, inputs=inputs, outputs=outputs, errors=errors, checkpoint=checkpoint, helper=helper)
 
     if function is not None:
         return decorate(function)
@@ -514,9 +508,7 @@ def task(
 
 
 @t.overload
-def graph(
-    function: Callable[P, R], *, checkpoint: bool = True, helper: bool = False
-) -> GraphHandle[P, R]: ...
+def graph(function: Callable[P, R], *, checkpoint: bool = True, helper: bool = False) -> GraphHandle[P, R]: ...
 
 
 @t.overload
@@ -525,9 +517,7 @@ def graph(
 ) -> Callable[[Callable[P, R]], GraphHandle[P, R]]: ...
 
 
-def graph(
-    function: Callable[..., t.Any] | None = None, *, checkpoint: bool = True, helper: bool = False
-) -> t.Any:
+def graph(function: Callable[..., t.Any] | None = None, *, checkpoint: bool = True, helper: bool = False) -> t.Any:
     """Save a graph's source without executing its body.
 
     The body is never executed: its source is captured at decoration time and lowered to a declaration by
@@ -1678,7 +1668,13 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
         state.tasks.append(GraphCall(name=instance, inputs=given, body=target))
     else:
         state.tasks.append(TaskCall(name=instance, inputs=given, spec=target))
-    if (isinstance(handle, FunctionTaskHandle) or isinstance(handle, GraphHandle)) and handle.checkpoint:
+    # Helpers evaluate inline with the parent step and keep no checkpoint of their own.
+    if (
+        (isinstance(handle, FunctionTaskHandle) or isinstance(handle, GraphHandle))
+        and handle.checkpoint
+        and not state.helper
+        and not handle.helper
+    ):
         _insert_checkpoint_boundary(state)
     return _Reference(instance, port=target.result_port, shape=target.result_shape)
 

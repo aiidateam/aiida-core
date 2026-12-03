@@ -929,6 +929,23 @@ def test_checkpoint_flag_rejects_bare_call() -> None:
         checkpoint_flags.bare_intrinsic.build()
 
 
+def test_checkpoint_false_rejected_for_submitted_tasks() -> None:
+    """`checkpoint=False` is rejected for submitted sub-processes, which need their checkpoint."""
+    from aiida.engine.processes.calcjobs.calcjob import CalcJob
+    from aiida.engine.processes.workchains.workchain import WorkChain
+
+    class UncheckpointedCalc(CalcJob):
+        pass
+
+    class UncheckpointedChain(WorkChain):
+        pass
+
+    with pytest.raises(GraphTypeCheckError, match='need their checkpoint for resumability'):
+        task(UncheckpointedCalc, checkpoint=False)
+    with pytest.raises(GraphTypeCheckError, match='need their checkpoint for resumability'):
+        task(UncheckpointedChain, checkpoint=False)
+
+
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_checkpoint_flag_persists_without_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     """A default task stores resumable progress at its boundary before the scheduler advances past it."""

@@ -1239,7 +1239,7 @@ def test_standard_metadata_options_pass_through() -> None:
 def test_calcjob_handle_registers_static_leaf_outputs() -> None:
     """`CalcJob` registration exposes non-metadata inputs only, with static leaf outputs."""
     spec = calcjobs.add_calc.spec()
-    assert 'metadata' not in [name for name, _ in calcjobs.add_calc._task_spec.input_shape.fields]
+    assert 'metadata' not in [name for name, _ in calcjobs.add_calc._task_spec.input_declaration.fields]
     assert not spec.outputs.dynamic
     assert set(spec.outputs) == {'sum', 'remote_folder', 'remote_stash', 'retrieved'}
 
@@ -1272,7 +1272,7 @@ def test_workchain_task_chains_values() -> None:
 def test_workchain_handle_registers_static_leaf_outputs() -> None:
     """`WorkChain` registration exposes non-metadata inputs only, with static leaf outputs."""
     spec = workchains.add_chain.spec()
-    assert 'metadata' not in {name for name, _ in workchains.add_chain._task_spec.input_shape.fields}
+    assert 'metadata' not in {name for name, _ in workchains.add_chain._task_spec.input_declaration.fields}
     assert not spec.outputs.dynamic
     assert set(spec.outputs) == {'result'}
 

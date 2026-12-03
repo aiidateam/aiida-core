@@ -16,7 +16,12 @@ from functools import partial
 
 from aiida.common.exceptions import GraphValidationError, MissingGraphInput, MissingRequiredInputsError
 from aiida.engine.processes.generic.ports import UNSPECIFIED
-from aiida.engine.processes.graphs.shapes import LeafShape, NamespaceShape, Shape, json_default
+from aiida.engine.processes.graphs.shapes import (
+    LeafPortDeclaration,
+    PortDeclaration,
+    PortNamespaceDeclaration,
+    json_default,
+)
 from aiida.engine.processes.port_model import _namespace_value
 from aiida.engine.processes.ports import InputPort, OutputPort, PortNamespace
 
@@ -28,7 +33,7 @@ def _at(container: t.Any, path: str) -> t.Any:
     return container
 
 
-def _drops_none_value(contract: InputPort | PortNamespace | Shape) -> bool:
+def _drops_none_value(contract: InputPort | PortNamespace | PortDeclaration) -> bool:
     """Report whether an explicit `None` must be dropped for a contract.
 
     Optionality decides first: any non-required contract drops `None` to
@@ -36,11 +41,11 @@ def _drops_none_value(contract: InputPort | PortNamespace | Shape) -> bool:
     is in the valid types; an unconstrained required leaf keeps `None` and
     validation decides. Namespaces never accept `None` as a value.
     """
-    if isinstance(contract, (PortNamespace, NamespaceShape)):
+    if isinstance(contract, (PortNamespace, PortNamespaceDeclaration)):
         return True
     if not contract.required:
         return True
-    types = contract.types if isinstance(contract, LeafShape) else contract.valid_type
+    types = contract.types if isinstance(contract, LeafPortDeclaration) else contract.valid_type
     if types is None:
         return False
     if isinstance(types, type):
@@ -60,14 +65,14 @@ def _place(inputs: dict[str, t.Any], path: str, value: t.Any) -> None:
     target[name] = value
 
 
-def _shape_from_port(port: InputPort | OutputPort | PortNamespace) -> Shape:
+def _shape_from_port(port: InputPort | OutputPort | PortNamespace) -> PortDeclaration:
     """Capture only the graph-relevant static contract of a process port."""
     options: dict[str, t.Any] = {'required': port.required, 'help': port.help}
     if not isinstance(port, PortNamespace):
         kinds = port.valid_type
         types = (kinds,) if isinstance(kinds, type) else kinds
-        return LeafShape(types=types, mutable=isinstance(port, InputPort) and port.mutable, **options)
-    return NamespaceShape(
+        return LeafPortDeclaration(types=types, mutable=isinstance(port, InputPort) and port.mutable, **options)
+    return PortNamespaceDeclaration(
         fields=tuple(
             (name, _shape_from_port(child)) for name, child in port.items() if not getattr(child, 'is_metadata', False)
         ),
@@ -75,16 +80,16 @@ def _shape_from_port(port: InputPort | OutputPort | PortNamespace) -> Shape:
     )
 
 
-def _port_for_shape(name: str, shape: Shape) -> InputPort | PortNamespace:
+def _port_for_shape(name: str, shape: PortDeclaration) -> InputPort | PortNamespace:
     """Rebuild a fixed boundary without mutating any shared process specification."""
     options: dict[str, t.Any] = {'required': shape.required, 'help': shape.help}
     if shape.default is not UNSPECIFIED:
         value = json_default(shape.default)
-        if isinstance(shape, LeafShape):
+        if isinstance(shape, LeafPortDeclaration):
             options['default'] = partial(json_default, value)
         else:
             options['default'] = value
-    if isinstance(shape, LeafShape):
+    if isinstance(shape, LeafPortDeclaration):
         port = InputPort(name, valid_type=shape.types, mutable=shape.mutable, **options)
         # The constructor normalizes `valid_type`; restore the exact shape.
         port.valid_type = shape.types

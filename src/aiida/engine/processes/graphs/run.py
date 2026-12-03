@@ -40,7 +40,7 @@ from aiida.engine.processes.graphs.ir import (
     _input_ports_at,
     _require_version,
 )
-from aiida.engine.processes.graphs.shapes import LeafShape, NamespaceShape
+from aiida.engine.processes.graphs.shapes import LeafPortDeclaration, PortNamespaceDeclaration
 from aiida.engine.processes.ports import PORT_NAMESPACE_SEPARATOR
 from aiida.orm import EnumData, GraphNode, Node, from_aiida_type, load_node, to_aiida_type
 from aiida.orm.nodes.data.bool import Bool
@@ -62,7 +62,7 @@ def _holds(condition: t.Any) -> bool:
     raise GraphRuntimeError(msg)
 
 
-def _missing_declared_outputs(declared: NamespaceShape, node: Node) -> list[str]:
+def _missing_declared_outputs(declared: PortNamespaceDeclaration, node: Node) -> list[str]:
     """Return the declared dynamic outputs a finished task did not produce.
 
     The process spec leaves these outputs dynamic, so the process itself never enforces them.
@@ -71,7 +71,7 @@ def _missing_declared_outputs(declared: NamespaceShape, node: Node) -> list[str]
     return [name for name, _ in declared.fields if name not in produced]
 
 
-def _mistyped_declared_outputs(declared: NamespaceShape, node: Node) -> list[str]:
+def _mistyped_declared_outputs(declared: PortNamespaceDeclaration, node: Node) -> list[str]:
     """Return a message per declared output that a finished task produced with another node type.
 
     Declared types narrow the process spec, which keeps its broad ports and so accepts the value.
@@ -85,7 +85,12 @@ def _mistyped_declared_outputs(declared: NamespaceShape, node: Node) -> list[str
     messages: list[str] = []
     for name, shape in declared.fields:
         value: Node | None = produced.get(name)
-        if value is None or not isinstance(shape, LeafShape) or not shape.types or isinstance(value, shape.types):
+        if (
+            value is None
+            or not isinstance(shape, LeafPortDeclaration)
+            or not shape.types
+            or isinstance(value, shape.types)
+        ):
             continue
         expected: str = ', '.join(kind.__name__ for kind in shape.types)
         messages.append(f'returned `{type(value).__name__}` for port `{name}`, expected `{expected}`')

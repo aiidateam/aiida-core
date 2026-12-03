@@ -16,6 +16,10 @@ Query `TaskNode` for new task runs or `CalculationNode` to include both calculat
 Existing records retain their original type. `@calcfunction` runs and wrapped `CalcJob`s and `WorkChain`s are unchanged.
 Function-backed `@task` runs record `CREATE` links for unstored output nodes and `RETURN` links for stored output nodes, including nodes loaded at runtime rather than passed as inputs.
 
+#### Graphs run as a single process
+
+One `GraphProcess` now executes the whole graph: nested graphs, branch arms, and loop iterations run as checkpointable scopes of that process instead of child graph processes, and function tasks run synchronously inside it instead of as child processes. Only `CalcJob` and `WorkChain` tasks remain child processes. Tasks dispatch with hierarchical call labels (for example `multiply_add__multiply` or `loop_1_iteration_0__decrement`). Provenance that previously contained intermediate `GraphNode` children now shows the task runs directly under the single graph node, and `GraphRun` checkpoints use a new `0.2` scope format; existing `0.1` checkpoints cannot be resumed after upgrading. Finish or terminate all active graph processes before upgrading.
+
 `verdi quicksetup` and its Python entry point `aiida.cmdline.commands.cmd_setup.quicksetup` have been removed.
 Use `verdi presto --use-postgres` for automated PostgreSQL setup, `verdi profile setup core.psql_dos` for manual configuration, or `aiida.manage.configuration.create_profile()` to create a profile from Python.
 

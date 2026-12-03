@@ -22,7 +22,7 @@ from aiida.engine.processes.exit_code import ExitCode
 from aiida.engine.processes.graphs.inputs import _at, _prepare_graph_inputs
 from aiida.engine.processes.graphs.ir import Dependency, GraphIR, Source, TaskCall, _input_ports_at
 from aiida.engine.processes.graphs.run import GraphRun, _Start
-from aiida.engine.processes.graphs.tasks import _merge_task_metadata, _needs_metadata
+from aiida.engine.processes.graphs.tasks import TaskProcess, _merge_task_metadata, _needs_metadata
 from aiida.engine.processes.ports import PortNamespace
 from aiida.engine.processes.process import Process
 from aiida.engine.processes.process_spec import GraphProcessSpec, ProcessSpec
@@ -198,16 +198,19 @@ class GraphProcess(Process):
         return self._do_step()
 
     def _do_step(self) -> t.Any:
-        """Dispatch the ready steps, then wait for them or finish the graph."""
-        step = self._run_state.step()
-        for start in step.starts:
-            self._submit(start)
-        if self._run_state.pending:
-            return Wait(self._do_step, 'waiting for dispatched steps')
+        """Dispatch the ready tasks, running synchronous ones inline until children pend or settle."""
+        while True:
+            step = self._run_state.step()
+            for start in step.starts:
+                self._submit(start)
+            if self._run_state.pending:
+                return Wait(self._do_step, 'waiting for dispatched tasks')
+            if not step.starts:
+                break
         return self._finish()
 
     def _submit(self, start: _Start) -> None:
-        """Submit one task run as a child process with an explicit hierarchical call link."""
+        """Run one function task synchronously, or submit any other task as a child process."""
         process_class: type[Process]
         if isinstance(start.step, TaskCall):
             process_class, inputs = start.step.spec.process_class, start.inputs
@@ -218,10 +221,37 @@ class GraphProcess(Process):
             stored = self._stored_task_metadata()
             inputs = _merge_task_metadata(start.step, stored, inputs)
         metadata = {**inputs.get('metadata', {}), 'call_link_label': start.instance}
+        if issubclass(process_class, TaskProcess):
+            self._run_inline(start, process_class, inputs, metadata)
+            return
         node = self.submit(process_class, **{**inputs, 'metadata': metadata})
         assert node.pk is not None
         self._run_state.started(start.instance, node.pk)
         self.report(f'dispatched step `{start.instance}` as {node.pk}')
+
+    def _run_inline(
+        self, start: _Start, process_class: type[TaskProcess], inputs: dict[str, t.Any], metadata: dict[str, t.Any]
+    ) -> None:
+        """Execute one function task synchronously, recording its node like a finished child.
+
+        The task runs on this runner with this process as its parent, so its node
+        carries the same input, output, and hierarchical call links a submitted
+        child would. A raising task excepts its node instead of the graph, so the
+        run records the failure and exits with `ERROR_TASK_FAILED` like any
+        unsuccessful task run.
+        """
+        process = process_class(inputs={**inputs, 'metadata': metadata}, runner=self.runner, parent_pid=self.pid)
+        try:
+            process.execute()
+        except Exception as exception:
+            msg = f'task `{start.instance}` raised {type(exception).__name__}: {exception}'
+            self.report(msg)
+        else:
+            self.report(f'ran task `{start.instance}` as {process.node.pk}')
+        node = process.node
+        assert node.pk is not None
+        self._run_state.started(start.instance, node.pk)
+        self._run_state.completed(start.instance, node.pk)
 
     def _stored_task_metadata(self) -> dict[str, t.Any]:
         """Return the launch metadata stored by call site name."""

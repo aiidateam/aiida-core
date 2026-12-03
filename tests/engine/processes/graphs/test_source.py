@@ -54,7 +54,7 @@ def test_build_does_not_invoke_graph_or_task_bodies(monkeypatch: pytest.MonkeyPa
 
 
 def test_signed_literals_keep_their_sign() -> None:
-    assert parameters.signed_literals.build().tasks[0].inputs == {'x': -3, 'y': 1}
+    assert parameters.signed_literals.build().steps[0].inputs == {'x': -3, 'y': 1}
 
 
 def test_optional_collection_keeps_both_types() -> None:
@@ -152,7 +152,7 @@ def test_graph_rejects_identifier_argument() -> None:
 
 
 def test_task_alias_does_not_collide_with_generated_name() -> None:
-    assert len(calls.collision.build().tasks) == 3
+    assert len(calls.collision.build().steps) == 3
 
 
 def test_parameter_defaults_fill_missing_inputs() -> None:
@@ -245,28 +245,28 @@ def test_nested_graph_builds_subgraph_task() -> None:
     from aiida.engine.processes.graphs.ir import SubgraphTask
 
     spec = calls.nested_multiply_add.build()
-    assert isinstance(spec.tasks[0], SubgraphTask)
-    assert spec.tasks[0].body.identifier == f'{calls.__name__}:multiply_add'
+    assert isinstance(spec.steps[0], SubgraphTask)
+    assert spec.steps[0].body.identifier == f'{calls.__name__}:multiply_add'
 
 
 def test_branches_build_control_tasks() -> None:
     from aiida.engine.processes.graphs.ir import BranchControl
 
     spec = branches.external_choice.build()
-    assert isinstance(spec.tasks[0], BranchControl)
-    assert set(spec.tasks[0].body.outputs) == {'result'}
-    assert set(spec.tasks[0].otherwise.outputs) == {'result'}
+    assert isinstance(spec.steps[0], BranchControl)
+    assert set(spec.steps[0].body.outputs) == {'result'}
+    assert set(spec.steps[0].otherwise.outputs) == {'result'}
 
 
 def test_loops_build_control_tasks() -> None:
     from aiida.engine.processes.graphs.ir import LoopControl
 
     spec = loops.countdown.build()
-    assert isinstance(spec.tasks[0], LoopControl)
-    assert set(spec.tasks[0].body.outputs) == {'value', 'condition'}
+    assert isinstance(spec.steps[0], LoopControl)
+    assert set(spec.steps[0].body.outputs) == {'value', 'condition'}
     called = loops.countdown_call.build()
-    assert isinstance(called.tasks[1], LoopControl)
-    assert set(called.tasks[1].body.outputs) == {'value', 'condition'}
+    assert isinstance(called.steps[1], LoopControl)
+    assert set(called.steps[1].body.outputs) == {'value', 'condition'}
 
 
 def test_namespace_loop_body_builds_nested_outputs() -> None:
@@ -274,7 +274,7 @@ def test_namespace_loop_body_builds_nested_outputs() -> None:
     from aiida.engine.processes.graphs.ir import LoopControl
 
     spec = loops.loop_pair_sum.build()
-    [task] = [task for task in spec.tasks if isinstance(task, LoopControl)]
+    [task] = [task for task in spec.steps if isinstance(task, LoopControl)]
     assert set(task.body.outputs) == {'pair', 'count', 'condition'}
     assert isinstance(task.body.outputs['pair'], dict)
     assert GraphIR.from_dict(spec.to_dict()).to_dict() == spec.to_dict()
@@ -338,7 +338,7 @@ def test_namespace_alias_arms_build() -> None:
 
     for declaration in (branches.alias_namespace_both, branches.alias_namespace_mixed):
         spec = declaration.build()
-        assert any(isinstance(task, BranchControl) for task in spec.tasks)
+        assert any(isinstance(task, BranchControl) for task in spec.steps)
         assert GraphIR.from_dict(spec.to_dict()).to_dict() == spec.to_dict()
 
 
@@ -463,9 +463,9 @@ def test_failing_default_factory_rejected() -> None:
 def test_duplicate_task_names_name_the_duplicates() -> None:
     """Duplicate step names fail naming every duplicated name."""
     spec = calls.chain.build()
-    duplicated = spec.tasks[0].name
+    duplicated = spec.steps[0].name
     with pytest.raises(GraphTypeCheckError, match=f'duplicated: {duplicated}'):
-        replace(spec, tasks=(*spec.tasks, spec.tasks[0]))
+        replace(spec, steps=(*spec.steps, spec.steps[0]))
 
 
 def test_boundary_mismatch_names_expected_and_received() -> None:
@@ -668,8 +668,8 @@ def test_task_registration_rejects_local_function() -> None:
 def test_loop_condition_must_be_threaded_state() -> None:
     """A loop whose condition is not loop state fails naming the loop."""
     spec = loops.countdown.build()
-    tasks = list(spec.tasks)
+    tasks = list(spec.steps)
     index = next(n for n, task in enumerate(tasks) if isinstance(task, LoopControl))
     tasks[index] = replace(tasks[index], condition_port='zzz')
     with pytest.raises(GraphTypeCheckError, match='must take its condition as state'):
-        replace(spec, tasks=tuple(tasks))
+        replace(spec, steps=tuple(tasks))

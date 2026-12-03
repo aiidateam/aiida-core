@@ -139,7 +139,7 @@ class _StaticBindings:
 
     def outputs(self) -> BindingMutability:
         """Check all graph steps, even those not used in the return."""
-        for task in self.graph.tasks:
+        for task in self.graph.steps:
             self.step_output_mutability(task.name)
         return output_mutability(
             self.graph.outputs,

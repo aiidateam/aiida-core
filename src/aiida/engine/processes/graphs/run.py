@@ -48,8 +48,8 @@ from aiida.engine.processes.graphs.ir import (
     input_shapes_at,
 )
 from aiida.engine.processes.graphs.shapes import LeafPortDeclaration, LeafType, PortNamespaceDeclaration
-from aiida.engine.processes.ports import PORT_NAMESPACE_SEPARATOR, _runtime_value
-from aiida.orm import EnumData, GraphNode, Node, from_aiida_type, load_node, to_aiida_type
+from aiida.engine.processes.ports import _runtime_value, checkpoint_leaves
+from aiida.orm import EnumData, GraphNode, Node, ProcessNode, from_aiida_type, load_node, to_aiida_type
 from aiida.orm.nodes.data.bool import Bool
 
 __all__ = ('GraphRun',)
@@ -104,36 +104,29 @@ def _mistyped_declared_outputs(declared: PortNamespaceDeclaration, node: Node) -
     return messages
 
 
-def _returned(node: Node) -> dict[str, t.Any]:
-    """Read the returned outputs of one loop iteration."""
-    links = node.base.links.get_outgoing(link_type=LinkType.RETURN, include_container_members=False)
-    return {entry.link_label: entry.node for entry in links}
+def _child_outputs(task: GraphStep, node: Node) -> dict[str, t.Any]:
+    """Read a finished child's recorded outputs across both storage channels."""
+    if isinstance(task, ProcessCall):
+        ports = task.output_ports()
+    else:
+        assert isinstance(task, (BranchControl, LoopControl))
+        ports = task.body.build_output_namespace()
+    values = {key: node.outputs[key] for key in ports if key in node.outputs}
+    if next(checkpoint_leaves(ports), None) is not None:
+        from aiida.engine.processes.graphs._checkpoint_outputs import read_outputs
+
+        assert isinstance(node, ProcessNode)
+        for path, value in read_outputs(node).items():
+            _place(values, path, value)
+    return values
 
 
-def _regroup_returned_outputs(body: GraphIR, returned: dict[str, t.Any]) -> dict[str, t.Any]:
-    """Regroup nested loop outputs from their flat iteration link labels.
-
-    A finished iteration stores nested outputs under separator-joined
-    labels (`pair__sum`), but the next iteration receives whole namespaces.
-    Without regrouping, the carried name keeps its initial value and a
-    second iteration reuses stale namespace state.
-    """
+def _regroup_returned(tree: dict[str, OutputTree], values: Mapping[str, t.Any]) -> dict[str, t.Any]:
+    """Restore absent nested loop leaves as None instead of reusing stale state."""
     return {
-        name: _regroup_returned(tree, name, returned) for name, tree in body.outputs.items() if isinstance(tree, dict)
+        name: _regroup_returned(child, values.get(name) or {}) if isinstance(child, dict) else values.get(name)
+        for name, child in tree.items()
     }
-
-
-def _regroup_returned(tree: dict[str, OutputTree], prefix: str, returned: dict[str, t.Any]) -> dict[str, t.Any]:
-    """Regroup one nested output from its separator-joined iteration labels.
-
-    An iteration omits absent leaves; each regroups as `None`, which input
-    filling resolves per port to absent, a default, or a nullable value.
-    """
-    regrouped = {}
-    for name, child in tree.items():
-        label = f'{prefix}{PORT_NAMESPACE_SEPARATOR}{name}'
-        regrouped[name] = _regroup_returned(child, label, returned) if isinstance(child, dict) else returned.get(label)
-    return regrouped
 
 
 def _at_or_default(container: t.Any, path: str, *, default: object = None) -> t.Any:
@@ -518,7 +511,14 @@ class GraphRun:
         if not self._is_finished_ok(self.done[runs[-1]]):
             return
         last = load_node(self.done[runs[-1]])
-        outputs = _returned(last)
+        outputs = _child_outputs(task, last)
+        outputs.update(
+            {
+                name: _regroup_returned(tree, outputs.get(name) or {})
+                for name, tree in task.body.outputs.items()
+                if isinstance(tree, dict)
+            }
+        )
         if task.condition_port not in outputs:
             msg = f'loop `{task.name}` is missing its condition port `{task.condition_port}`.'
             raise GraphRuntimeError(msg)
@@ -527,15 +527,12 @@ class GraphRun:
         if len(runs) >= task.max_iterations:
             msg = f'loop `{task.name}` exceeded {task.max_iterations} iterations; check that its condition terminates.'
             raise GraphMaxIterationsError(msg)
-        # An iteration stores only the arms it produces; rebind every other body output
-        # to `None` so the next iteration cannot read stale state from before the loop,
-        # and regroup nested outputs from their flat iteration labels.
-        carried = _regroup_returned_outputs(task.body, outputs)
-        absent = {name: None for name in task.body.outputs if name not in outputs and name not in carried}
+        # Rebind absent arms so the next iteration cannot reuse stale state.
+        absent = {name: None for name in task.body.outputs if name not in outputs}
         inputs, mutability = self._bindings_for(task)
         updated = last.base.attributes.get(GraphNode.OUTPUT_MUTABILITY_KEY, False)
         mutability.update({name: select_mutability(updated, name) for name in task.body.outputs})
-        self._begin_iteration(task, {**inputs, **absent, **outputs, **carried}, mutability, step)
+        self._begin_iteration(task, {**inputs, **absent, **outputs}, mutability, step)
 
     def _begin_iteration(
         self, task: LoopControl, inputs: dict[str, t.Any], mutability: dict[str, BindingMutability], step: _Step
@@ -593,9 +590,9 @@ class GraphRun:
         """
         node = self._produced_by(name)
         task = self.graph.task(name)
-        outputs = node.outputs
-        values = {key: outputs[key] for key, _ in task.output_type.fields if key in outputs}
+        values = _child_outputs(task, node)
         if isinstance(task, TaskCall) and 'error' not in values and self._is_mapped_failure(name):
+            values['error'] = _error_member(task, node)
             values['error'] = _error_member(task, node)
         return _at_or_default(values, path, default=default)
 

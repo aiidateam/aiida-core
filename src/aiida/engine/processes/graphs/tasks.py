@@ -44,14 +44,22 @@ from aiida.engine.processes.port_model import (
     _field_from_annotation,
     _is_structured,
     _namespace_value,
+    _port_durable,
     _without_marks,
 )
-from aiida.engine.processes.ports import InputPort, PortNamespace, _infer_node_types
+from aiida.engine.processes.ports import (
+    InputPort,
+    PortNamespace,
+    _infer_node_types,
+    _infer_runtime_types,
+    _runtime_value,
+    checkpoint_leaves,
+)
 from aiida.engine.processes.process import Process
 from aiida.engine.processes.process_spec import GraphProcessSpec, ProcessSpec
 from aiida.engine.processes.workchains.workchain import WorkChain
 from aiida.engine.utils import is_process_function
-from aiida.orm import CalcJobNode, Data, EnumData, TaskNode, WorkChainNode, to_aiida_type
+from aiida.orm import CalcJobNode, Data, EnumData, GraphNode, TaskNode, WorkChainNode, to_aiida_type
 
 if t.TYPE_CHECKING:
     from aiida.engine.processes.graphs.ir import TaskCall
@@ -124,6 +132,17 @@ def _declared_shape(
     return PortNamespaceDeclaration(fields=tuple(fields))
 
 
+def _output_options(annotation: object, *, fallback: type[Data] = Data) -> dict[str, t.Any]:
+    """Return the output port options for one annotation, honoring durability.
+
+    Checkpoint-only outputs are published to the calling graph's checkpoint store instead
+    of being emitted as nodes, so the process port must not require them.
+    """
+    durable = _port_durable(annotation)
+    infer = _infer_node_types if durable else _infer_runtime_types
+    return {'valid_type': infer(annotation) or ((fallback,) if durable else None), 'durable': durable}
+
+
 def _declare_output_ports(return_annotation: t.Any, spec: ProcessSpec) -> None:
     """Declare static output ports from the return annotation.
 
@@ -146,7 +165,7 @@ def _declare_output_ports(return_annotation: t.Any, spec: ProcessSpec) -> None:
             raise GraphTypeCheckError(msg)
         for key, raw in hints.items():
             hint = _expanded_annotation(raw)
-            spec.output(key, valid_type=_infer_node_types(hint) or (Data,))
+            spec.output(key, **_output_options(hint))
         return
     if t.get_origin(return_annotation) is tuple or return_annotation is tuple:
         msg = 'name multiple task outputs with a TypedDict instead of a tuple.'
@@ -158,10 +177,7 @@ def _declare_output_ports(return_annotation: t.Any, spec: ProcessSpec) -> None:
         origin = t.get_origin(return_annotation)
     else:
         origin = return_annotation
-    spec.output(
-        Process.SINGLE_OUTPUT_LINKNAME,
-        valid_type=_infer_node_types(origin) or (Data,),
-    )
+    spec.output(Process.SINGLE_OUTPUT_LINKNAME, **_output_options(origin))
 
 
 def _task_argument(port: Port | PortNamespace, value: object) -> object:
@@ -182,6 +198,34 @@ class TaskProcess(FunctionProcessBase):
     _spec_class: type[GraphProcessSpec] = GraphProcessSpec
     # Set at declaration: a total `TypedDict` or a `PortModel` return declares one port per field.
     _named_outputs: t.ClassVar[bool] = False
+
+    @classmethod
+    def checkpoint_ports(cls) -> dict[str, tuple[str, ...]]:
+        """Return checkpoint-only leaves by direction."""
+        return {
+            key: paths for key in ('inputs', 'outputs') if (paths := tuple(checkpoint_leaves(getattr(cls.spec(), key))))
+        }
+
+    @override
+    def _setup_db_record(self) -> None:
+        ports = self.checkpoint_ports()
+        if ports and not isinstance(self.get_parent_calc(), GraphNode):
+            msg = 'checkpoint-only task ports require a calling graph.'
+            raise GraphValidationError(msg)
+        super()._setup_db_record()
+        if ports:
+            self.node.base.attributes.set('checkpoint_ports', ports)
+            self.node.base.caching.is_valid_cache = False
+
+    @override
+    async def run(self) -> ExitCode | None:
+        self._checkpoint_outputs: dict[str, t.Any] = {}
+        result = await super().run()
+        if 'outputs' in self.checkpoint_ports():
+            from aiida.engine.processes.graphs._checkpoint_outputs import publish_outputs
+
+            publish_outputs(self.node, self._checkpoint_outputs)
+        return result
 
     @classmethod
     @override
@@ -220,7 +264,9 @@ class TaskProcess(FunctionProcessBase):
                 spec.outputs_from(t.cast(type, success), prefix='value.')
                 spec.outputs['value'].required = False
             else:
-                spec.output('value', valid_type=_infer_node_types(annotation) or (Data,), required=False)
+                options = _output_options(annotation, fallback=Data)
+                options['required'] = False
+                spec.output('value', **options)
             spec.output('error', valid_type=EnumData, required=False)
             spec.outputs.dynamic = False
             cls._named_outputs = False
@@ -246,6 +292,10 @@ class TaskProcess(FunctionProcessBase):
             if isinstance(result, Result):
                 msg = 'task exit codes must be declared in a Result return annotation.'
                 raise GraphValidationError(msg)
+            if result is None and not self._named_outputs and self.SINGLE_OUTPUT_LINKNAME in self.spec().outputs:
+                port = self.spec().outputs[self.SINGLE_OUTPUT_LINKNAME]
+                if not port.durable:
+                    self._store_leaf(port, None, self.SINGLE_OUTPUT_LINKNAME)
             return super()._prepare_result(result)
         if isinstance(result, Ok):
             return self._prepare_ok(result, annotation)
@@ -269,7 +319,7 @@ class TaskProcess(FunctionProcessBase):
         if _is_structured(_as_port_model(success)):
             self._store_value(self.spec().outputs['value'], result.value, 'value')
             return ExitCode()
-        self.out('value', result.value if isinstance(result.value, Data) else to_aiida_type(result.value))
+        self._store_value(self.spec().outputs['value'], result.value, 'value')
         return ExitCode()
 
     def _store_value(self, port: Port | PortNamespace, value: t.Any, path: str) -> None:
@@ -297,12 +347,22 @@ class TaskProcess(FunctionProcessBase):
         for name, child in port.items():
             if name in value:
                 self._store_value(child, value[name], f'{path}.{name}')
-            elif child.required:
+            elif getattr(child, 'value_required', child.required):
                 msg = f'task value is missing required output `{path}.{name}`.'
                 raise GraphValidationError(msg)
 
     def _store_leaf(self, port: Port, value: t.Any, path: str) -> None:
-        """Store one leaf arm; `None` stores nothing, so only an optional port admitting it accepts it."""
+        """Store one leaf arm; checkpoint-only values stay in workflow state."""
+        if not port.durable:
+            from aiida.engine._checkpoint_pickle import validate_port_value
+
+            value = _runtime_value(port.valid_type, value)
+            error = port.validate(value)
+            if error:
+                raise GraphValidationError(str(error))
+            validate_port_value(path, value)
+            self._checkpoint_outputs[path] = value
+            return
         if value is not None:
             self.out(path, value if isinstance(value, Data) else to_aiida_type(value))
             return
@@ -319,7 +379,11 @@ class TaskProcess(FunctionProcessBase):
 
     def _store_named(self, outputs: PortNamespace, value: Mapping[str, t.Any]) -> None:
         """Store a mapping return by output name, rejecting undeclared and missing required outputs."""
-        missing = [name for name, port in outputs.items() if port.required and name not in value]
+        missing = [
+            name
+            for name, port in outputs.items()
+            if getattr(port, 'value_required', port.required) and name not in value
+        ]
         if missing:
             msg = f'task omitted required outputs {missing}; return every required output.'
             raise GraphValidationError(msg)
@@ -370,6 +434,9 @@ class TaskProcess(FunctionProcessBase):
         if len(values) != len(names):
             msg = f'task declares {len(names)} outputs {names} but returned {len(values)} values.'
             raise GraphValidationError(msg)
+        if len(names) == 1 and not outputs[names[0]].durable:
+            self._store_leaf(outputs[names[0]], result, names[0])
+            return
         stored = {
             name: value if isinstance(value, Data) else to_aiida_type(value)
             for name, value in zip(names, values, strict=True)

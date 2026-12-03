@@ -47,7 +47,13 @@ from aiida.engine.processes.graphs.shapes import (
     value_type_at,
     value_type_of,
 )
-from aiida.engine.processes.ports import InputPort, OutputPort, PortNamespace, _infer_node_types
+from aiida.engine.processes.ports import (
+    InputPort,
+    OutputPort,
+    PortNamespace,
+    _infer_node_types,
+    checkpoint_leaves,
+)
 from aiida.engine.processes.process import Process
 from aiida.orm.nodes.data.data import Data
 
@@ -919,7 +925,9 @@ SubgraphTask = GraphCall
 
 def _output_port(name: str, shape: PortDeclaration) -> OutputPort | PortNamespace:
     if isinstance(shape, LeafPortDeclaration):
-        return OutputPort(name, valid_type=shape.types, required=shape.required)
+        port = OutputPort(name, valid_type=shape.types, required=shape.required)
+        port.durable = shape.durable
+        return port
     namespace = PortNamespace(name, required=shape.required)
     for key, child in shape.fields:
         namespace[key] = _output_port(key, child)
@@ -937,6 +945,7 @@ class GraphIR:
     identifier: str | None = None
     version: str = _GRAPH_IR_VERSION
     output_typehints: dict[str, tuple[type, ...]] = field(default_factory=dict)
+    checkpoint_outputs: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         # Imported here: validation reads this module's port helpers at runtime.
@@ -997,7 +1006,36 @@ class GraphIR:
         """Adapt the graph's stored output bindings to the process boundary."""
         namespace = _output_port('outputs', self.output_shape)
         assert isinstance(namespace, PortNamespace)
+        if self.identifier is not None:
+            undeclared = set(checkpoint_leaves(namespace)) - set(self.checkpoint_outputs)
+            if undeclared:
+                msg = f'graph outputs {sorted(undeclared)} cannot wire a checkpoint-only value to a durable port.'
+                raise GraphTypeCheckError(msg)
+        for path in self.checkpoint_outputs:
+            port = _port_at(namespace, path)
+            if isinstance(port, OutputPort):
+                port.durable = False
+                port.required = False
         return namespace
+
+    @cached_property
+    def has_checkpoint_ports(self) -> bool:
+        """Whether this template or any nested step uses checkpoint-only ports."""
+        if self.checkpoint_outputs or next(checkpoint_leaves(self.build_input_namespace()), None) is not None:
+            return True
+        for step in self.steps:
+            if isinstance(step, ProcessCall):
+                if next(checkpoint_leaves(step.output_ports()), None) is not None:
+                    return True
+            if isinstance(step, GraphCall) and step.body.has_checkpoint_ports:
+                return True
+            if isinstance(step, BranchControl) and (
+                step.body.has_checkpoint_ports or step.otherwise.has_checkpoint_ports
+            ):
+                return True
+            if isinstance(step, LoopControl) and step.body.has_checkpoint_ports:
+                return True
+        return False
 
     def _output_binding(self, source: OutputTree, path: str) -> PortDeclaration:
         if isinstance(source, dict):
@@ -1034,7 +1072,8 @@ class GraphIR:
         element = origin.element
         if isinstance(element, (LeafType, NamespaceType)):
             element = required_shape(element)
-        return LeafPortDeclaration(types=types or (Data,), required=required, element=element)
+        durable = origin.durable if isinstance(origin, LeafPortDeclaration) else True
+        return LeafPortDeclaration(types=types or (Data,), required=required, element=element, durable=durable)
 
     def predecessors(self, name: str) -> set[str]:
         """Return the tasks one step directly depends on."""
@@ -1058,6 +1097,7 @@ class GraphIR:
             'identifier': self.identifier,
             'version': self.version,
             'input_namespace': dump_shape(self.input_declaration),
+            **({'checkpoint_outputs': list(self.checkpoint_outputs)} if self.checkpoint_outputs else {}),
             'output_typehints': {
                 name: [None if kind is type(None) else get_object_loader().identify_object(kind) for kind in kinds]
                 for name, kinds in self.output_typehints.items()
@@ -1100,6 +1140,7 @@ class GraphIR:
             outputs={name: _load_output_tree(source) for name, source in data.get('outputs', {}).items()},
             identifier=data.get('identifier'),
             version=version,
+            checkpoint_outputs=tuple(data.get('checkpoint_outputs', ())),
             output_typehints={
                 name: tuple(type(None) if kind is None else get_object_loader().load_object(kind) for kind in kinds)
                 for name, kinds in data.get('output_typehints', {}).items()

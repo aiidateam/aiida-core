@@ -715,7 +715,7 @@ def test_loop_raises_after_max_iterations(monkeypatch: pytest.MonkeyPatch) -> No
     iteration.set_process_state('finished')
     iteration.set_exit_status(0)
     monkeypatch.setattr(run_module, 'load_node', lambda _pk: iteration)
-    monkeypatch.setattr(run_module, '_returned', lambda _node: {'condition': True, 'value': 3})
+    monkeypatch.setattr(run_module, '_child_outputs', lambda _task, _node: {'condition': True, 'value': 3})
     state.completed('loop_1_iteration_0', 111)
     # One finished iteration below the cap still dispatches: the bound is `>=`, not an early trigger.
     assert [start.instance for start in state.step().starts] == ['loop_1_iteration_1']
@@ -1384,7 +1384,7 @@ def test_continue_loop_missing_condition_port_names_loop(monkeypatch: pytest.Mon
         is_finished_ok = True
 
     monkeypatch.setattr(run_module, 'load_node', lambda _pk: _Finished())
-    monkeypatch.setattr(run_module, '_returned', lambda _node: {})
+    monkeypatch.setattr(run_module, '_child_outputs', lambda _task, _node: {})
     state = GraphRun(loops.countdown.build(), given={'value': 3, 'condition': True})
     assert [start.instance for start in state.step().starts] == ['loop_1_iteration_0']
     state.completed('loop_1_iteration_0', 111)

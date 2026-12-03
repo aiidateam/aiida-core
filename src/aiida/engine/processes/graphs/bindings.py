@@ -92,17 +92,35 @@ def expression_mutability(expression: ValueExpr, inputs: BindingMutability) -> B
 
     from aiida.engine.processes.graphs.expressions import (
         BinaryOperation,
+        BooleanOperation,
         Comparison,
+        ComparisonChain,
+        Conditional,
         Literal,
         MemberAccess,
         MemberCall,
+        NotOperation,
         Reference,
         UnaryOperation,
     )
 
     if isinstance(expression, Reference):
         return select_mutability(inputs, expression.path)
-    if isinstance(expression, (BinaryOperation, Comparison, Literal, MemberAccess, MemberCall, UnaryOperation)):
+    if isinstance(
+        expression,
+        (
+            BinaryOperation,
+            BooleanOperation,
+            Comparison,
+            ComparisonChain,
+            Conditional,
+            Literal,
+            MemberAccess,
+            MemberCall,
+            NotOperation,
+            UnaryOperation,
+        ),
+    ):
         return True
     assert_never(expression)
 

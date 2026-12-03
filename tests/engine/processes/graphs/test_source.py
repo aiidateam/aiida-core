@@ -216,7 +216,6 @@ def test_defaulted_none_falls_back_to_default() -> None:
             'numeric literals in graph expressions must be finite',
             id='nonfinite-literal',
         ),
-        pytest.param(expressions.fstring_argument, 'build this text in a task', id='fstring'),
         pytest.param(assignments.reassigned_name, 'assign each result a new name', id='rebound'),
         pytest.param(assignments.input_reassignment, 'recorded once at launch', id='input-rebind'),
         pytest.param(assignments.unbound, 'is not known here', id='unbound'),

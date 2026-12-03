@@ -41,6 +41,7 @@ from aiida.engine.processes.graphs.expressions import (
     ComparisonChain,
     ComparisonOperator,
     Conditional,
+    FormatValue,
     InlineType,
     Literal,
     MemberAccess,
@@ -52,6 +53,7 @@ from aiida.engine.processes.graphs.expressions import (
     UnaryOperator,
     ValueExpr,
     bind_member_arguments,
+    check_format_type,
     check_member_argument_types,
     infer_arithmetic_type,
     infer_comparison_type,
@@ -124,7 +126,6 @@ _VALUE_REJECTIONS: dict[tuple[type[ast.expr], ...], str] = {
         'each input wires by name, so spreading a sequence hides which is which; '
         + 'cannot unpack here; list each input by name instead'
     ),
-    (ast.JoinedStr,): 'formatting is computation; build this text in a task instead',
     (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp): (
         'scatter over runtime data has no fixed list of call sites; write out one call per value instead'
     ),
@@ -1929,6 +1930,40 @@ def _lower_value(state: _LoweringState, expression: ast.expr, *, allow_call: boo
     return _Reference(instance, port='result', shape=result_type)
 
 
+def _lower_fstring(state: _LoweringState, inputs: _ExpressionInputs, source: ast.JoinedStr) -> Literal | _Operand:
+    if not source.values:
+        return Literal(value='')
+    first = source.values[0]
+    if len(source.values) == 1 and isinstance(first, ast.Constant) and isinstance(first.value, str):
+        return Literal(value=first.value)
+    inputs.step_name(state)
+    parts: list[ValueExpr] = []
+    for item_node in source.values:
+        if isinstance(item_node, ast.Constant) and isinstance(item_node.value, str):
+            parts.append(Literal(value=item_node.value))
+            continue
+        assert isinstance(item_node, ast.FormattedValue)
+        if item_node.conversion != -1:
+            _reject(state, node=item_node, reason='f-string formatting does not support conversion flags')
+        spec = ''
+        if item_node.format_spec is not None:
+            assert isinstance(item_node.format_spec, ast.JoinedStr)
+            for item in item_node.format_spec.values:
+                if not isinstance(item, ast.Constant) or not isinstance(item.value, str):
+                    _reject(state, node=item_node, reason='f-string formatting needs a literal format spec')
+                spec += item.value
+        try:
+            operand = _lower_operand(state, inputs, item_node.value)
+            check_format_type(spec, operand.value_type)
+        except GraphTypeCheckError as exception:
+            _reject(state, node=item_node, reason=str(exception))
+        parts.append(FormatValue(operand=operand.expression, spec=spec))
+    result = parts[0]
+    for part in parts[1:]:
+        result = BinaryOperation(operation=BinaryOperator.ADD, left=result, right=part)
+    return _Operand(result, LeafType(types=(str,)))
+
+
 def _lower_expression(
     state: _LoweringState, inputs: _ExpressionInputs, expression: ast.expr, *, allow_call: bool = False
 ) -> Literal | _Reference | _Operand:
@@ -1941,6 +1976,8 @@ def _lower_expression(
         return _lower_boolop(state, inputs, expression)
     if isinstance(expression, ast.IfExp):
         return _lower_ifexp(state, inputs, expression)
+    if isinstance(expression, ast.JoinedStr):
+        return _lower_fstring(state, inputs, expression)
     if isinstance(expression, ast.UnaryOp):
         try:
             folded: object = ast.literal_eval(expression)

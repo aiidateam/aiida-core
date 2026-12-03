@@ -386,12 +386,14 @@ class FunctionTaskHandle(t.Generic[P, R]):
         self,
         function: ProcessFunctionType[P, R, TaskNode],
         *,
+        checkpoint: bool = True,
         typevar_inputs: TypevarPositions | None = None,
         typevar_output: t.Any | None = None,
         exit_codes: Mapping[str, ExitCode] | None = None,
         output_elements: tuple[tuple[str, PortDeclaration], ...] = (),
     ) -> None:
         self._function: ProcessFunctionType[P, R, TaskNode] = function
+        self.checkpoint: bool = checkpoint
         self._task_spec: TaskIR = TaskIR.from_process(
             function,
             typevar_inputs=typevar_inputs,
@@ -468,8 +470,10 @@ class CalcJobTaskHandle:
         outputs: PortDeclarationMapping | None = None,
         exit_codes: Mapping[str, ExitCode] | None = None,
         error_enums: tuple[str, ...] | None = None,
+        checkpoint: bool = True,
     ) -> None:
         self._process_class: type[CalcJob] = process_class
+        self.checkpoint: bool = checkpoint
         self._task_spec: TaskIR = TaskIR.from_process(
             process_class,
             declared_inputs=_declared_shape(inputs),
@@ -522,8 +526,10 @@ class WorkChainTaskHandle:
         outputs: PortDeclarationMapping | None = None,
         exit_codes: Mapping[str, ExitCode] | None = None,
         error_enums: tuple[str, ...] | None = None,
+        checkpoint: bool = True,
     ) -> None:
         self._process_class: type[WorkChain] = process_class
+        self.checkpoint: bool = checkpoint
         self._task_spec: TaskIR = TaskIR.from_process(
             process_class,
             declared_inputs=_declared_shape(inputs),
@@ -681,18 +687,29 @@ def _build_task(
     inputs: PortDeclarationMapping | None = None,
     outputs: PortDeclarationMapping | None = None,
     errors: type[ExitCodeEnum] | UnionType | None = None,
+    checkpoint: bool = True,
 ) -> CalcJobTaskHandle | WorkChainTaskHandle | FunctionTaskHandle[P, R]:
     """Construct a task handle with static outputs and fixed graph inputs."""
     _check_task_contract(function, declares_ports=bool(inputs or outputs), outputs=outputs, errors=errors)
     if inspect.isclass(function) and issubclass(function, CalcJob):
         exit_codes, error_enums = _error_codes(errors) if errors is not None else ({}, ())
         return CalcJobTaskHandle(
-            function, inputs=inputs, outputs=outputs, exit_codes=exit_codes, error_enums=error_enums
+            function,
+            inputs=inputs,
+            outputs=outputs,
+            exit_codes=exit_codes,
+            error_enums=error_enums,
+            checkpoint=checkpoint,
         )
     if inspect.isclass(function) and issubclass(function, WorkChain):
         exit_codes, error_enums = _error_codes(errors) if errors is not None else ({}, ())
         return WorkChainTaskHandle(
-            function, inputs=inputs, outputs=outputs, exit_codes=exit_codes, error_enums=error_enums
+            function,
+            inputs=inputs,
+            outputs=outputs,
+            exit_codes=exit_codes,
+            error_enums=error_enums,
+            checkpoint=checkpoint,
         )
     assert not inspect.isclass(function)
     decorated = process_function(node_class=TaskNode, base_class=TaskProcess)(function)
@@ -702,6 +719,7 @@ def _build_task(
     elements = _output_elements(success, 'value' if t.get_origin(returned) is Result else '')
     return FunctionTaskHandle(
         decorated,
+        checkpoint=checkpoint,
         typevar_inputs=typevar_inputs,
         typevar_output=typevar_output,
         exit_codes=exit_codes,

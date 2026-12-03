@@ -7,6 +7,10 @@
 `aiida.orm.DataList` and `aiida.orm.DataDict` store data nodes in ordered sequences and string-keyed mappings, respectively, and can be used as process inputs and outputs.
 See [Data containers](https://aiida-core.readthedocs.io/en/stable/topics/data_containers.html) for details.
 
+### Graph checkpoint flag
+
+`@task(checkpoint=True)` and `@graph(checkpoint=True)` (the default) persist scheduling progress at an internal boundary after each synchronous call site, independently of child-process dispatch. `checkpoint=False` opts out and emits none. The bare `checkpoint()` call is rejected, as before.
+
 ### Breaking changes
 
 #### Function-backed tasks have a dedicated node type

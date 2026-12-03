@@ -53,6 +53,7 @@ from aiida.orm.nodes.data.data import Data
 
 __all__ = (
     'BranchControl',
+    'CheckpointTask',
     'Dependency',
     'Endpoint',
     'ExprStep',
@@ -72,7 +73,7 @@ __all__ = (
 _GRAPH_IR_VERSION: t.Final = '0.1'
 _TASK_IR_VERSION: t.Final = '0.1'
 _CONDITION_PORT: t.Final = 'condition'
-_StepKind: t.TypeAlias = t.Literal['process', 'graph', 'branch', 'loop', 'expression']
+_StepKind: t.TypeAlias = t.Literal['process', 'graph', 'branch', 'loop', 'expression', 'checkpoint']
 
 
 def _require_version(version: object, supported: str, what: str) -> str:
@@ -628,6 +629,8 @@ class GraphStep(abc.ABC):
             kind = data.get('kind')
             if kind == 'process':
                 return TaskCall(spec=TaskIR.from_dict(data['spec']), **common)
+            if kind == 'checkpoint':
+                return CheckpointTask(**common)
             if kind == 'expression':
                 input_declaration = load_shape(data['input_shape'])
                 if not isinstance(input_declaration, PortNamespaceDeclaration):
@@ -861,6 +864,19 @@ class ExprStep(GraphStep):
             # The template format predates type-only expression slots.
             'input_shape': dump_shape(required_shape(self.input_type)),
         }
+
+
+@dataclass(frozen=True, kw_only=True)
+class CheckpointTask(GraphStep):
+    """A scheduler boundary that persists progress without dispatching a child."""
+
+    KIND: t.ClassVar[_StepKind] = 'checkpoint'
+
+    @property
+    @override
+    def output_type(self) -> NamespaceType:
+        """Return no value types: the boundary carries ordering only."""
+        return NamespaceType()
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -33,6 +33,7 @@ from aiida.engine.processes.graphs.expressions import evaluate_expression
 from aiida.engine.processes.graphs.inputs import _at, _drops_none_value, _place
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
+    CheckpointTask,
     Endpoint,
     ExprStep,
     GraphCall,
@@ -185,6 +186,7 @@ class _Step:
     """The dispatches decided by one scheduling step."""
 
     starts: list[_Start] = field(default_factory=list)
+    checkpoint: bool = False
 
     def begin(
         self,
@@ -329,6 +331,8 @@ class GraphRun:
         while ready := self._ready(succeeded | self.passed.keys()):
             for name in ready:
                 self._begin(name, step)
+                if step.checkpoint:
+                    return step
         return step
 
     def _ready(self, done: Set[str]) -> list[str]:
@@ -431,6 +435,11 @@ class GraphRun:
     def _begin(self, name: str, step: _Step) -> None:
         """Dispatch one ready task."""
         task = self.graph.task(name)
+        if isinstance(task, CheckpointTask):
+            self.instances[name] = [name]
+            self.passed[name] = {}
+            step.checkpoint = True
+            return
         inputs, mutability = self._bindings_for(task)
         if isinstance(task, BranchControl):
             self._begin_branch(task, inputs, mutability, step)

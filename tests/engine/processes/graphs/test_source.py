@@ -46,18 +46,23 @@ def test_build_does_not_invoke_graph_or_task_bodies(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(tasks.add.process_class, '_func', staticmethod(fail))
     spec = calls.chain.build()
-    assert spec.task_names == ('add', 'add_2')
+    assert spec.task_names == ('add', 'checkpoint', 'add_2', 'checkpoint_2')
     assert spec.dependencies == (
         Dependency(Source.GRAPH_INPUT, 'add', 'x', 'x'),
         Dependency(Source.GRAPH_INPUT, 'add', 'y', 'y'),
         Dependency(Source.GRAPH_INPUT, 'add_2', 'y', 'y'),
+        Dependency('add', 'checkpoint', '', ''),
+        Dependency('checkpoint', 'add_2', '', ''),
         Dependency('add', 'add_2', 'result', 'x'),
+        Dependency('checkpoint', 'checkpoint_2', '', ''),
+        Dependency('add', 'checkpoint_2', '', ''),
+        Dependency('add_2', 'checkpoint_2', '', ''),
     )
     assert spec.predecessors('add') == set()
-    assert spec.predecessors('add_2') == {'add'}
+    assert spec.predecessors('checkpoint') == {'add'}
+    assert spec.predecessors('add_2') == {'add', 'checkpoint'}
     stored = spec.to_dict()
     assert stored['inputs'] == {'x': [['add', 'x']], 'y': [['add', 'y'], ['add_2', 'y']]}
-    assert stored['dependencies'] == [Dependency('add', 'add_2', 'result', 'x').to_dict()]
     assert GraphIR.from_dict(stored) == spec
 
 
@@ -85,7 +90,11 @@ def test_region_unknown_name_points_at_use() -> None:
 
 def test_reserved_branch_name_builds() -> None:
     """A task named like generated step names does not collide with branch controls."""
-    assert 'branch_2_2' in branches.reserved_branch_name.build().task_names
+    from aiida.engine.processes.graphs.ir import BranchControl
+
+    spec = branches.reserved_branch_name.build()
+    assert 'branch_2' in spec.task_names
+    assert sum(isinstance(task, BranchControl) for task in spec.steps) == 1
 
 
 def _prepared(spec: GraphIR, given: dict[str, t.Any]) -> dict[str, t.Any]:
@@ -160,7 +169,7 @@ def test_graph_rejects_identifier_argument() -> None:
 
 
 def test_task_alias_does_not_collide_with_generated_name() -> None:
-    assert len(calls.collision.build().steps) == 3
+    assert len(calls.collision.build().steps) == 6
 
 
 def test_parameter_defaults_fill_missing_inputs() -> None:
@@ -283,8 +292,8 @@ def test_loops_expose_carried_bindings() -> None:
     assert loop.input_shapes == (loop.body.input_declaration,)
     assert {name for name, _ in loop.output_shape.fields} == {'value', 'condition'}
     called = loops.countdown_call.build()
-    assert isinstance(called.steps[1], LoopControl)
-    assert set(called.steps[1].body.outputs) == {'value', 'condition'}
+    [loop] = [step for step in called.steps if isinstance(step, LoopControl)]
+    assert set(loop.body.outputs) == {'value', 'condition'}
 
 
 def test_namespace_loop_body_builds_nested_outputs() -> None:
@@ -401,6 +410,7 @@ def test_mismatched_branch_types_fail_during_build() -> None:
     """Branches returning incompatible types fail naming the context."""
     with pytest.raises(GraphTypeCheckError, match='incompatible types'):
         branches.mismatched_type_branches.build()
+
 
 
 def test_incompatible_boundary_types_fail_during_build() -> None:

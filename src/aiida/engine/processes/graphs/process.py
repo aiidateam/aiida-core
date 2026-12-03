@@ -189,12 +189,16 @@ class GraphProcess(Process):
 
     def _do_step(self) -> t.Any:
         """Dispatch the ready tasks, then wait for them or finish the graph."""
-        step = self._run_state.step()
-        for start in step.starts:
-            self._submit(start)
-        if self._run_state.pending:
-            return Wait(self._do_step, 'waiting for dispatched tasks')
-        return self._finish()
+        while True:
+            step = self._run_state.step()
+            for start in step.starts:
+                self._submit(start)
+            if step.checkpoint:
+                self._save_checkpoint()
+                continue
+            if self._run_state.pending:
+                return Wait(self._do_step, 'waiting for dispatched tasks')
+            return self._finish()
 
     def _submit(self, start: _Start) -> None:
         """Submit one task instance as a child process with an explicit call link."""

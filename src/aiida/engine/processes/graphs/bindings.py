@@ -21,6 +21,7 @@ from aiida.common.exceptions import GraphRuntimeError, GraphTypeCheckError
 from aiida.engine.processes.graphs.expressions import ValueExpr
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
+    CheckpointTask,
     Endpoint,
     ExprStep,
     GraphCall,
@@ -212,6 +213,8 @@ class _StaticBindings:
         return self.results[name]
 
     def _step_outputs(self, task: GraphStep, inputs: dict[str, BindingMutability]) -> BindingMutability:
+        if isinstance(task, CheckpointTask):
+            return None
         if isinstance(task, (TaskCall, GraphCall)):
             for ports in task.input_ports():
                 check_write_permissions(ports, inputs, task.name)

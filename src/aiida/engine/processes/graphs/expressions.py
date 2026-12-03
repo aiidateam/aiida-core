@@ -15,6 +15,7 @@ import binascii
 import inspect
 import math
 import operator
+import re
 import sys
 import typing as t
 from collections.abc import Callable, Mapping, Sequence
@@ -187,6 +188,19 @@ _Operand_co = t.TypeVar('_Operand_co', covariant=True)
 
 
 @dataclass(frozen=True, kw_only=True)
+class FormatValue(t.Generic[_Operand_co]):
+    """Format one scalar without arbitrary format dispatch."""
+
+    operand: _Operand_co
+    spec: str
+
+    @property
+    def value_type(self) -> LeafType:
+        """Formatting always yields native text."""
+        return LeafType(types=(str,))
+
+
+@dataclass(frozen=True, kw_only=True)
 class MemberCall(t.Generic[_Operand_co]):
     """Call a registered builtin member, before or after its operands are wired."""
 
@@ -229,6 +243,7 @@ PythonExpression: t.TypeAlias = (
     | NotOperation
     | BooleanOperation
     | Conditional
+    | FormatValue['PythonExpression']
     | MemberCall['PythonExpression']
     | MemberAccess['PythonExpression']
 )
@@ -552,6 +567,24 @@ def infer_conditional_type(condition: ValueType, body: ValueType, orelse: ValueT
     raise GraphTypeCheckError(msg)
 
 
+def check_format_type(spec: str, operand: ValueType) -> None:
+    """Validate an explicit, bounded format spec against all operand types."""
+    if spec == '':
+        allowed = {bool, int, float, str}
+    elif spec == 's':
+        allowed = {str}
+    elif spec == 'd':
+        allowed = {int}
+    elif re.fullmatch(r'\.(?:[0-9]|1[0-2])f', spec):
+        allowed = {int, float}
+    else:
+        msg = f'unsupported inline format spec {spec!r}.'
+        raise GraphTypeCheckError(msg)
+    if not set(_native_alternatives(operand)) <= allowed:
+        msg = f'inline format spec {spec!r} does not accept this operand type.'
+        raise GraphTypeCheckError(msg)
+
+
 def infer_expression(expression: PythonExpression, scope: NamespaceType) -> LeafType:
     """Infer the type of the present value produced by a successful evaluation."""
     if isinstance(expression, Literal):
@@ -611,6 +644,9 @@ def infer_expression(expression: PythonExpression, scope: NamespaceType) -> Leaf
         _check_stored_member_arguments(expression)
         arguments = {name: infer_expression(argument, scope) for name, argument in expression.arguments.items()}
         check_member_argument_types(expression.receiver_type, expression.member, arguments)
+        return expression.value_type
+    if isinstance(expression, FormatValue):
+        check_format_type(expression.spec, infer_expression(expression.operand, scope))
         return expression.value_type
     if isinstance(expression, MemberAccess):
         if member_receiver_type(infer_expression(expression.receiver, scope)) is not InlineType.INT:
@@ -678,6 +714,8 @@ def dump_expression(expression: PythonExpression) -> dict[str, object]:
             'receiver': None if expression.receiver is None else dump_expression(expression.receiver),
             'arguments': {name: dump_expression(value) for name, value in expression.arguments.items()},
         }
+    if isinstance(expression, FormatValue):
+        return {'kind': 'format', 'operand': dump_expression(expression.operand), 'spec': expression.spec}
     if isinstance(expression, MemberAccess):
         return {
             'kind': 'int_property',
@@ -770,6 +808,8 @@ def load_expression(data: object) -> PythonExpression:
                     receiver=None if receiver is None else load_expression(receiver),
                     arguments={key: load_expression(value) for key, value in arguments.items()},
                 )
+        if data.get('kind') == 'format' and isinstance(spec := data.get('spec'), str) and 'operand' in data:
+            return FormatValue(operand=load_expression(data['operand']), spec=spec)
         if data.get('kind') == 'int_property' and 'receiver' in data:
             member_property = data.get('member')
             if not isinstance(member_property, str):
@@ -866,6 +906,22 @@ def evaluate_expression(expression: PythonExpression, scope: Mapping[str, object
             return spec.implementation(*prefix, *positional, **keyword)
         except (OverflowError, ValueError) as exception:
             msg = f'inline member `{expression.receiver_type.value}.{expression.member}` failed: {exception}'
+            raise GraphRuntimeError(msg) from exception
+    if isinstance(expression, FormatValue):
+        value = evaluate_expression(expression.operand, scope)
+        kind = _SCALAR_TYPES.get(type(value), type(value))
+        if kind in (int, float):
+            value = _number(value)
+        elif kind in (bool, str):
+            value = _member_value(value, kind)
+        else:
+            msg = 'inline formatting requires a scalar value.'
+            raise GraphRuntimeError(msg)
+        try:
+            check_format_type(expression.spec, LeafType(types=(kind,)))
+            return format(value, expression.spec)
+        except (GraphTypeCheckError, ValueError, OverflowError) as exception:
+            msg = f'inline formatting failed: {exception}'
             raise GraphRuntimeError(msg) from exception
     if isinstance(expression, MemberAccess):
         receiver = _member_value(evaluate_expression(expression.receiver, scope), int)

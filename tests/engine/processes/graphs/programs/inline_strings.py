@@ -104,3 +104,27 @@ def startswith_keyword_prefix() -> bool:
 def startswith_wrong_prefix_type(value: int) -> bool:
     """Reject a ``prefix`` argument without the declared string type."""
     return flag_ready(flag=read_label().startswith(value))
+
+
+@task
+def echo_text(text: str) -> str:
+    """Return the formatted text as an output node."""
+    return text
+
+
+@graph
+def formatted_wire(value: str) -> str:
+    """Compose registered methods and arithmetic inside a format string."""
+    return echo_text(text=f'{value.lower():s} {2 / 3:.2f}')
+
+
+@graph
+def dynamic_spec(value: str, spec: str) -> str:
+    """Reject a format spec computed at runtime."""
+    return echo_text(text=f'{value:{spec}}')
+
+
+@graph
+def incorrect_spec(value: str) -> str:
+    """Reject a numeric format for a string operand."""
+    return echo_text(text=f'{value:d}')

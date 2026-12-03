@@ -204,7 +204,6 @@ def test_defaulted_none_falls_back_to_default() -> None:
         pytest.param(calls.list_argument, 'provide collections as graph inputs', id='list'),
         pytest.param(expressions.invalid_operand, 'requires non-nullable int or float', id='expression-type'),
         pytest.param(expressions.nonfinite_literal, 'inline numbers must be finite', id='nonfinite-literal'),
-        pytest.param(expressions.fstring_argument, 'build this text in a task', id='fstring'),
         pytest.param(assignments.reassigned_name, 'assign each result a new name', id='rebound'),
         pytest.param(assignments.input_reassignment, 'recorded once at launch', id='input-rebind'),
         pytest.param(assignments.unbound, 'is not known here', id='unbound'),

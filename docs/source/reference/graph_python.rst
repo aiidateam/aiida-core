@@ -89,8 +89,8 @@ The candidates column lists compatible directions that still need typing, evalua
      -
      - Typed membership, truth tests, and operand-returning boolean expressions with a checked result contract.
    * - Text
-     - String literals, wires, mapping keys, concatenation, ``str.lower()`` and ``str.startswith(prefix)``.
-     - F-strings over native scalars with allowlisted format specs.
+     - String literals, wires, mapping keys, concatenation, ``str.lower()``, ``str.startswith(prefix)``, and scalar f-strings.
+     -
      - More formatting specs or conversions with defined native semantics.
    * - Literals and displays
      - Finite scalar and ``None`` literals, byte literals in inline expressions, and supported dict displays for port namespaces or literal mappings.
@@ -159,6 +159,14 @@ A ternary unwraps scalar nodes and produces a native value of that type.
 A comparison chain evaluates each operand at most once and stops at the first false comparison.
 Expressions that may be skipped cannot contain process calls; use a previously bound wire or a workflow branch instead.
 Skipped inline operations cannot fail because they are not evaluated, and live computed results are saved normally at checkpoints.
+
+Formatting
+----------
+
+F-strings interpolate non-nullable integers, finite floats, booleans and strings, including their AiiDA node equivalents.
+The format spec must be literal: an empty spec uses the native default, ``s`` accepts strings, ``d`` accepts integers, and ``.0f`` through ``.12f`` accept numbers.
+Conversion flags and nested replacements in format specs are not supported.
+Formatting produces native text that can feed a task input and survive a checkpoint.
 
 Registered string methods
 -------------------------

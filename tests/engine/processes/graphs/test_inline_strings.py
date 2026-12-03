@@ -66,6 +66,8 @@ def test_startswith_binds_positional_prefix() -> None:
 @pytest.mark.parametrize(
     ('declaration', 'message'),
     [
+        pytest.param(inline_strings.dynamic_spec, 'literal format spec', id='dynamic-format'),
+        pytest.param(inline_strings.incorrect_spec, 'does not accept this operand', id='format-type'),
         pytest.param(inline_strings.unknown_string_member, 'is not supported', id='unknown-member'),
         pytest.param(inline_strings.lower_with_argument, 'invalid arguments for inline member', id='lower-args'),
         pytest.param(inline_strings.lower_on_int, 'is not supported', id='int-receiver'),
@@ -131,6 +133,14 @@ def test_graph_returns_consuming_task_node_not_native_string() -> None:
 @pytest.mark.parametrize(
     ('declaration', 'given', 'expected', 'consumer', 'inputs'),
     [
+        pytest.param(
+            inline_strings.formatted_wire,
+            {'value': 'Ready'},
+            'ready 0.67',
+            'echo_text',
+            {'text': 'ready 0.67'},
+            id='format',
+        ),
         pytest.param(
             inline_strings.lower_wire,
             {'value': 'Ready'},

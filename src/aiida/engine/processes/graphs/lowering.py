@@ -41,6 +41,7 @@ from aiida.engine.processes.graphs.expressions import (
     ComparisonChain,
     ComparisonOperator,
     Conditional,
+    FormatValue,
     InlineType,
     Literal,
     MemberAccess,
@@ -52,6 +53,7 @@ from aiida.engine.processes.graphs.expressions import (
     UnaryOperation,
     UnaryOperator,
     bind_member_arguments,
+    check_format_type,
     check_member_argument_types,
     infer_arithmetic_type,
     infer_comparison_type,
@@ -140,7 +142,6 @@ _VALUE_REJECTIONS: dict[tuple[type[ast.expr], ...], str] = {
         'each input wires by name, so spreading a sequence hides which is which; '
         + 'cannot unpack here; list each input by name instead'
     ),
-    (ast.JoinedStr,): 'formatting is computation; build this text in a task instead',
     (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp): (
         'scatter over runtime data has no fixed list of call sites; write out one call per value instead'
     ),
@@ -1782,6 +1783,7 @@ def _place_python_expression(
     | PythonNot
     | PythonBoolean
     | PythonConditional
+    | FormatValue[Expression]
     | MemberAccess[Expression]
     | MemberCall[Expression]
     | Literal,
@@ -1819,6 +1821,8 @@ def _place_python_expression(
                 body=inline(expression.body),
                 orelse=inline(expression.orelse),
             )
+        if isinstance(expression, FormatValue):
+            return FormatValue(operand=inline(expression.operand), spec=expression.spec)
         if isinstance(expression, MemberCall):
             return MemberCall(
                 receiver_type=expression.receiver_type,
@@ -1886,6 +1890,8 @@ def _contains_process_call(expression: Expression) -> bool:
             or _contains_process_call(expression.body)
             or _contains_process_call(expression.orelse)
         )
+    if isinstance(expression, FormatValue):
+        return _contains_process_call(expression.operand)
     if isinstance(expression, MemberCall):
         receiver = expression.receiver is not None and _contains_process_call(expression.receiver)
         return bool(receiver) or any(_contains_process_call(value) for value in expression.arguments.values())
@@ -2079,6 +2085,37 @@ def _lower_value(state: _LoweringState, expression: ast.expr, *, allow_call: boo
     return _emit_expression(state, _bind_expression(state, expression, allow_call=allow_call))
 
 
+def _bind_fstring(state: _LoweringState, source: ast.JoinedStr) -> Expression:
+    """Bind interpolation operands exactly as in other expression contexts."""
+    parts: list[Expression] = []
+    for item_node in source.values:
+        if isinstance(item_node, ast.Constant) and isinstance(item_node.value, str):
+            parts.append(Literal(value=item_node.value))
+            continue
+        assert isinstance(item_node, ast.FormattedValue)
+        if item_node.conversion != -1:
+            _reject(state, node=item_node, reason='inline formatting does not support conversion flags')
+        spec = ''
+        if item_node.format_spec is not None:
+            assert isinstance(item_node.format_spec, ast.JoinedStr)
+            for item in item_node.format_spec.values:
+                if not isinstance(item, ast.Constant) or not isinstance(item.value, str):
+                    _reject(state, node=item_node, reason='inline formatting needs a literal format spec')
+                spec += item.value
+        operand = _bind_expression(state, item_node.value, allow_call=True)
+        try:
+            check_format_type(spec, _operand_type(state, operand))
+        except GraphTypeCheckError as exception:
+            _reject(state, node=item_node, reason=str(exception))
+        parts.append(FormatValue(operand=operand, spec=spec))
+    result: Expression = parts[0] if parts else Literal(value='')
+    for part in parts[1:]:
+        result = PythonOperation(
+            operator=BinaryOperator.ADD, left=result, right=part, value_type=LeafType(types=(str,))
+        )
+    return result
+
+
 def _bind_expression(state: _LoweringState, expression: ast.expr, *, allow_call: bool = False) -> Expression:
     """Build a typed source expression without placing any steps in the enclosing graph."""
     if allow_call and isinstance(expression, ast.Call):
@@ -2089,6 +2126,8 @@ def _bind_expression(state: _LoweringState, expression: ast.expr, *, allow_call:
         return _bind_boolop(state, expression)
     if isinstance(expression, ast.IfExp):
         return _bind_ifexp(state, expression)
+    if isinstance(expression, ast.JoinedStr):
+        return _bind_fstring(state, expression)
     if isinstance(expression, ast.UnaryOp):
         try:
             folded: object = ast.literal_eval(expression)

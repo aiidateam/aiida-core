@@ -168,6 +168,34 @@ For all of the base data types, their value is stored in the database in the att
   The :py:class:`~aiida.orm.List` and :py:class:`~aiida.orm.Dict` only store the Python base types, not the corresponding AiiDA data type.
   These will be converted to their corresponding Python base type when storing the :py:class:`~aiida.orm.List` or :py:class:`~aiida.orm.Dict` node in the database.
 
+.. _topics:data_types:core:base:typed_dict:
+
+TypedDict
+---------
+
+Use :py:class:`~aiida.orm.TypedDict` (``core.typed_dict``) to store a JSON-compatible dictionary together with a JSON Schema Draft 2020-12 document.
+The payload and schema are stored as separate node attributes and both become immutable once the node is stored.
+The node validates the payload against the schema on construction and before storage, using the same normalization as other node attributes.
+Schema references can resolve within the document without fetching external resources.
+
+.. code-block:: python
+
+    from aiida.orm import TypedDict
+
+    node = TypedDict(
+        {'iterations': 10},
+        value_schema={
+            'type': 'object',
+            'properties': {'iterations': {'type': 'integer', 'minimum': 1}},
+            'required': ['iterations'],
+            'additionalProperties': False,
+        },
+    ).store()
+    assert node['iterations'] == 10
+    assert node.get_dict() == {'iterations': 10}
+
+Use :py:meth:`~aiida.orm.TypedDict.get_schema` to inspect the schema after loading the node.
+
 .. _topics:data_types:core:base:enum:
 
 EnumData

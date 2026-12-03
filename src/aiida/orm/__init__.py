@@ -106,6 +106,7 @@ __all__ = (
     'StructureData',
     'TaskNode',
     'TrajectoryData',
+    'TypedDict',
     'UpfData',
     'UpfFamily',
     'User',

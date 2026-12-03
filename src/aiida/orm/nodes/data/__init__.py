@@ -34,6 +34,7 @@ from aiida.orm.nodes.data.remote import *
 from aiida.orm.nodes.data.singlefile import *
 from aiida.orm.nodes.data.str import *
 from aiida.orm.nodes.data.structure import *
+from aiida.orm.nodes.data.typed_dict import *
 from aiida.orm.nodes.data.upf import *
 
 __all__ = (
@@ -75,6 +76,7 @@ __all__ = (
     'Str',
     'StructureData',
     'TrajectoryData',
+    'TypedDict',
     'UpfData',
     'XyData',
     'cif_from_ase',

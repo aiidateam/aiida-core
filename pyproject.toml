@@ -47,6 +47,7 @@ dependencies = [
   'ipython>=7.6',
   'jedi<0.19',
   'jinja2~=3.0',
+  'jsonschema~=4.26',
   'numpy>=1.21,<3',
   'pamqp~=3.2',
   'pytray>=0.3.4,<0.4.0',
@@ -56,6 +57,7 @@ dependencies = [
   'pydantic~=2.12',
   'pytz~=2021.1',
   'pyyaml~=6.0',
+  'referencing>=0.28.4,<1',
   'requests~=2.0',
   'shortuuid',
   'sqlalchemy>=2.0.20,<3',
@@ -144,6 +146,7 @@ requires-python = '>=3.10'
 'core.singlefile' = 'aiida.orm.nodes.data.singlefile:SinglefileData'
 'core.str' = 'aiida.orm.nodes.data.str:Str'
 'core.structure' = 'aiida.orm.nodes.data.structure:StructureData'
+'core.typed_dict' = 'aiida.orm.nodes.data.typed_dict:TypedDict'
 'core.upf' = 'aiida.orm.nodes.data.upf:UpfData'
 
 [project.entry-points.'aiida.groups']
@@ -264,6 +267,7 @@ pre-commit = [
   'tomli',
   'types-click-spinner~=0.1.8',
   'types-docutils~=0.20',
+  'types-jsonschema~=4.26',
   'types-PyYAML~=6.0',
   'types-psutil~=5.6',
   'types-pytz~=2021.1',
@@ -406,6 +410,7 @@ module = [
   'aiida.orm.nodes.data.code.shell',
   'aiida.orm.nodes.data.entry_point',
   'aiida.orm.nodes.data.pickled',
+  'aiida.orm.nodes.data.typed_dict',
   'aiida.orm.utils.data',
   'aiida.parsers.plugins.shell.parser',
   'aiida.repository.*',

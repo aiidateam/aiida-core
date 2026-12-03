@@ -52,6 +52,7 @@ dependencies = [
     { name = "ipython", version = "9.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "jedi" },
     { name = "jinja2" },
+    { name = "jsonschema" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
     { name = "numpy", version = "2.5.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -63,6 +64,7 @@ dependencies = [
     { name = "pytray" },
     { name = "pytz" },
     { name = "pyyaml" },
+    { name = "referencing" },
     { name = "requests" },
     { name = "shortuuid" },
     { name = "sqlalchemy" },
@@ -144,6 +146,7 @@ pre-commit = [
     { name = "tomli" },
     { name = "types-click-spinner" },
     { name = "types-docutils" },
+    { name = "types-jsonschema" },
     { name = "types-psutil" },
     { name = "types-pytz" },
     { name = "types-pyyaml" },
@@ -242,6 +245,7 @@ requires-dist = [
     { name = "ipython", specifier = ">=7.6" },
     { name = "jedi", specifier = "<0.19" },
     { name = "jinja2", specifier = "~=3.0" },
+    { name = "jsonschema", specifier = "~=4.26" },
     { name = "jupyter", marker = "extra == 'notebook'", specifier = "~=1.0" },
     { name = "jupyter-client", marker = "extra == 'notebook'", specifier = "~=8.0" },
     { name = "matplotlib", marker = "extra == 'atomic-tools'", specifier = "~=3.3,>=3.3.4" },
@@ -280,6 +284,7 @@ requires-dist = [
     { name = "pytray", specifier = ">=0.3.4,<0.4.0" },
     { name = "pytz", specifier = "~=2021.1" },
     { name = "pyyaml", specifier = "~=6.0" },
+    { name = "referencing", specifier = ">=0.28.4,<1" },
     { name = "requests", specifier = "~=2.0" },
     { name = "seekpath", marker = "extra == 'atomic-tools'", specifier = "~=1.9,>=1.9.3" },
     { name = "seekpath", marker = "extra == 'rest'", specifier = "~=1.9,>=1.9.3" },
@@ -301,6 +306,7 @@ requires-dist = [
     { name = "trogon", marker = "extra == 'tui'" },
     { name = "types-click-spinner", marker = "extra == 'pre-commit'", specifier = "~=0.1.8" },
     { name = "types-docutils", marker = "extra == 'pre-commit'", specifier = "~=0.20" },
+    { name = "types-jsonschema", marker = "extra == 'pre-commit'", specifier = "~=4.26" },
     { name = "types-psutil", marker = "extra == 'pre-commit'", specifier = "~=5.6" },
     { name = "types-pytz", marker = "extra == 'pre-commit'", specifier = "~=2021.1" },
     { name = "types-pyyaml", marker = "extra == 'pre-commit'", specifier = "~=6.0" },
@@ -6643,6 +6649,18 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/e5/8f/30e02b59a9aad81eacd3d02fab5365257e89fde56e7acf44a4128f5f80aa/types_docutils-0.22.3.20260724.tar.gz", hash = "sha256:0223ce87f9b8331a5a3a7c7832e828033d289da6b878a0dcfbc74c30ec58850e", size = 57883, upload-time = "2026-07-24T04:58:36.388Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/13/1a/898fbb98680dbd5eb7ac8e9cbaf39cf234d329a45d89d04faaf33d7d8008/types_docutils-0.22.3.20260724-py3-none-any.whl", hash = "sha256:45e2fe584608671aa648784c4f805d08a36cd69eb2bd542e60522140c46dc89c", size = 91986, upload-time = "2026-07-24T04:58:35.368Z" },
+]
+
+[[package]]
+name = "types-jsonschema"
+version = "4.26.0.20261006"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "referencing" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/29/d2/1f742605f5a6d39f993134885b8de41c98af606871d3ebddaf3e776bd1eb/types_jsonschema-4.26.0.20261006.tar.gz", hash = "sha256:3eb7db61b6819d40addfdaac7173e749071a7d4a9a4394f0c844598ec84b2500", size = 16843, upload-time = "2026-10-06T08:16:07.318Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/8b/a0/4f2e3c0dc3d5cad958006f2e0307065cc8fe4fbf0393ff0b69d55ee9bbe5/types_jsonschema-4.26.0.20261006-py3-none-any.whl", hash = "sha256:29301f4e65e3928540cdf5e23ad716e38bb0c0b416a48dada213edd3d70206ec", size = 16113, upload-time = "2026-10-06T08:16:06.355Z" },
 ]
 
 [[package]]

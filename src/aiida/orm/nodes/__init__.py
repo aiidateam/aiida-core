@@ -66,6 +66,7 @@ __all__ = (
     'StructureData',
     'TaskNode',
     'TrajectoryData',
+    'TypedDict',
     'UpfData',
     'WorkChainNode',
     'WorkFunctionNode',

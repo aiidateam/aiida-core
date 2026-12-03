@@ -31,7 +31,7 @@ def validate_graph(graph: GraphIR) -> None:
     boundary = graph.build_input_namespace()
     _validate_inputs(graph, boundary)
     _validate_dependencies(graph)
-    for task in graph.tasks:
+    for task in graph.steps:
         try:
             task.input_ports()
             task.output_ports()

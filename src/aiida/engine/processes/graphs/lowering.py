@@ -523,7 +523,7 @@ def _lower_function(state: _LoweringState) -> GraphIR:
         _reject(state, node=statements[-1], reason=msg)
     outputs, output_typehints = _lower_outputs(state, result=result)
     return GraphIR(
-        tasks=tuple(state.tasks),
+        steps=tuple(state.tasks),
         dependencies=tuple(state.dependencies),
         inputs={name: tuple(targets) for name, targets in state.inputs.items()},
         outputs=outputs,
@@ -1241,7 +1241,7 @@ def _lower_region_body(state: _LoweringState, outputs: dict[str, _Reference]) ->
     """Lower collected region state to a nested graph template."""
     endpoints: dict[str, OutputTree] = {name: _endpoint_tree(value) for name, value in outputs.items()}
     return GraphIR(
-        tasks=tuple(state.tasks),
+        steps=tuple(state.tasks),
         dependencies=tuple(state.dependencies),
         inputs={name: tuple(targets) for name, targets in state.inputs.items()},
         outputs=endpoints,

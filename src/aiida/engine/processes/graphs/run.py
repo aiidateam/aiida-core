@@ -315,7 +315,7 @@ class GraphRun:
     def step(self) -> _Step:
         """Advance scheduling: continue loops, then dispatch every ready task."""
         step = _Step()
-        for task in self.graph.tasks:
+        for task in self.graph.steps:
             if isinstance(task, LoopControl) and task.name in self.instances:
                 self._continue_loop(task, step)
         succeeded = self.succeeded

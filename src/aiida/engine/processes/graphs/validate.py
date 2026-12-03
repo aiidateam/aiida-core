@@ -17,7 +17,7 @@ from aiida.engine.processes.graphs.bindings import validate_binding_mutability
 from aiida.engine.processes.graphs.inputs import _shape_from_port
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
-    InlineExpression,
+    ExprStep,
     LoopControl,
     OutputTree,
     ProcessCall,
@@ -92,7 +92,7 @@ def _validate_routed_input(graph: GraphIR, boundary: PortNamespace, name: str, r
         raise GraphTypeCheckError(msg)
     if _accepts_condition(task, route.port):
         return
-    if isinstance(task, InlineExpression):
+    if isinstance(task, ExprStep):
         source = shape_at(graph.input_shape, name, use_input_defaults=True)
         assert source is not None
         _check_value_types(source, _inline_input(task, route.port), f'graph input `{name}`', across_boundary=True)
@@ -135,7 +135,7 @@ def _validate_edge(graph: GraphIR, edge: Dependency) -> None:
     _validate_binding_edge(source, target, *edge.carried_between)
 
 
-def _inline_input(step: InlineExpression, path: str) -> ValueType:
+def _inline_input(step: ExprStep, path: str) -> ValueType:
     if not path or (value_type := value_type_at(step.input_type, path)) is None:
         msg = f'dependency refers to unknown input `{step.name}.{path}`.'
         raise GraphTypeCheckError(msg)
@@ -151,15 +151,15 @@ def _validate_binding_edge(source: GraphStep, target: GraphStep, source_path: st
         msg = f'dependency refers to unknown output `{source.name}.{source_path}`.'
         raise GraphTypeCheckError(msg)
     context = f'dependency `{source.name}` to `{target.name}`'
-    if isinstance(source, InlineExpression) or isinstance(target, InlineExpression):
+    if isinstance(source, ExprStep) or isinstance(target, ExprStep):
         context = f'dependency `{source.name}.{source_path}` to `{target.name}.{target_path}`'
     if _accepts_condition(target, target_path):
         assert isinstance(target, BranchControl)
-        if target.condition_test == 'truthy' and isinstance(source, InlineExpression):
+        if target.condition_test == 'truthy' and isinstance(source, ExprStep):
             _check_value_types(origin, LeafType(types=(bool,)), context, across_boundary=False)
         return
     shapes: tuple[Shape | ValueType, ...]
-    if isinstance(target, InlineExpression):
+    if isinstance(target, ExprStep):
         shapes = (_inline_input(target, target_path),)
     elif isinstance(target, ProcessCall):
         shapes = tuple(_shape_from_port(port) for port in _input_ports_at(target, target_path))
@@ -173,7 +173,7 @@ def _validate_binding_edge(source: GraphStep, target: GraphStep, source_path: st
             origin,
             shape,
             context,
-            across_boundary=not isinstance(source, InlineExpression) or not isinstance(target, InlineExpression),
+            across_boundary=not isinstance(source, ExprStep) or not isinstance(target, ExprStep),
         )
 
 
@@ -227,7 +227,7 @@ def _validate_output_tree(graph: GraphIR, tree: OutputTree, target: Shape, conte
     else:
         step = graph.task(tree.task)
         origin = output_binding_at(step, tree.port)
-        across_boundary = not isinstance(step, InlineExpression)
+        across_boundary = not isinstance(step, ExprStep)
     assert isinstance(origin, (LeafShape, LeafType))
     _check_value_types(origin, target, context, across_boundary=across_boundary)
 

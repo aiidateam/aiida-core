@@ -34,7 +34,7 @@ from aiida.engine.processes.graphs.expressions import (
     UnaryOperation,
     evaluate_expression,
 )
-from aiida.engine.processes.graphs.ir import GraphIR, InlineExpression
+from aiida.engine.processes.graphs.ir import ExprStep, GraphIR
 from aiida.engine.processes.graphs.lowering import GraphHandle
 from aiida.engine.processes.graphs.run import GraphRun
 from aiida.engine.processes.persistence import CheckpointPayload
@@ -43,9 +43,9 @@ from tests.engine.processes.graphs.programs import inline_operators
 pytestmark = pytest.mark.presto
 
 
-def _inline_steps(declaration: GraphHandle) -> list[InlineExpression]:
+def _inline_steps(declaration: GraphHandle) -> list[ExprStep]:
     """Return the inline steps of a built template."""
-    return [step for step in declaration.build().tasks if isinstance(step, InlineExpression)]
+    return [step for step in declaration.build().tasks if isinstance(step, ExprStep)]
 
 
 @pytest.mark.parametrize(
@@ -63,7 +63,7 @@ def _inline_steps(declaration: GraphHandle) -> list[InlineExpression]:
 def test_arithmetic_operators_share_the_binder(declaration: GraphHandle, operations: set[str]) -> None:
     """Each arithmetic spelling lowers through one binder and survives a JSON round-trip."""
     template = declaration.build()
-    inline = [step for step in template.tasks if isinstance(step, InlineExpression)]
+    inline = [step for step in template.tasks if isinstance(step, ExprStep)]
     assert inline
     seen = {
         node.operation.value
@@ -148,7 +148,7 @@ def test_string_concat_and_bool_int_share_add() -> None:
 def test_comparisons_share_the_binder(declaration: GraphHandle, operation: ComparisonOperator) -> None:
     """Each comparison spelling lowers through one binder and survives a JSON round-trip."""
     template = declaration.build()
-    [inline] = [step for step in template.tasks if isinstance(step, InlineExpression)]
+    [inline] = [step for step in template.tasks if isinstance(step, ExprStep)]
     assert isinstance(inline.expression, Comparison)
     assert inline.expression.operation is operation
     assert inline.output_type.select('result').types == (bool,)

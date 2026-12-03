@@ -30,8 +30,8 @@ from aiida.engine.processes.graphs.expressions import (
 from aiida.engine.processes.graphs.ir import (
     Dependency,
     Endpoint,
+    ExprStep,
     GraphIR,
-    InlineExpression,
     ProcessTask,
     Route,
 )
@@ -61,7 +61,7 @@ def test_bind_assignment_keeps_mixed_expression_tree() -> None:
     assert assignment.value.value_type == LeafType(types=(int,))
     assert isinstance(assignment.value.right, source_ir.PythonOperation)
     call = assignment.value.right.right
-    assert isinstance(call, source_ir.ProcessCallExpression)
+    assert isinstance(call, source_ir.ProcessCallExpr)
     assert call.name == 'add'
     assert call.arguments == (
         source_ir.InputBinding(
@@ -89,7 +89,7 @@ def test_lower_and_evaluate_nested_expressions(
 ) -> None:
     """Materialize process calls once and keep nested Python operations in the same tree."""
     template = declaration.build()
-    inline = [step for step in template.tasks if isinstance(step, InlineExpression)]
+    inline = [step for step in template.tasks if isinstance(step, ExprStep)]
     assert len(inline) == evaluations
     assert all(isinstance(step.expression, BinaryOperation) for step in inline)
     if declaration is expressions.mixed_expression:
@@ -118,7 +118,7 @@ def test_bind_builtin_member_keeps_process_call_operand() -> None:
     assert isinstance(outer.receiver, MemberCall)
     assert outer.receiver.member == 'bit_count'
     assert isinstance(outer.receiver.receiver, source_ir.PythonOperation)
-    assert isinstance(outer.receiver.receiver.left, source_ir.ProcessCallExpression)
+    assert isinstance(outer.receiver.receiver.left, source_ir.ProcessCallExpr)
     assert not state.tasks
     assert not state.dependencies
 
@@ -127,7 +127,7 @@ def test_bind_builtin_member_keeps_process_call_operand() -> None:
 def test_lower_and_evaluate_builtin_members() -> None:
     """A method chain stays inline even when its receiver depends on a task."""
     template = expressions.member_expression.build()
-    inline = [step for step in template.tasks if isinstance(step, InlineExpression)]
+    inline = [step for step in template.tasks if isinstance(step, ExprStep)]
     assert len(inline) == 2
     outer = inline[0].expression
     assert isinstance(outer, MemberCall)
@@ -149,7 +149,7 @@ def test_member_argument_binding(value: int) -> None:
     """Positional and keyword syntax bind to the same parameter mapping used by the runner."""
     template = expressions.encode_integer.build()
     inline = template.tasks[0]
-    assert isinstance(inline, InlineExpression)
+    assert isinstance(inline, ExprStep)
     assert isinstance(inline.expression, MemberCall)
     assert inline.expression.arguments == {
         'length': Literal(value=2),
@@ -245,7 +245,7 @@ def test_member_load_rejects_mistyped_argument() -> None:
 
 def test_evaluation_checks_finite_results() -> None:
     """A finite input can still overflow during inline evaluation."""
-    step = InlineExpression(
+    step = ExprStep(
         name='product',
         expression=BinaryOperation(
             operation=BinaryOperator.MULTIPLY, left=Literal(value=1e300), right=Literal(value=1e300)
@@ -266,7 +266,7 @@ def _alias_graph() -> GraphIR:
     """Build a graph aliasing one input through an expression into a task."""
     return GraphIR(
         tasks=(
-            InlineExpression(
+            ExprStep(
                 name='alias',
                 expression=Reference(path='value'),
                 input_type=NamespaceType(fields=(('value', LeafType(types=(int,))),)),
@@ -285,7 +285,7 @@ def _literal_graph() -> GraphIR:
     """Build a graph feeding a literal expression into a task."""
     return GraphIR(
         tasks=(
-            InlineExpression(name='five', expression=Literal(value=5)),
+            ExprStep(name='five', expression=Literal(value=5)),
             ProcessTask(name='doubled', spec=tasks.add._task_spec, inputs={'y': 2}),
         ),
         dependencies=(Dependency(source='five', target='doubled', source_port='result', target_port='x'),),
@@ -301,7 +301,7 @@ def test_expression_json_roundtrip() -> None:
     for template in (_alias_graph(), _literal_graph()):
         rebuilt = GraphIR.from_dict(json.loads(json.dumps(template.to_dict())))
         assert rebuilt == template
-        expressions = [task.expression for task in rebuilt.tasks if isinstance(task, InlineExpression)]
+        expressions = [task.expression for task in rebuilt.tasks if isinstance(task, ExprStep)]
         assert len(expressions) == 1
         assert isinstance(expressions[0], (Literal, Reference))
 
@@ -324,7 +324,7 @@ def test_invalid_literal(value: object) -> None:
 def test_expression_rejects_unknown_input() -> None:
     """A typo in an expression's input path fails before scheduling."""
     with pytest.raises(GraphTypeCheckError, match='does not name a declared input'):
-        InlineExpression(name='alias', expression=Reference(path='missing'))
+        ExprStep(name='alias', expression=Reference(path='missing'))
 
 
 @pytest.mark.parametrize('value', ['five', b'five'])
@@ -333,7 +333,7 @@ def test_expression_result_type_checks_wiring(value: str | bytes) -> None:
     with pytest.raises(GraphTypeCheckError, match='incompatible types'):
         GraphIR(
             tasks=(
-                InlineExpression(name='text', expression=Literal(value=value)),
+                ExprStep(name='text', expression=Literal(value=value)),
                 ProcessTask(name='doubled', spec=tasks.add._task_spec, inputs={'y': 2}),
             ),
             dependencies=(Dependency(source='text', target='doubled', source_port='result', target_port='x'),),
@@ -347,8 +347,8 @@ def _native_chain(target_type: type) -> GraphIR:
     """Wire a bytes literal into a second inline step through a native input."""
     return GraphIR(
         tasks=(
-            InlineExpression(name='literal', expression=Literal(value=b'abc')),
-            InlineExpression(
+            ExprStep(name='literal', expression=Literal(value=b'abc')),
+            ExprStep(
                 name='copy',
                 expression=Reference(path='value'),
                 input_type=NamespaceType(fields=(('value', LeafType(types=(target_type,))),)),
@@ -386,7 +386,7 @@ def test_plain_expression_cannot_be_graph_output(value: int | bytes) -> None:
     """A graph can return an existing node but cannot create one from an inline result."""
     with pytest.raises(GraphTypeCheckError, match='cannot return a plain inline value'):
         GraphIR(
-            tasks=(InlineExpression(name='five', expression=Literal(value=value)),),
+            tasks=(ExprStep(name='five', expression=Literal(value=value)),),
             inputs={},
             outputs={'result': Endpoint(task='five', port='result')},
             input_shape=NamespaceShape(),
@@ -396,7 +396,7 @@ def test_plain_expression_cannot_be_graph_output(value: int | bytes) -> None:
 def test_inline_distinguishes_none_from_absence() -> None:
     """A nullable type admits explicit None, not an absent input."""
     nullable = LeafType(types=(type(None),))
-    alias = InlineExpression(
+    alias = ExprStep(
         name='alias', expression=Reference(path='value'), input_type=NamespaceType(fields=(('value', nullable),))
     )
     template = GraphIR(
@@ -428,7 +428,7 @@ def test_omittable_input_cannot_feed_inline_evaluation() -> None:
 
 def test_field_default_does_not_fill_omitted_namespace() -> None:
     """An absent parent namespace does not make its defaulted field available inline."""
-    alias = InlineExpression(
+    alias = ExprStep(
         name='alias',
         expression=Reference(path='value'),
         input_type=NamespaceType(fields=(('value', LeafType(types=(int,))),)),
@@ -482,7 +482,7 @@ def test_expression_can_return_existing_node() -> None:
     """A node alias can cross the graph boundary without creating a new node."""
     shape = NamespaceShape(fields=(('value', LeafShape(types=(orm.Int,))),))
     template = GraphIR(
-        tasks=(InlineExpression(name='alias', expression=Reference(path='value'), input_type=value_type_of(shape)),),
+        tasks=(ExprStep(name='alias', expression=Reference(path='value'), input_type=value_type_of(shape)),),
         inputs={'value': (Route(task='alias', port='value'),)},
         outputs={'result': Endpoint(task='alias', port='result')},
         input_shape=shape,
@@ -500,7 +500,7 @@ def test_expression_alias_preserves_readonly() -> None:
     with pytest.raises(GraphTypeCheckError, match='read-only binding to mutable input'):
         GraphIR(
             tasks=(
-                InlineExpression(
+                ExprStep(
                     name='alias',
                     expression=Reference(path='structure'),
                     input_type=NamespaceType(fields=(('structure', LeafType(types=(orm.StructureData,))),)),

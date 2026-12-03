@@ -118,8 +118,8 @@ class BinaryOperation:
     """Apply an operator to two Python expressions without scheduling either operand."""
 
     operation: BinaryOperator
-    left: PythonExpression
-    right: PythonExpression
+    left: ValueExpr
+    right: ValueExpr
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -127,7 +127,7 @@ class UnaryOperation:
     """Apply a unary sign to one Python expression without scheduling its operand."""
 
     operation: UnaryOperator
-    operand: PythonExpression
+    operand: ValueExpr
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -135,8 +135,8 @@ class Comparison:
     """Compare two Python expressions eagerly without scheduling either operand."""
 
     operation: ComparisonOperator
-    left: PythonExpression
-    right: PythonExpression
+    left: ValueExpr
+    right: ValueExpr
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -144,7 +144,7 @@ class ComparisonChain:
     """Evaluate each operand once, stopping on the first false comparison."""
 
     operations: tuple[ComparisonOperator, ...]
-    operands: tuple[PythonExpression, ...]
+    operands: tuple[ValueExpr, ...]
 
     def __post_init__(self) -> None:
         if len(self.operations) < 2 or len(self.operands) != len(self.operations) + 1:
@@ -156,7 +156,7 @@ class ComparisonChain:
 class NotOperation:
     """Negate a strict boolean operand, evaluating it exactly once."""
 
-    operand: PythonExpression
+    operand: ValueExpr
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -164,8 +164,8 @@ class BooleanOperation:
     """Combine two strict booleans, evaluating the right side only when needed."""
 
     operation: BooleanOperator
-    left: PythonExpression
-    right: PythonExpression
+    left: ValueExpr
+    right: ValueExpr
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -175,9 +175,9 @@ class Conditional:
     Only the taken branch evaluates, so short-circuited inline failures never run.
     """
 
-    condition: PythonExpression
-    body: PythonExpression
-    orelse: PythonExpression
+    condition: ValueExpr
+    body: ValueExpr
+    orelse: ValueExpr
 
 
 class InlineType(str, Enum):
@@ -263,7 +263,7 @@ class MemberAccess(t.Generic[_Operand_co]):
         return LeafType(types=(int,))
 
 
-PythonExpression: t.TypeAlias = (
+ValueExpr: t.TypeAlias = (
     Literal
     | Reference
     | BinaryOperation
@@ -273,11 +273,11 @@ PythonExpression: t.TypeAlias = (
     | NotOperation
     | BooleanOperation
     | Conditional
-    | Comprehension['PythonExpression']
-    | Application['PythonExpression']
-    | FormatValue['PythonExpression']
-    | MemberCall['PythonExpression']
-    | MemberAccess['PythonExpression']
+    | Comprehension['ValueExpr']
+    | Application['ValueExpr']
+    | FormatValue['ValueExpr']
+    | MemberCall['ValueExpr']
+    | MemberAccess['ValueExpr']
 )
 
 
@@ -412,7 +412,7 @@ def check_member_argument_types(receiver_type: InlineType, member: str, argument
             raise GraphTypeCheckError(msg)
 
 
-def _check_stored_member_arguments(expression: MemberCall[PythonExpression]) -> None:
+def _check_stored_member_arguments(expression: MemberCall[ValueExpr]) -> None:
     """Re-bind a stored call without letting keyword syntax smuggle in positional-only parameters.
 
     Stored calls keep arguments by name, while source binding enforces each signature's
@@ -423,8 +423,8 @@ def _check_stored_member_arguments(expression: MemberCall[PythonExpression]) -> 
     parameters = list(spec.signature.parameters.values())
     if not spec.on_type:
         parameters = parameters[1:]
-    positional: list[PythonExpression] = []
-    keyword: dict[str, PythonExpression] = {}
+    positional: list[ValueExpr] = []
+    keyword: dict[str, ValueExpr] = {}
     for parameter in parameters:
         if parameter.name in expression.arguments:
             if parameter.kind is inspect.Parameter.POSITIONAL_ONLY:
@@ -630,7 +630,7 @@ def comprehension_result(value: ValueType, key: ValueType | None) -> LeafType:
     return LeafType(types=(list if key is None else dict,), element=value)
 
 
-def infer_expression(expression: PythonExpression, scope: NamespaceType) -> LeafType:
+def infer_expression(expression: ValueExpr, scope: NamespaceType) -> LeafType:
     """Infer the type of the present value produced by a successful evaluation."""
     if isinstance(expression, Literal):
         return LeafType(types=(type(expression.value),))
@@ -717,7 +717,7 @@ def infer_expression(expression: PythonExpression, scope: NamespaceType) -> Leaf
     assert_never(expression)
 
 
-def dump_expression(expression: PythonExpression) -> dict[str, object]:
+def dump_expression(expression: ValueExpr) -> dict[str, object]:
     """Serialize an expression as plain JSON data."""
     if isinstance(expression, Literal):
         if isinstance(expression.value, bytes):
@@ -801,7 +801,7 @@ def dump_expression(expression: PythonExpression) -> dict[str, object]:
     assert_never(expression)
 
 
-def load_expression(data: object) -> PythonExpression:
+def load_expression(data: object) -> ValueExpr:
     """Rebuild a known expression, without resolving any runtime callables."""
     if isinstance(data, Mapping):
         if data.get('kind') == 'literal' and 'value' in data:
@@ -924,7 +924,7 @@ def load_expression(data: object) -> PythonExpression:
     raise GraphTypeCheckError(msg)
 
 
-def evaluate_expression(expression: PythonExpression, scope: Mapping[str, object]) -> object:
+def evaluate_expression(expression: ValueExpr, scope: Mapping[str, object]) -> object:
     """Evaluate an expression against already-bound step inputs."""
     if isinstance(expression, Literal):
         return expression.value
@@ -1034,7 +1034,7 @@ def evaluate_expression(expression: PythonExpression, scope: Mapping[str, object
 
 
 def _evaluate_comprehension(
-    expression: Comprehension[PythonExpression], scope: Mapping[str, object]
+    expression: Comprehension[ValueExpr], scope: Mapping[str, object]
 ) -> list[object] | dict[str, object]:
     source = evaluate_expression(expression.source, scope)
     result_list: list[object] = []

@@ -9,6 +9,14 @@ See [Data containers](https://aiida-core.readthedocs.io/en/stable/topics/data_co
 
 ### Breaking changes
 
+#### Graph expression types have shorter names
+
+`aiida.engine.processes.graphs.ir.InlineExpression` is now `aiida.engine.processes.graphs.ir.ExprStep`.
+`aiida.engine.processes.graphs.expressions.PythonExpression` is now `aiida.engine.processes.graphs.expressions.ValueExpr`.
+`aiida.engine.processes.graphs.source_ir.Expression` is now `aiida.engine.processes.graphs.source_ir.Expr`, the union of `PythonExpr` and `GraphExpr`.
+`aiida.engine.processes.graphs.source_ir.ProcessCallExpression` is now `aiida.engine.processes.graphs.source_ir.ProcessCallExpr`.
+The serialized graph IR format is unchanged.
+
 #### Function-backed tasks have a dedicated node type
 
 New function-backed `@task` runs are recorded as `aiida.orm.TaskNode` instead of `aiida.orm.CalcFunctionNode`.

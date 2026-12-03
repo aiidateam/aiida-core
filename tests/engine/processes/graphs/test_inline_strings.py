@@ -26,7 +26,7 @@ from aiida.common.exceptions import GraphLanguageError
 from aiida.engine import _checkpoint_pickle
 from aiida.engine.launch import run_get_node
 from aiida.engine.processes.graphs.expressions import MemberCall
-from aiida.engine.processes.graphs.ir import GraphIR, InlineExpression
+from aiida.engine.processes.graphs.ir import ExprStep, GraphIR
 from aiida.engine.processes.graphs.lowering import GraphHandle
 from aiida.engine.processes.graphs.run import GraphRun
 from aiida.engine.processes.persistence import CheckpointPayload
@@ -47,7 +47,7 @@ pytestmark = pytest.mark.presto
 def test_registered_string_members_share_the_member_call(declaration: GraphHandle, member: str) -> None:
     """Both string methods lower to one `MemberCall` step and survive a JSON round-trip."""
     template = declaration.build()
-    inline = [step for step in template.tasks if isinstance(step, InlineExpression)]
+    inline = [step for step in template.tasks if isinstance(step, ExprStep)]
     assert len(inline) == 1
     expression = inline[0].expression
     assert isinstance(expression, MemberCall)
@@ -58,7 +58,7 @@ def test_registered_string_members_share_the_member_call(declaration: GraphHandl
 def test_startswith_binds_positional_prefix() -> None:
     """The single positional argument binds to the declared `prefix` parameter."""
     template = inline_strings.check_prefix.build()
-    [inline] = [step for step in template.tasks if isinstance(step, InlineExpression)]
+    [inline] = [step for step in template.tasks if isinstance(step, ExprStep)]
     assert isinstance(inline.expression, MemberCall)
     assert set(inline.expression.arguments) == {'prefix'}
 

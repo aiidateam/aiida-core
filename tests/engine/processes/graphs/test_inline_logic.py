@@ -35,7 +35,7 @@ from aiida.engine.processes.graphs.expressions import (
     evaluate_expression,
     load_expression,
 )
-from aiida.engine.processes.graphs.ir import GraphIR, InlineExpression
+from aiida.engine.processes.graphs.ir import ExprStep, GraphIR
 from aiida.engine.processes.graphs.lowering import GraphHandle
 from aiida.engine.processes.graphs.run import GraphRun
 from aiida.engine.processes.persistence import CheckpointPayload
@@ -44,9 +44,9 @@ from tests.engine.processes.graphs.programs import inline_logic
 pytestmark = pytest.mark.presto
 
 
-def _inline_steps(declaration: GraphHandle) -> list[InlineExpression]:
+def _inline_steps(declaration: GraphHandle) -> list[ExprStep]:
     """Return the inline steps of a built template."""
-    return [step for step in declaration.build().tasks if isinstance(step, InlineExpression)]
+    return [step for step in declaration.build().tasks if isinstance(step, ExprStep)]
 
 
 def test_logic_forms_share_the_binder() -> None:
@@ -65,7 +65,7 @@ def test_logic_forms_share_the_binder() -> None:
         inline_logic.short_ternary,
     ):
         template = declaration.build()
-        assert [step for step in template.tasks if isinstance(step, InlineExpression)]
+        assert [step for step in template.tasks if isinstance(step, ExprStep)]
         assert GraphIR.from_dict(json.loads(json.dumps(template.to_dict()))) == template
 
 

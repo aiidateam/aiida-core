@@ -49,11 +49,11 @@ from aiida.engine.processes.graphs.expressions import (
     MemberAccess,
     MemberCall,
     NotOperation,
-    PythonExpression,
     Reference,
     Scalar,
     UnaryOperation,
     UnaryOperator,
+    ValueExpr,
     bind_member_arguments,
     check_format_type,
     check_member_argument_types,
@@ -78,10 +78,10 @@ from aiida.engine.processes.graphs.ir import (
     BranchControl,
     Dependency,
     Endpoint,
+    ExprStep,
     GraphCall,
     GraphIR,
     GraphStep,
-    InlineExpression,
     LoopControl,
     OutputTree,
     Route,
@@ -111,11 +111,11 @@ from aiida.engine.processes.graphs.source_ir import (
     BindingReference,
     BoundApplication,
     BoundComprehension,
-    Expression,
+    Expr,
     FieldSelection,
     InputBinding,
     LocalBinding,
-    ProcessCallExpression,
+    ProcessCallExpr,
     PythonBoolean,
     PythonComparison,
     PythonComparisonChain,
@@ -728,7 +728,7 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
     """Place an assignment's computation and bind its result in the current block."""
     assignment = _bind_assignment(state, statement, rebind=rebind)
     value = assignment.value
-    reference = _place_python_expression(state, value) if isinstance(value, Literal) else _emit_expression(state, value)
+    reference = _place_expr_step(state, value) if isinstance(value, Literal) else _emit_expression(state, value)
     assert isinstance(reference, _Reference)
     for name in assignment.targets:
         state.names[name] = reference
@@ -1460,7 +1460,7 @@ def _claim_name(state: _LoweringState, name: str) -> str:
     return instance
 
 
-def _expression_type(expression: Expression) -> ValueType:
+def _expression_type(expression: Expr) -> ValueType:
     if isinstance(expression, Literal):
         return LeafType(types=(type(expression.value),))
     return expression.value_type
@@ -1507,7 +1507,7 @@ def _solved_spec(
     return replace(spec, declared_outputs=narrowed)
 
 
-def _bind_process_expression(state: _LoweringState, source: ast.Call) -> ProcessCallExpression:
+def _bind_process_expression(state: _LoweringState, source: ast.Call) -> ProcessCallExpr:
     """Resolve a call and recursively bind its arguments without placing it."""
     name = _call_target_name(state, expression=source)
     handle = _registered_target(state, expression=source, name=name)
@@ -1529,12 +1529,10 @@ def _bind_process_expression(state: _LoweringState, source: ast.Call) -> Process
     if not isinstance(handle, GraphHandle):
         assert isinstance(target, TaskIR)
         target = _solved_spec(handle, values, spec=target, result_port=target.result_port)
-    return ProcessCallExpression(
-        name=name, target=target, arguments=arguments, value_type=value_type_of(target.result_shape)
-    )
+    return ProcessCallExpr(name=name, target=target, arguments=arguments, value_type=value_type_of(target.result_shape))
 
 
-def _place_process_expression(state: _LoweringState, call: ProcessCallExpression) -> _Reference:
+def _place_process_expression(state: _LoweringState, call: ProcessCallExpr) -> _Reference:
     """Emit a call and the dependencies on its already bound arguments."""
     instance = _claim_name(state, name=call.name)
     given: dict[str, t.Any] = {}
@@ -1759,29 +1757,29 @@ def _bind_input(state: _LoweringState, *, path: str, expression: ast.expr, shape
     yield InputBinding(path=path, value=_bind_expression(state, expression, allow_call=True))
 
 
-def _emit_expression(state: _LoweringState, expression: Expression) -> _Value:
+def _emit_expression(state: _LoweringState, expression: Expr) -> _Value:
     """Emit only the scheduling boundaries the bound expression needs."""
     if isinstance(expression, Literal):
         # Byte literals use the expression codec, not the captured JSON input mapping.
-        return _place_python_expression(state, expression) if isinstance(expression.value, bytes) else expression.value
+        return _place_expr_step(state, expression) if isinstance(expression.value, bytes) else expression.value
     if isinstance(expression, BindingReference):
         return state.names[expression.name]
-    if isinstance(expression, ProcessCallExpression):
+    if isinstance(expression, ProcessCallExpr):
         return _place_process_expression(state, expression)
     if isinstance(expression, FieldSelection):
         parent = _emit_expression(state, expression.parent)
         assert isinstance(parent, _Reference) and isinstance(parent.shape, NamespaceShape)
         return _Reference(parent.task, port=expression.port, shape=input_field(parent.shape, expression.field))
     assert not isinstance(expression, LocalBinding), 'a comprehension variable must stay in its expression'
-    return _place_python_expression(state, expression)
+    return _place_expr_step(state, expression)
 
 
-def _source_boundary(state: _LoweringState, expression: Expression) -> Shape | None:
+def _source_boundary(state: _LoweringState, expression: Expr) -> Shape | None:
     """Find where a value can be absent, without attaching absence to its type."""
     if isinstance(expression, BindingReference):
         shape = state.names[expression.name].shape
         return None if isinstance(shape, LeafType) else shape
-    if isinstance(expression, ProcessCallExpression):
+    if isinstance(expression, ProcessCallExpr):
         return expression.target.result_shape
     if isinstance(expression, FieldSelection):
         parent = _source_boundary(state, expression.parent)
@@ -1790,14 +1788,14 @@ def _source_boundary(state: _LoweringState, expression: Expression) -> Shape | N
     return None
 
 
-def _operand_type(state: _LoweringState, expression: Expression) -> ValueType:
+def _operand_type(state: _LoweringState, expression: Expr) -> ValueType:
     if (boundary := _source_boundary(state, expression)) is not None and not input_guarantees_value(boundary):
         msg = 'an inline operand may be absent; use a value guaranteed to be present.'
         raise GraphTypeCheckError(msg)
     return _expression_type(expression)
 
 
-def _place_python_expression(
+def _place_expr_step(
     state: _LoweringState,
     source: PythonOperation
     | PythonUnaryOperation
@@ -1808,9 +1806,9 @@ def _place_python_expression(
     | PythonConditional
     | BoundApplication
     | BoundComprehension
-    | FormatValue[Expression]
-    | MemberAccess[Expression]
-    | MemberCall[Expression]
+    | FormatValue[Expr]
+    | MemberAccess[Expr]
+    | MemberCall[Expr]
     | Literal,
 ) -> _Reference:
     """Keep Python operands in the same evaluator and capture results of process calls."""
@@ -1818,7 +1816,7 @@ def _place_python_expression(
     inputs: dict[str, ValueType] = {}
     captures: dict[tuple[str | None, str], str] = {}
 
-    def inline(expression: Expression) -> PythonExpression:
+    def inline(expression: Expr) -> ValueExpr:
         if isinstance(expression, PythonOperation):
             return BinaryOperation(
                 operation=expression.operator, left=inline(expression.left), right=inline(expression.right)
@@ -1882,9 +1880,7 @@ def _place_python_expression(
             _wire(state, instance, name, value, {})
         return Reference(path=captures[key])
 
-    step = InlineExpression(
-        name=instance, expression=inline(source), input_type=NamespaceType(fields=tuple(inputs.items()))
-    )
+    step = ExprStep(name=instance, expression=inline(source), input_type=NamespaceType(fields=tuple(inputs.items())))
     state.tasks.append(step)
     result_type = step.output_type.select('result')
     assert isinstance(result_type, LeafType)
@@ -1904,9 +1900,9 @@ _COMPARISON_SYNTAX: t.Final = {
 """Source spellings of the eager comparisons, shared by single and chained binds."""
 
 
-def _contains_process_call(expression: Expression) -> bool:
+def _contains_process_call(expression: Expr) -> bool:
     """Return whether an already-bound expression would dispatch a child process."""
-    if isinstance(expression, ProcessCallExpression):
+    if isinstance(expression, ProcessCallExpr):
         return True
     if isinstance(expression, FieldSelection):
         return _contains_process_call(expression.parent)
@@ -1942,7 +1938,7 @@ def _contains_process_call(expression: Expression) -> bool:
     return False
 
 
-def _require_pure_deferred(state: _LoweringState, node: ast.AST, expression: Expression) -> None:
+def _require_pure_deferred(state: _LoweringState, node: ast.AST, expression: Expr) -> None:
     """Reject a deferred arm that would speculatively dispatch a child process."""
     if _contains_process_call(expression):
         msg = (
@@ -2072,7 +2068,7 @@ def _bind_boolop(state: _LoweringState, source: ast.BoolOp) -> PythonBoolean:
         _reject(state, node=source, reason=str(exception))
     for deferred in bound[1:]:
         _require_pure_deferred(state, source, deferred)
-    combined: Expression = bound[0]
+    combined: Expr = bound[0]
     for following in bound[1:]:
         combined = PythonBoolean(operator=operation, left=combined, right=following, value_type=LeafType(types=(bool,)))
     assert isinstance(combined, PythonBoolean)
@@ -2096,7 +2092,7 @@ def _bind_ifexp(state: _LoweringState, source: ast.IfExp) -> PythonConditional:
 
 
 def _bind_application(
-    state: _LoweringState, source: ast.expr, name: str, operands: tuple[Expression, ...]
+    state: _LoweringState, source: ast.expr, name: str, operands: tuple[Expr, ...]
 ) -> BoundApplication:
     try:
         value_type = operation_spec(name).infer(tuple(_operand_type(state, item) for item in operands))
@@ -2107,7 +2103,7 @@ def _bind_application(
 
 def _bind_call_expression(
     state: _LoweringState, source: ast.Call
-) -> ProcessCallExpression | MemberCall[Expression] | BoundApplication:
+) -> ProcessCallExpr | MemberCall[Expr] | BoundApplication:
     target = source.func
     scope = state.definition.function.__globals__
     candidate: object = None
@@ -2147,7 +2143,7 @@ def _bind_call_expression(
 
 def _bind_member_call(
     state: _LoweringState, source: ast.Call, target: ast.Attribute, *, on_int_type: bool = False
-) -> MemberCall[Expression] | BoundApplication:
+) -> MemberCall[Expr] | BoundApplication:
     receiver = None if on_int_type else _bind_expression(state, target.value, allow_call=True)
     try:
         receiver_value_type = None if receiver is None else _operand_type(state, receiver)
@@ -2163,7 +2159,7 @@ def _bind_member_call(
 
     member = target.attr
     positional = [_bind_expression(state, value, allow_call=True) for value in source.args]
-    keywords: dict[str, Expression] = {}
+    keywords: dict[str, Expr] = {}
     for keyword in source.keywords:
         if keyword.arg is None or keyword.arg in keywords:
             _reject(state, node=keyword, reason='inline members need explicit, unique keyword arguments')
@@ -2185,9 +2181,9 @@ def _lower_value(state: _LoweringState, expression: ast.expr, *, allow_call: boo
     return _emit_expression(state, _bind_expression(state, expression, allow_call=allow_call))
 
 
-def _bind_fstring(state: _LoweringState, source: ast.JoinedStr) -> Expression:
+def _bind_fstring(state: _LoweringState, source: ast.JoinedStr) -> Expr:
     """Bind interpolation operands exactly as in other expression contexts."""
-    parts: list[Expression] = []
+    parts: list[Expr] = []
     for item_node in source.values:
         if isinstance(item_node, ast.Constant) and isinstance(item_node.value, str):
             parts.append(Literal(value=item_node.value))
@@ -2208,7 +2204,7 @@ def _bind_fstring(state: _LoweringState, source: ast.JoinedStr) -> Expression:
         except GraphTypeCheckError as exception:
             _reject(state, node=item_node, reason=str(exception))
         parts.append(FormatValue(operand=operand, spec=spec))
-    result: Expression = parts[0] if parts else Literal(value='')
+    result: Expr = parts[0] if parts else Literal(value='')
     for part in parts[1:]:
         result = PythonOperation(
             operator=BinaryOperator.ADD, left=result, right=part, value_type=LeafType(types=(str,))
@@ -2216,7 +2212,7 @@ def _bind_fstring(state: _LoweringState, source: ast.JoinedStr) -> Expression:
     return result
 
 
-def _bind_expression(state: _LoweringState, expression: ast.expr, *, allow_call: bool = False) -> Expression:
+def _bind_expression(state: _LoweringState, expression: ast.expr, *, allow_call: bool = False) -> Expr:
     """Build a typed source expression without placing any steps in the enclosing graph."""
     if allow_call and isinstance(expression, ast.Call):
         return _bind_call_expression(state, expression)
@@ -2286,7 +2282,7 @@ def _unsupported_reason(expression: ast.expr) -> str:
     return 'put this calculation in a task instead'
 
 
-def _bind_field(state: _LoweringState, parent: ast.expr, attr: str, node: ast.AST, *, allow_call: bool) -> Expression:
+def _bind_field(state: _LoweringState, parent: ast.expr, attr: str, node: ast.AST, *, allow_call: bool) -> Expr:
     """Check a field against the source expression's contract before it is placed."""
     expression = _bind_expression(state, parent, allow_call=allow_call)
     return _select_bound_field(state, expression, attr, node)
@@ -2314,7 +2310,7 @@ def _bind_comprehension(state: _LoweringState, source: ast.ListComp | ast.DictCo
     }
     local = replace(state, locals={**state.locals, **bindings})
 
-    def pure(node: ast.expr) -> Expression:
+    def pure(node: ast.expr) -> Expr:
         value = _bind_expression(local, node, allow_call=True)
         _require_pure_deferred(state, node, value)
         return value
@@ -2351,7 +2347,7 @@ def _bind_display(state: _LoweringState, source: ast.List | ast.Dict, *, allow_c
     return _bind_application(state, source, name, operands)
 
 
-def _bind_subscript(state: _LoweringState, source: ast.Subscript, *, allow_call: bool) -> Expression:
+def _bind_subscript(state: _LoweringState, source: ast.Subscript, *, allow_call: bool) -> Expr:
     receiver = _bind_expression(state, source.value, allow_call=allow_call)
     selector = source.slice
     if isinstance(selector, ast.Constant) and isinstance(selector.value, str):
@@ -2368,12 +2364,12 @@ def _bind_subscript(state: _LoweringState, source: ast.Subscript, *, allow_call:
     return _bind_application(state, source, 'index', (receiver, index))
 
 
-def _select_bound_field(state: _LoweringState, expression: Expression, attr: str, node: ast.AST) -> Expression:
+def _select_bound_field(state: _LoweringState, expression: Expr, attr: str, node: ast.AST) -> Expr:
     if isinstance(expression, BindingReference):
         port = state.names[expression.name].port
     elif isinstance(expression, FieldSelection):
         port = expression.port
-    elif isinstance(expression, ProcessCallExpression):
+    elif isinstance(expression, ProcessCallExpr):
         port = expression.target.result_port
     else:
         port = 'result'

@@ -34,10 +34,10 @@ from aiida.engine.processes.graphs.inputs import _at, _drops_none_value, _place
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
     Endpoint,
+    ExprStep,
     GraphCall,
     GraphIR,
     GraphStep,
-    InlineExpression,
     LoopControl,
     OutputTree,
     ProcessCall,
@@ -358,7 +358,7 @@ class GraphRun:
         task = self.graph.task(name)
         if isinstance(task, TaskCall):
             return process_output_mutability(task)
-        if isinstance(task, InlineExpression):
+        if isinstance(task, ExprStep):
             _, mutability = self._bindings_for(task)
             return {'result': expression_mutability(task.expression, mutability)}
         if name in self.passed:
@@ -430,7 +430,7 @@ class GraphRun:
             self._begin_branch(task, inputs, mutability, step)
         elif isinstance(task, LoopControl):
             self._begin_loop(task, inputs, mutability, step)
-        elif isinstance(task, InlineExpression):
+        elif isinstance(task, ExprStep):
             self._evaluate_expression(task, inputs)
         else:
             assert isinstance(task, ProcessCall)
@@ -439,7 +439,7 @@ class GraphRun:
             self.instances[name] = [name]
             step.begin(name, task, inputs, task.body if isinstance(task, GraphCall) else None)
 
-    def _evaluate_expression(self, step: InlineExpression, inputs: dict[str, t.Any]) -> None:
+    def _evaluate_expression(self, step: ExprStep, inputs: dict[str, t.Any]) -> None:
         """Evaluate inline without dispatching a process or storing an output node."""
         result_type = step.output_type.select('result')
         assert isinstance(result_type, LeafType)
@@ -560,7 +560,7 @@ class GraphRun:
         for edge in self.graph.dependencies:
             if edge.target == task.name and edge.carried_between is not None:
                 source, target = edge.carried_between
-                default = UNSPECIFIED if isinstance(task, InlineExpression) else None
+                default = UNSPECIFIED if isinstance(task, ExprStep) else None
                 if edge.source in self.passed:
                     value = _at_or_default(self.passed[edge.source], source, default=default)
                 else:

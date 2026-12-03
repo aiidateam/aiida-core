@@ -44,7 +44,7 @@ class BindingReference:
 class FieldSelection:
     """Select a field without placing its producer yet."""
 
-    parent: Expression
+    parent: Expr
     field: str
     port: str
     value_type: ValueType
@@ -55,8 +55,8 @@ class PythonOperation:
     """A Python operation whose operands may contain declared process calls."""
 
     operator: BinaryOperator
-    left: Expression
-    right: Expression
+    left: Expr
+    right: Expr
     value_type: LeafType
 
 
@@ -65,7 +65,7 @@ class PythonUnaryOperation:
     """A unary sign whose operand may contain a declared process call."""
 
     operator: UnaryOperator
-    operand: Expression
+    operand: Expr
     value_type: LeafType
 
 
@@ -74,8 +74,8 @@ class PythonComparison:
     """An eager comparison whose operands may contain declared process calls."""
 
     operator: ComparisonOperator
-    left: Expression
-    right: Expression
+    left: Expr
+    right: Expr
     value_type: LeafType
 
 
@@ -84,7 +84,7 @@ class PythonComparisonChain:
     """Comparisons whose operands after the second are deferred."""
 
     operations: tuple[ComparisonOperator, ...]
-    operands: tuple[Expression, ...]
+    operands: tuple[Expr, ...]
     value_type: LeafType
 
 
@@ -92,7 +92,7 @@ class PythonComparisonChain:
 class PythonNot:
     """A boolean negation whose operand may contain a declared process call."""
 
-    operand: Expression
+    operand: Expr
     value_type: LeafType
 
 
@@ -101,8 +101,8 @@ class PythonBoolean:
     """A short-circuit boolean operation with a pure deferred right side."""
 
     operator: BooleanOperator
-    left: Expression
-    right: Expression
+    left: Expr
+    right: Expr
     value_type: LeafType
 
 
@@ -110,9 +110,9 @@ class PythonBoolean:
 class PythonConditional:
     """A ternary with a possibly impure condition and pure deferred branches."""
 
-    condition: Expression
-    body: Expression
-    orelse: Expression
+    condition: Expr
+    body: Expr
+    orelse: Expr
     value_type: LeafType
 
 
@@ -128,7 +128,7 @@ class LocalBinding:
 class BoundComprehension:
     """A comprehension with its result type inferred at the source."""
 
-    body: Comprehension[Expression]
+    body: Comprehension[Expr]
     value_type: LeafType
 
 
@@ -137,7 +137,7 @@ class BoundApplication:
     """An eager registered operation with a checked result type."""
 
     name: str
-    operands: tuple[Expression, ...]
+    operands: tuple[Expr, ...]
     value_type: LeafType
 
 
@@ -146,7 +146,7 @@ class InputBinding:
     """Supply an expression, a literal mapping, or an explicitly omitted input."""
 
     path: str
-    value: Expression | dict[str, object] | None
+    value: Expr | dict[str, object] | None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -154,11 +154,11 @@ class After:
     """An ordering argument, distinct from a value that travels through a port."""
 
     source: ast.expr
-    predecessor: Expression
+    predecessor: Expr
 
 
 @dataclass(frozen=True, kw_only=True)
-class ProcessCallExpression:
+class ProcessCallExpr:
     """A resolved call whose arguments may contain inline operations or other calls."""
 
     name: str
@@ -167,10 +167,9 @@ class ProcessCallExpression:
     value_type: ValueType
 
 
-Expression: t.TypeAlias = (
+# These aliases classify the outer node; its operands can come from either family.
+PythonExpr: t.TypeAlias = (
     Literal
-    | BindingReference
-    | FieldSelection
     | PythonOperation
     | PythonUnaryOperation
     | PythonComparison
@@ -181,11 +180,12 @@ Expression: t.TypeAlias = (
     | BoundApplication
     | BoundComprehension
     | LocalBinding
-    | FormatValue['Expression']
-    | MemberCall['Expression']
-    | MemberAccess['Expression']
-    | ProcessCallExpression
+    | FormatValue['Expr']
+    | MemberCall['Expr']
+    | MemberAccess['Expr']
 )
+GraphExpr: t.TypeAlias = BindingReference | FieldSelection | ProcessCallExpr
+Expr: t.TypeAlias = PythonExpr | GraphExpr
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -193,4 +193,4 @@ class Assignment:
     """Bind the result of one expression to names in the current block."""
 
     targets: tuple[str, ...]
-    value: Expression
+    value: Expr

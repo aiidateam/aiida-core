@@ -26,7 +26,7 @@ from aiida.common.lang import override
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.exit_code import ExitCode
 from aiida.engine.processes.graphs.expressions import (
-    PythonExpression,
+    ValueExpr,
     dump_expression,
     infer_expression,
     load_expression,
@@ -54,10 +54,10 @@ __all__ = (
     'BranchControl',
     'Dependency',
     'Endpoint',
+    'ExprStep',
     'GraphCall',
     'GraphIR',
     'GraphStep',
-    'InlineExpression',
     'LoopControl',
     'OutputTree',
     'ProcessCall',
@@ -220,7 +220,7 @@ def input_shapes_at(step: GraphStep, path: str) -> tuple[Shape, ...]:
 
 def output_binding_at(step: GraphStep, path: str) -> Shape | ValueType | None:
     """Read a result's declaration, or just its type if it has no port."""
-    if isinstance(step, InlineExpression):
+    if isinstance(step, ExprStep):
         return value_type_at(step.output_type, path)
     assert isinstance(step, (ProcessCall, BranchControl, LoopControl))
     return shape_at(step.output_shape, path)
@@ -634,7 +634,7 @@ class GraphStep(abc.ABC):
                 if not isinstance(input_shape, NamespaceShape):
                     msg = 'an expression step takes a namespace of inputs.'
                     raise GraphTypeCheckError(msg)
-                return InlineExpression(
+                return ExprStep(
                     expression=load_expression(data['expression']), input_type=value_type_of(input_shape), **common
                 )
             body = GraphIR.from_dict(data['body']) if kind in ('graph', 'branch', 'loop') else None
@@ -829,11 +829,11 @@ class LoopControl(GraphStep):
 
 
 @dataclass(frozen=True, kw_only=True)
-class InlineExpression(GraphStep):
+class ExprStep(GraphStep):
     """A pure expression evaluated inline by the scheduler, never as a child process."""
 
     KIND: t.ClassVar[_StepKind] = 'expression'
-    expression: PythonExpression
+    expression: ValueExpr
     input_type: NamespaceType = field(default_factory=NamespaceType)
 
     def __post_init__(self) -> None:
@@ -999,7 +999,7 @@ class GraphIR:
             msg = f'graph output `{path}` must reference a declared leaf.'
             raise GraphTypeCheckError(msg)
         types = origin.types
-        if isinstance(step, InlineExpression) and (
+        if isinstance(step, ExprStep) and (
             not types or not all(issubclass(kind, Data) or kind is type(None) for kind in types)
         ):
             msg = f'graph output `{path}` cannot return a plain inline value; return a stored node from a task.'

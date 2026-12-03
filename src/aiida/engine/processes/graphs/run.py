@@ -23,6 +23,7 @@ from aiida.engine.processes.graphs.expressions import evaluate_expression
 from aiida.engine.processes.graphs.inputs import _at, _drops_none_value, _place, _prepare_graph_inputs
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
+    CheckpointTask,
     Endpoint,
     ExprStep,
     GraphCall,
@@ -179,6 +180,7 @@ class _Step:
     """The dispatches decided by one scheduling step."""
 
     starts: list[_Start] = field(default_factory=list)
+    checkpoint: bool = False
 
     def begin(
         self,
@@ -405,6 +407,8 @@ class GraphRun:
                 for scope_key in list(self.scopes):
                     for step_id in self._ready(scope_key):
                         self._begin(scope_key, step_id, result)
+                        if result.checkpoint:
+                            return result
                 if self._progress(len(result.starts)) == before:
                     break
             return result
@@ -475,7 +479,7 @@ class GraphRun:
             if not children or not self._scope_complete(children[-1]) or not self._scope_ok(children[-1]):
                 return False
             return not self._loop_holds(scope_key, task)
-        if isinstance(task, ExprStep):
+        if isinstance(task, (ExprStep, CheckpointTask)):
             return task.id in scope.get('passed', {})
         if name not in scope.get('instances', {}):
             return False
@@ -516,7 +520,7 @@ class GraphRun:
             if not self._scope_ok(children[-1]):
                 return True
             return not self._loop_holds(scope_key, task)
-        if isinstance(task, ExprStep):
+        if isinstance(task, (ExprStep, CheckpointTask)):
             return task.id in scope.get('passed', {})
         msg = f'unsupported step `{task.name}`.'
         raise GraphRuntimeError(msg)
@@ -702,13 +706,9 @@ class GraphRun:
                     'selector': scope.get('selector', ''),
                     'prefix': scope.get('prefix', ''),
                     **({'given': scope['given']} if 'given' in scope else {}),
-                    'instances': {
-                        str(step_id): list(labels) for step_id, labels in scope.get('instances', {}).items()
-                    },
+                    'instances': {str(step_id): list(labels) for step_id, labels in scope.get('instances', {}).items()},
                     'frames': {str(step_id): list(keys) for step_id, keys in scope.get('frames', {}).items()},
-                    'passed': {
-                        str(step_id): dict(outputs) for step_id, outputs in scope.get('passed', {}).items()
-                    },
+                    'passed': {str(step_id): dict(outputs) for step_id, outputs in scope.get('passed', {}).items()},
                 }
                 for key, scope in self.scopes.items()
             },
@@ -761,6 +761,11 @@ class GraphRun:
         """Dispatch one ready placement of one scope."""
         scope = self.scopes[scope_key]
         task = self._template_of(scope_key).step(step_id)
+        if isinstance(task, CheckpointTask):
+            scope.setdefault('instances', {})[task.id] = [task.name]
+            scope.setdefault('passed', {})[task.id] = {}
+            result.checkpoint = True
+            return
         if isinstance(task, BranchControl):
             self._begin_branch(scope_key, task)
             return
@@ -925,9 +930,7 @@ class GraphRun:
                 value = _at_or_default(self._scope_given(scope_key), source, default=UNSPECIFIED)
             if value is UNSPECIFIED or (value is None and _drops_none(task, target)):
                 continue
-            if isinstance(task, ExprStep) and isinstance(
-                leaf := value_type_at(task.input_type, target), LeafType
-            ):
+            if isinstance(task, ExprStep) and isinstance(leaf := value_type_at(task.input_type, target), LeafType):
                 # Graph inputs retain stored nodes for provenance; expressions read the declared runtime type.
                 value = _runtime_value(leaf.types, value)
             _place(inputs, target, value)

@@ -69,6 +69,7 @@ from aiida.engine.processes.graphs.expressions import (
 from aiida.engine.processes.graphs.inputs import _drops_none_value, _place
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
+    CheckpointTask,
     Dependency,
     Endpoint,
     ExprStep,
@@ -150,7 +151,8 @@ _VALUE_REJECTIONS: dict[tuple[type[ast.expr], ...], str] = {
 class GraphHandle(t.Generic[P, R]):
     """An importable source declaration that builds without executing its body."""
 
-    def __init__(self, function: Callable[P, R]) -> None:
+    def __init__(self, function: Callable[P, R], *, checkpoint: bool = True) -> None:
+        self.checkpoint: bool = checkpoint
         self._definition: _SourceDefinition = _SourceDefinition.capture(function)
         self._template: GraphIR | None = None
         # Copy name and docstring, not the function state: the handle owns its identifier.
@@ -366,6 +368,7 @@ class _ExpressionInputs:
         assert state.order is not None
         state.order.before(step_id, dependencies=state.dependencies)
         step = ExprStep(id=step_id, name=label, expression=evaluation, input_type=NamespaceType(fields=tuple(fields)))
+        _order_after_checkpoint(state, step_id)
         state.steps.append(step)
         state.order.previous = step_id
         result_type = step.output_type.select('result')
@@ -444,6 +447,7 @@ def task(  # type: ignore[overload-overlap]
     inputs: PortDeclarationMapping | None = None,
     outputs: PortDeclarationMapping | None = None,
     errors: type[ExitCodeEnum] | UnionType | None = None,
+    checkpoint: bool = True,
 ) -> CalcJobTaskHandle: ...
 
 
@@ -454,16 +458,19 @@ def task(  # type: ignore[overload-overlap]
     inputs: PortDeclarationMapping | None = None,
     outputs: PortDeclarationMapping | None = None,
     errors: type[ExitCodeEnum] | UnionType | None = None,
+    checkpoint: bool = True,
 ) -> WorkChainTaskHandle: ...
 
 
 @t.overload
-def task(function: Callable[P, R]) -> FunctionTaskHandle[P, R]: ...
+def task(function: Callable[P, R], *, checkpoint: bool = True) -> FunctionTaskHandle[P, R]: ...
 
 
 @t.overload
 def task(
     function: None = None,
+    *,
+    checkpoint: bool = True,
 ) -> Callable[
     [Callable[P, R] | type[CalcJob] | type[WorkChain]],
     FunctionTaskHandle[P, R] | CalcJobTaskHandle | WorkChainTaskHandle,
@@ -476,6 +483,7 @@ def task(
     inputs: PortDeclarationMapping | None = None,
     outputs: PortDeclarationMapping | None = None,
     errors: type[ExitCodeEnum] | UnionType | None = None,
+    checkpoint: bool = True,
 ) -> t.Any:
     """Register an importable task with static ports and fixed graph inputs.
 
@@ -489,6 +497,7 @@ def task(
     :param outputs: names and node types of the dynamic outputs of a process class.
     :param errors: an `ExitCodeEnum` subclass, or a union of them, mapping the exit
         statuses a `CalcJob` or `WorkChain` task may finish with onto declared failures.
+    :param checkpoint: persist scheduling progress after each synchronous call of this task.
     :return: a callable, launchable task handle.
     """
 
@@ -496,7 +505,7 @@ def task(
         """Validate the importable task reference and construct its process wrapper."""
         if not inspect.isclass(target):
             _function_identifier(target)
-        return _build_task(target, inputs=inputs, outputs=outputs, errors=errors)
+        return _build_task(target, inputs=inputs, outputs=outputs, errors=errors, checkpoint=checkpoint)
 
     if function is not None:
         return decorate(function)
@@ -505,12 +514,14 @@ def task(
 
 
 @t.overload
-def graph(function: Callable[P, R]) -> GraphHandle[P, R]: ...
+def graph(function: Callable[P, R], *, checkpoint: bool = True) -> GraphHandle[P, R]: ...
 
 
 @t.overload
-def graph(function: None = None) -> Callable[[Callable[P, R]], GraphHandle[P, R]]: ...
-def graph(function: Callable[..., t.Any] | None = None) -> t.Any:
+def graph(function: None = None, *, checkpoint: bool = True) -> Callable[[Callable[P, R]], GraphHandle[P, R]]: ...
+
+
+def graph(function: Callable[..., t.Any] | None = None, *, checkpoint: bool = True) -> t.Any:
     """Save a graph's source without executing its body.
 
     The body is never executed: its source is captured at decoration time and lowered to a declaration by
@@ -531,12 +542,13 @@ def graph(function: Callable[..., t.Any] | None = None) -> t.Any:
     A graph is launched like any other process, by passing it to ``run`` or ``submit``.
 
     :param function: The function to decorate.
+    :param checkpoint: persist scheduling progress after each synchronous call of this graph.
     :return: A handle that can build, run, or submit the graph.
     """
 
     def decorate(target: Callable[..., t.Any]) -> GraphHandle[t.Any, t.Any]:
         """Capture the graph source without executing its body."""
-        return GraphHandle(target)
+        return GraphHandle(target, checkpoint=checkpoint)
 
     if function is not None:
         return decorate(function)
@@ -715,6 +727,34 @@ def _lower_function(state: _LoweringState) -> GraphIR:
         output_typehints=output_typehints,
         input_declaration=boundary,
     )
+
+
+def _latest_checkpoint(state: _LoweringState) -> StepId | None:
+    """Return the latest boundary ordering later steps, if this body has one."""
+    for step in reversed(state.steps):
+        if isinstance(step, CheckpointTask):
+            return step.id
+    return None
+
+
+def _insert_checkpoint_boundary(state: _LoweringState) -> None:
+    """Order every earlier step before an internal boundary, and later steps after it."""
+    previous = _latest_checkpoint(state)
+    step_id = state.allocate_step()
+    label = _claim_call_label(state, 'checkpoint')
+    state.dependencies.extend(
+        OrderDependency(source=step.id, target=step_id) for step in state.steps if step.id != previous
+    )
+    state.steps.append(CheckpointTask(id=step_id, name=label))
+
+
+def _order_after_checkpoint(state: _LoweringState, step_id: StepId) -> None:
+    """Require a later step to run after the latest checkpoint boundary."""
+    checkpoint = _latest_checkpoint(state)
+    if checkpoint is not None and not any(
+        edge.source == checkpoint and edge.target == step_id for edge in state.dependencies
+    ):
+        state.dependencies.append(OrderDependency(source=checkpoint, target=step_id))
 
 
 def _lower_outputs(
@@ -957,6 +997,7 @@ def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
         condition_test=condition_test,
         condition_member=condition_member,
     )
+    _order_after_checkpoint(state, step_id)
     state.steps.append(branch)
     # Namespace arms expose their fields at the branch root.
     port = '' if isinstance(first.contract, PortNamespaceDeclaration) else first.name
@@ -1174,6 +1215,7 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
         condition_port=condition,
         initial_state=PortNamespaceDeclaration(fields=tuple(initial)),
     )
+    _order_after_checkpoint(state, step_id)
     state.steps.append(loop)
     for name, declaration in loop.output_declaration.fields:
         state.bind(name, _Reference(step_id, port=name, contract=declaration))
@@ -1430,10 +1472,13 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
     if not isinstance(handle, GraphHandle):
         assert isinstance(target, TaskIR)
         target = _solved_spec(handle, values, spec=target, result_port=target.result_port)
+    _order_after_checkpoint(state, step_id)
     if isinstance(target, GraphIR):
         state.steps.append(GraphCall(id=step_id, name=label, inputs=given, body=target))
     else:
         state.steps.append(TaskCall(id=step_id, name=label, inputs=given, spec=target))
+    if (isinstance(handle, FunctionTaskHandle) or isinstance(handle, GraphHandle)) and handle.checkpoint:
+        _insert_checkpoint_boundary(state)
     return _Reference(step_id, port=target.result_port, contract=target.result_declaration)
 
 

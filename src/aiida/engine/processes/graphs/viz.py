@@ -12,6 +12,7 @@ import re
 
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
+    CheckpointTask,
     Endpoint,
     GraphCall,
     GraphIR,
@@ -19,6 +20,7 @@ from aiida.engine.processes.graphs.ir import (
     OrderDependency,
     OutputTree,
     Source,
+    StepId,
 )
 
 __all__ = ('to_mermaid',)
@@ -68,16 +70,24 @@ def _render_body(
     spec: GraphIR, prefix: tuple[str, ...], labels: tuple[str, ...], lines: list[str], seen: set[str]
 ) -> None:
     """Draw one template level: inputs, steps, dependencies, and nested bodies."""
+    # Checkpoint boundaries order the scheduler but are not user-facing steps, so they take
+    # no display id and their incident edges do not render.
+    visible = [step for step in spec.steps if not isinstance(step, CheckpointTask)]
+    display = {step.id: index for index, step in enumerate(visible)}
     for name in spec.input_names:
         _emit_node(_node_id(*prefix, 'in', name), name, lines, seen)
     for edge in spec.dependencies:
         if edge.source is Source.GRAPH_INPUT:
+            if edge.target not in display:
+                continue
             source, target = edge.source_port, edge.target_port
             node = _node_id(*prefix, 'in', source)
             _emit_node(node, source, lines, seen)
-            lines.append(_edge(node, _node_id(*prefix, f'step_{edge.target}'), target))
+            lines.append(_edge(node, _node_id(*prefix, f'step_{display[edge.target]}'), target))
     for step in spec.steps:
-        step_prefix = (*prefix, f'step_{step.id}')
+        if isinstance(step, CheckpointTask):
+            continue
+        step_prefix = (*prefix, f'step_{display[step.id]}')
         step_labels = (*labels, step.name)
         ident = _node_id(*step_prefix)
         name_label = _label('/'.join(step_labels))
@@ -89,7 +99,7 @@ def _render_body(
                     _emit_node(source, predicate.port, lines, seen)
                     label = 'condition'
                 else:
-                    source = _node_id(*prefix, f'step_{predicate.step}')
+                    source = _node_id(*prefix, f'step_{display[predicate.step]}')
                     label = f'{predicate.port} -> condition'
                 lines.append(_edge(source, ident, label))
             regions = (
@@ -111,27 +121,29 @@ def _render_body(
     for edge in spec.dependencies:
         if edge.source is Source.GRAPH_INPUT:
             continue
+        if edge.source not in display or edge.target not in display:
+            continue
         lines.append(
             _edge(
-                _node_id(*prefix, f'step_{edge.source}'),
-                _node_id(*prefix, f'step_{edge.target}'),
+                _node_id(*prefix, f'step_{display[edge.source]}'),
+                _node_id(*prefix, f'step_{display[edge.target]}'),
                 'after' if isinstance(edge, OrderDependency) else f'{edge.source_port} -> {edge.target_port}',
             )
         )
     if not prefix:
         for name, tree in spec.outputs.items():
-            _render_output(tree, (name,), lines)
+            _render_output(tree, (name,), lines, display)
 
 
-def _render_output(tree: OutputTree, path: tuple[str, ...], lines: list[str]) -> None:
+def _render_output(tree: OutputTree, path: tuple[str, ...], lines: list[str], display: dict[StepId, int]) -> None:
     """Draw one output leaf, or each leaf of a nested mapping, at its declared path."""
     if isinstance(tree, dict):
         for field, child in tree.items():
-            _render_output(child, (*path, field), lines)
+            _render_output(child, (*path, field), lines, display)
         return
     output = _node_id('out', *path)
     lines.append(f'    {output}[/{_label(".".join(path))}/]')
     if tree.step is None:
         lines.append(_edge(_node_id('in', tree.port.split('.')[0]), output, tree.port))
     else:
-        lines.append(_edge(_node_id(f'step_{tree.step}'), output, tree.port))
+        lines.append(_edge(_node_id(f'step_{display[tree.step]}'), output, tree.port))

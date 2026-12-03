@@ -26,6 +26,7 @@ from aiida.engine.processes.graphs.expressions import (
     load_expression,
 )
 from aiida.engine.processes.graphs.ir import (
+    CheckpointTask,
     Dependency,
     Endpoint,
     ExprStep,
@@ -63,7 +64,7 @@ def test_sum_matches_python() -> None:
 def test_nested_call_becomes_an_expression_dependency() -> None:
     """Lower the nested task once and capture its output in the arithmetic step."""
     template = expressions.mixed_expression.build()
-    producer, evaluation, *_ = template.steps
+    producer, evaluation, *_ = [step for step in template.steps if not isinstance(step, CheckpointTask)]
     assert isinstance(producer, ProcessTask)
     assert producer.inputs == {'y': 2}
     assert isinstance(evaluation, ExprStep)
@@ -83,10 +84,14 @@ def test_nested_call_becomes_an_expression_dependency() -> None:
 def test_expression_captures_a_repeated_input_once() -> None:
     """Repeated reads share a dependency even when a task appears between them."""
     template = expressions.repeated_expression_input.build()
-    producer, evaluation, _ = template.steps
+    producer, evaluation, _ = [step for step in template.steps if not isinstance(step, CheckpointTask)]
     assert isinstance(producer, ProcessTask)
     assert isinstance(evaluation, ExprStep)
-    assert [dependency for dependency in template.dependencies if dependency.target == evaluation.id] == [
+    assert [
+        dependency
+        for dependency in template.dependencies
+        if isinstance(dependency, Dependency) and dependency.target == evaluation.id
+    ] == [
         Dependency(Source.GRAPH_INPUT, evaluation.id, 'value', 'operand_0'),
         Dependency(producer.id, evaluation.id, 'result', 'operand_1'),
     ]
@@ -516,7 +521,13 @@ def test_expression_can_return_existing_node() -> None:
 @pytest.mark.parametrize('factory', [expressions.ordered_operand, expressions.ordered_argument])
 def test_eager_expression_precedes_nested_task(factory: GraphHandle) -> None:
     template = GraphIR.from_dict(json.loads(json.dumps(factory.build().to_dict())))
-    [order] = [edge for edge in template.dependencies if isinstance(edge, OrderDependency)]
+    [order] = [
+        edge
+        for edge in template.dependencies
+        if isinstance(edge, OrderDependency)
+        and isinstance(template.step(edge.source), ExprStep)
+        and isinstance(template.step(edge.target), ProcessTask)
+    ]
     assert isinstance(template.step(order.source), ExprStep)
     assert isinstance(template.step(order.target), ProcessTask)
     assert all(edge.source != order.source for edge in template.incoming(order.target))
@@ -544,7 +555,9 @@ def test_ordered_expression_runs_without_a_child_process(factory: GraphHandle) -
 def test_emitted_operands_are_reused_across_dispatch_boundaries() -> None:
     """Each later expression reads the earlier result instead of recomputing its subtree."""
     template = GraphIR.from_dict(expressions.two_dispatch_boundaries.build().to_dict())
-    quotient, first, subtotal, second, product, _ = template.steps
+    quotient, first, subtotal, second, product, _ = [
+        step for step in template.steps if not isinstance(step, CheckpointTask)
+    ]
 
     for step, left, right in ((subtotal, quotient, first), (product, subtotal, second)):
         assert isinstance(step, ExprStep)
@@ -553,7 +566,12 @@ def test_emitted_operands_are_reused_across_dispatch_boundaries() -> None:
         assert isinstance(step.expression.right, Reference)
         assert {edge.source for edge in template.incoming(step.id)} == {left.id, right.id}
 
-    assert {edge for edge in template.dependencies if isinstance(edge, OrderDependency)} == {
+    checkpoints = {step.id for step in template.steps if isinstance(step, CheckpointTask)}
+    assert {
+        edge
+        for edge in template.dependencies
+        if isinstance(edge, OrderDependency) and edge.source not in checkpoints and edge.target not in checkpoints
+    } == {
         OrderDependency(source=quotient.id, target=first.id),
         OrderDependency(source=subtotal.id, target=second.id),
     }
@@ -576,13 +594,20 @@ def test_splitting_at_a_task_call_preserves_deferred_operand() -> None:
 def test_independent_nested_tasks_can_start_together() -> None:
     template = expressions.independent_nested_calls.build()
     run = GraphRun(template, given={'value': 6})
-    assert [start.inputs for start in run.step().starts] == [{'x': 6, 'y': 1}, {'x': 6, 'y': 2}]
+    [first] = run.step().starts
+    assert first.inputs == {'x': 6, 'y': 1}
+    assert template.ordering_predecessors(first.step.id) == set()
+    # Only the checkpoint boundary after the first call serializes the second one.
+    checkpoints = {step.id for step in template.steps if isinstance(step, CheckpointTask)}
+    second = next(step for step in template.steps if isinstance(step, ProcessTask) and step.inputs.get('y') == 2)
+    assert template.ordering_predecessors(second.id) <= checkpoints
+    assert template.ordering_predecessors(second.id)
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_step_identity_does_not_depend_on_its_label() -> None:
     template = expressions.expression_name_collision.build()
-    previous, task, evaluation, consumer = template.steps
+    previous, task, evaluation, consumer = [step for step in template.steps if not isinstance(step, CheckpointTask)]
     assert isinstance(evaluation, ExprStep)
     assert isinstance(task, ProcessTask)
     assert task.name == evaluation.name == 'expression_2'
@@ -591,8 +616,9 @@ def test_step_identity_does_not_depend_on_its_label() -> None:
         template.step('expression_2')
 
     restored = GraphIR.from_dict(json.loads(json.dumps(template.to_dict())))
-    assert restored.predecessors(evaluation.id) == {previous.id, task.id}
-    assert restored.predecessors(consumer.id) == {evaluation.id}
+    checkpoints = {step.id for step in restored.steps if isinstance(step, CheckpointTask)}
+    assert restored.predecessors(evaluation.id) - checkpoints == {previous.id, task.id}
+    assert restored.predecessors(consumer.id) - checkpoints == {evaluation.id}
     outputs, node = run_get_node(GraphProcess, **GraphProcess._launch_inputs(restored, {'value': 2}))
     assert node.is_finished_ok
     assert outputs['result'].value == 5

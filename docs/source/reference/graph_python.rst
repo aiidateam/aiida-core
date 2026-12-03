@@ -74,8 +74,8 @@ The candidates column lists compatible directions that still need typing, evalua
      - Also explored in the prototype
      - Further candidates
    * - Bindings
-     - Use inline results as task arguments or bind them to a name.
-     - Standalone finite scalar bindings and ``:=`` with path-sensitive scope.
+     - Use inline results as task arguments or bind them to a name, including standalone finite scalars.
+     - ``:=`` with path-sensitive scope.
      - Unpacking native values of known shape, such as fixed tuples.
    * - Arithmetic
      - Numeric ``+``, ``-``, ``*``, ``//``, ``%``, ``/``, unary signs, and mixed ``bool + int`` in either order.
@@ -85,9 +85,9 @@ The candidates column lists compatible directions that still need typing, evalua
    * - Comparisons and logic
      - Numeric ordering comparisons, numeric/boolean/string equality, and ``is None`` tests.
        Ordering and equality chains, strict boolean ``not``, ``and`` and ``or``, and conditional expressions.
-       Declared error-member tests in branches.
+       Declared enum-member identity tests and typed membership.
      -
-     - Typed membership, truth tests, and operand-returning boolean expressions with a checked result contract.
+     - Truth tests and operand-returning boolean expressions with a checked result contract.
    * - Text
      - String literals, wires, mapping keys, concatenation, ``str.lower()``, ``str.startswith(prefix)``, and scalar f-strings.
      -
@@ -99,8 +99,8 @@ The candidates column lists compatible directions that still need typing, evalua
      - Empty displays with contextually inferred element types.
    * - Access and updates
      - Declared field selection and integer properties ``real``, ``imag``, ``numerator``, and ``denominator``.
-       Typed list indexing and dict lookup (including owned collections), and list and string slices.
-     - Scalar node ``.value``.
+       Typed list indexing and dict lookup (including owned collections), list and string slices, and scalar node ``.value``.
+     -
      - Updates that produce new typed collections instead of mutating an aliased object.
    * - Collections
      - List and dict comprehensions with typed captures and boolean filters.
@@ -119,6 +119,8 @@ The candidates column lists compatible directions that still need typing, evalua
      -
      - Other methods with explicit contracts, such as ``dict.get()``.
 
+Assignment expressions (``:=``) are not supported: a name defined in a skipped operand might not exist later.
+Bind a value on its own line when it must be present for subsequent expressions.
 Unrestricted ``eval``, ``exec``, runtime imports, and user-defined dispatch cannot be lowered to a known graph.
 File I/O, open handles, and other live resources belong in a task or an explicit engine feature with a lifecycle and restart contract.
 
@@ -153,6 +155,8 @@ True division returns a float; other numeric operators return an integer for two
 Division by zero, non-finite numeric inputs or results, and out-of-range exponents or shift amounts fail at runtime.
 Ordering compares only numbers; equality accepts two numbers, two booleans, or two strings.
 Comparison results are native booleans, and arithmetic and comparison results can be restored from checkpoints without reevaluating their operands.
+``is`` and ``is not`` also compare a present enum wire with a declared enum member; a stored ``EnumData`` is compared by enum identity and member name rather than node identity.
+The registered ``.value`` projection exposes the native value of a declared ``orm.Int``, ``orm.Float``, ``orm.Bool`` or ``orm.Str`` without enabling arbitrary node attributes.
 
 Short-circuit expressions
 -------------------------
@@ -171,6 +175,8 @@ Lists require integer indices and string-keyed mappings require string keys.
 Neither untyped collections nor nullable collection unions declare enough information to index their elements.
 List and string slices accept integer bounds and steps or ``None``; a list slice produces a new native list without changing the original.
 Missing keys, out-of-range indices and a zero slice step fail at execution.
+``in`` and ``not in`` support compatible scalar membership in typed lists, key membership in typed mappings, substring tests, and integer membership in ranges.
+Booleans do not compare equal to integers in membership tests.
 An inline display infers its member contract from its values.
 When passing a dict display directly to a fixed port namespace, the namespace syntax still applies.
 

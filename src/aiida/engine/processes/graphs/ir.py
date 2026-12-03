@@ -17,7 +17,7 @@ import sys
 import typing as t
 from collections.abc import Mapping
 from copy import copy, deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 
 from aiida.common import _callables as callables
@@ -291,6 +291,7 @@ class TaskIR:
     typevar_output: t.Any = field(default=None, compare=False)
     exit_codes: dict[str, ExitCode] = field(default_factory=dict)
     error_enums: tuple[str, ...] = field(default_factory=tuple)
+    output_elements: tuple[tuple[str, Shape], ...] = ()
     version: str = _TASK_IR_VERSION
 
     def __post_init__(self) -> None:
@@ -309,6 +310,7 @@ class TaskIR:
         typevar_output: t.Any | None = None,
         exit_codes: Mapping[str, ExitCode] | None = None,
         error_enums: tuple[str, ...] | None = None,
+        output_elements: tuple[tuple[str, Shape], ...] = (),
     ) -> TaskIR:
         """Reference a decorated task function, a `CalcJob` subclass, or a `WorkChain` subclass.
 
@@ -351,6 +353,7 @@ class TaskIR:
             typevar_output=typevar_output,
             exit_codes=dict(exit_codes or {}),
             error_enums=tuple(error_enums or ()),
+            output_elements=output_elements,
         )
 
     @cached_property
@@ -396,11 +399,31 @@ class TaskIR:
         return shape
 
     @property
+    def output_shape(self) -> NamespaceShape:
+        """Describe static output ports including declared collection members."""
+        shape = _shape_from_port(self.outputs)
+        assert isinstance(shape, NamespaceShape)
+        if not self.output_elements:
+            return shape
+        elements = dict(self.output_elements)
+
+        def attach(node: Shape, path: str) -> Shape:
+            if isinstance(node, LeafShape):
+                return replace(node, element=elements.get(path))
+            return replace(
+                node,
+                fields=tuple((key, attach(child, f'{path}.{key}' if path else key)) for key, child in node.fields),
+            )
+
+        result = attach(shape, '')
+        assert isinstance(result, NamespaceShape)
+        return result
+
+    @property
     def result_shape(self) -> Shape:
         """Return the result port contracts, or the whole outputs namespace."""
-        selected = self.outputs[self.result_port] if self.result_port else self.outputs
-        assert isinstance(selected, (InputPort, OutputPort, PortNamespace))
-        return _shape_from_port(selected)
+        shape = self.output_shape
+        return shape.select(self.result_port) if self.result_port else shape
 
     def to_dict(self) -> dict[str, t.Any]:
         """Return the task declaration without the live process class."""
@@ -413,6 +436,8 @@ class TaskIR:
             data['exit_codes'] = {label: code._asdict() for label, code in self.exit_codes.items()}
         if self.error_enums:
             data['error_enums'] = list(self.error_enums)
+        if self.output_elements:
+            data['output_elements'] = {path: dump_shape(shape) for path, shape in self.output_elements}
         return {**data, 'version': self.version}
 
     @classmethod
@@ -425,6 +450,7 @@ class TaskIR:
             declared_outputs=_load_declared(data.get('declared_outputs')),
             exit_codes={label: ExitCode(**code) for label, code in data.get('exit_codes', {}).items()},
             error_enums=tuple(data.get('error_enums', ())),
+            output_elements=tuple((path, load_shape(shape)) for path, shape in data.get('output_elements', {}).items()),
             version=_require_version(data.get('version'), _TASK_IR_VERSION, 'task'),
         )
 
@@ -853,6 +879,12 @@ class TaskCall(ProcessCall):
         """Return the static outputs of the task process."""
         return self.spec.outputs
 
+    @property
+    @override
+    def output_shape(self) -> NamespaceShape:
+        """Describe the task result, including any collection member contracts."""
+        return self.spec.output_shape
+
     @override
     def to_dict(self) -> dict[str, t.Any]:
         """Return the step with its task declaration."""
@@ -979,7 +1011,10 @@ class GraphIR:
             types = tuple(kind for declared in hint for kind in _infer_node_types(declared))
         elif step is None:
             types = tuple(kind for declared in types or () for kind in _infer_node_types(declared))
-        return LeafShape(types=types or (Data,), required=required)
+        element = origin.element
+        if isinstance(element, (LeafType, NamespaceType)):
+            element = required_shape(element)
+        return LeafShape(types=types or (Data,), required=required, element=element)
 
     def predecessors(self, name: str) -> set[str]:
         """Return the tasks one step directly depends on."""

@@ -70,6 +70,7 @@ from aiida.engine.processes.graphs.inline_operations import (
     iteration_types,
     method_operation,
     operation_spec,
+    projection_operation,
 )
 from aiida.engine.processes.graphs.inputs import _drops_none_value, _place
 from aiida.engine.processes.graphs.ir import (
@@ -720,19 +721,14 @@ def _bind_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: bool
             )
             _reject(state, node=statement, reason=msg)
     value = _bind_expression(state, statement.value, allow_call=isinstance(statement.value, ast.Call))
-    if isinstance(value, Literal):
-        msg = (
-            'only calls are recorded as work; plain values would run without leaving a trace; '
-            + 'each line must call a task or graph instead'
-        )
-        _reject(state, node=statement.value, reason=msg)
     return Assignment(targets=tuple(names), value=value)
 
 
 def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: bool = False) -> str:
     """Place an assignment's computation and bind its result in the current block."""
     assignment = _bind_assignment(state, statement, rebind=rebind)
-    reference = _emit_expression(state, assignment.value)
+    value = assignment.value
+    reference = _place_python_expression(state, value) if isinstance(value, Literal) else _emit_expression(state, value)
     assert isinstance(reference, _Reference)
     for name in assignment.targets:
         state.names[name] = reference
@@ -1049,8 +1045,8 @@ def _known_name(state: _LoweringState, node: ast.expr) -> bool:
 def _resolve_enum_member(state: _LoweringState, node: ast.expr) -> tuple[str, str] | None:
     """Return the enum identifier and member name behind a reference, or `None`."""
     base, parts = _attribute_path(node)
-    # A base shadowing an enclosing wire stays a wire, as with dotted calls.
-    if not isinstance(base, ast.Name) or base.id in state.names:
+    # A local binding shadows globals, as with dotted calls.
+    if not isinstance(base, ast.Name) or base.id in state.names or base.id in state.locals:
         return None
     try:
         resolved: t.Any = state.definition.function.__globals__[base.id]
@@ -1959,7 +1955,7 @@ def _require_pure_deferred(state: _LoweringState, node: ast.AST, expression: Exp
 
 def _bind_python_operator(
     state: _LoweringState, source: ast.BinOp | ast.UnaryOp | ast.Compare
-) -> PythonOperation | PythonUnaryOperation | PythonComparison | PythonComparisonChain | PythonNot:
+) -> PythonOperation | PythonUnaryOperation | PythonComparison | PythonComparisonChain | PythonNot | BoundApplication:
     """Bind binary, unary, comparison, and chained comparison syntax through one binder."""
     binary_operators: dict[type[ast.operator], BinaryOperator] = {
         ast.Add: BinaryOperator.ADD,
@@ -2010,6 +2006,16 @@ def _bind_python_operator(
         return PythonUnaryOperation(operator=unary, operand=operand, value_type=value_type)
     assert isinstance(source, ast.Compare)
     if len(source.ops) == 1 and len(source.comparators) == 1:
+        if isinstance(source.ops[0], (ast.In, ast.NotIn)):
+            value = _bind_expression(state, source.left, allow_call=True)
+            collection = _bind_expression(state, source.comparators[0], allow_call=True)
+            check = _bind_application(state, source, 'membership', (value, collection))
+            return (
+                PythonNot(operand=check, value_type=check.value_type) if isinstance(source.ops[0], ast.NotIn) else check
+            )
+        if isinstance(source.ops[0], (ast.Is, ast.IsNot)):
+            if (member := _bind_enum_test(state, source)) is not None:
+                return member
         if (comparison := _COMPARISON_SYNTAX.get(type(source.ops[0]))) is None:
             _reject(state, node=source, reason=_unsupported_reason(source))
         left = _bind_expression(state, source.left, allow_call=True)
@@ -2020,6 +2026,15 @@ def _bind_python_operator(
             _reject(state, node=source, reason=str(exception))
         return PythonComparison(operator=comparison, left=left, right=right, value_type=value_type)
     return _bind_chained_comparison(state, source)
+
+
+def _bind_enum_test(state: _LoweringState, source: ast.Compare) -> BoundApplication | PythonNot | None:
+    if (match := _match_member_test(state, source)) is None:
+        return None
+    operand, operation, (identifier, member) = match
+    value = _bind_expression(state, operand, allow_call=True)
+    test = _bind_application(state, source, 'enum_test', (value, Literal(value=identifier), Literal(value=member)))
+    return test if operation == 'is_member' else PythonNot(operand=test, value_type=test.value_type)
 
 
 def _bind_chained_comparison(state: _LoweringState, source: ast.Compare) -> PythonComparisonChain:
@@ -2367,6 +2382,9 @@ def _select_bound_field(state: _LoweringState, expression: Expression, attr: str
         graph_input = isinstance(expression, BindingReference) and state.names[expression.name].task is None
         if port == attr and not graph_input and not isinstance(expression, Literal):
             return expression
+        if isinstance(node, ast.Attribute) and isinstance(value_type, LeafType):
+            if (operation := projection_operation(value_type, attr)) is not None:
+                return _bind_application(state, node, operation, (expression,))
         if isinstance(node, ast.Attribute) and attr in INT_PROPERTIES:
             try:
                 receiver_type = member_receiver_type(_operand_type(state, expression))

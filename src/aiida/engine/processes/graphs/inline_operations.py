@@ -14,11 +14,15 @@ import math
 import typing as t
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import Enum
 
 from aiida.common.exceptions import GraphRuntimeError, GraphTypeCheckError
+from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.graphs.shapes import LeafType, ValueType
+from aiida.orm.nodes.data.bool import Bool
 from aiida.orm.nodes.data.container import DataDict, DataList
 from aiida.orm.nodes.data.dict import Dict
+from aiida.orm.nodes.data.enum import EnumData
 from aiida.orm.nodes.data.float import Float
 from aiida.orm.nodes.data.int import Int
 from aiida.orm.nodes.data.list import List
@@ -131,8 +135,8 @@ def _slice_type(values: tuple[ValueType, ...]) -> LeafType:
 
 
 def _native(value: object) -> object:
-    if type(value) in (Int, Float, Str):
-        return t.cast(Int | Float | Str, value).value
+    if type(value) in (Int, Float, Str, Bool):
+        return t.cast(Int | Float | Str | Bool, value).value
     return value
 
 
@@ -307,6 +311,106 @@ def iteration_rows(value: object) -> t.Iterator[tuple[object, ...]]:
     yield from ((item,) for item in collection)
 
 
+_NODE_SCALARS: dict[type, type] = {Int: int, Float: float, Str: str, Bool: bool}
+
+
+def _value_type(values: tuple[ValueType, ...]) -> LeafType:
+    _arity(values, 1)
+    kinds = _kinds(values[0])
+    if not all(kind in _NODE_SCALARS for kind in kinds):
+        msg = 'inline value access requires scalar AiiDA nodes.'
+        raise GraphTypeCheckError(msg)
+    return LeafType(types=tuple(dict.fromkeys(_NODE_SCALARS[kind] for kind in kinds)))
+
+
+def _value(values: tuple[object, ...]) -> object:
+    if type(values[0]) not in _NODE_SCALARS:
+        msg = 'inline value access requires a scalar AiiDA node.'
+        raise GraphRuntimeError(msg)
+    result = _native(values[0])
+    if type(result) is float and not math.isfinite(result):
+        msg = 'inline value access requires a finite float.'
+        raise GraphRuntimeError(msg)
+    return result
+
+
+def _enum_test_type(values: tuple[ValueType, ...]) -> LeafType:
+    _arity(values, 3)
+    if not all(kind in (EnumData, type(None)) or issubclass(kind, Enum) for kind in _kinds(values[0])):
+        msg = 'inline enum comparison requires a declared enum operand.'
+        raise GraphTypeCheckError(msg)
+    if not all(_accepts(item, _TEXT) for item in values[1:]):
+        msg = 'inline enum comparison requires an enum identifier and member name.'
+        raise GraphTypeCheckError(msg)
+    return LeafType(types=(bool,))
+
+
+def _enum_test(values: tuple[object, ...]) -> bool:
+    value, kind, member = values
+    identifier, name = _text(kind), _text(member)
+    if type(value) is EnumData:
+        return value.identifier == identifier and value.name == name
+    if isinstance(value, Enum):
+        return (
+            get_object_loader().identify_object(type(value)) == identifier
+            and type(value).__members__.get(name) is value
+        )
+    return False
+
+
+_MEMBERSHIP_KINDS = (*_NUMBERS, *_TEXT, bool, Bool, bytes, type(None))
+
+
+def _membership_type(values: tuple[ValueType, ...]) -> LeafType:
+    _arity(values, 2)
+    value, collection = values
+    if _accepts(collection, _DICTS):
+        _element(collection, _DICTS)
+        compatible = _accepts(value, _TEXT)
+    elif _accepts(collection, _TEXT):
+        compatible = _accepts(value, _TEXT)
+    elif _accepts(collection, (range,)):
+        compatible = _accepts(value, _INTS)
+    else:
+        element = _element(collection, _LISTS)
+        compatible = _accepts(value, _MEMBERSHIP_KINDS) and _accepts(element, _MEMBERSHIP_KINDS)
+        if compatible:
+            needle_types = {_NODE_SCALARS.get(kind, kind) for kind in _kinds(value)}
+            element_types = {_NODE_SCALARS.get(kind, kind) for kind in _kinds(element)}
+            compatible = needle_types <= element_types or needle_types | element_types <= {int, float}
+    if not compatible:
+        msg = 'inline membership requires a compatible scalar member or a string key.'
+        raise GraphTypeCheckError(msg)
+    return LeafType(types=(bool,))
+
+
+def _membership_scalar(value: object) -> object:
+    value = _native(value)
+    if type(value) not in (int, float, str, bool, bytes, type(None)):
+        msg = 'inline membership requires plain scalar values.'
+        raise GraphRuntimeError(msg)
+    if type(value) is float and not math.isfinite(value):
+        msg = 'inline membership requires finite floats.'
+        raise GraphRuntimeError(msg)
+    return value
+
+
+def _membership(values: tuple[object, ...]) -> bool:
+    value, container = values
+    if type(container) is range:
+        return _int(value) in container
+    collection = _collection(container)
+    if isinstance(collection, (str, dict, DataDict)):
+        return _text(value) in collection
+    needle = _membership_scalar(value)
+    for item in collection:
+        member = _membership_scalar(item)
+        same_category = type(needle) is type(member) or {type(needle), type(member)} <= {int, float}
+        if same_category and needle == member:
+            return True
+    return False
+
+
 _OPERATIONS = {
     'len': Operation(_len_type, _length, builtin=len),
     'abs': Operation(_abs_type, lambda args: abs(_int(args[0])), builtin=abs),
@@ -318,6 +422,9 @@ _OPERATIONS = {
     'dict_display': Operation(_dict_display_type, _dict_display, aliases='all'),
     'range': Operation(_range_type, _range, builtin=range),
     'items': Operation(_items_type, _items, aliases='receiver'),
+    'scalar_value': Operation(_value_type, _value),
+    'enum_test': Operation(_enum_test_type, _enum_test),
+    'membership': Operation(_membership_type, _membership),
 }
 
 
@@ -334,6 +441,15 @@ def method_operation(receiver: ValueType, method: str) -> str | None:
     if not isinstance(receiver, LeafType) or not receiver.types:
         return None
     operations = {_METHOD_OPERATIONS.get((kind, method)) for kind in receiver.types}
+    return next(iter(operations)) if len(operations) == 1 else None
+
+
+_PROJECTIONS: dict[tuple[type, str], str] = {(kind, 'value'): 'scalar_value' for kind in _NODE_SCALARS}
+
+
+def projection_operation(receiver: LeafType, attribute: str) -> str | None:
+    """Resolve an allowlisted data-node property without arbitrary descriptors."""
+    operations = {_PROJECTIONS.get((kind, attribute)) for kind in receiver.types or ()}
     return next(iter(operations)) if len(operations) == 1 else None
 
 

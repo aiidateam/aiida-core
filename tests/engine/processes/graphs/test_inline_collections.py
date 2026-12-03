@@ -12,6 +12,7 @@ import json
 
 import pytest
 
+from aiida import orm
 from aiida.common.exceptions import GraphLanguageError, GraphRuntimeError, GraphTypeCheckError
 from aiida.engine import _checkpoint_pickle, run_get_node
 from aiida.engine.processes.graphs.ir import GraphIR
@@ -19,6 +20,7 @@ from aiida.engine.processes.graphs.lowering import GraphHandle
 from aiida.engine.processes.graphs.run import GraphRun
 from aiida.engine.processes.persistence import CheckpointPayload
 from tests.engine.processes.graphs.programs import calls, inline_collections
+from tests.engine.processes.graphs.programs.results import DivisionErrors, InputErrors
 
 pytestmark = pytest.mark.presto
 
@@ -32,6 +34,7 @@ pytestmark = pytest.mark.presto
         (inline_collections.mapped, {'values': [-1, 2, 3], 'factor': 3}, 17),
         (inline_collections.rebuilt, {'mapping': {'X': 2, 'Y': 9}}, 5),
         (inline_collections.ranged, {'size': 4}, 14),
+        (inline_collections.member_test, {'values': [1, 2], 'value': 2}, True),
     ],
 )
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -52,6 +55,7 @@ def test_collection_expressions(declaration: GraphHandle, given: dict[str, objec
         (inline_collections.wrong_index, 'integer index'),
         (inline_collections.bad_builtin, 'requires a non-nullable integer'),
         (inline_collections.non_boolean_filter, 'require non-nullable bool'),
+        (inline_collections.wrong_member, 'compatible scalar member'),
         (inline_collections.shadowed_len, 'both a wire and a declaration'),
     ],
 )
@@ -106,3 +110,35 @@ def test_comprehension_result_survives_checkpoint() -> None:
     restored = GraphRun.from_dict(template, given, saved)
     assert restored.passed['inline']['result'] == [6, 9]
     assert restored.step().starts == []
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_registered_scalar_projection() -> None:
+    """A literal binding and scalar node projection both feed the consumer."""
+    declaration = inline_collections.scalar_node
+    template = declaration.build()
+    assert GraphIR.from_dict(json.loads(json.dumps(template.to_dict()))) == template
+    outputs, _ = run_get_node(declaration, value=orm.Int(4))
+    assert outputs['result'].value == 5
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_enum_member_in_expression() -> None:
+    """Equivalent stored enum members match without relying on node identity."""
+    declaration = inline_collections.enum_match
+    template = declaration.build()
+    assert GraphIR.from_dict(json.loads(json.dumps(template.to_dict()))) == template
+    positive, _ = run_get_node(declaration, value=orm.EnumData(member=DivisionErrors.ZERO_DENOMINATOR))
+    negative, _ = run_get_node(declaration, value=orm.EnumData(member=next(iter(InputErrors))))
+    assert positive['result'].value is True
+    assert negative['result'].value is False
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_element_type_through_graph_boundary() -> None:
+    """An outer graph can read the typed member of a subgraph's result."""
+    declaration = inline_collections.graph_collection
+    template = declaration.build()
+    assert GraphIR.from_dict(json.loads(json.dumps(template.to_dict()))) == template
+    outputs, _ = run_get_node(declaration, values=[9])
+    assert outputs['result'].value == 10

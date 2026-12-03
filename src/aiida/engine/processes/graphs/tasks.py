@@ -33,9 +33,11 @@ from aiida.engine.processes.graphs.results import Err, Ok, Result, _error_contra
 from aiida.engine.processes.graphs.shapes import (
     LeafShape,
     NamespaceShape,
+    Shape,
     _expanded_annotation,
     _forward_marker,
     _is_type_var,
+    shape_for_annotation,
 )
 from aiida.engine.processes.port_model import (
     _as_port_model,
@@ -385,10 +387,15 @@ class FunctionTaskHandle(t.Generic[P, R]):
         typevar_inputs: TypevarPositions | None = None,
         typevar_output: t.Any | None = None,
         exit_codes: Mapping[str, ExitCode] | None = None,
+        output_elements: tuple[tuple[str, Shape], ...] = (),
     ) -> None:
         self._function: ProcessFunctionType[P, R, TaskNode] = function
         self._task_spec: TaskIR = TaskIR.from_process(
-            function, typevar_inputs=typevar_inputs, typevar_output=typevar_output, exit_codes=exit_codes
+            function,
+            typevar_inputs=typevar_inputs,
+            typevar_output=typevar_output,
+            exit_codes=exit_codes,
+            output_elements=output_elements,
         )
         # Copy name and docstring, not the function state: the handle owns its task spec.
         functools.update_wrapper(self, function, updated=())
@@ -661,6 +668,27 @@ def _check_task_contract(
         raise GraphTypeCheckError(msg)
 
 
+def _output_elements(annotation: object, name: str) -> tuple[tuple[str, Shape], ...]:
+    """Extract member contracts at task declaration time, not when a wire is read."""
+    if is_typeddict(annotation):
+        return tuple(
+            element
+            for key, field in t.get_type_hints(t.cast(type, annotation), include_extras=True).items()
+            for element in _output_elements(field, f'{name}.{key}' if name else key)
+        )
+    shape = shape_for_annotation(annotation)
+
+    def walk(node: Shape, path: str) -> t.Iterator[tuple[str, Shape]]:
+        if isinstance(node, LeafShape):
+            if node.element is not None:
+                yield path or Process.SINGLE_OUTPUT_LINKNAME, node.element
+        else:
+            for key, field in node.fields:
+                yield from walk(field, f'{path}.{key}' if path else key)
+
+    return tuple(walk(shape, name))
+
+
 def _build_task(
     function: type[CalcJob] | type[WorkChain] | Callable[P, R],
     *,
@@ -683,7 +711,13 @@ def _build_task(
     assert not inspect.isclass(function)
     decorated = process_function(node_class=TaskNode, base_class=TaskProcess)(function)
     typevar_inputs, typevar_output = _typevar_positions(function)
-    _, exit_codes = _result_contract(t.get_type_hints(function, include_extras=True).get('return'))
+    returned = t.get_type_hints(function, include_extras=True).get('return')
+    success, exit_codes = _result_contract(returned)
+    elements = _output_elements(success, 'value' if t.get_origin(returned) is Result else '')
     return FunctionTaskHandle(
-        decorated, typevar_inputs=typevar_inputs, typevar_output=typevar_output, exit_codes=exit_codes
+        decorated,
+        typevar_inputs=typevar_inputs,
+        typevar_output=typevar_output,
+        exit_codes=exit_codes,
+        output_elements=elements,
     )

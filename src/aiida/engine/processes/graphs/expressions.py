@@ -541,6 +541,11 @@ def infer_unary_type(operation: UnaryOperator, operand: ValueType) -> LeafType:
 
 def infer_comparison_type(operation: ComparisonOperator, left: ValueType, right: ValueType) -> LeafType:
     """Check comparison operand categories and derive the boolean result type."""
+    if operation in (ComparisonOperator.IS, ComparisonOperator.IS_NOT):
+        if isinstance(left, LeafType) and isinstance(right, LeafType) and (type(None),) in (left.types, right.types):
+            return LeafType(types=(bool,))
+        msg = 'inline `is` comparisons only support `None`.'
+        raise GraphTypeCheckError(msg)
     left_kinds, right_kinds = _native_alternatives(left), _native_alternatives(right)
     if operation in (ComparisonOperator.LT, ComparisonOperator.LTE, ComparisonOperator.GT, ComparisonOperator.GTE):
         for kinds in (left_kinds, right_kinds):
@@ -559,11 +564,6 @@ def infer_comparison_type(operation: ComparisonOperator, left: ValueType, right:
             return LeafType(types=(bool,))
         msg = 'inline equality requires two numeric, two bool, or two string operands.'
         raise GraphTypeCheckError(msg)
-    if operation in (ComparisonOperator.IS, ComparisonOperator.IS_NOT):
-        if set(left_kinds) != {type(None)} and set(right_kinds) != {type(None)}:
-            msg = 'inline `is` comparisons only support `None`.'
-            raise GraphTypeCheckError(msg)
-        return LeafType(types=(bool,))
     assert_never(operation)
 
 

@@ -41,6 +41,7 @@ from aiida.engine.processes.graphs.expressions import (
     Comparison,
     ComparisonChain,
     ComparisonOperator,
+    Comprehension,
     Conditional,
     FormatValue,
     InlineType,
@@ -56,6 +57,7 @@ from aiida.engine.processes.graphs.expressions import (
     bind_member_arguments,
     check_format_type,
     check_member_argument_types,
+    comprehension_result,
     infer_arithmetic_type,
     infer_comparison_type,
     infer_conditional_type,
@@ -80,7 +82,12 @@ from aiida.engine.processes.graphs.ir import (
     TaskIR,
 )
 from aiida.engine.processes.graphs.process import GraphProcess
-from aiida.engine.processes.graphs.python_operations import builtin_operation, operation_spec
+from aiida.engine.processes.graphs.python_operations import (
+    builtin_operation,
+    iteration_types,
+    method_operation,
+    operation_spec,
+)
 from aiida.engine.processes.graphs.shapes import (
     Forward,
     LeafPortDeclaration,
@@ -124,7 +131,7 @@ _VALUE_REJECTIONS: dict[tuple[type[ast.expr], ...], str] = {
         'each input wires by name, so spreading a sequence hides which is which; '
         + 'cannot unpack here; list each input by name instead'
     ),
-    (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp): (
+    (ast.SetComp, ast.GeneratorExp): (
         'scatter over runtime data has no fixed list of call sites; write out one call per value instead'
     ),
     (ast.Lambda,): 'anonymous functions carry no importable declaration; write a task instead',
@@ -317,7 +324,7 @@ class _LoweringState:
     input_shapes: dict[str, PortDeclaration] = field(default_factory=dict)
     names: dict[str, _Reference] = field(default_factory=dict)
     used: Counter[str] = field(default_factory=Counter)
-
+    locals: Mapping[str, _Operand] = field(default_factory=dict)
     deferred: ast.expr | None = None
 
     @property
@@ -1190,8 +1197,26 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
 
 def _walk_region(statements: list[ast.stmt]) -> Iterator[ast.AST]:
     """Yield every node of each region statement, in order."""
+
+    def walk(node: ast.AST, local: frozenset[str]) -> Iterator[ast.AST]:
+        if isinstance(node, ast.Name) and node.id in local:
+            return
+        yield node
+        if isinstance(node, (ast.ListComp, ast.DictComp)):
+            for generator in node.generators:
+                yield from walk(generator.iter, local)
+                local = local.union(part.id for part in ast.walk(generator.target) if isinstance(part, ast.Name))
+                for condition in generator.ifs:
+                    yield from walk(condition, local)
+            members = (node.elt,) if isinstance(node, ast.ListComp) else (node.key, node.value)
+            for member in members:
+                yield from walk(member, local)
+        else:
+            for child in ast.iter_child_nodes(node):
+                yield from walk(child, local)
+
     for stmt in statements:
-        yield from ast.walk(stmt)
+        yield from walk(stmt, frozenset())
 
 
 def _assigned_names(statements: list[ast.stmt]) -> set[str]:
@@ -1863,12 +1888,13 @@ def _lower_call_expression(state: _LoweringState, inputs: _ExpressionInputs, sou
     target = source.func
     scope = state.definition.function.__globals__
     candidate: object = None
-    if isinstance(target, ast.Name) and target.id not in state.names:
+    if isinstance(target, ast.Name) and target.id not in state.names and target.id not in state.locals:
         candidate = scope.get(target.id, getattr(builtins, target.id, None))
     elif (
         isinstance(target, ast.Attribute)
         and isinstance(target.value, ast.Name)
         and target.value.id not in state.names
+        and target.value.id not in state.locals
         and scope.get(target.value.id) is builtins
     ):
         candidate = getattr(builtins, target.attr, None)
@@ -1888,12 +1914,14 @@ def _lower_call_expression(state: _LoweringState, inputs: _ExpressionInputs, sou
             isinstance(parent, ast.Name)
             and parent.id == 'int'
             and parent.id not in state.names
+            and parent.id not in state.locals
             and state.definition.function.__globals__.get(parent.id, int) is int
         ):
             return _lower_member_call(state, inputs, source, source.func, on_int_type=True)
         split = _split_dotted(source)
         if split is None or (
-            split[0] in state.names and not inspect.ismodule(state.definition.function.__globals__.get(split[0]))
+            split[0] in state.locals
+            or (split[0] in state.names and not inspect.ismodule(state.definition.function.__globals__.get(split[0])))
         ):
             return _lower_member_call(state, inputs, source, source.func)
     return _lower_process_call(state, source)
@@ -1912,6 +1940,16 @@ def _lower_member_call(
         receiver = None if on_int_type else _lower_operand(state, inputs, target.value)
     except GraphTypeCheckError as exception:
         _reject(state, node=target, reason=str(exception))
+    if receiver is not None and (operation := method_operation(receiver.value_type, target.attr)) is not None:
+        if source.keywords or any(isinstance(item, ast.Starred) for item in source.args):
+            _reject(
+                state, node=source, reason='method calls in graph expressions require explicit positional arguments'
+            )
+        try:
+            return _application(operation, (receiver, *(_lower_operand(state, inputs, item) for item in source.args)))
+        except GraphTypeCheckError as exception:
+            _reject(state, node=source, reason=str(exception))
+
     try:
         receiver_type = InlineType.INT if receiver is None else member_receiver_type(receiver.value_type)
     except GraphTypeCheckError as exception:
@@ -2020,6 +2058,8 @@ def _lower_expression(
                 _reject(state, node=expression, reason=msg)
         return _lower_python_operator(state, inputs, expression)
     if isinstance(expression, ast.Name):
+        if expression.id in state.locals:
+            return state.locals[expression.id]
         if expression.id not in state.names:
             msg = (
                 'names only exist after a call or an input introduces them; '
@@ -2034,6 +2074,8 @@ def _lower_expression(
         return _lower_subscript(state, inputs, expression, allow_call=allow_call)
     if isinstance(expression, (ast.List, ast.Dict)):
         return _lower_display(state, inputs, expression, allow_call=allow_call)
+    if isinstance(expression, (ast.ListComp, ast.DictComp)):
+        return _lower_comprehension(state, inputs, expression)
     if isinstance(expression, ast.Constant):
         try:
             value = ast.literal_eval(expression)
@@ -2057,6 +2099,55 @@ def _unsupported_reason(expression: ast.expr) -> str:
         if isinstance(expression, kinds):
             return guidance
     return 'put this calculation in a task instead'
+
+
+def _lower_comprehension(
+    state: _LoweringState, inputs: _ExpressionInputs, source: ast.ListComp | ast.DictComp
+) -> _Operand:
+    inputs.step_name(state)
+    if len(source.generators) != 1 or source.generators[0].is_async:
+        _reject(state, node=source, reason='comprehensions support one synchronous iteration source')
+    generator = source.generators[0]
+    target = generator.target
+    targets = target.elts if isinstance(target, ast.Tuple) else [target]
+    if not all(isinstance(item, ast.Name) for item in targets):
+        _reject(state, node=target, reason='comprehension targets must be plain names')
+    names = [item.id for item in targets if isinstance(item, ast.Name)]
+    try:
+        iterable = _lower_operand(state, inputs, generator.iter)
+        types = iteration_types(iterable.value_type)
+    except GraphTypeCheckError as exception:
+        _reject(state, node=generator.iter, reason=str(exception))
+    if len(types) != len(names) or len(set(names)) != len(names):
+        _reject(state, node=target, reason='comprehension targets must match the iteration member shape')
+    slots = tuple(f'local_{source.lineno}_{source.col_offset}_{index}' for index in range(len(names)))
+    bindings = {
+        name: _Operand(Reference(path=slot), kind) for name, slot, kind in zip(names, slots, types, strict=True)
+    }
+    local = replace(state, locals={**state.locals, **bindings})
+
+    def pure(node: ast.expr) -> _Operand:
+        return _lower_operand(replace(local, deferred=local.deferred or node), inputs, node)
+
+    try:
+        filters = tuple(pure(item) for item in generator.ifs)
+        key = pure(source.key) if isinstance(source, ast.DictComp) else None
+        value = pure(source.elt if isinstance(source, ast.ListComp) else source.value)
+        for predicate in filters:
+            infer_not_type(predicate.value_type)
+        value_type = comprehension_result(value.value_type, None if key is None else key.value_type)
+    except GraphTypeCheckError as exception:
+        _reject(state, node=source, reason=str(exception))
+    return _Operand(
+        Comprehension(
+            source=iterable.expression,
+            slots=slots,
+            filters=tuple(predicate.expression for predicate in filters),
+            key=None if key is None else key.expression,
+            value=value.expression,
+        ),
+        value_type,
+    )
 
 
 def _lower_display(

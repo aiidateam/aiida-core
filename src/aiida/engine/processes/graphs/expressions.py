@@ -27,6 +27,7 @@ from typing_extensions import assert_never
 
 from aiida.common.exceptions import GraphRuntimeError, GraphTypeCheckError
 from aiida.engine.processes.graphs.inputs import _at
+from aiida.engine.processes.graphs.python_operations import execute_operation, operation_spec
 from aiida.engine.processes.graphs.shapes import LeafType, NamespaceType, ValueType, value_type_at
 from aiida.orm.nodes.data.bool import Bool
 from aiida.orm.nodes.data.float import Float
@@ -185,6 +186,14 @@ INT_PROPERTIES: t.Final = frozenset({'denominator', 'imag', 'numerator', 'real'}
 
 
 @dataclass(frozen=True, kw_only=True)
+class Application:
+    """An eager operation keyed by a registered identifier."""
+
+    name: str
+    operands: tuple[ValueExpr, ...]
+
+
+@dataclass(frozen=True, kw_only=True)
 class FormatValue:
     """Format one scalar without arbitrary format dispatch."""
 
@@ -240,6 +249,7 @@ ValueExpr: t.TypeAlias = (
     | NotOperation
     | BooleanOperation
     | Conditional
+    | Application
     | FormatValue
     | MemberCall
     | MemberAccess
@@ -653,6 +663,10 @@ def infer_expression(expression: ValueExpr, scope: NamespaceType) -> LeafType:
         arguments = {name: infer_expression(argument, scope) for name, argument in expression.arguments.items()}
         check_member_argument_types(expression.receiver_type, expression.member, arguments)
         return expression.value_type
+    if isinstance(expression, Application):
+        return operation_spec(expression.name).infer(
+            tuple(infer_expression(item, scope) for item in expression.operands)
+        )
     if isinstance(expression, FormatValue):
         check_format_type(expression.spec, infer_expression(expression.operand, scope))
         return expression.value_type
@@ -721,6 +735,12 @@ def dump_expression(expression: ValueExpr) -> dict[str, object]:
             'member': expression.member,
             'receiver': None if expression.receiver is None else dump_expression(expression.receiver),
             'arguments': {name: dump_expression(value) for name, value in expression.arguments.items()},
+        }
+    if isinstance(expression, Application):
+        return {
+            'kind': 'application',
+            'name': expression.name,
+            'operands': [dump_expression(item) for item in expression.operands],
         }
     if isinstance(expression, FormatValue):
         return {'kind': 'format', 'operand': dump_expression(expression.operand), 'spec': expression.spec}
@@ -816,6 +836,13 @@ def load_expression(data: object) -> ValueExpr:
                     receiver=None if receiver is None else load_expression(receiver),
                     arguments={key: load_expression(value) for key, value in arguments.items()},
                 )
+        if (
+            data.get('kind') == 'application'
+            and isinstance(application := data.get('name'), str)
+            and isinstance(arguments := data.get('operands'), list)
+        ):
+            operation_spec(application)
+            return Application(name=application, operands=tuple(load_expression(item) for item in arguments))
         if data.get('kind') == 'format' and isinstance(spec := data.get('spec'), str) and 'operand' in data:
             return FormatValue(operand=load_expression(data['operand']), spec=spec)
         if data.get('kind') == 'int_property' and 'receiver' in data:
@@ -915,6 +942,10 @@ def evaluate_expression(expression: ValueExpr, scope: Mapping[str, object]) -> o
         except (OverflowError, ValueError) as exception:
             msg = f'member `{expression.receiver_type.value}.{expression.member}` failed: {exception}'
             raise GraphRuntimeError(msg) from exception
+    if isinstance(expression, Application):
+        return execute_operation(
+            expression.name, tuple(evaluate_expression(item, scope) for item in expression.operands)
+        )
     if isinstance(expression, FormatValue):
         value = evaluate_expression(expression.operand, scope)
         kind = _SCALAR_TYPES.get(type(value), type(value))

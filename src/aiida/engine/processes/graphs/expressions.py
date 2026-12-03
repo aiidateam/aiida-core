@@ -431,7 +431,7 @@ def _check_stored_member_arguments(expression: MemberCall) -> None:
     parameters = list(spec.signature.parameters.values())
     if not spec.on_type:
         parameters = parameters[1:]
-    positional: list = []
+    positional: list[ValueExpr] = []
     keyword: dict[str, ValueExpr] = {}
     for parameter in parameters:
         if parameter.name in expression.arguments:

@@ -57,7 +57,7 @@ def declared_input_mutability(ports: PortNamespace) -> dict[str, BindingMutabili
 
 
 def set_binding_mutability(inputs: dict[str, BindingMutability], path: str, mutability: BindingMutability) -> None:
-    """Wire one descendant without changing permissions for its siblings."""
+    """Set permissions for one descendant without changing its siblings."""
     *parents, leaf = path.split('.')
     for name in parents:
         child = select_mutability(inputs, name)

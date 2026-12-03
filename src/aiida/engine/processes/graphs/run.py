@@ -113,7 +113,7 @@ def _regroup_returned_outputs(body: GraphIR, returned: dict[str, t.Any]) -> dict
     """Regroup nested loop outputs from their flat iteration link labels.
 
     A finished iteration stores nested outputs under separator-joined
-    labels (`pair__sum`), but the next iteration wires whole namespaces.
+    labels (`pair__sum`), but the next iteration receives whole namespaces.
     Without regrouping, the carried name keeps its initial value and a
     second iteration reuses stale namespace state.
     """
@@ -543,7 +543,7 @@ class GraphRun:
         )
 
     def _bindings_for(self, task: GraphStep) -> tuple[dict[str, t.Any], dict[str, BindingMutability]]:
-        """Wire values and their permissions into the declared task inputs."""
+        """Resolve declared task inputs and their permissions from value dependencies."""
 
         # Namespace dictionaries are mutable during wiring; never mutate the saved declaration.
         def copy(value: t.Any) -> t.Any:

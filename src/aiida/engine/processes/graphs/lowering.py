@@ -316,7 +316,7 @@ class _ExpressionInputs:
 
 @dataclass
 class _LoweringState:
-    """The steps, wiring, and references collected while lowering one graph body."""
+    """The steps, dependencies, and references collected while lowering one graph body."""
 
     definition: _SourceDefinition
     stack: tuple[str, ...]
@@ -389,9 +389,9 @@ def task(
 ) -> t.Any:
     """Register an importable task with static ports and fixed graph inputs.
 
-    Accepts a task function, a `CalcJob` subclass, or a `WorkChain` subclass; task inputs
-    wire task outputs and graph inputs alike. `CalcJob` tasks read their metadata from the
-    launch inputs instead.
+    Accepts a task function, a `CalcJob` subclass, or a `WorkChain` subclass.
+    Task inputs can come from graph inputs or earlier task outputs.
+    `CalcJob` tasks read their metadata from the launch inputs instead.
 
     :param function: the function, `CalcJob` subclass, or `WorkChain` subclass to decorate.
     :param inputs: names and node types inside dynamic input namespaces of a process class,
@@ -909,7 +909,7 @@ def _rekey_alias(arm: _Arm, port: str) -> _Arm:
 
 
 def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
-    """Lower an if statement to a branch control task, returning the exposed wire."""
+    """Lower an if statement to a branch step and return a reference to its output."""
     _check_branch_shape(state, statement=statement)
     test: ast.expr = statement.test
     if isinstance(test, ast.Call):
@@ -979,7 +979,7 @@ def _attribute_path(node: ast.expr) -> tuple[ast.expr, list[str]]:
 
 
 def _match_none_test(test: ast.expr) -> tuple[ast.expr, t.Literal['is_none', 'is_not_none']] | None:
-    """Split `wire is None` into its wire and test kind, or return `None`."""
+    """Split a `None` identity test into the tested expression and test kind, or return `None`."""
     compared = _identity_compare(test)
     if compared is None:
         return None
@@ -993,11 +993,11 @@ def _match_none_test(test: ast.expr) -> tuple[ast.expr, t.Literal['is_none', 'is
 def _match_member_test(
     state: _LoweringState, test: ast.expr
 ) -> tuple[ast.expr, t.Literal['is_member', 'is_not_member'], tuple[str, str]] | None:
-    """Lower `wire is Enum.MEMBER` to a member test, or reject an unknown member.
+    """Recognize an enum identity test, or reject an unknown member.
 
-    The first side resolving to an enum member wins; the other side is the
-    wire, checked as usual when it is lowered. A wire tested against an
-    unknown name reports the missing member instead of a generic rejection.
+    The first side resolving to an enum member identifies the test; the other side
+    is checked when lowered. A comparison against an unknown name reports the
+    missing member instead of a generic rejection.
     """
     compared = _identity_compare(test)
     if compared is None:
@@ -1013,7 +1013,7 @@ def _match_member_test(
 
 
 def _reject_unknown_member(state: _LoweringState, left: ast.expr, right: ast.expr) -> None:
-    """Reject a wire compared against a name that is no declared enum member."""
+    """Reject a comparison of a bound name against an unknown enum member."""
     for value, other in ((left, right), (right, left)):
         reason = _unknown_member(state, other) if _compares_wire_to_name(state, value, other) else None
         if reason is not None:
@@ -1025,7 +1025,7 @@ def _reject_unknown_member(state: _LoweringState, left: ast.expr, right: ast.exp
 
 
 def _compares_wire_to_name(state: _LoweringState, value: ast.expr, other: ast.expr) -> bool:
-    """Return whether one side is a known wire and the other a plain or dotted name."""
+    """Return whether one side is a bound name and the other a plain or dotted name."""
     return isinstance(value, ast.Name) and value.id in state.names and isinstance(other, (ast.Name, ast.Attribute))
 
 
@@ -1048,7 +1048,7 @@ def _enum_base(state: _LoweringState, node: ast.Attribute) -> type | None:
 
 
 def _known_name(state: _LoweringState, node: ast.expr) -> bool:
-    """Return whether a name or dotted path starts from a known wire or module."""
+    """Return whether a name or dotted path starts from a known binding or global."""
     base, _ = _attribute_path(node)
     if not isinstance(base, ast.Name):
         return True
@@ -1109,7 +1109,7 @@ def _check_arms_agree(state: _LoweringState, statement: ast.If, first: _Arm, sec
 def _wire_branch_inputs(
     state: _LoweringState, instance: str, first: _Arm, second: _Arm, test: ast.expr
 ) -> dict[str, _CapturedValue]:
-    """Wire the condition and the region inputs into a branch step."""
+    """Supply the branch condition and add dependencies for region inputs."""
     given: dict[str, _CapturedValue] = {}
     _wire(state, instance=instance, port=_CONDITION_PORT, value=_lower_value(state, test), given=given)
     read = first.child.input_shapes.keys() | second.child.input_shapes.keys()
@@ -1245,8 +1245,8 @@ def _member_test_skips(state: _LoweringState, statements: list[ast.stmt]) -> set
     """Return the identities of names in a member-test position.
 
     A compared enum member resolves when the graph is built and never
-    travels as a region input, so collection skips it; the wire side
-    still collects as usual. An unknown compared name skips too, so the
+    travels as a region input, so collection skips it; the tested expression
+    is collected as usual. An unknown compared name skips too, so the
     member matcher reports the spelling instead of a generic rejection.
     """
     skipped: set[int] = set()
@@ -1559,7 +1559,7 @@ def _spread_keywords(
     inputs: PortNamespaceDeclaration,
     keywords: list[ast.keyword],
 ) -> list[ast.keyword]:
-    """Expand `**bundle` against the target contract; every field must resolve exactly once."""
+    """Expand `**bundle` against the target contract, resolving each field exactly once."""
     explicit = {keyword.arg for keyword in keywords if keyword.arg is not None}
     spread_at: dict[str, str] = {}
     expanded: list[ast.keyword] = []

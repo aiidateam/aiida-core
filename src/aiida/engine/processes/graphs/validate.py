@@ -324,10 +324,10 @@ def _check_namespaces(source: PortNamespace, target: PortNamespace, context: str
 
 
 def _accepts_condition(task: GraphStep, port: str) -> bool:
-    """Return whether a branch wires its synthetic condition outside declared inputs.
+    """Return whether the port is the branch's synthetic condition input.
 
-    Graph-input-wired conditions bypass lowering-time type checks (the input's declared
-    type is trusted); the runtime `_holds` check still rejects non-`bool`/`Bool` values loudly.
+    Conditions supplied by graph inputs bypass lowering-time type checks because the input's
+    declared type is trusted. The runtime `_holds` check still rejects non-`bool`/`Bool` values.
     """
     return isinstance(task, BranchControl) and port == task.condition_port
 

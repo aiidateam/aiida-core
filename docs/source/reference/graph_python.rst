@@ -50,7 +50,7 @@ Supported syntax
      - List and dict comprehensions with one synchronous iteration clause and optional boolean filters.
        Iterate over a typed list, the keys or ``items()`` of a typed mapping, or a ``range()``.
        The source may yield up to 100,000 entries; each target is a local name, or a pair of names for ``items()``.
-       Filters and result expressions can read existing wires but cannot call tasks or subgraphs.
+       Filters and result expressions can read graph inputs and previously bound names but cannot call tasks or subgraphs.
    * - F-strings
      - Interpolation of non-nullable integers, finite floats, booleans, and strings.
        The literal format specifier may be empty, ``s`` for strings, ``d`` for integers, or ``.0f`` through ``.12f`` for numbers.

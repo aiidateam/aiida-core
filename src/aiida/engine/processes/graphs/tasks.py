@@ -510,7 +510,7 @@ class CalcJobTaskHandle:
 
 
 class WorkChainTaskHandle:
-    """A `WorkChain` subclass carrying its graph declaration, wired on graph inputs only."""
+    """A `WorkChain` subclass paired with its graph port declaration."""
 
     is_process_function: t.ClassVar[bool] = False
 
@@ -655,7 +655,7 @@ def _check_task_contract(
 
 
 def _output_elements(annotation: object, name: str) -> tuple[tuple[str, PortDeclaration], ...]:
-    """Extract member contracts at task declaration time, not when a wire is read."""
+    """Extract member contracts at task declaration time, not when a bound value is read."""
     if is_typeddict(annotation):
         return tuple(
             element

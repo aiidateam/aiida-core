@@ -146,7 +146,7 @@ The ``task`` decorator accepts three kinds of objects:
 * **CalcJob**, ``add_calc = task(MyCalcJob)``: places a ``CalcJob`` subclass in the graph.
 * **WorkChain**, ``add_chain = task(MyWorkChain)``: places a ``WorkChain`` subclass in the graph.
 
-Each call site uses a task in the graph, with its own input wiring and a fixed set of outputs.
+Each call site places a task step in the graph with its own input bindings and a fixed set of outputs.
 When the call site executes, it runs the task as a child process of the graph.
 A work chain keeps its own outline and child processes, so it appears in the provenance as a workflow nested under the graph.
 Task and graph names become link labels in the provenance graph, so they must consist of alphanumerics and underscores and must not start or end with an underscore.
@@ -179,9 +179,8 @@ Every ``CalcJob`` call site needs an entry. A missing entry fails the launch wit
 Nested graphs receive the same ``task_metadata``, keyed by their inner call site names, so give call sites with different options distinct names.
 Standard ``metadata`` such as ``label`` applies to the graph process itself.
 
-Static optional inputs, such as a restart folder, need no declaration: wire `None`
-and the input stays out of the launch; wire a node and it arrives. Unwired
-optional inputs were already left out; `None` now means the same.
+Static optional inputs, such as a restart folder, need no declaration.
+Omit the argument or pass ``None`` to leave the input out of the launch, or pass a node to supply it.
 
 .. _topics:workflows:graphs:dynamic_namespaces:
 
@@ -265,7 +264,7 @@ Each field must match an input of the called task or graph, and each port is giv
     def spread(bundle: AddBundle) -> int:
         return add(**bundle)
 
-To pass a subset of fields or replace one, wire the ports one by one, such as ``add(x=1, y=bundle.y)``.
+To pass a subset of fields or replace one, pass the arguments individually, as in ``add(x=1, y=bundle.y)``.
 
 ``Forward`` declares a namespace input with the same inputs as a task or graph, so a graph passes a whole input contract on without restating its ports.
 It is ``Annotated`` metadata, like ``PortField``; the marker declares the namespace, so the base type is ``Any``:
@@ -281,7 +280,7 @@ It is ``Annotated`` metadata, like ``PortField``; the marker declares the namesp
         result = multiply_add(**bundle)
         return add(x=result, y=1)
 
-``exclude`` leaves out ports that the graph wires itself; it takes one port name or a tuple of them, with dots for nested ports, such as ``exclude=('structure', 'pw.parameters')``.
+``exclude`` leaves out ports that the graph supplies itself; it takes one port name or a tuple of them, with dots for nested ports, such as ``exclude=('structure', 'pw.parameters')``.
 An alias reuses one declaration across graphs:
 
 .. code:: python
@@ -338,7 +337,7 @@ A nested ``dict`` declares nested outputs, and returning a whole namespace regro
 A leaf without a node, such as a ``None`` value for a nullable field, stays out of the emitted outputs.
 
 A ``TypeVar`` annotation, such as ``def scale(value: T, factor: T) -> T`` with ``T = TypeVar('T', int, float)``, accepts any of its constraints.
-When all values wired to ``T`` share one type, the output takes that type at this call.
+When all arguments for ports annotated with ``T`` share one type, the output takes that type at this call.
 
 .. _topics:workflows:graphs:declared_failures:
 
@@ -657,7 +656,7 @@ These are gaps in the current implementation, expected to be closed with further
 * **Coarse error handling:** an undeclared task failure fails the graph, see `Failures and restarts`_. Declared failures branch and retry in the graph, see :ref:`topics:workflows:graphs:retries`; reusable error handlers and partial reruns are not yet available.
 * **Stored provenance only:** graphs and their tasks always store their nodes; unstored runs and unstored intermediate nodes are not supported.
 * **No dry runs:** graph metadata rejects ``dry_run``.
-* **No monitors yet:** ``CalcJob`` monitor mappings cannot be wired yet, since dictionary syntax only fills fixed namespaces.
+* **No monitors yet:** Graphs cannot supply ``CalcJob`` monitor mappings yet, since dictionary syntax only fills fixed namespaces.
 * **Local function tasks:** a function task runs in the interpreter that runs the graph, on a daemon worker when submitted. Running it on a remote computer is not yet supported.
 * **Serial loops:** a ``while`` runs one iteration at a time. Running a task over each item of a collection in parallel requires container data types, which are in development.
 * **No per-iteration outputs:** a graph output holds one node, so a loop cannot return one result per iteration, such as the trajectory of each relaxation step. A task can copy the values into one list node, without links to the original nodes. Container data types, in development, will hold the original nodes in one output.

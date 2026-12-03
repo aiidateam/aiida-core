@@ -37,8 +37,8 @@ def to_mermaid(spec: GraphIR) -> str:
 
     Steps render flat with path-prefixed ids, so nested regions need no
     subgraph semantics: region inputs hang off their control task, and nested
-    outputs render one node per leaf. Literal task inputs leave no wiring
-    behind, so they do not render.
+    outputs render one node per leaf. Literal task inputs do not create
+    dependencies, so they do not render.
 
     :param spec: the graph template to draw.
     :return: the flowchart source, pasteable into issues, reviews, and docs.
@@ -56,7 +56,7 @@ def _emit_node(node: str, name: str, lines: list[str], seen: set[str]) -> None:
 
 
 def _render_body(spec: GraphIR, prefix: tuple[str, ...], lines: list[str], seen: set[str]) -> None:
-    """Draw one template level: inputs, steps, wiring, and nested bodies."""
+    """Draw one template level: inputs, steps, dependencies, and nested bodies."""
     for name in spec.input_names:
         _emit_node(_node_id(*prefix, 'in', name), name, lines, seen)
     for edge in spec.dependencies:

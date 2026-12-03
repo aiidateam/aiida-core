@@ -558,7 +558,7 @@ class Endpoint:
 
 @dataclass(frozen=True)
 class Dependency:
-    """A connection from a graph input or step to a task input port."""
+    """A value dependency from a graph input or step output to a task input port."""
 
     source: str | Source
     target: str
@@ -614,7 +614,7 @@ class GraphStep(abc.ABC):
     @property
     @abc.abstractmethod
     def output_type(self) -> NamespaceType:
-        """Describe the types of the named results available to graph wiring."""
+        """Describe the types of named results that can supply dependencies."""
 
     def to_dict(self) -> dict[str, t.Any]:
         """Return the step without its kind-specific declaration."""
@@ -838,7 +838,7 @@ class ExprStep(GraphStep):
     input_type: NamespaceType = field(default_factory=NamespaceType)
 
     def __post_init__(self) -> None:
-        """Reject invalid expressions before wiring the step into a graph."""
+        """Reject invalid expressions before adding the step to a graph."""
         _ = self._result_type
 
     @cached_property

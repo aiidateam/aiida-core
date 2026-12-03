@@ -86,8 +86,8 @@ The candidates column lists compatible directions that still need typing, evalua
      - Numeric ordering and equality, boolean equality, nullable ``is None`` tests, declared error-member tests, ``not``, short-circuit boolean ``and`` and ``or``, and conditional expressions.
      - Chained comparisons, typed membership, truth tests, and operand-returning boolean expressions with a checked result contract.
    * - Text
-     - String literals, wires, and mapping keys.
-     - Concatenation, selected string methods, and f-strings over native scalars with allowlisted format specs.
+     - String literals, wires, mapping keys, ``str.lower()`` and ``str.startswith(prefix)``.
+     - Concatenation and f-strings over native scalars with allowlisted format specs.
      - More formatting specs or conversions with defined native semantics.
    * - Literals and displays
      - Finite scalar and ``None`` literals, byte literals in inline expressions, and supported dict displays for port namespaces or literal mappings.
@@ -108,7 +108,8 @@ The candidates column lists compatible directions that still need typing, evalua
    * - Methods
      - Integer ``as_integer_ratio()``, ``bit_count()``, ``bit_length()``, ``conjugate()``, ``to_bytes()``, and ``int.from_bytes()``.
        ``is_integer()`` requires Python 3.12 or later.
-     - ``str.lower()``, ``str.startswith(prefix)``, and ``mapping.items()`` within a comprehension.
+       String ``lower()`` and ``startswith(prefix)``.
+     - ``mapping.items()`` within a comprehension.
      - Other methods with explicit contracts, such as ``dict.get()``.
 
 Unrestricted ``eval``, ``exec``, runtime imports, and user-defined dispatch cannot be lowered to a known graph.
@@ -135,14 +136,10 @@ The prototype surfaced several examples:
 Do not force every inline form into a call registry: ``and``, ``or``, and conditional expressions decide which operands run at all.
 They need explicit evaluation rules, unlike an ordinary scalar member call.
 
-Next slice: one inline string method
-------------------------------------
+Registered string methods
+-------------------------
 
-.. note::
-
-   This is a design target, not an example that runs on the current implementation.
-
-Allow one registered string operation between two tasks:
+A registered string operation can consume the output of a task and supply an input to another task:
 
 .. code-block:: python
 
@@ -163,14 +160,9 @@ Allow one registered string operation between two tasks:
    def check_label() -> bool:
        return is_ready(label=read_label().lower())
 
-Support ``str.lower()`` on non-nullable ``str`` operands, with no arguments and a native ``str`` result.
-Use the existing member-call expression and port contract; do not add a ``lower`` branch to the binder, loader, or evaluator.
-Other string methods, operators, f-strings, and new expression or checkpoint formats remain outside this slice, even though they are in the inventory.
-
-The slice is done when:
-
-* ``build()`` accepts the example and rejects an unknown name, invalid arguments, and a non-string or nullable receiver at the source expression.
-* The saved graph IR round-trips with the dependency on ``read_label``.
-* Normal execution runs only the two declared tasks, and the graph returns the node from ``is_ready`` rather than the native string.
-* Resuming with the inline string live at a checkpoint passes the same value to ``is_ready`` without rerunning ``read_label``.
-* Adding another registered string method would not require new name checks in the binder, serializer, or evaluator.
+``lower()`` takes no arguments and returns a native ``str``.
+``startswith(prefix)`` takes exactly one positional string and returns a native ``bool``; tuple prefixes, offsets and keyword arguments are not supported.
+The receiver and prefix must be declared non-nullable strings (native ``str`` or ``orm.Str``).
+Unsupported methods, argument syntax and declared types are rejected at build time.
+Only the declared tasks run as child processes, and the graph returns the output node from ``is_ready``.
+If an inline result is live at a checkpoint, resuming uses its saved native value without rerunning the producer.

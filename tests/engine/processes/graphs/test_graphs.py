@@ -58,13 +58,20 @@ pytestmark = pytest.mark.presto
 def _roundtrip(declaration: GraphHandle) -> GraphIR:
     """Rebuild one graph template the way a stored declaration node returns it.
 
-    The daemon persists the template in a `graph` `Dict` node and rebuilds it with
+    The daemon persists the template in a `graph` `TypedDict` node and rebuilds it with
     `from_dict` on restarts and loop continuations, so running from `build()` alone
     never exercises that path. The JSON step is the fidelity check: it rejects live
     objects a direct `from_dict(to_dict())` would silently accept but the database
     would mangle, such as tuples, sets, or non-string keys.
     """
     return GraphIR.from_dict(json.loads(json.dumps(declaration.build().to_dict())))
+
+
+def _declaration_node(spec: GraphIR) -> orm.TypedDict:
+    """Wrap a template in its persisted declaration node."""
+    from aiida.engine.processes.graphs.process import _graph_value_schema
+
+    return orm.TypedDict(spec.to_dict(), value_schema=_graph_value_schema())
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -675,11 +682,12 @@ def test_loop_iterations_share_one_body_node() -> None:
     assert outputs['result'].value == 0
     children: dict[str, ProcessNode] = node.base.links.get_outgoing(link_type=LinkType.CALL).nested()
     assert len(children) == 3
-    pks = {
-        child.base.links.get_incoming(link_type=LinkType.INPUT).get_node_by_label('graph').pk
+    declarations = [
+        child.base.links.get_incoming(link_type=LinkType.INPUT).get_node_by_label('graph')
         for child in children.values()
-    }
-    assert len(pks) == 1
+    ]
+    assert all(isinstance(declaration, orm.TypedDict) for declaration in declarations)
+    assert len({declaration.pk for declaration in declarations}) == 1
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -796,6 +804,13 @@ def test_identifierless_top_level_falls_back_to_class_name() -> None:
     _, node = run_get_node(GraphProcess, **GraphProcess._launch_inputs(spec, {'x': 2, 'y': 3}))
     assert node.is_finished_ok
     assert node.process_label == 'GraphProcess'
+    declaration = node.inputs.graph
+    assert isinstance(declaration, orm.TypedDict)
+    assert declaration.is_stored
+    assert declaration.get_dict() == spec.to_dict()
+    schema = declaration.get_schema()
+    graph_schema = schema.get('$defs', {}).get('GraphIRDict', schema)
+    assert 'version' in graph_schema['required']
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -888,13 +903,13 @@ def test_ordering_is_a_scheduler_dependency() -> None:
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_raw_graph_launch_uses_fixed_boundary_contract() -> None:
     outputs, node = run_get_node(
-        GraphProcess, graph=Dict(dict=call_programs.chain.build().to_dict()), graph_inputs={'x': 2, 'y': 3}
+        GraphProcess, graph=_declaration_node(call_programs.chain.build()), graph_inputs={'x': 2, 'y': 3}
     )
     assert node.is_finished_ok
     assert outputs['result'].value == 8
     assert isinstance(node, GraphNode)
     with pytest.raises(MissingRequiredInputsError, match='missing required graph inputs'):
-        GraphProcess(inputs={'graph': Dict(dict=call_programs.chain.build().to_dict()), 'graph_inputs': {'x': 2}})
+        GraphProcess(inputs={'graph': _declaration_node(call_programs.chain.build()), 'graph_inputs': {'x': 2}})
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -902,7 +917,8 @@ def test_checkpoint_preserves_boundary_node_and_runtime_values() -> None:
     from aiida.engine.persistence import AiidaCheckpointPersister
 
     original = Int(2)
-    process = GraphProcess(inputs=call_programs.chain.get_launch_inputs(x=original, y=3))
+    inputs = call_programs.chain.get_launch_inputs(x=original, y=3)
+    process = GraphProcess(inputs=inputs)
     restored = None
     try:
         assert process.inputs.graph_inputs.x == 2
@@ -1367,7 +1383,7 @@ def test_merge_task_metadata_rejects_non_mapping() -> None:
 def test_new_template_shapes_run_on_daemon(submit_and_await) -> None:
     """Solved generics with a loop arm survive template serialization."""
     spec = call_programs.daemon_proving.build()
-    node = submit_and_await(GraphProcess, graph=Dict(dict=spec.to_dict()), graph_inputs={'x': 2, 'flag': True})
+    node = submit_and_await(GraphProcess, graph=_declaration_node(spec), graph_inputs={'x': 2, 'flag': True})
     assert node.is_finished_ok
     assert node.outputs.result.value == 0
 
@@ -1393,7 +1409,7 @@ def test_graph_with_unimportable_executors_runs_on_daemon(submit_and_await) -> N
     spec = dataclasses.replace(
         spec, tasks=tuple(payload_task(task) for task in spec.tasks if isinstance(task, ProcessTask))
     )
-    node = submit_and_await(GraphProcess, graph=Dict(dict=spec.to_dict()), graph_inputs={'x': 2, 'y': 3}, timeout=120)
+    node = submit_and_await(GraphProcess, graph=_declaration_node(spec), graph_inputs={'x': 2, 'y': 3}, timeout=120)
     assert node.is_finished_ok
     assert node.outputs.result.value == 8
 

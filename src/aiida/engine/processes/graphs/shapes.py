@@ -17,9 +17,12 @@ import typing as t
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+import pydantic as pdt
+
 from aiida.common.exceptions import GraphLanguageError, GraphTypeCheckError
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.generic.ports import UNSPECIFIED
+from aiida.engine.processes.graphs._wire_types import LeafShapeDict, NamespaceShapeDict, ShapeDict
 from aiida.engine.processes.port_model import _fields_of, _namespace_value, _port_field, _without_marks
 from aiida.engine.processes.ports import _infer_runtime_types
 
@@ -51,6 +54,7 @@ class _ValueShape:
 class LeafShape(_ValueShape):
     """One value with optional valid types."""
 
+    KIND: t.ClassVar[t.Literal['leaf']] = 'leaf'
     types: tuple[type, ...] | None = None
     mutable: bool = False
 
@@ -59,6 +63,7 @@ class LeafShape(_ValueShape):
 class NamespaceShape(_ValueShape):
     """Fixed fields declared by a PortModel or a flat set of named output ports."""
 
+    KIND: t.ClassVar[t.Literal['namespace']] = 'namespace'
     fields: tuple[tuple[str, Shape], ...] = ()
 
     def select(self, name: str) -> Shape:
@@ -262,7 +267,7 @@ def namespace_shape_for(
     )
 
 
-def json_default(value: object) -> object:
+def json_default(value: object) -> pdt.JsonValue:
     """Copy finite JSON defaults, rejecting identities and executable values."""
     value = _namespace_value(value)
     if value is None or isinstance(value, (bool, int, str)):
@@ -277,25 +282,39 @@ def json_default(value: object) -> object:
     raise GraphTypeCheckError(msg)
 
 
-def dump_shape(shape: Shape, *, defaults: bool = True) -> dict[str, t.Any]:
+@t.overload
+def dump_shape(shape: LeafShape, *, defaults: bool = True) -> LeafShapeDict: ...
+
+
+@t.overload
+def dump_shape(shape: NamespaceShape, *, defaults: bool = True) -> NamespaceShapeDict: ...
+
+
+def dump_shape(shape: Shape, *, defaults: bool = True) -> ShapeDict:
     """Serialize a native value contract; no process-port properties are persisted."""
-    result: dict[str, t.Any] = {'required': shape.required, 'help': shape.help}
-    if defaults and shape.default is not UNSPECIFIED:
-        result['default'] = json_default(shape.default)
     if isinstance(shape, LeafShape):
-        result.update(
-            kind='leaf',
-            types=None
+        leaf: LeafShapeDict = {
+            'required': shape.required,
+            'help': shape.help,
+            'kind': shape.KIND,
+            'types': None
             if shape.types is None
             else [None if kind is type(None) else get_object_loader().identify_object(kind) for kind in shape.types],
-        )
+        }
+        if defaults and shape.default is not UNSPECIFIED:
+            leaf['default'] = json_default(shape.default)
         if shape.mutable:
-            result['mutable'] = True
-    elif isinstance(shape, NamespaceShape):
-        result.update(
-            kind='namespace', fields={name: dump_shape(field, defaults=defaults) for name, field in shape.fields}
-        )
-    return result
+            leaf['mutable'] = True
+        return leaf
+    namespace: NamespaceShapeDict = {
+        'required': shape.required,
+        'help': shape.help,
+        'kind': shape.KIND,
+        'fields': {name: dump_shape(field, defaults=defaults) for name, field in shape.fields},
+    }
+    if defaults and shape.default is not UNSPECIFIED:
+        namespace['default'] = json_default(shape.default)
+    return namespace
 
 
 def load_shape(data: Mapping[str, t.Any]) -> Shape:

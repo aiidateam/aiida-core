@@ -65,6 +65,13 @@ repos:
 
   hooks:
 
+  - id: graph-wire-types
+    name: Check generated graph wire types
+    entry: uv run --locked python utils/generate_graph_wire_types.py --check
+    language: system
+    pass_filenames: false
+    files: ^(utils/generate_graph_wire_types\.py|src/aiida/engine/processes/(exit_code|graphs/(ir|shapes|_wire_types))\.py)$
+
   - id: mypy
     name: mypy
     entry: mypy

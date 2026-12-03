@@ -25,6 +25,21 @@ from aiida.common.exceptions import GraphTypeCheckError
 from aiida.common.lang import override
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.exit_code import ExitCode
+from aiida.engine.processes.graphs._wire_types import (
+    BodyTaskDict,
+    BranchControlDict,
+    DependencyDict,
+    EndpointDict,
+    ExecutorReferenceDict,
+    GraphIRDict,
+    GraphTaskDict,
+    LoopControlDict,
+    OutputTreeDict,
+    ProcessTaskDict,
+    SubgraphTaskDict,
+    TaskDict,
+    TaskIRDict,
+)
 from aiida.engine.processes.graphs.inputs import _port_for_shape, _shape_from_port
 from aiida.engine.processes.graphs.shapes import LeafShape, NamespaceShape, Shape, dump_shape, load_shape
 from aiida.engine.processes.ports import InputPort, OutputPort, PortNamespace, _infer_node_types
@@ -233,7 +248,7 @@ class ExecutorReference:
         msg = f'`{self.module}:{self.name}` does not resolve to a task process; keep task declarations importable.'
         raise ImportError(msg)
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> ExecutorReferenceDict:
         """Return the executor reference without the live process class."""
         if self.payload is None:
             return {'module': self.module, 'name': self.name}
@@ -378,18 +393,21 @@ class TaskIR:
         assert isinstance(selected, (InputPort, OutputPort, PortNamespace))
         return _shape_from_port(selected)
 
-    def to_dict(self) -> dict[str, t.Any]:
+    def to_dict(self) -> TaskIRDict:
         """Return the task declaration without the live process class."""
-        data: dict[str, t.Any] = {'identifier': self.identifier, 'executor': self.executor.to_dict()}
+        data: TaskIRDict = {'identifier': self.identifier, 'executor': self.executor.to_dict(), 'version': self.version}
         if self.declared_inputs.fields:
             data['declared_inputs'] = dump_shape(self.declared_inputs)
         if self.declared_outputs.fields:
             data['declared_outputs'] = dump_shape(self.declared_outputs)
         if self.exit_codes:
-            data['exit_codes'] = {label: code._asdict() for label, code in self.exit_codes.items()}
+            data['exit_codes'] = {
+                label: {'status': code.status, 'message': code.message, 'invalidates_cache': code.invalidates_cache}
+                for label, code in self.exit_codes.items()
+            }
         if self.error_enums:
             data['error_enums'] = list(self.error_enums)
-        return {**data, 'version': self.version}
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, t.Any]) -> TaskIR:
@@ -405,7 +423,7 @@ class TaskIR:
         )
 
 
-def _dump_output_tree(source: OutputTree) -> dict[str, t.Any]:
+def _dump_output_tree(source: OutputTree) -> OutputTreeDict:
     """Serialize one output leaf or nested mapping, preserving the endpoint shape."""
     if isinstance(source, dict):
         return {'nested': {name: _dump_output_tree(child) for name, child in source.items()}}
@@ -509,7 +527,7 @@ class Endpoint:
     port: str
     task: str | None = None
 
-    def to_dict(self) -> dict[str, str | None]:
+    def to_dict(self) -> EndpointDict:
         """Return the endpoint as a task name and port pair."""
         return {'task': self.task, 'port': self.port}
 
@@ -544,7 +562,7 @@ class Dependency:
             return None
         return self.source_port, self.target_port
 
-    def to_dict(self) -> dict[str, str | None]:
+    def to_dict(self) -> DependencyDict:
         """Return the dependency as task names with optional ports."""
         return {
             'source': self.source,
@@ -554,18 +572,23 @@ class Dependency:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, t.Any]) -> Dependency:
+    def from_dict(cls, data: Mapping[str, object]) -> Dependency:
         """Rebuild a dependency from its serialized form."""
         try:
-            return cls(
-                source=data['source'],
-                target=data['target'],
-                source_port=data.get('source_port'),
-                target_port=data.get('target_port'),
-            )
+            source, target = data['source'], data['target']
+            source_port, target_port = data.get('source_port'), data.get('target_port')
         except KeyError as exception:
             msg = f'malformed dependency declaration; missing key {exception}.'
             raise GraphTypeCheckError(msg) from exception
+        if not isinstance(source, str) or not isinstance(target, str):
+            msg = 'a dependency must name both tasks as strings.'
+            raise GraphTypeCheckError(msg)
+        if (source_port is not None and not isinstance(source_port, str)) or (
+            target_port is not None and not isinstance(target_port, str)
+        ):
+            msg = 'a dependency must name both ports as strings or omit them for explicit ordering.'
+            raise GraphTypeCheckError(msg)
+        return cls(source, target=target, source_port=source_port, target_port=target_port)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -593,9 +616,9 @@ class GraphTask(abc.ABC):
     def output_ports(self) -> PortNamespace:
         """Return the static outputs produced by this step."""
 
-    def to_dict(self) -> dict[str, t.Any]:
-        """Return the step without its kind-specific declaration."""
-        return {'name': self.name, 'kind': self.kind, 'inputs': deepcopy(self.inputs)}
+    @abc.abstractmethod
+    def to_dict(self) -> TaskDict:
+        """Return the step with its kind-specific declaration."""
 
     @classmethod
     def from_dict(cls, data: Mapping[str, t.Any]) -> GraphTask:
@@ -641,6 +664,11 @@ class GraphTask(abc.ABC):
         raise GraphTypeCheckError(msg)
 
 
+def _dump_task(task: GraphTask) -> GraphTaskDict:
+    """Serialize the fields shared by all graph steps."""
+    return {'name': task.name, 'inputs': deepcopy(task.inputs)}
+
+
 @dataclass(frozen=True, kw_only=True)
 class BodyTask(GraphTask):
     """A graph step whose executor is a nested graph template.
@@ -650,12 +678,6 @@ class BodyTask(GraphTask):
     """
 
     body: GraphIR
-
-    def __post_init__(self) -> None:
-        """Reject direct instantiation with a loud ``TypeError``."""
-        if type(self) is BodyTask:
-            msg = 'BodyTask is abstract; subclass it and set KIND.'
-            raise TypeError(msg)
 
     @override
     def input_ports(self) -> tuple[PortNamespace, ...]:
@@ -667,17 +689,22 @@ class BodyTask(GraphTask):
         """Return the output contracts of the nested template."""
         return self.body.build_output_namespace()
 
-    @override
-    def to_dict(self) -> dict[str, t.Any]:
-        """Return the step with its nested template."""
-        return {**super().to_dict(), 'body': self.body.to_dict()}
+
+def _dump_body(task: BodyTask) -> BodyTaskDict:
+    """Serialize the shared fields of steps that execute a nested graph."""
+    return {**_dump_task(task), 'body': task.body.to_dict()}
 
 
 @dataclass(frozen=True, kw_only=True)
 class SubgraphTask(BodyTask):
     """A nested graph dispatched once as a child process."""
 
-    KIND: t.ClassVar[_TaskKind] = 'graph'
+    KIND: t.ClassVar[t.Literal['graph']] = 'graph'
+
+    @override
+    def to_dict(self) -> SubgraphTaskDict:
+        """Return the step with its nested template."""
+        return {**_dump_body(self), 'kind': self.KIND}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -691,7 +718,7 @@ class BranchControl(BodyTask):
     enum identifier and member name pair.
     """
 
-    KIND: t.ClassVar[_TaskKind] = 'branch'
+    KIND: t.ClassVar[t.Literal['branch']] = 'branch'
     condition_port: str = _CONDITION_PORT
     otherwise: GraphIR
     condition_test: t.Literal['truthy', 'is_none', 'is_not_none', 'is_member', 'is_not_member'] = 'truthy'
@@ -726,10 +753,11 @@ class BranchControl(BodyTask):
         return self.body.build_output_namespace()
 
     @override
-    def to_dict(self) -> dict[str, t.Any]:
+    def to_dict(self) -> BranchControlDict:
         """Return the step with both side templates and the condition port."""
         return {
-            **super().to_dict(),
+            **_dump_body(self),
+            'kind': self.KIND,
             'condition_port': self.condition_port,
             'condition_test': self.condition_test,
             'condition_member': list(self.condition_member) if self.condition_member is not None else None,
@@ -747,20 +775,26 @@ class LoopControl(BodyTask):
     the stored declaration schema.
     """
 
-    KIND: t.ClassVar[_TaskKind] = 'loop'
+    KIND: t.ClassVar[t.Literal['loop']] = 'loop'
     condition_port: str = _CONDITION_PORT
     max_iterations: int = 1000
 
     @override
-    def to_dict(self) -> dict[str, t.Any]:
-        return {**super().to_dict(), 'condition_port': self.condition_port, 'max_iterations': self.max_iterations}
+    def to_dict(self) -> LoopControlDict:
+        """Return the step with its loop condition."""
+        return {
+            **_dump_body(self),
+            'kind': self.KIND,
+            'condition_port': self.condition_port,
+            'max_iterations': self.max_iterations,
+        }
 
 
 @dataclass(frozen=True, kw_only=True)
 class ProcessTask(GraphTask):
     """A decorated task function dispatched as one child process."""
 
-    KIND: t.ClassVar[_TaskKind] = 'process'
+    KIND: t.ClassVar[t.Literal['process']] = 'process'
     spec: TaskIR
 
     @override
@@ -774,9 +808,9 @@ class ProcessTask(GraphTask):
         return self.spec.outputs
 
     @override
-    def to_dict(self) -> dict[str, t.Any]:
+    def to_dict(self) -> ProcessTaskDict:
         """Return the step with its task declaration."""
-        return {**super().to_dict(), 'spec': self.spec.to_dict()}
+        return {**_dump_task(self), 'kind': self.KIND, 'spec': self.spec.to_dict()}
 
 
 OutputTree: t.TypeAlias = 'Endpoint | dict[str, OutputTree]'
@@ -899,7 +933,7 @@ class GraphIR:
         """Return the tasks one step directly depends on."""
         return {edge.source for edge in self.dependencies if edge.target == name}
 
-    def to_dict(self) -> dict[str, t.Any]:
+    def to_dict(self) -> GraphIRDict:
         """Return the graph template without live classes."""
         return {
             'tasks': [task.to_dict() for task in self.tasks],

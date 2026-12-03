@@ -9,6 +9,12 @@ See [Data containers](https://aiida-core.readthedocs.io/en/stable/topics/data_co
 
 ### Breaking changes
 
+#### Graph declarations carry their schema
+
+Graph runs link their serialized declaration under `inputs.graph` as an `aiida.orm.TypedDict` instead of an `aiida.orm.Dict`.
+Use `get_dict()` to read the payload and `get_schema()` to inspect the schema.
+Existing `Dict` declarations and graph checkpoints are no longer accepted; relaunch affected graphs.
+
 #### Function-backed tasks have a dedicated node type
 
 New function-backed `@task` runs are recorded as `aiida.orm.TaskNode` instead of `aiida.orm.CalcFunctionNode`.

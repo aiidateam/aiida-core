@@ -391,6 +391,7 @@ def test_ordering_dependency_carries_no_value() -> None:
     assert [(edge.source, edge.target, edge.source_port, edge.target_port) for edge in specification.dependencies] == [
         ('prepare', 'add', None, None)
     ]
+    assert GraphIR.from_dict(specification.to_dict()).dependencies == specification.dependencies
 
 
 def test_incompatible_boundary_types_fail_during_build() -> None:
@@ -456,6 +457,22 @@ def test_malformed_declarations_name_the_missing_key() -> None:
     del data['tasks']
     with pytest.raises(GraphTypeCheckError, match='malformed graph declaration'):
         GraphIR.from_dict(data)
+
+
+@pytest.mark.parametrize(
+    ('field', 'message'),
+    [
+        ('source', 'both tasks'),
+        ('target', 'both tasks'),
+        ('source_port', 'both ports'),
+        ('target_port', 'both ports'),
+    ],
+)
+def test_dependency_rejects_non_string_fields(field: str, message: str) -> None:
+    """Deserialization checks task and port names before constructing a dependency."""
+    data = Dependency('add', target='add_2', source_port='result', target_port='x').to_dict()
+    with pytest.raises(GraphTypeCheckError, match=message):
+        Dependency.from_dict({**data, field: 42})
 
 
 def test_failing_default_factory_rejected() -> None:

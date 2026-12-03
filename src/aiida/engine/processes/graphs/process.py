@@ -14,11 +14,14 @@ import functools
 import typing as t
 from collections.abc import Mapping, MutableMapping
 
+import pydantic as pdt
+
 from aiida.common.exceptions import GraphTypeCheckError, GraphValidationError
 from aiida.common.extendeddicts import AttributesFrozendict
 from aiida.common.lang import override
 from aiida.common.processes import ProcessState
 from aiida.engine.processes.exit_code import ExitCode
+from aiida.engine.processes.graphs._wire_types import GraphIRDict
 from aiida.engine.processes.graphs.inputs import _at, _prepare_graph_inputs
 from aiida.engine.processes.graphs.ir import GraphIR, ProcessTask, _input_ports_at
 from aiida.engine.processes.graphs.run import GraphRun, _GraphRunState, _Start
@@ -27,9 +30,15 @@ from aiida.engine.processes.ports import PortNamespace
 from aiida.engine.processes.process import Process
 from aiida.engine.processes.process_spec import GraphProcessSpec, ProcessSpec
 from aiida.engine.processes.states import Wait
-from aiida.orm import Dict, GraphNode
+from aiida.orm import Dict, GraphNode, TypedDict
 
 __all__ = ('GraphProcess',)
+
+
+@functools.cache
+def _graph_value_schema() -> dict[str, object]:
+    """Generate the persisted schema from the graph's serialized types once per interpreter."""
+    return pdt.TypeAdapter(GraphIRDict).json_schema()
 
 
 def _serialize_graph_inputs(graph: GraphIR, given: Mapping[str, t.Any]) -> dict[str, t.Any]:
@@ -72,7 +81,7 @@ class GraphProcess(Process):
     def define(cls, spec: ProcessSpec) -> None:  # type: ignore[override]
         """Declare the stored graph and its per-instance inputs namespace."""
         super().define(spec)
-        spec.input(cls._GRAPH, valid_type=Dict)
+        spec.input(cls._GRAPH, valid_type=TypedDict)
         # The stored graph supplies the fixed contract for these per-instance ports.
         spec.input_namespace(cls._GRAPH_INPUTS, dynamic=True, required=False)
         # `CalcJob` metadata keyed by call site name, separate from graph inputs.
@@ -85,7 +94,7 @@ class GraphProcess(Process):
         self._run: GraphRun | None = None
         self._saved: _GraphRunState = {}
         self._watched_pks: set[int] = set()
-        self._body_nodes: dict[int, Dict] = {}
+        self._body_nodes: dict[int, TypedDict] = {}
         super().__init__(*args, **kwargs)
 
     @override
@@ -106,12 +115,19 @@ class GraphProcess(Process):
 
     @classmethod
     def _launch_inputs(
-        cls, body: GraphIR, inputs: dict[str, t.Any], task_metadata: Mapping[str, Mapping[str, t.Any]] | None = None
+        cls,
+        body: GraphIR,
+        inputs: dict[str, t.Any],
+        task_metadata: Mapping[str, Mapping[str, t.Any]] | None = None,
+        *,
+        declaration: TypedDict | None = None,
     ) -> dict[str, t.Any]:
         """Fill graph arguments and stash `CalcJob` metadata by call site."""
         prepared = _prepare_graph_inputs(body.build_input_namespace(), inputs, body.identifier)
+        if declaration is None:
+            declaration = TypedDict(body.to_dict(), value_schema=_graph_value_schema())
         return {
-            cls._GRAPH: Dict(dict=body.to_dict()),
+            cls._GRAPH: declaration,
             cls._GRAPH_INPUTS: prepared,
             **({cls._TASK_METADATA: Dict(dict=dict(task_metadata))} if task_metadata else {}),
         }
@@ -192,7 +208,12 @@ class GraphProcess(Process):
         process_class: type[Process]
         if start.body is not None:
             process_class = GraphProcess
-            inputs = self._launch_inputs(start.body, start.inputs, task_metadata=self._stored_task_metadata() or None)
+            inputs = self._launch_inputs(
+                start.body,
+                start.inputs,
+                task_metadata=self._stored_task_metadata() or None,
+                declaration=self._body_nodes.get(id(start.body)),
+            )
             inputs[self._GRAPH] = self._stored_body(start.body, inputs[self._GRAPH])
         elif isinstance(start.task, ProcessTask):
             process_class, inputs = start.task.spec.process_class, start.inputs
@@ -210,7 +231,7 @@ class GraphProcess(Process):
         self._run_state.started(start.instance, node.pk)
         self.report(f'dispatched task `{start.instance}` as {node.pk}')
 
-    def _stored_body(self, body: GraphIR, declaration: Dict) -> Dict:
+    def _stored_body(self, body: GraphIR, declaration: TypedDict) -> TypedDict:
         """Return the stored declaration node for a body, storing it on first dispatch.
 
         Loop iterations redispatch the same body object, so they share one node. Bodies stay

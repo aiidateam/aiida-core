@@ -522,6 +522,12 @@ def _lower_function(state: _LoweringState) -> GraphIR:
         )
         _reject(state, node=statements[-1], reason=msg)
     outputs, output_typehints = _lower_outputs(state, result=result)
+    declaration = shape_for_annotation(state.definition.hints.get('return'))
+    checkpoint_outputs = (
+        tuple(_checkpoint_paths(declaration))
+        if isinstance(declaration, NamespaceShape)
+        else (() if declaration.durable else ('result',))
+    )
     return GraphIR(
         tasks=tuple(state.tasks),
         dependencies=tuple(state.dependencies),
@@ -530,7 +536,18 @@ def _lower_function(state: _LoweringState) -> GraphIR:
         identifier=state.key,
         output_typehints=output_typehints,
         input_shape=boundary,
+        checkpoint_outputs=checkpoint_outputs,
     )
+
+
+def _checkpoint_paths(shape: NamespaceShape, prefix: str = '') -> t.Iterator[str]:
+    """Yield the dotted paths of checkpoint-only leaves in a declared shape."""
+    for name, child in shape.fields:
+        path = f'{prefix}{name}' if not prefix else f'{prefix}.{name}'
+        if isinstance(child, NamespaceShape):
+            yield from _checkpoint_paths(child, path)
+        elif not child.durable:
+            yield path
 
 
 def _lower_outputs(

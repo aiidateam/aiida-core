@@ -112,6 +112,14 @@ The `core.shell` calculation job and parser entry points keep the names they had
 Because the entry point names are the same, `aiida-shell` must be uninstalled before upgrading: with both installed, every one of the shared entry points resolves to two different values and raises `MultipleEntryPointError`.
 Replace `from aiida_shell import launch_shell_job` with `from aiida.tools import launch_shell_job`; see {ref}`how-to:run-shell-commands`.
 
+#### Checkpoint-only graph ports
+
+`Annotated[T, PortField(durable=False)]` keeps a value in workflow state without creating a data node or a data provenance link for that port.
+Checkpoint-only values can cross function task and nested graph boundaries and survive daemon restarts.
+Root graph outputs must still be durable.
+Durability is inferred from the annotation type: storable types default to durable, and picklable types without a node representation default to checkpoint-only.
+Existing ports remain durable by default.
+
 ### Behavior changes
 
 #### Checkpoint files

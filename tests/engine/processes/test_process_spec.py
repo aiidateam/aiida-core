@@ -131,9 +131,9 @@ def test_str_survives_lazy_defaults() -> None:
 
 
 def test_unpersistable_field_types_fail_at_declaration() -> None:
-    """_Field types without a storage representation are rejected naming the field."""
+    """Fields without a durable storage representation are rejected naming the field."""
 
-    with pytest.raises(TypeError, match='model field `log_path`'):
+    with pytest.raises(TypeError, match='checkpoint-only port `log_path`'):
         ProcessSpec().input_namespace_from('config', UnsupportedPortModel)
 
 

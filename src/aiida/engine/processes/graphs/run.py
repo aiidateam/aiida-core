@@ -41,8 +41,8 @@ from aiida.engine.processes.graphs.ir import (
     _require_version,
 )
 from aiida.engine.processes.graphs.shapes import LeafShape, NamespaceShape
-from aiida.engine.processes.ports import PORT_NAMESPACE_SEPARATOR
-from aiida.orm import EnumData, GraphNode, Node, from_aiida_type, load_node, to_aiida_type
+from aiida.engine.processes.ports import PORT_NAMESPACE_SEPARATOR, checkpoint_leaves
+from aiida.orm import EnumData, GraphNode, Node, ProcessNode, from_aiida_type, load_node, to_aiida_type
 from aiida.orm.nodes.data.bool import Bool
 
 __all__ = ('GraphRun',)
@@ -96,6 +96,19 @@ def _returned(node: Node) -> dict[str, t.Any]:
     """Read the returned outputs of one loop iteration."""
     links = node.base.links.get_outgoing(link_type=LinkType.RETURN, include_container_members=False)
     return {entry.link_label: entry.node for entry in links}
+
+
+def _child_outputs(task: GraphTask, node: Node) -> dict[str, t.Any]:
+    """Read a finished child's recorded outputs across both storage channels."""
+    ports = task.output_ports()
+    values = {key: node.outputs[key] for key in ports if key in node.outputs}
+    if next(checkpoint_leaves(ports), None) is not None:
+        from aiida.engine.processes.graphs._checkpoint_outputs import read_outputs
+
+        assert isinstance(node, ProcessNode)
+        for path, value in read_outputs(node).items():
+            _place(values, path, value)
+    return values
 
 
 def _regroup_returned_outputs(body: GraphIR, returned: dict[str, t.Any]) -> dict[str, t.Any]:
@@ -566,8 +579,7 @@ class GraphRun:
         """
         node = self._produced_by(name)
         task = self.graph.task(name)
-        outputs = node.outputs
-        values = {key: outputs[key] for key in task.output_ports() if key in outputs}
+        values = _child_outputs(task, node)
         if isinstance(task, ProcessTask) and 'error' not in values and self._is_mapped_failure(name):
             values['error'] = _error_member(task, node)
         return _at_or_none(values, path)

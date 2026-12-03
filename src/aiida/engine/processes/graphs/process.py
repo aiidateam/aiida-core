@@ -22,8 +22,8 @@ from aiida.engine.processes.exit_code import ExitCode
 from aiida.engine.processes.graphs.inputs import _at, _prepare_graph_inputs
 from aiida.engine.processes.graphs.ir import GraphIR, ProcessTask, _input_ports_at
 from aiida.engine.processes.graphs.run import GraphRun, _GraphRunState, _Start
-from aiida.engine.processes.graphs.tasks import _merge_task_metadata, _needs_metadata
-from aiida.engine.processes.ports import PortNamespace
+from aiida.engine.processes.graphs.tasks import TaskProcess, _merge_task_metadata, _needs_metadata
+from aiida.engine.processes.ports import PORT_NAMESPACE_SEPARATOR, PortNamespace
 from aiida.engine.processes.process import Process
 from aiida.engine.processes.process_spec import GraphProcessSpec, ProcessSpec
 from aiida.engine.processes.states import Wait
@@ -86,11 +86,14 @@ class GraphProcess(Process):
         self._saved: _GraphRunState = {}
         self._watched_pks: set[int] = set()
         self._body_nodes: dict[int, Dict] = {}
+        self._checkpoint_outputs: dict[str, t.Any] = {}
         super().__init__(*args, **kwargs)
 
     @override
     def _create_and_setup_db_record(self) -> t.Any:
         graph = GraphIR.from_dict(self.inputs[self._GRAPH].get_dict())
+        if self.get_parent_calc() is None:
+            self._validate_root_outputs(graph)
         stored = _serialize_graph_inputs(graph, dict(self.inputs.get(self._GRAPH_INPUTS, {})))
         self._input_sources = AttributesFrozendict({**self._input_sources, self._GRAPH_INPUTS: stored})
         self._parsed_inputs = AttributesFrozendict(
@@ -121,6 +124,26 @@ class GraphProcess(Process):
     def output_ports(self) -> PortNamespace:
         """Return the static outputs declared by the stored graph."""
         return self._graph.build_output_namespace()
+
+    @staticmethod
+    def _validate_root_outputs(body: GraphIR) -> None:
+        if body.checkpoint_outputs:
+            msg = f'root graph outputs cannot be checkpoint-only: {list(body.checkpoint_outputs)}.'
+            raise GraphValidationError(msg)
+
+    @override
+    def _flat_inputs(self) -> dict[str, t.Any]:
+        """Link durable graph inputs under the launch envelope, omitting checkpoint-only leaves."""
+        if self._provenance_inputs is None:
+            inputs = self.spec().inputs.serialize(dict(self._input_sources))
+            flattened = dict(self._flatten_inputs(self.spec().inputs, inputs))
+            prefix = f'{self._GRAPH_INPUTS}{PORT_NAMESPACE_SEPARATOR}'
+            flattened = {name: value for name, value in flattened.items() if not name.startswith(prefix)}
+            boundary = self._graph.build_input_namespace()
+            boundary_inputs = dict(self._flatten_inputs(boundary, self._input_sources.get(self._GRAPH_INPUTS, {})))
+            flattened.update({f'{prefix}{name}': value for name, value in boundary_inputs.items()})
+            self._provenance_inputs = flattened
+        return dict(self._provenance_inputs)
 
     @property
     def _run_state(self) -> GraphRun:
@@ -203,6 +226,8 @@ class GraphProcess(Process):
             stored = self._stored_task_metadata()
             inputs = _merge_task_metadata(start.task, stored, inputs)
         metadata = {**inputs.get('metadata', {}), 'call_link_label': start.instance}
+        if issubclass(process_class, TaskProcess) and process_class.checkpoint_ports():
+            metadata['disable_cache'] = True
         if start.mutability is not None:
             inputs[self._BINDING_MUTABILITY_INPUT] = start.mutability
         node = self.submit(process_class, **{**inputs, 'metadata': metadata})
@@ -260,9 +285,55 @@ class GraphProcess(Process):
                 self.report(f'task `{failed}` {message}')
             return self.exit_codes.ERROR_TASK_FAILED.format(task=failed)
         self.node.base.attributes.set(GraphNode.OUTPUT_MUTABILITY_KEY, state.output_mutability())
-        for name, value in state.outputs().items():
-            self.out(name, value)
+        self._store_outputs(state.outputs())
         return None
+
+    def _store_outputs(self, values: Mapping[str, t.Any]) -> None:
+        """Store graph outputs, publishing checkpoint-only leaves to the caller."""
+        from aiida.engine._checkpoint_pickle import validate_port_value
+        from aiida.engine.processes.graphs._checkpoint_outputs import publish_outputs
+
+        checkpoint: dict[str, t.Any] = {}
+        skip = object()
+
+        def separate(port: t.Any, value: t.Any, path: str) -> t.Any:
+            if isinstance(port, PortNamespace):
+                if value is None:
+                    if port.required:
+                        msg = f'graph output `{path}` is required but missing.'
+                        raise GraphValidationError(msg)
+                    return None
+                if not isinstance(value, Mapping):
+                    msg = f'graph output `{path}` must match its declared namespace.'
+                    raise GraphValidationError(msg)
+                result: dict[str, t.Any] = {}
+                for name, child in port.items():
+                    if name in value:
+                        nested = separate(child, value[name], f'{path}.{name}' if path else name)
+                        if nested is not skip:
+                            result[name] = nested
+                return result or None
+            if port.durable:
+                return value
+            validate_port_value(path, value)
+            checkpoint[path] = value
+            return skip
+
+        for name, value in values.items():
+            if name not in self.output_ports:
+                self.out(name, value)
+                continue
+            separated = separate(self.output_ports[name], value, name)
+            if separated is not skip and separated is not None:
+                self.out(name, separated)
+        if checkpoint:
+            publish_outputs(self.node, checkpoint)
+
+    @override
+    def on_terminated(self) -> None:
+        super().on_terminated()
+        if not self._enable_persistence and self.node.is_stored and self._graph.has_checkpoint_ports:
+            self.node.backend.checkpoint_store.discard_all(node_uuid=self.node.uuid)
 
     @override
     def _build_process_label(self) -> str:

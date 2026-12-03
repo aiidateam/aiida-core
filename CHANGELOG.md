@@ -13,6 +13,8 @@ See [Data containers](https://aiida-core.readthedocs.io/en/stable/topics/data_co
 
 ### Breaking changes
 
+Graph launch `checkpoint_config` entries now use independent `{'checkpoint': bool, 'durable': bool}` overrides instead of `{'helper': False}`. `checkpoint=True` submits a child process; `durable=True` stores its outputs. Either flag may be set on its own for a helper call site.
+
 #### Function-backed tasks have a dedicated node type
 
 New function-backed `@task` runs are recorded as `aiida.orm.TaskNode` instead of `aiida.orm.CalcFunctionNode`.

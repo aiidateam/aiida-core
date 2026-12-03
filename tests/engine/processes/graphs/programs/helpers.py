@@ -37,6 +37,35 @@ def parent(value: int) -> int:
     return store(value=result)
 
 
+@graph
+def direct(value: int) -> int:
+    result = increment(value=value)
+    return store(value=result)
+
+
+@graph
+def nested(value: int) -> int:
+    return direct(value=value)
+
+
+@graph
+def twin(value: int) -> int:
+    first = increment(value=value)
+    second = increment(value=first)
+    return store(value=second)
+
+
+@task(helper=True)
+def scratch(value: Scratch) -> Scratch:
+    return value + 1
+
+
+@graph
+def transient(value: int) -> int:
+    result = scratch(value=value)
+    return store(value=result)
+
+
 class Pair(PortModel):
     number: Scratch
     blob: bytes

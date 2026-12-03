@@ -324,6 +324,7 @@ class TaskIR:
     error_enums: tuple[str, ...] = field(default_factory=tuple)
     output_elements: tuple[tuple[str, PortDeclaration], ...] = ()
     helper: bool = False
+    checkpoint_only: bool = False
     version: str = _TASK_IR_VERSION
 
     def __post_init__(self) -> None:
@@ -388,12 +389,46 @@ class TaskIR:
             error_enums=tuple(error_enums or ()),
             output_elements=output_elements,
             helper=helper,
+            checkpoint_only=helper,
         )
 
     @cached_property
     def process_class(self) -> type[Process]:
         """Return the task process class loaded from its executor reference."""
         return self.executor.load()
+
+    @cached_property
+    def execution_process_class(self) -> type[Process]:
+        """Use call-site checkpoint ports without changing the shared task process spec."""
+        process_class = self.process_class
+        if self.helper or not self.checkpoint_only:
+            return process_class
+        return self._configure_execution_ports(process_class)
+
+    def _configure_execution_ports(self, process_class: type[Process]) -> type[Process]:
+        label = process_class.__name__
+
+        def _build_process_label(_self: Process) -> str:
+            return label
+
+        # A distinct name forces checkpoint persistence to carry the specialized class to daemon workers.
+        configured = t.cast(
+            type[Process],
+            type(
+                f'{label}CheckpointOnly',
+                (process_class,),
+                {
+                    '_spec': deepcopy(process_class.spec()),
+                    '__module__': process_class.__module__,
+                    '_build_process_label': _build_process_label,
+                },
+            ),
+        )
+        for name, port in self.inputs.items():
+            configured.spec().inputs[name] = port
+        for name, port in self.outputs.items():
+            configured.spec().outputs[name] = port
+        return configured
 
     @property
     def helper_process_class(self) -> type[TaskProcess]:
@@ -410,7 +445,7 @@ class TaskIR:
     def inputs(self) -> PortNamespace:
         """Return the fixed input ports of the task process."""
         ports = _static_inputs(self.process_class, self.declared_inputs)
-        if not self.helper:
+        if not self.checkpoint_only:
             return ports
         hints = t.get_type_hints(self.helper_process_class._func, include_extras=True)
         shapes = {name: shape_for_annotation(hint) for name, hint in hints.items() if name != 'return'}
@@ -429,7 +464,7 @@ class TaskIR:
             ports = _with_error_arm(ports)
         if self.error_enums:
             ports = _optional_success_arms(ports)
-        if not self.helper:
+        if not self.checkpoint_only:
             return ports
         process_class = self.helper_process_class
         annotation = t.get_type_hints(process_class._func, include_extras=True)['return']
@@ -503,6 +538,8 @@ class TaskIR:
             data['output_elements'] = {path: dump_shape(shape) for path, shape in self.output_elements}
         if self.helper:
             data['helper'] = True
+        if self.checkpoint_only != self.helper:
+            data['checkpoint_only'] = self.checkpoint_only
         return {**data, 'version': self.version}
 
     @classmethod
@@ -517,6 +554,7 @@ class TaskIR:
             error_enums=tuple(data.get('error_enums', ())),
             output_elements=tuple((path, load_shape(shape)) for path, shape in data.get('output_elements', {}).items()),
             helper=data.get('helper', False),
+            checkpoint_only=data.get('checkpoint_only', data.get('helper', False)),
             version=_require_version(data.get('version'), _TASK_IR_VERSION, 'task'),
         )
 

@@ -236,7 +236,7 @@ class GraphProcess(Process):
             inputs = self._launch_inputs(start.body, start.inputs, task_metadata=self._stored_task_metadata() or None)
             inputs[self._GRAPH] = self._stored_body(start.body, inputs[self._GRAPH])
         elif isinstance(start.task, TaskCall):
-            process_class, inputs = start.task.spec.process_class, start.inputs
+            process_class, inputs = start.task.spec.execution_process_class, start.inputs
         else:
             msg = f'unsupported task `{start.task.name}`.'
             raise GraphTypeCheckError(msg)

@@ -50,8 +50,8 @@ from aiida.engine.processes.graphs.ir import (
 from aiida.engine.processes.graphs.shapes import LeafPortDeclaration, LeafType, PortNamespaceDeclaration
 from aiida.engine.processes.graphs.tasks import TaskProcess, _task_argument
 from aiida.engine.processes.port_model import _namespace_value
-from aiida.engine.processes.ports import _runtime_value, checkpoint_leaves
-from aiida.orm import EnumData, GraphNode, Node, ProcessNode, from_aiida_type, load_node, to_aiida_type
+from aiida.engine.processes.ports import PortNamespace, _runtime_value, checkpoint_leaves
+from aiida.orm import Data, EnumData, GraphNode, Node, ProcessNode, from_aiida_type, load_node, to_aiida_type
 from aiida.orm.nodes.data.bool import Bool
 
 __all__ = ('GraphRun',)
@@ -121,6 +121,25 @@ def _child_outputs(task: GraphStep, node: Node) -> dict[str, t.Any]:
         for path, value in read_outputs(node).items():
             _place(values, path, value)
     return values
+
+
+def _durable_helper_output(port: t.Any, value: t.Any) -> t.Any:
+    """Convert synchronous durable outputs into data nodes before validating the result."""
+    if isinstance(port, PortNamespace):
+        value = _namespace_value(value)
+        if not isinstance(value, Mapping):
+            return value
+        return {name: _durable_helper_output(port[name], child) for name, child in value.items()}
+    return value if value is None or isinstance(value, Data) else to_aiida_type(value)
+
+
+def _store_helper_output(value: t.Any) -> None:
+    """Store a synchronous durable result without creating a child process."""
+    if isinstance(value, Mapping):
+        for child in value.values():
+            _store_helper_output(child)
+    elif isinstance(value, Data) and not value.is_stored:
+        value.store()
 
 
 def _regroup_returned(tree: dict[str, OutputTree], values: Mapping[str, t.Any]) -> dict[str, t.Any]:
@@ -500,8 +519,14 @@ class GraphRun:
                 msg = f'helper graph `{task.name}` attempted to dispatch a child process.'
                 raise GraphRuntimeError(msg)
             outputs = nested.outputs()
+        if isinstance(task, ProcessTask) and not task.spec.checkpoint_only:
+            ports = task.output_ports()
+            outputs = {name: _durable_helper_output(ports[name], value) for name, value in outputs.items()}
         if error := task.output_ports().validate(outputs):
             raise GraphValidationError(error)
+        if isinstance(task, ProcessTask) and not task.spec.checkpoint_only:
+            for value in outputs.values():
+                _store_helper_output(value)
         self.instances[task.name] = [task.name]
         self.passed[task.name] = outputs
 

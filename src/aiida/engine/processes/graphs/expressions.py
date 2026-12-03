@@ -103,7 +103,7 @@ class MemberCall(t.Generic[_Operand_co]):
     @property
     def value_type(self) -> LeafType:
         """Return the result type declared by the member registry."""
-        return LeafType(types=(_member_spec(self.member).result_type,))
+        return LeafType(types=(_member_spec(self.receiver_type, self.member).result_type,))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -135,9 +135,12 @@ class _MemberSpec:
     result_type: type
     parameter_types: Mapping[str, type] = field(default_factory=dict)
     on_type: bool = False
+    explicit_signature: inspect.Signature | None = None
 
     @cached_property
     def signature(self) -> inspect.Signature:
+        if self.explicit_signature is not None:
+            return self.explicit_signature
         if not self.parameter_types:
             # Builtins such as int.conjugate do not expose an inspectable signature.
             return inspect.Signature((inspect.Parameter('self', inspect.Parameter.POSITIONAL_ONLY),))
@@ -163,6 +166,9 @@ _INT_MEMBERS = {
 }
 if sys.version_info >= (3, 12):
     _INT_MEMBERS['is_integer'] = _MemberSpec(implementation=int.is_integer, result_type=bool)
+_MEMBERS: dict[tuple[InlineType, str], _MemberSpec] = {
+    **{(InlineType.INT, name): spec for name, spec in _INT_MEMBERS.items()},
+}
 _NATIVE_TYPES = {InlineType.INT: int}
 _NODE_TYPES = {int: Int, str: Str, bool: Bool}
 _T = t.TypeVar('_T')
@@ -176,23 +182,29 @@ def member_receiver_type(value_type: ValueType) -> InlineType:
     raise GraphTypeCheckError(msg)
 
 
-def _member_spec(member: str) -> _MemberSpec:
-    if (spec := _INT_MEMBERS.get(member)) is not None:
+def _member_spec(receiver_type: InlineType, member: str) -> _MemberSpec:
+    if (spec := _MEMBERS.get((receiver_type, member))) is not None:
+        if receiver_type is InlineType.INT and member == 'is_integer' and not hasattr(int, 'is_integer'):
+            msg = 'inline member `int.is_integer` requires Python 3.12 or later.'
+            raise GraphTypeCheckError(msg)
         return spec
-    if member == 'is_integer':
+    if receiver_type is InlineType.INT and member == 'is_integer':
         msg = 'inline member `int.is_integer` requires Python 3.12 or later.'
     else:
-        msg = f'inline member `int.{member}` is not supported.'
+        msg = f'inline member `{receiver_type.value}.{member}` is not supported.'
     raise GraphTypeCheckError(msg)
 
 
 def bind_member_arguments(
-    member: str, args: Sequence[_T], kwargs: Mapping[str, _T], *, has_receiver: bool
+    receiver_type: InlineType, member: str, args: Sequence[_T], kwargs: Mapping[str, _T], *, has_receiver: bool
 ) -> dict[str, _T]:
     """Bind positional and keyword syntax to the builtin's parameter names."""
-    spec = _member_spec(member)
+    spec = _member_spec(receiver_type, member)
     if not has_receiver and not spec.on_type:
-        msg = f'inline member `int.{member}` requires an integer instance.'
+        if receiver_type is InlineType.INT:
+            msg = f'inline member `int.{member}` requires an integer instance.'
+        else:
+            msg = f'inline member `{receiver_type.value}.{member}` requires a {receiver_type.value} instance.'
         raise GraphTypeCheckError(msg)
     signature = spec.signature
     prefix = (None,) if not spec.on_type else ()
@@ -206,9 +218,9 @@ def bind_member_arguments(
     return t.cast('dict[str, _T]', bound.arguments)
 
 
-def check_member_argument_types(member: str, arguments: Mapping[str, ValueType]) -> None:
+def check_member_argument_types(receiver_type: InlineType, member: str, arguments: Mapping[str, ValueType]) -> None:
     """Check bound argument types against the member's declared parameter types."""
-    spec = _member_spec(member)
+    spec = _member_spec(receiver_type, member)
     for name, value_type in arguments.items():
         expected = spec.parameter_types[name]
         if (
@@ -216,8 +228,46 @@ def check_member_argument_types(member: str, arguments: Mapping[str, ValueType])
             or not value_type.types
             or any(kind not in (expected, _NODE_TYPES.get(expected, expected)) for kind in value_type.types)
         ):
-            msg = f'inline member `int.{member}` argument `{name}` requires non-nullable `{expected.__name__}`.'
+            msg = (
+                f'inline member `{receiver_type.value}.{member}` argument `{name}` '
+                f'requires non-nullable `{expected.__name__}`.'
+            )
             raise GraphTypeCheckError(msg)
+
+
+def _check_stored_member_arguments(expression: MemberCall[PythonExpression]) -> None:
+    """Re-bind a stored call without letting keyword syntax smuggle in positional-only parameters.
+
+    Stored calls keep arguments by name, while source binding enforces each signature's
+    positional-only contract. Splitting by parameter kind accepts the stored names for
+    validation but still rejects missing or unexpected arguments through the same binder.
+    """
+    spec = _member_spec(expression.receiver_type, expression.member)
+    parameters = list(spec.signature.parameters.values())
+    if not spec.on_type:
+        parameters = parameters[1:]
+    positional: list[PythonExpression] = []
+    keyword: dict[str, PythonExpression] = {}
+    for parameter in parameters:
+        if parameter.name in expression.arguments:
+            if parameter.kind is inspect.Parameter.POSITIONAL_ONLY:
+                positional.append(expression.arguments[parameter.name])
+            elif parameter.kind is inspect.Parameter.VAR_POSITIONAL:
+                msg = f'invalid arguments for inline member `{expression.member}`: unexpected arguments.'
+                raise GraphTypeCheckError(msg)
+            else:
+                keyword[parameter.name] = expression.arguments[parameter.name]
+    expected = {parameter.name for parameter in parameters}
+    if set(expression.arguments) - expected:
+        msg = f'invalid arguments for inline member `{expression.member}`: unexpected arguments.'
+        raise GraphTypeCheckError(msg)
+    bind_member_arguments(
+        expression.receiver_type,
+        expression.member,
+        positional,
+        keyword,
+        has_receiver=expression.receiver is not None,
+    )
 
 
 def _numeric_types(value_type: ValueType) -> tuple[type, ...]:
@@ -256,13 +306,22 @@ def infer_expression(expression: PythonExpression, scope: NamespaceType) -> Leaf
         return infer_binary_type(infer_expression(expression.left, scope), infer_expression(expression.right, scope))
     if isinstance(expression, MemberCall):
         if expression.receiver is not None:
-            member_receiver_type(infer_expression(expression.receiver, scope))
-        bind_member_arguments(expression.member, (), expression.arguments, has_receiver=expression.receiver is not None)
+            actual = member_receiver_type(infer_expression(expression.receiver, scope))
+            if actual is not expression.receiver_type:
+                msg = (
+                    f'inline member `{expression.receiver_type.value}.{expression.member}` '
+                    f'requires a {expression.receiver_type.value} receiver, '
+                    f'not `{actual.value}`.'
+                )
+                raise GraphTypeCheckError(msg)
+        _check_stored_member_arguments(expression)
         arguments = {name: infer_expression(argument, scope) for name, argument in expression.arguments.items()}
-        check_member_argument_types(expression.member, arguments)
+        check_member_argument_types(expression.receiver_type, expression.member, arguments)
         return expression.value_type
     if isinstance(expression, MemberAccess):
-        member_receiver_type(infer_expression(expression.receiver, scope))
+        if member_receiver_type(infer_expression(expression.receiver, scope)) is not InlineType.INT:
+            msg = 'inline member calls require a receiver with a supported builtin type (currently int).'
+            raise GraphTypeCheckError(msg)
         return expression.value_type
     assert_never(expression)
 
@@ -327,7 +386,7 @@ def load_expression(data: object) -> PythonExpression:
                 and isinstance(arguments, Mapping)
                 and all(isinstance(key, str) for key in arguments)
             ):
-                _member_spec(name)
+                _member_spec(receiver_type, name)
                 receiver = data['receiver']
                 return MemberCall(
                     receiver_type=receiver_type,
@@ -375,7 +434,7 @@ def evaluate_expression(expression: PythonExpression, scope: Mapping[str, object
             msg = 'inline arithmetic result is outside the supported numeric range.'
             raise GraphRuntimeError(msg) from exception
     if isinstance(expression, MemberCall):
-        spec = _member_spec(expression.member)
+        spec = _member_spec(expression.receiver_type, expression.member)
         prefix: tuple[object, ...] = ()
         if expression.receiver is not None:
             receiver = _member_value(
@@ -387,8 +446,20 @@ def evaluate_expression(expression: PythonExpression, scope: Mapping[str, object
             name: _member_value(evaluate_expression(value, scope), spec.parameter_types[name])
             for name, value in expression.arguments.items()
         }
+        parameters = list(spec.signature.parameters.values())
+        if not spec.on_type:
+            parameters = parameters[1:]
+        positional: list[object] = []
+        keyword: dict[str, object] = {}
+        for parameter in parameters:
+            if parameter.name not in arguments:
+                continue
+            if parameter.kind is inspect.Parameter.POSITIONAL_ONLY:
+                positional.append(arguments[parameter.name])
+            else:
+                keyword[parameter.name] = arguments[parameter.name]
         try:
-            return spec.implementation(*prefix, **arguments)
+            return spec.implementation(*prefix, *positional, **keyword)
         except (OverflowError, ValueError) as exception:
             msg = f'inline member `{expression.receiver_type.value}.{expression.member}` failed: {exception}'
             raise GraphRuntimeError(msg) from exception

@@ -1852,8 +1852,12 @@ def _bind_member_call(
             _reject(state, node=keyword, reason='inline members need explicit, unique keyword arguments')
         keywords[keyword.arg] = _bind_expression(state, keyword.value, allow_call=True)
     try:
-        arguments = bind_member_arguments(member, positional, keywords, has_receiver=receiver is not None)
-        check_member_argument_types(member, {name: _operand_type(state, value) for name, value in arguments.items()})
+        arguments = bind_member_arguments(
+            receiver_type, member, positional, keywords, has_receiver=receiver is not None
+        )
+        check_member_argument_types(
+            receiver_type, member, {name: _operand_type(state, value) for name, value in arguments.items()}
+        )
     except GraphTypeCheckError as exception:
         _reject(state, node=source, reason=str(exception))
     return MemberCall(receiver_type=receiver_type, member=member, receiver=receiver, arguments=arguments)
@@ -1929,9 +1933,12 @@ def _bind_field(state: _LoweringState, parent: ast.expr, attr: str, node: ast.AS
             return expression
         if isinstance(node, ast.Attribute) and attr in INT_PROPERTIES:
             try:
-                member_receiver_type(_operand_type(state, expression))
+                receiver_type = member_receiver_type(_operand_type(state, expression))
             except GraphTypeCheckError as exception:
                 _reject(state, node=node, reason=str(exception))
+            if receiver_type is not InlineType.INT:
+                msg = 'inline member calls require a receiver with a supported builtin type (currently int).'
+                _reject(state, node=node, reason=msg)
             return MemberAccess(member=attr, receiver=expression)
         if isinstance(expression, Literal):
             msg = (

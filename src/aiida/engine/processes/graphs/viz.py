@@ -62,7 +62,7 @@ def _render_body(spec: GraphIR, prefix: tuple[str, ...], lines: list[str], seen:
         _emit_node(node, name, lines, seen)
         for route in targets:
             lines.append(_edge(node, _node_id(*prefix, route.task), route.port))
-    for task in spec.tasks:
+    for task in spec.steps:
         ident = _node_id(*prefix, task.name)
         name_label = _label('/'.join((*prefix, task.name)))
         lines.append(f'    {ident}["{name_label}"]')

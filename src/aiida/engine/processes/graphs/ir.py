@@ -781,7 +781,7 @@ OutputTree: t.TypeAlias = 'Endpoint | dict[str, OutputTree]'
 class GraphIR:
     """A static graph template, with fixed inputs and nested outputs regrouping nodes."""
 
-    tasks: tuple[GraphTask, ...]
+    steps: tuple[GraphTask, ...]
     input_shape: NamespaceShape
     dependencies: tuple[Dependency, ...] = ()
     inputs: dict[str, tuple[Route, ...]] = field(default_factory=dict)
@@ -799,11 +799,11 @@ class GraphIR:
     @property
     def task_names(self) -> tuple[str, ...]:
         """Return the step names in declaration order."""
-        return tuple(task.name for task in self.tasks)
+        return tuple(task.name for task in self.steps)
 
     def task(self, name: str) -> GraphTask:
         """Return the step with one name, or raise `KeyError`."""
-        for task in self.tasks:
+        for task in self.steps:
             if task.name == name:
                 return task
         msg = f'no task named `{name}` in this graph.'
@@ -896,7 +896,7 @@ class GraphIR:
     def to_dict(self) -> dict[str, t.Any]:
         """Return the graph template without live classes."""
         return {
-            'tasks': [task.to_dict() for task in self.tasks],
+            'tasks': [task.to_dict() for task in self.steps],
             'dependencies': [edge.to_dict() for edge in self.dependencies],
             'inputs': {name: [list(route) for route in targets] for name, targets in self.inputs.items()},
             'outputs': {name: _dump_output_tree(source) for name, source in self.outputs.items()},
@@ -915,7 +915,7 @@ class GraphIR:
         version = _require_version(data.get('version'), _GRAPH_IR_VERSION, 'graph')
         try:
             boundary = load_shape(data['input_namespace'])
-            tasks = tuple(GraphTask.from_dict(task) for task in data['tasks'])
+            steps = tuple(GraphTask.from_dict(task) for task in data['tasks'])
         except KeyError as exception:
             msg = f'malformed graph declaration; missing key {exception}.'
             raise GraphTypeCheckError(msg) from exception
@@ -924,7 +924,7 @@ class GraphIR:
             raise GraphTypeCheckError(msg)
         return cls(
             input_shape=boundary,
-            tasks=tasks,
+            steps=steps,
             dependencies=tuple(Dependency.from_dict(edge) for edge in data.get('dependencies', ())),
             inputs={
                 name: tuple(Route(*target) for target in targets) for name, targets in data.get('inputs', {}).items()

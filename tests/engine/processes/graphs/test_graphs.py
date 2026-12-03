@@ -688,11 +688,11 @@ def test_loop_max_iterations_validated(cap: t.Any, match: str) -> None:
     from aiida.engine.processes.graphs.ir import LoopControl
 
     spec = loops.countdown.build()
-    loop = spec.tasks[0]
+    loop = spec.steps[0]
     assert isinstance(loop, LoopControl)
-    patched = [dataclasses.replace(loop, max_iterations=cap) if task is loop else task for task in spec.tasks]
+    patched = [dataclasses.replace(loop, max_iterations=cap) if task is loop else task for task in spec.steps]
     with pytest.raises(GraphTypeCheckError, match=match):
-        dataclasses.replace(spec, tasks=tuple(patched))
+        dataclasses.replace(spec, steps=tuple(patched))
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -704,9 +704,9 @@ def test_loop_raises_after_max_iterations(monkeypatch: pytest.MonkeyPatch) -> No
     from aiida.engine.processes.graphs.ir import LoopControl
 
     spec = loops.countdown.build()
-    loop = spec.tasks[0]
+    loop = spec.steps[0]
     assert isinstance(loop, LoopControl)
-    capped = dataclasses.replace(spec, tasks=(dataclasses.replace(loop, max_iterations=2),))
+    capped = dataclasses.replace(spec, steps=(dataclasses.replace(loop, max_iterations=2),))
     state = GraphRun(capped, given={'value': 3, 'condition': True})
     assert [start.instance for start in state.step().starts] == ['loop_1_iteration_0']
 
@@ -1337,7 +1337,7 @@ def test_merge_task_metadata_rejects_non_mapping() -> None:
     """A non-mapping metadata entry produces an error naming the call site."""
     from aiida.engine.processes.graphs.tasks import _merge_task_metadata
 
-    task = calcjobs.add_single.build().tasks[0]
+    task = calcjobs.add_single.build().steps[0]
     with pytest.raises(GraphValidationError, match='must be a mapping'):
         _merge_task_metadata(task, {'add_calc': ['options']}, {'x': 1})
 
@@ -1370,7 +1370,7 @@ def test_graph_with_unimportable_executors_runs_on_daemon(submit_and_await) -> N
 
     spec = call_programs.chain.build()
     spec = dataclasses.replace(
-        spec, tasks=tuple(payload_task(task) for task in spec.tasks if isinstance(task, ProcessTask))
+        spec, steps=tuple(payload_task(task) for task in spec.steps if isinstance(task, ProcessTask))
     )
     node = submit_and_await(GraphProcess, graph=Dict(dict=spec.to_dict()), graph_inputs={'x': 2, 'y': 3}, timeout=120)
     assert node.is_finished_ok

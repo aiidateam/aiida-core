@@ -94,19 +94,21 @@ The candidates column lists compatible directions that still need typing, evalua
      - More formatting specs or conversions with defined native semantics.
    * - Literals and displays
      - Finite scalar and ``None`` literals, byte literals in inline expressions, and supported dict displays for port namespaces or literal mappings.
-     - Typed list and dict literals inside collection expressions.
-     - Standalone list and dict expressions with known element types.
+       Non-empty list and string-keyed dict displays with inferred element contracts.
+     -
+     - Empty displays with contextually inferred element types.
    * - Access and updates
      - Declared field selection and integer properties ``real``, ``imag``, ``numerator``, and ``denominator``.
-     - Typed list indexing and dict lookup, list and string slices, scalar node ``.value``, and owned collection member reads.
+       Typed list indexing and dict lookup (including owned collections), and list and string slices.
+     - Scalar node ``.value``.
      - Updates that produce new typed collections instead of mutating an aliased object.
    * - Collections
      - Collections can be wired through declared ports.
      - List maps and dict rebuilds with ``mapping.items()``, typed captures, and comprehension filters.
      - General typed iteration sources such as ``range(...)`` in comprehensions.
    * - Free functions
-     - No general builtin calls inline; a declared process call can supply an operand.
-     - Selected typed builtins: ``len`` on strings and typed collections, ``abs`` on integers, ``sum`` on numeric collections, and ``bytes`` with allowlisted encodings.
+     - Selected typed builtins: ``len`` on strings and typed collections, ``abs`` on integers, ``sum`` on numeric lists, and ``bytes`` with allowlisted encodings.
+     -
      - Additional registered builtins with explicit signatures and result types.
    * - Methods
      - Integer ``as_integer_ratio()``, ``bit_count()``, ``bit_length()``, ``conjugate()``, ``to_bytes()``, and ``int.from_bytes()``.
@@ -159,6 +161,22 @@ A ternary unwraps scalar nodes and produces a native value of that type.
 A comparison chain evaluates each operand at most once and stops at the first false comparison.
 Expressions that may be skipped cannot contain process calls; use a previously bound wire or a workflow branch instead.
 Skipped inline operations cannot fail because they are not evaluated, and live computed results are saved normally at checkpoints.
+
+Typed collections and builtins
+------------------------------
+
+Lists require integer indices and string-keyed mappings require string keys.
+Neither untyped collections nor nullable collection unions declare enough information to index their elements.
+List and string slices accept integer bounds and steps or ``None``; a list slice produces a new native list without changing the original.
+Missing keys, out-of-range indices and a zero slice step fail at execution.
+An inline display infers its member contract from its values.
+When passing a dict display directly to a fixed port namespace, the namespace syntax still applies.
+
+Builtins bind against the resolved Python builtin; merely naming a user function ``len``, for example, does not register it.
+``len``, ``abs`` and ``sum`` each take one positional operand, and ``bytes(text, encoding)`` takes two.
+``sum`` starts with integer zero and requires finite numbers; the result can be an integer even for a float list if it is empty.
+``bytes`` permits only ``ascii``, ``utf-8`` and ``latin-1``, with strict encoding errors.
+Live native lists, dicts, and bytes use the same checkpoints as other inline results.
 
 Formatting
 ----------

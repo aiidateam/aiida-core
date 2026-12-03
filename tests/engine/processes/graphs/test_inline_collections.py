@@ -1,0 +1,84 @@
+###########################################################################
+# Copyright (c), The AiiDA team. All rights reserved.                     #
+# This file is part of the AiiDA code.                                    #
+#                                                                         #
+# The code is hosted on GitHub at https://github.com/aiidateam/aiida-core #
+# For further information on the license, see the LICENSE.txt file        #
+# For further information please visit http://www.aiida.net               #
+###########################################################################
+"""Build, execute, and resume typed inline collection operations."""
+
+import json
+
+import pytest
+
+from aiida.common.exceptions import GraphLanguageError, GraphRuntimeError, GraphTypeCheckError
+from aiida.engine import _checkpoint_pickle, run_get_node
+from aiida.engine.processes.graphs.ir import GraphIR
+from aiida.engine.processes.graphs.lowering import GraphHandle
+from aiida.engine.processes.graphs.run import GraphRun
+from aiida.engine.processes.persistence import CheckpointPayload
+from tests.engine.processes.graphs.programs import calls, inline_collections
+
+pytestmark = pytest.mark.presto
+
+
+@pytest.mark.parametrize(
+    ('declaration', 'given', 'expected'),
+    [
+        (inline_collections.aggregate, {'values': [1, 2, 3], 'mapping': {'x': -4}, 'text': 'abcde'}, 12),
+        (inline_collections.displays, {'value': 2}, 7),
+        (inline_collections.encoded, {'text': 'A', 'encoding': 'ascii'}, 65),
+    ],
+)
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_collection_expressions(declaration: GraphHandle, given: dict[str, object], expected: int) -> None:
+    """The saved expression plan runs with only its declared calculation."""
+    template = declaration.build()
+    assert GraphIR.from_dict(json.loads(json.dumps(template.to_dict()))) == template
+    outputs, node = run_get_node(declaration, **given)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+    assert len(node.called) == 1
+
+
+@pytest.mark.parametrize(
+    ('declaration', 'message'),
+    [
+        (inline_collections.untyped, 'known element type'),
+        (inline_collections.wrong_index, 'integer index'),
+        (inline_collections.bad_builtin, 'requires a non-nullable integer'),
+        (inline_collections.shadowed_len, 'both a wire and a declaration'),
+    ],
+)
+def test_collection_types_at_build(declaration: GraphHandle, message: str) -> None:
+    """Reject unsound indexing and unsupported builtin calls at their source."""
+    with pytest.raises(GraphLanguageError, match=message):
+        declaration.build()
+
+
+def test_display_cannot_wire_to_scalar() -> None:
+    """Recognizing a collection expression does not make it a scalar port value."""
+    with pytest.raises(GraphTypeCheckError, match=r'list.*cannot feed.*int'):
+        calls.list_argument.build()
+
+
+def test_builtin_runtime_error() -> None:
+    """Do not delegate to the Python codec registry for an unsupported encoding."""
+    run = GraphRun(inline_collections.encoded.build(), given={'text': 'A', 'encoding': 'rot13'})
+    with pytest.raises(GraphRuntimeError, match='does not support the encoding'):
+        run.step()
+
+
+def test_collection_checkpoint() -> None:
+    """A resumed runner retains the native list used by a pending consumer."""
+    template = inline_collections.reverse.build()
+    given = {'values': [1, 2, 3]}
+    run = GraphRun(template, given=given)
+    [pending] = run.step().starts
+    assert pending.inputs == {'x': 3, 'y': 0}
+    payload = CheckpointPayload({'run': run.to_dict()})
+    saved = _checkpoint_pickle.loads_unsafe(_checkpoint_pickle.dumps(payload))['run']
+    restored = GraphRun.from_dict(template, given, saved)
+    assert restored.passed['inline']['result'] == [3, 2, 1]
+    assert restored.step().starts == []

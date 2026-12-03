@@ -33,6 +33,7 @@ from aiida.engine.processes.calcjobs import CalcJob
 from aiida.engine.processes.exit_code import ExitCodeEnum
 from aiida.engine.processes.graphs.expressions import (
     INT_PROPERTIES,
+    Application,
     BinaryOperation,
     BinaryOperator,
     BooleanOperation,
@@ -62,6 +63,7 @@ from aiida.engine.processes.graphs.expressions import (
     infer_unary_type,
     member_receiver_type,
 )
+from aiida.engine.processes.graphs.inline_operations import builtin_operation, operation_spec
 from aiida.engine.processes.graphs.inputs import _drops_none_value, _place
 from aiida.engine.processes.graphs.ir import (
     _CONDITION_PORT,
@@ -99,6 +101,7 @@ from aiida.engine.processes.graphs.source_ir import (
     After,
     Assignment,
     BindingReference,
+    BoundApplication,
     Expression,
     FieldSelection,
     InputBinding,
@@ -134,10 +137,6 @@ R = t.TypeVar('R')
 # shared lazy binder below, so they are absent from this table.
 _VALUE_REJECTIONS: dict[tuple[type[ast.expr], ...], str] = {
     (ast.NamedExpr,): 'bindings must stay visible as wires; give it a name on its own line before the if instead',
-    (ast.Subscript,): (
-        'collections travel whole through ports and indexing is computation; '
-        + 'cannot pick elements here; pass the whole collection instead'
-    ),
     (ast.Starred,): (
         'each input wires by name, so spreading a sequence hides which is which; '
         + 'cannot unpack here; list each input by name instead'
@@ -147,8 +146,7 @@ _VALUE_REJECTIONS: dict[tuple[type[ast.expr], ...], str] = {
     ),
     (ast.Lambda,): 'anonymous functions carry no importable declaration; write a task instead',
     (ast.Call,): 'nested calls hide a call site; put the inner call on its own line first',
-    (ast.Dict,): 'outputs stay flat leaves; list each output by name instead of nesting them',
-    (ast.List, ast.Tuple, ast.Set): 'collections enter as declared inputs; provide collections as graph inputs instead',
+    (ast.Tuple, ast.Set): 'collections enter as declared inputs; provide collections as graph inputs instead',
     (ast.Await, ast.Yield, ast.YieldFrom): (
         'tasks run to completion on workers; tasks cannot wait or pause; write plain steps instead'
     ),
@@ -1783,6 +1781,7 @@ def _place_python_expression(
     | PythonNot
     | PythonBoolean
     | PythonConditional
+    | BoundApplication
     | FormatValue[Expression]
     | MemberAccess[Expression]
     | MemberCall[Expression]
@@ -1821,6 +1820,8 @@ def _place_python_expression(
                 body=inline(expression.body),
                 orelse=inline(expression.orelse),
             )
+        if isinstance(expression, BoundApplication):
+            return Application(name=expression.name, operands=tuple(inline(item) for item in expression.operands))
         if isinstance(expression, FormatValue):
             return FormatValue(operand=inline(expression.operand), spec=expression.spec)
         if isinstance(expression, MemberCall):
@@ -1890,6 +1891,8 @@ def _contains_process_call(expression: Expression) -> bool:
             or _contains_process_call(expression.body)
             or _contains_process_call(expression.orelse)
         )
+    if isinstance(expression, BoundApplication):
+        return any(_contains_process_call(item) for item in expression.operands)
     if isinstance(expression, FormatValue):
         return _contains_process_call(expression.operand)
     if isinstance(expression, MemberCall):
@@ -2034,7 +2037,36 @@ def _bind_ifexp(state: _LoweringState, source: ast.IfExp) -> PythonConditional:
     return PythonConditional(condition=condition, body=body, orelse=orelse, value_type=value_type)
 
 
-def _bind_call_expression(state: _LoweringState, source: ast.Call) -> ProcessCallExpression | MemberCall[Expression]:
+def _bind_application(
+    state: _LoweringState, source: ast.expr, name: str, operands: tuple[Expression, ...]
+) -> BoundApplication:
+    try:
+        value_type = operation_spec(name).infer(tuple(_operand_type(state, item) for item in operands))
+    except GraphTypeCheckError as exception:
+        _reject(state, node=source, reason=str(exception))
+    return BoundApplication(name=name, operands=operands, value_type=value_type)
+
+
+def _bind_call_expression(
+    state: _LoweringState, source: ast.Call
+) -> ProcessCallExpression | MemberCall[Expression] | BoundApplication:
+    target = source.func
+    scope = state.definition.function.__globals__
+    candidate: object = None
+    if isinstance(target, ast.Name) and target.id not in state.names:
+        candidate = scope.get(target.id, getattr(builtins, target.id, None))
+    elif (
+        isinstance(target, ast.Attribute)
+        and isinstance(target.value, ast.Name)
+        and target.value.id not in state.names
+        and scope.get(target.value.id) is builtins
+    ):
+        candidate = getattr(builtins, target.attr, None)
+    if (operation := builtin_operation(candidate)) is not None:
+        if source.keywords or any(isinstance(item, ast.Starred) for item in source.args):
+            _reject(state, node=source, reason='inline builtins require explicit positional arguments')
+        operands = tuple(_bind_expression(state, item, allow_call=True) for item in source.args)
+        return _bind_application(state, source, operation, operands)
     if isinstance(source.func, ast.Attribute):
         parent = source.func.value
         if (
@@ -2153,12 +2185,10 @@ def _bind_expression(state: _LoweringState, expression: ast.expr, *, allow_call:
         return BindingReference(name=expression.id, value_type=state.names[expression.id].value_type)
     if isinstance(expression, ast.Attribute):
         return _bind_field(state, expression.value, expression.attr, expression, allow_call=allow_call)
-    if (
-        isinstance(expression, ast.Subscript)
-        and isinstance(expression.slice, ast.Constant)
-        and isinstance(expression.slice.value, str)
-    ):
-        return _bind_field(state, expression.value, expression.slice.value, expression, allow_call=allow_call)
+    if isinstance(expression, ast.Subscript):
+        return _bind_subscript(state, expression, allow_call=allow_call)
+    if isinstance(expression, (ast.List, ast.Dict)):
+        return _bind_display(state, expression, allow_call=allow_call)
     if isinstance(expression, (ast.Constant, ast.UnaryOp)):
         try:
             value = ast.literal_eval(expression)
@@ -2187,6 +2217,42 @@ def _unsupported_reason(expression: ast.expr) -> str:
 def _bind_field(state: _LoweringState, parent: ast.expr, attr: str, node: ast.AST, *, allow_call: bool) -> Expression:
     """Check a field against the source expression's contract before it is placed."""
     expression = _bind_expression(state, parent, allow_call=allow_call)
+    return _select_bound_field(state, expression, attr, node)
+
+
+def _bind_display(state: _LoweringState, source: ast.List | ast.Dict, *, allow_call: bool) -> BoundApplication:
+    if isinstance(source, ast.List):
+        name = 'list_display'
+        nodes = source.elts
+    else:
+        name = 'dict_display'
+        nodes = []
+        for key, value in zip(source.keys, source.values, strict=True):
+            if key is None:
+                _reject(state, node=source, reason='inline dict displays do not support unpacking')
+            nodes.extend((key, value))
+    operands = tuple(_bind_expression(state, item, allow_call=allow_call) for item in nodes)
+    return _bind_application(state, source, name, operands)
+
+
+def _bind_subscript(state: _LoweringState, source: ast.Subscript, *, allow_call: bool) -> Expression:
+    receiver = _bind_expression(state, source.value, allow_call=allow_call)
+    selector = source.slice
+    if isinstance(selector, ast.Constant) and isinstance(selector.value, str):
+        kind = _expression_type(receiver)
+        if isinstance(kind, NamespaceType) or (not kind.element and not (kind.types and dict in kind.types)):
+            return _select_bound_field(state, receiver, selector.value, source)
+    if isinstance(selector, ast.Slice):
+        bounds = tuple(
+            Literal(value=None) if bound is None else _bind_expression(state, bound, allow_call=allow_call)
+            for bound in (selector.lower, selector.upper, selector.step)
+        )
+        return _bind_application(state, source, 'slice', (receiver, *bounds))
+    index = _bind_expression(state, selector, allow_call=allow_call)
+    return _bind_application(state, source, 'index', (receiver, index))
+
+
+def _select_bound_field(state: _LoweringState, expression: Expression, attr: str, node: ast.AST) -> Expression:
     if isinstance(expression, BindingReference):
         port = state.names[expression.name].port
     elif isinstance(expression, FieldSelection):

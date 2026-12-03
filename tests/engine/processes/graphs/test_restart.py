@@ -16,7 +16,7 @@ from aiida.common.links import LinkType
 from aiida.engine.launch import run_get_node
 from aiida.engine.processes.graphs.ir import LoopControl
 from aiida.engine.processes.graphs.results import RestartErrors
-from aiida.orm import GraphNode, StructureData
+from aiida.orm import StructureData
 from tests.engine.processes.graphs.programs import restart
 from tests.engine.processes.graphs.programs.restart import CalculationFailure, StepErrors
 
@@ -35,13 +35,16 @@ def test_restartable_recovers_within_attempts(structure: StructureData) -> None:
     outputs, node = run_get_node(restart.restartable, structure=structure, max_attempts=5)
     assert node.is_finished_ok
     assert outputs['result'].value == 1.5
-    iterations = node.base.links.get_outgoing(node_class=GraphNode, link_type=LinkType.CALL).nested()
-    assert len(iterations) == 2
-    attempted = [
-        iterations[name].base.links.get_outgoing(link_type=LinkType.CALL).nested()['run_step'].exit_status
-        for name in sorted(iterations)
+    assert node.base.links.get_outgoing(link_type=(LinkType.CALL_CALC, LinkType.CALL_WORK)).all() == []
+    by_label = {link.link_label: link.node for link in node.base.links.get_outgoing(link_type=LinkType.CALL).all()}
+    # The initial attempt runs at the root; retries run in numbered loop iteration scopes.
+    assert by_label['run_step'].exit_status == 410
+    retried = [
+        by_label[label].exit_status
+        for label in sorted(by_label)
+        if '__' in label and label.split('__')[-1] == 'run_step'
     ]
-    assert attempted == [410, 0]
+    assert retried == [410, 0]
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')

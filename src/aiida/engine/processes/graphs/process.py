@@ -27,9 +27,29 @@ from aiida.engine.processes.ports import PortNamespace
 from aiida.engine.processes.process import Process
 from aiida.engine.processes.process_spec import GraphProcessSpec, ProcessSpec
 from aiida.engine.processes.states import Wait
-from aiida.orm import Dict, GraphNode
+from aiida.orm import Dict, GraphNode, Node
 
 __all__ = ('GraphProcess',)
+
+
+def _store_run_nodes(data: t.Any) -> None:
+    """Store every unstored node in checkpointable run state, without adding provenance links.
+
+    Nested scopes normalize their inputs into ORM nodes (defaults included), mirroring what a nested
+    child process used to store as its own inputs. The single root process never links these scope
+    inputs: workflows must not `CREATE` scientific outputs, and scope labels would collide with the
+    root inputs. Standalone storage keeps the nodes checkpoint-serializable while leaving provenance
+    to the child tasks that consume them.
+    """
+    if isinstance(data, Node):
+        if not data.is_stored:
+            data.store()
+    elif isinstance(data, Mapping):
+        for value in data.values():
+            _store_run_nodes(value)
+    elif isinstance(data, (list, tuple)):
+        for value in data:
+            _store_run_nodes(value)
 
 
 def _serialize_graph_inputs(graph: GraphIR, given: Mapping[str, t.Any]) -> dict[str, t.Any]:
@@ -92,7 +112,6 @@ class GraphProcess(Process):
     def __init__(self, *args: t.Any, **kwargs: t.Any) -> None:
         self._run: GraphRun | None = None
         self._watched_pks: set[int] = set()
-        self._body_nodes: dict[int, Dict] = {}
         super().__init__(*args, **kwargs)
 
     @override
@@ -139,7 +158,10 @@ class GraphProcess(Process):
     def save_instance_state(self, out_state: MutableMapping[str, t.Any], save_context: t.Any) -> None:
         """Checkpoint the scheduling progress and the graph input sources."""
         super().save_instance_state(out_state, save_context)
-        out_state['run'] = self._run_state.to_dict()
+        run_state = self._run_state.to_dict()
+        # Scope inputs must be stored before encoding: checkpoints reference nodes by UUID.
+        _store_run_nodes(run_state)
+        out_state['run'] = run_state
         out_state['graph_input_sources'] = self._encode_input_args(
             dict(self._input_sources.get(self._GRAPH_INPUTS, {}))
         )
@@ -149,7 +171,6 @@ class GraphProcess(Process):
         """Restore the scheduling progress and the graph input sources."""
         super().load_instance_state(saved_state, load_context)
         self._watched_pks = set()
-        self._body_nodes = {}
         self._input_sources = AttributesFrozendict(
             {**self._input_sources, self._GRAPH_INPUTS: self._decode_input_args(saved_state['graph_input_sources'])}
         )
@@ -186,13 +207,9 @@ class GraphProcess(Process):
         return self._finish()
 
     def _submit(self, start: _Start) -> None:
-        """Submit one step instance as a child process with an explicit call link."""
+        """Submit one task run as a child process with an explicit hierarchical call link."""
         process_class: type[Process]
-        if start.body is not None:
-            process_class = GraphProcess
-            inputs = self._launch_inputs(start.body, start.inputs, task_metadata=self._stored_task_metadata() or None)
-            inputs[self._GRAPH] = self._stored_body(start.body, inputs[self._GRAPH])
-        elif isinstance(start.step, TaskCall):
+        if isinstance(start.step, TaskCall):
             process_class, inputs = start.step.spec.process_class, start.inputs
         else:
             msg = f'unsupported step `{start.step.name}`.'
@@ -205,18 +222,6 @@ class GraphProcess(Process):
         assert node.pk is not None
         self._run_state.started(start.instance, node.pk)
         self.report(f'dispatched step `{start.instance}` as {node.pk}')
-
-    def _stored_body(self, body: GraphIR, declaration: Dict) -> Dict:
-        """Return the stored declaration node for a body, storing it on first dispatch.
-
-        Loop iterations redispatch the same body object, so they share one node. Bodies stay
-        alive on the run graph, so `id` keys cannot be reused. A restored process resets the
-        cache and stores one extra copy at most.
-        """
-        key: int = id(body)
-        if key not in self._body_nodes:
-            self._body_nodes[key] = declaration.store()
-        return self._body_nodes[key]
 
     def _stored_task_metadata(self) -> dict[str, t.Any]:
         """Return the launch metadata stored by call site name."""
@@ -248,14 +253,13 @@ class GraphProcess(Process):
     def _finish(self) -> ExitCode | None:
         """Return the step failure exit code, or expose the graph outputs."""
         state = self._run_state
-        if failures := state.failed:
-            failed = failures[0]
-            label = state.graph.step(failed).name
+        if state.failed:
+            failed = state.failed[0]
             if missing := state.missing_outputs(failed):
-                self.report(f'step `{label}` finished without its declared outputs {missing}')
+                self.report(f'step `{failed}` finished without its declared outputs {missing}')
             for message in state.mistyped_outputs(failed):
-                self.report(f'step `{label}` {message}')
-            return self.exit_codes.ERROR_TASK_FAILED.format(task=label)
+                self.report(f'step `{failed}` {message}')
+            return self.exit_codes.ERROR_TASK_FAILED.format(task=failed)
         for name, value in state.outputs().items():
             self.out(name, value)
         return None

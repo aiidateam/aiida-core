@@ -45,8 +45,8 @@ from aiida.engine.processes.graphs.port_declarations import (
     PortNamespaceDeclaration,
     value_type_at,
 )
-from aiida.engine.processes.ports import _runtime_value
-from aiida.orm import EnumData, Node, from_aiida_type, load_node, to_aiida_type
+from aiida.engine.processes.ports import _runtime_value, checkpoint_leaves
+from aiida.orm import EnumData, Node, ProcessNode, from_aiida_type, load_node, to_aiida_type
 from aiida.orm.nodes.data.bool import Bool
 
 __all__ = ('GraphRun',)
@@ -100,6 +100,23 @@ def _mistyped_declared_outputs(declared: PortNamespaceDeclaration, node: Node) -
         expected: str = ', '.join(kind.__name__ for kind in declaration.types)
         messages.append(f'returned `{type(value).__name__}` for port `{name}`, expected `{expected}`')
     return messages
+
+
+def _child_outputs(task: GraphStep, node: Node) -> dict[str, t.Any]:
+    """Read a finished child's recorded outputs across both storage channels."""
+    if isinstance(task, ProcessCall):
+        ports = task.output_ports()
+    else:
+        assert isinstance(task, (BranchControl, LoopControl))
+        ports = task.body.build_output_namespace()
+    values = {key: node.outputs[key] for key in ports if key in node.outputs}
+    if next(checkpoint_leaves(ports), None) is not None:
+        from aiida.engine.processes.graphs._checkpoint_outputs import read_outputs
+
+        assert isinstance(node, ProcessNode)
+        for path, value in read_outputs(node).items():
+            _place(values, path, value)
+    return values
 
 
 def _regroup_carried_outputs(body_outputs: dict[str, OutputTree], resolved: dict[str, t.Any]) -> dict[str, t.Any]:
@@ -954,8 +971,7 @@ class GraphRun:
         if isinstance(task, (GraphCall, BranchControl, LoopControl)):
             return _at_or_default(self._scope_outputs(scope['frames'][name][-1]), path, default=default)
         node = load_node(self.done[scope['instances'][name][-1]])
-        outputs = node.outputs
-        values = {key: outputs[key] for key, _ in task.output_type.fields if key in outputs}
+        values = _child_outputs(task, node)
         if (
             isinstance(task, TaskCall)
             and 'error' not in values

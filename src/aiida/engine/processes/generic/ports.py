@@ -128,6 +128,9 @@ class Port:
     properties like whether it is required, valid types, the help string, etc.
     """
 
+    durable: bool = True
+    """Whether the port participates in persistent data provenance."""
+
     def __init__(
         self,
         name: str,
@@ -351,7 +354,18 @@ class InputPort(Port):
 
 
 class OutputPort(Port):
-    pass
+    def __init__(self, *args: t.Any, durable: bool = True, **kwargs: t.Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.durable = durable
+        self._value_required = self.required
+        # Checkpoint values are required logically, not as provenance nodes.
+        if not durable:
+            self.required = False
+
+    @property
+    def value_required(self) -> bool:
+        """Whether the output value is required, independently of node emission."""
+        return self.required if self.durable else self._value_required
 
 
 class PortNamespace(collections.abc.MutableMapping, Port):

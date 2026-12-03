@@ -24,7 +24,7 @@ from aiida.engine.processes.graphs.inputs import _at, _prepare_graph_inputs
 from aiida.engine.processes.graphs.ir import Dependency, GraphIR, Source, TaskCall, _input_ports_at
 from aiida.engine.processes.graphs.run import GraphRun, _Start
 from aiida.engine.processes.graphs.tasks import TaskProcess, _merge_task_metadata, _needs_metadata
-from aiida.engine.processes.ports import PORT_NAMESPACE_SEPARATOR, PortNamespace
+from aiida.engine.processes.ports import PORT_NAMESPACE_SEPARATOR, PortNamespace, checkpoint_leaves
 from aiida.engine.processes.process import Process
 from aiida.engine.processes.process_spec import GraphProcessSpec, ProcessSpec
 from aiida.engine.processes.states import Wait
@@ -64,6 +64,23 @@ def _flatten_scope_nodes(data: t.Any, prefix: str = '') -> dict[str, Node]:
             label = f'{prefix}{PORT_NAMESPACE_SEPARATOR}{name}' if prefix else str(name)
             flattened.update(_flatten_scope_nodes(value, label))
     return flattened
+
+
+def _durable_scope_outputs(ports: PortNamespace, values: Mapping[str, t.Any]) -> dict[str, t.Any]:
+    """Keep only the durable leaves of a scope's resolved outputs."""
+    durable: dict[str, t.Any] = {}
+    for name, port in ports.items():
+        if name not in values:
+            continue
+        value = values[name]
+        if isinstance(port, PortNamespace):
+            if isinstance(value, Mapping):
+                nested = _durable_scope_outputs(port, value)
+                if nested:
+                    durable[name] = nested
+        elif port.durable:
+            durable[name] = value
+    return durable
 
 
 def _serialize_graph_inputs(graph: GraphIR, given: Mapping[str, t.Any]) -> dict[str, t.Any]:
@@ -132,6 +149,8 @@ class GraphProcess(Process):
     @override
     def _create_and_setup_db_record(self) -> t.Any:
         graph = GraphIR.from_dict(self.inputs[self._GRAPH].get_dict())
+        if self.get_parent_calc() is None:
+            self._validate_root_outputs(graph)
         stored = _serialize_graph_inputs(graph, dict(self.inputs.get(self._GRAPH_INPUTS, {})))
         self._input_sources = AttributesFrozendict({**self._input_sources, self._GRAPH_INPUTS: stored})
         self._parsed_inputs = AttributesFrozendict(
@@ -139,6 +158,12 @@ class GraphProcess(Process):
         )
         self._run = GraphRun(graph=graph, given=stored)
         return super()._create_and_setup_db_record()
+
+    @override
+    def _setup_db_record(self) -> None:
+        super()._setup_db_record()
+        if self._graph.has_checkpoint_ports:
+            self.node.base.caching.is_valid_cache = False
 
     @classmethod
     def _launch_inputs(
@@ -157,6 +182,26 @@ class GraphProcess(Process):
     def output_ports(self) -> PortNamespace:
         """Return the static outputs declared by the stored graph."""
         return self._graph.build_output_namespace()
+
+    @staticmethod
+    def _validate_root_outputs(body: GraphIR) -> None:
+        if body.checkpoint_outputs:
+            msg = f'root graph outputs cannot be checkpoint-only: {list(body.checkpoint_outputs)}.'
+            raise GraphValidationError(msg)
+
+    @override
+    def _flat_inputs(self) -> dict[str, t.Any]:
+        """Link durable graph inputs under the launch envelope, omitting checkpoint-only leaves."""
+        if self._provenance_inputs is None:
+            inputs = self.spec().inputs.serialize(dict(self._input_sources))
+            flattened = dict(self._flatten_inputs(self.spec().inputs, inputs))
+            prefix = f'{self._GRAPH_INPUTS}{PORT_NAMESPACE_SEPARATOR}'
+            flattened = {name: value for name, value in flattened.items() if not name.startswith(prefix)}
+            boundary = self._graph.build_input_namespace()
+            boundary_inputs = dict(self._flatten_inputs(boundary, self._input_sources.get(self._GRAPH_INPUTS, {})))
+            flattened.update({f'{prefix}{name}': value for name, value in boundary_inputs.items()})
+            self._provenance_inputs = flattened
+        return dict(self._provenance_inputs)
 
     @property
     def _run_state(self) -> GraphRun:
@@ -245,6 +290,8 @@ class GraphProcess(Process):
             stored = self._stored_task_metadata()
             inputs = _merge_task_metadata(start.step, stored, inputs)
         metadata = {**inputs.get('metadata', {}), 'call_link_label': label}
+        if issubclass(process_class, TaskProcess) and process_class.checkpoint_ports():
+            metadata['disable_cache'] = True
         if issubclass(process_class, TaskProcess):
             self._run_inline(start, process_class, inputs, metadata, caller)
             return
@@ -341,6 +388,8 @@ class GraphProcess(Process):
                     value.store()
                 node.base.links.add_incoming(value, LinkType.INPUT, name)
             node.store()
+            if template.has_checkpoint_ports:
+                node.base.caching.is_valid_cache = False
         assert isinstance(node, GraphNode)
         return node
 
@@ -360,9 +409,11 @@ class GraphProcess(Process):
                 self._publish_scope_outputs(key, node)
 
     def _publish_scope_outputs(self, key: str, node: GraphNode) -> None:
-        """Link one finished scope's outputs back to its record, then seal it."""
+        """Link one finished scope's durable outputs back to its record, then seal it."""
+        template = self._run_state._template_of(key)
+        durable = _durable_scope_outputs(template.build_output_namespace(), self._run_state._scope_outputs(key))
         recorded = {entry.link_label for entry in node.base.links.get_outgoing(link_type=LinkType.RETURN)}
-        for label, value in _flatten_scope_nodes(self._run_state._scope_outputs(key)).items():
+        for label, value in _flatten_scope_nodes(durable).items():
             if label in recorded:
                 continue
             if not value.is_stored:
@@ -399,6 +450,8 @@ class GraphProcess(Process):
     @override
     def on_terminated(self) -> None:
         """Seal any scope record still open when the graph process terminates."""
+        if not self._enable_persistence and self.node.is_stored and self._graph.has_checkpoint_ports:
+            self.node.backend.checkpoint_store.discard_all(node_uuid=self.node.uuid)
         if self.node.is_stored:
             for child, inline in self._graph_calls():
                 if not inline or child.is_sealed:
@@ -454,9 +507,49 @@ class GraphProcess(Process):
             for message in state.mistyped_outputs(failed):
                 self.report(f'step `{failed}` {message}')
             return self.exit_codes.ERROR_TASK_FAILED.format(task=failed)
-        for name, value in state.outputs().items():
-            self.out(name, value)
+        self._store_outputs(state.outputs())
         return None
+
+    def _store_outputs(self, values: Mapping[str, t.Any]) -> None:
+        """Store graph outputs, publishing checkpoint-only leaves to the caller."""
+        from aiida.engine._checkpoint_pickle import validate_port_value
+        from aiida.engine.processes.graphs._checkpoint_outputs import publish_outputs
+
+        checkpoint: dict[str, t.Any] = {}
+        skip = object()
+
+        def separate(port: t.Any, value: t.Any, path: str) -> t.Any:
+            if isinstance(port, PortNamespace):
+                if value is None:
+                    if port.required:
+                        msg = f'graph output `{path}` is required but missing.'
+                        raise GraphValidationError(msg)
+                    return None
+                if not isinstance(value, Mapping):
+                    msg = f'graph output `{path}` must match its declared namespace.'
+                    raise GraphValidationError(msg)
+                result: dict[str, t.Any] = {}
+                for name, child in port.items():
+                    if name in value:
+                        nested = separate(child, value[name], f'{path}.{name}' if path else name)
+                        if nested is not skip:
+                            result[name] = nested
+                return result or None
+            if port.durable:
+                return value
+            validate_port_value(path, value)
+            checkpoint[path] = value
+            return skip
+
+        for name, value in values.items():
+            if name not in self.output_ports:
+                self.out(name, value)
+                continue
+            separated = separate(self.output_ports[name], value, name)
+            if separated is not skip and separated is not None:
+                self.out(name, separated)
+        if next(checkpoint_leaves(self.output_ports), None) is not None:
+            publish_outputs(self.node, checkpoint)
 
     @override
     def _build_process_label(self) -> str:

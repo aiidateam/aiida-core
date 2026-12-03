@@ -241,8 +241,11 @@ class InputPort(WithMetadata, WithSerialize, WithNonDb, ports.InputPort):
     process their specific keywords.
     """
 
-    def __init__(self, *args, **kwargs) -> None:
-        """Warn when the default is a node instance."""
+    def __init__(self, *args, durable: bool = True, **kwargs) -> None:
+        """Set input durability and warn when the default is a node instance."""
+        self.durable = durable
+        if not durable:
+            kwargs['non_db'] = True
         if 'default' in kwargs:
             default = kwargs['default']
             # If the default is specified and it is a node instance, raise a warning. This is to try and prevent that
@@ -298,6 +301,15 @@ class InputPort(WithMetadata, WithSerialize, WithNonDb, ports.InputPort):
         else:
             runtime = _runtime_value(self.valid_type, value, self.serialize)
         return PreparedInputs(runtime, value if isinstance(value, Node) else runtime)
+
+    def serialize(self, value: t.Any) -> t.Any:
+        """Serialize the value, keeping checkpoint-only bindings as picklable Python."""
+        if not self.durable:
+            from aiida.engine._checkpoint_pickle import validate_port_value
+
+            validate_port_value(self.name, value)
+            return value
+        return super().serialize(value)
 
     def get_description(self) -> dict[str, str]:
         """Return a description of the InputPort, which will be a dictionary of its attributes
@@ -486,6 +498,16 @@ class PortNamespace(WithMetadata, WithNonDb, ports.PortNamespace):
                 result[name] = dynamic(value)
 
         return result
+
+
+def checkpoint_leaves(namespace: PortNamespace, prefix: str = '') -> t.Iterator[str]:
+    """Yield dotted paths of checkpoint-only ports in a namespace."""
+    for name, port in namespace.items():
+        path = f'{prefix}{name}'
+        if isinstance(port, PortNamespace):
+            yield from checkpoint_leaves(port, f'{path}.')
+        elif not port.durable:
+            yield path
 
 
 def _is_storable(annotation: t.Any) -> bool:

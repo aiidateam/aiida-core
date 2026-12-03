@@ -131,9 +131,9 @@ def test_str_survives_lazy_defaults() -> None:
 
 
 def test_unpersistable_field_types_fail_at_declaration() -> None:
-    """_Field types without a storage representation are rejected naming the field."""
+    """Fields without a durable storage representation are rejected naming the field."""
 
-    with pytest.raises(TypeError, match='model field `log_path`'):
+    with pytest.raises(TypeError, match='checkpoint-only port `log_path`'):
         ProcessSpec().input_namespace_from('config', UnsupportedPortModel)
 
 
@@ -321,3 +321,10 @@ def test_outputs_from_bare_prefix() -> None:
     spec.outputs_from(Values, prefix='relaxed')
     assert spec.outputs['relaxed']['settings']['count'].valid_type == (Int,)
     assert spec.outputs['relaxed']['label'].valid_type == (Str,)
+
+
+def test_checkpoint_policy_on_namespace_input_is_rejected() -> None:
+    spec = GraphProcessSpec()
+    annotation = t.Annotated[Settings, PortField(durable=False)]
+    with pytest.raises(TypeError, match='checkpoint-only policy must be set on leaf ports'):
+        spec.input_from_field('config', _field_from_annotation('config', annotation))

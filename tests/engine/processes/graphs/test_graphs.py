@@ -1569,6 +1569,7 @@ def test_continue_loop_missing_condition_port_names_loop(monkeypatch: pytest.Mon
         outputs = {'result': 3}
 
     monkeypatch.setattr(run_module, 'load_node', lambda _pk: _Finished())
+
     state = GraphRun(loops.countdown.build(), given={'value': 3, 'condition': True})
     assert [start.instance for start in state.step().starts] == ['loop_1_iteration_0__decrement']
     state.completed('loop_1_iteration_0__decrement', 111)

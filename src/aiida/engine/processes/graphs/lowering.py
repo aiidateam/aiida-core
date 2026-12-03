@@ -719,6 +719,12 @@ def _lower_function(state: _LoweringState) -> GraphIR:
         )
         _reject(state, node=statements[-1], reason=msg)
     outputs, output_typehints = _lower_outputs(state, result=result)
+    declaration = declaration_for_annotation(state.definition.hints.get('return'), include_defaults=False)
+    checkpoint_outputs = (
+        tuple(_checkpoint_paths(declaration))
+        if isinstance(declaration, PortNamespaceDeclaration)
+        else (() if declaration.durable else ('result',))
+    )
     return GraphIR(
         steps=tuple(state.steps),
         dependencies=tuple(state.dependencies),
@@ -726,6 +732,7 @@ def _lower_function(state: _LoweringState) -> GraphIR:
         identifier=state.key,
         output_typehints=output_typehints,
         input_declaration=boundary,
+        checkpoint_outputs=checkpoint_outputs,
     )
 
 
@@ -755,6 +762,16 @@ def _order_after_checkpoint(state: _LoweringState, step_id: StepId) -> None:
         edge.source == checkpoint and edge.target == step_id for edge in state.dependencies
     ):
         state.dependencies.append(OrderDependency(source=checkpoint, target=step_id))
+
+
+def _checkpoint_paths(shape: PortNamespaceDeclaration, prefix: str = '') -> t.Iterator[str]:
+    """Yield the dotted paths of checkpoint-only leaves in a declared shape."""
+    for name, child in shape.fields:
+        path = f'{prefix}{name}' if not prefix else f'{prefix}.{name}'
+        if isinstance(child, PortNamespaceDeclaration):
+            yield from _checkpoint_paths(child, path)
+        elif not child.durable:
+            yield path
 
 
 def _lower_outputs(

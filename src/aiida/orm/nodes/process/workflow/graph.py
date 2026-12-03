@@ -25,7 +25,13 @@ class GraphNode(WorkflowNode):
 
     GRAPH_DEFINITION_KEY = 'graph_definition'
     EXECUTOR_UUID_KEY = 'graph_executor_uuid'
-    _updatable_attributes = (*WorkflowNode._updatable_attributes, GRAPH_DEFINITION_KEY, EXECUTOR_UUID_KEY)
+    CHECKPOINT_OUTPUT_DIGEST = 'checkpoint_output_digest'
+    _updatable_attributes = (
+        *WorkflowNode._updatable_attributes,
+        GRAPH_DEFINITION_KEY,
+        EXECUTOR_UUID_KEY,
+        CHECKPOINT_OUTPUT_DIGEST,
+    )
     @property
     @override
     def inputs(self) -> NodeLinksManager:

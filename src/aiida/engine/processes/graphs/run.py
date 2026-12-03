@@ -14,7 +14,7 @@ import typing as t
 from collections.abc import Mapping, Set
 from dataclasses import dataclass, field
 
-from aiida.common.exceptions import GraphMaxIterationsError, GraphRuntimeError
+from aiida.common.exceptions import GraphMaxIterationsError, GraphRuntimeError, GraphValidationError
 from aiida.common.links import LinkType
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.exit_code import ExitCode
@@ -30,7 +30,7 @@ from aiida.engine.processes.graphs.bindings import (
     set_binding_mutability,
 )
 from aiida.engine.processes.graphs.expressions import evaluate_expression
-from aiida.engine.processes.graphs.inputs import _at, _drops_none_value, _place
+from aiida.engine.processes.graphs.inputs import _at, _drops_none_value, _place, _prepare_graph_inputs
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
     CheckpointTask,
@@ -48,6 +48,8 @@ from aiida.engine.processes.graphs.ir import (
     input_shapes_at,
 )
 from aiida.engine.processes.graphs.shapes import LeafPortDeclaration, LeafType, PortNamespaceDeclaration
+from aiida.engine.processes.graphs.tasks import TaskProcess, _task_argument
+from aiida.engine.processes.port_model import _namespace_value
 from aiida.engine.processes.ports import _runtime_value, checkpoint_leaves
 from aiida.orm import EnumData, GraphNode, Node, ProcessNode, from_aiida_type, load_node, to_aiida_type
 from aiida.orm.nodes.data.bool import Bool
@@ -444,8 +446,13 @@ class GraphRun:
             assert isinstance(task, ProcessCall)
             for ports in task.input_ports():
                 check_write_permissions(ports, mutability, name, values=inputs)
-            self.instances[name] = [name]
-            step.begin(name, task, inputs, task.body if isinstance(task, GraphCall) else None)
+            if (isinstance(task, TaskCall) and task.spec.helper) or (
+                isinstance(task, GraphCall) and task.body.helper
+            ):
+                self._evaluate_helper(task, inputs)
+            else:
+                self.instances[name] = [name]
+                step.begin(name, task, inputs, task.body if isinstance(task, GraphCall) else None)
 
     def _evaluate_expression(self, step: ExprStep, inputs: dict[str, t.Any]) -> None:
         """Evaluate inline without dispatching a process or storing an output node."""
@@ -459,6 +466,44 @@ class GraphRun:
             raise GraphRuntimeError(msg)
         self.instances[step.name] = [step.name]
         self.passed[step.name] = {'result': value}
+
+    def _evaluate_helper(self, task: TaskCall | GraphCall, inputs: dict[str, t.Any]) -> None:
+        """Evaluate without a child process, holding results only in parent scheduling state."""
+        if isinstance(task, TaskCall):
+            ports = task.spec.inputs
+            given = _prepare_graph_inputs(ports, inputs, task.name)
+            arguments = ports.prepare(given).runtime
+            assert isinstance(arguments, Mapping)
+            if error := ports.validate(arguments):
+                raise GraphValidationError(error)
+            process_class = t.cast(type[TaskProcess], task.spec.process_class)
+            result = process_class._func(
+                **{name: _task_argument(ports[name], value) for name, value in arguments.items()}
+            )
+            if process_class._named_outputs:
+                value = _namespace_value(result)
+                if not isinstance(value, Mapping):
+                    msg = f'helper task `{task.name}` must return its named outputs as a mapping.'
+                    raise GraphRuntimeError(msg)
+                outputs = dict(value)
+            elif task.spec.result_port:
+                outputs = {task.spec.result_port: result}
+            else:
+                outputs = {}
+        else:
+            ports = task.body.build_input_namespace()
+            given = _prepare_graph_inputs(ports, inputs, task.name)
+            runtime = ports.prepare(given).runtime
+            assert isinstance(runtime, Mapping)
+            nested = GraphRun(task.body, given=dict(runtime))
+            if nested.step().starts:
+                msg = f'helper graph `{task.name}` attempted to dispatch a child process.'
+                raise GraphRuntimeError(msg)
+            outputs = nested.outputs()
+        if error := task.output_ports().validate(outputs):
+            raise GraphValidationError(error)
+        self.instances[task.name] = [task.name]
+        self.passed[task.name] = outputs
 
     def _begin_branch(
         self, task: BranchControl, inputs: dict[str, t.Any], mutability: dict[str, BindingMutability], step: _Step
@@ -588,6 +633,8 @@ class GraphRun:
         member from the child exit status. Absent success arms read as `None`,
         like the missing arm of a `Result` task.
         """
+        if name in self.passed:
+            return _at_or_none(self.passed[name], path)
         node = self._produced_by(name)
         task = self.graph.task(name)
         values = _child_outputs(task, node)

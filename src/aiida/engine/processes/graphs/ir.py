@@ -44,6 +44,7 @@ from aiida.engine.processes.graphs.shapes import (
     load_shape,
     required_shape,
     shape_at,
+    shape_for_annotation,
     value_type_at,
     value_type_of,
 )
@@ -56,6 +57,9 @@ from aiida.engine.processes.ports import (
 )
 from aiida.engine.processes.process import Process
 from aiida.orm.nodes.data.data import Data
+
+if t.TYPE_CHECKING:
+    from aiida.engine.processes.graphs.tasks import TaskProcess
 
 __all__ = (
     'BranchControl',
@@ -189,6 +193,23 @@ def _close_dynamic(
     return closed
 
 
+def _helper_ports(ports: PortNamespace, shapes: Mapping[str, PortDeclaration]) -> PortNamespace:
+    """Keep process port validation while replacing helper leaves with runtime-only contracts."""
+    result = deepcopy(ports)
+    for name, shape in shapes.items():
+        if name not in result:
+            continue
+        port = result[name]
+        if isinstance(shape, PortNamespaceDeclaration) and isinstance(port, PortNamespace):
+            result[name] = _helper_ports(port, dict(shape.fields))
+        elif isinstance(shape, LeafPortDeclaration) and isinstance(port, (InputPort, OutputPort)):
+            port.durable = False
+            port.valid_type = shape.types
+            if isinstance(port, InputPort):
+                port.non_db = True
+    return result
+
+
 def _static_inputs(process_class: type[Process], declared: PortNamespaceDeclaration) -> PortNamespace:
     """Return the fixed input ports of a task process, rejecting dynamic namespaces."""
     ports = process_class.spec().inputs
@@ -302,6 +323,7 @@ class TaskIR:
     exit_codes: dict[str, ExitCode] = field(default_factory=dict)
     error_enums: tuple[str, ...] = field(default_factory=tuple)
     output_elements: tuple[tuple[str, PortDeclaration], ...] = ()
+    helper: bool = False
     version: str = _TASK_IR_VERSION
 
     def __post_init__(self) -> None:
@@ -321,6 +343,7 @@ class TaskIR:
         exit_codes: Mapping[str, ExitCode] | None = None,
         error_enums: tuple[str, ...] | None = None,
         output_elements: tuple[tuple[str, PortDeclaration], ...] = (),
+        helper: bool = False,
     ) -> TaskIR:
         """Reference a decorated task function, a `CalcJob` subclass, or a `WorkChain` subclass.
 
@@ -364,6 +387,7 @@ class TaskIR:
             exit_codes=dict(exit_codes or {}),
             error_enums=tuple(error_enums or ()),
             output_elements=output_elements,
+            helper=helper,
         )
 
     @cached_property
@@ -372,9 +396,25 @@ class TaskIR:
         return self.executor.load()
 
     @property
+    def helper_process_class(self) -> type[TaskProcess]:
+        """Return the function process of a helper, rejecting forged process-class helpers."""
+        from aiida.engine.processes.graphs.tasks import TaskProcess
+
+        process_class = self.process_class
+        if not issubclass(process_class, TaskProcess):
+            msg = 'helper tasks require a plain function task process.'
+            raise GraphTypeCheckError(msg)
+        return process_class
+
+    @property
     def inputs(self) -> PortNamespace:
         """Return the fixed input ports of the task process."""
-        return _static_inputs(self.process_class, self.declared_inputs)
+        ports = _static_inputs(self.process_class, self.declared_inputs)
+        if not self.helper:
+            return ports
+        hints = t.get_type_hints(self.helper_process_class._func, include_extras=True)
+        shapes = {name: shape_for_annotation(hint) for name, hint in hints.items() if name != 'return'}
+        return _helper_ports(ports, shapes)
 
     @property
     def outputs(self) -> PortNamespace:
@@ -389,7 +429,20 @@ class TaskIR:
             ports = _with_error_arm(ports)
         if self.error_enums:
             ports = _optional_success_arms(ports)
-        return ports
+        if not self.helper:
+            return ports
+        process_class = self.helper_process_class
+        annotation = t.get_type_hints(process_class._func, include_extras=True)['return']
+        if t.is_typeddict(annotation):
+            hints = t.get_type_hints(annotation, include_extras=True)
+            shapes = {name: shape_for_annotation(hint) for name, hint in hints.items()}
+        elif process_class._named_outputs:
+            shape = shape_for_annotation(annotation)
+            assert isinstance(shape, PortNamespaceDeclaration)
+            shapes = dict(shape.fields)
+        else:
+            shapes = {next(iter(ports)): shape_for_annotation(annotation)} if ports else {}
+        return _helper_ports(ports, shapes)
 
     @property
     def result_port(self) -> str:
@@ -448,6 +501,8 @@ class TaskIR:
             data['error_enums'] = list(self.error_enums)
         if self.output_elements:
             data['output_elements'] = {path: dump_shape(shape) for path, shape in self.output_elements}
+        if self.helper:
+            data['helper'] = True
         return {**data, 'version': self.version}
 
     @classmethod
@@ -461,6 +516,7 @@ class TaskIR:
             exit_codes={label: ExitCode(**code) for label, code in data.get('exit_codes', {}).items()},
             error_enums=tuple(data.get('error_enums', ())),
             output_elements=tuple((path, load_shape(shape)) for path, shape in data.get('output_elements', {}).items()),
+            helper=data.get('helper', False),
             version=_require_version(data.get('version'), _TASK_IR_VERSION, 'task'),
         )
 
@@ -946,8 +1002,17 @@ class GraphIR:
     version: str = _GRAPH_IR_VERSION
     output_typehints: dict[str, tuple[type, ...]] = field(default_factory=dict)
     checkpoint_outputs: tuple[str, ...] = ()
+    helper: bool = False
 
     def __post_init__(self) -> None:
+        if self.helper:
+            for step in self.steps:
+                if isinstance(step, TaskCall) and step.spec.helper:
+                    continue
+                if isinstance(step, GraphCall) and step.body.helper:
+                    continue
+                msg = f'helper graph `{self.identifier}` cannot contain non-helper or control-flow step `{step.name}`.'
+                raise GraphTypeCheckError(msg)
         # Imported here: validation reads this module's port helpers at runtime.
         from aiida.engine.processes.graphs.validate import validate_graph
 
@@ -1065,7 +1130,9 @@ class GraphIR:
         present = isinstance(origin, LeafType) or origin.required
         required = present and (step is not None if types is None else type(None) not in types)
         top = path.split('.', maxsplit=1)[0]
-        if hint := self.output_typehints.get(top):
+        if isinstance(origin, LeafPortDeclaration) and not origin.durable:
+            types = types or ()
+        elif hint := self.output_typehints.get(top):
             types = tuple(kind for declared in hint for kind in _infer_node_types(declared))
         elif step is None:
             types = tuple(kind for declared in types or () for kind in _infer_node_types(declared))
@@ -1098,6 +1165,7 @@ class GraphIR:
             'version': self.version,
             'input_namespace': dump_shape(self.input_declaration),
             **({'checkpoint_outputs': list(self.checkpoint_outputs)} if self.checkpoint_outputs else {}),
+            **({'helper': True} if self.helper else {}),
             'output_typehints': {
                 name: [None if kind is type(None) else get_object_loader().identify_object(kind) for kind in kinds]
                 for name, kinds in self.output_typehints.items()
@@ -1141,6 +1209,7 @@ class GraphIR:
             identifier=data.get('identifier'),
             version=version,
             checkpoint_outputs=tuple(data.get('checkpoint_outputs', ())),
+            helper=data.get('helper', False),
             output_typehints={
                 name: tuple(type(None) if kind is None else get_object_loader().load_object(kind) for kind in kinds)
                 for name, kinds in data.get('output_typehints', {}).items()

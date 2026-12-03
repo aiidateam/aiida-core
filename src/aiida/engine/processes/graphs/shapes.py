@@ -178,6 +178,13 @@ def shape_at(scope: PortNamespaceDeclaration, path: str, *, use_input_defaults: 
     return shape
 
 
+def _checkpoint_shape(shape: PortDeclaration) -> PortDeclaration:
+    """Make every leaf checkpoint-only without changing its type or requiredness."""
+    if isinstance(shape, LeafPortDeclaration):
+        return replace(shape, durable=False)
+    return replace(shape, fields=tuple((name, _checkpoint_shape(child)) for name, child in shape.fields))
+
+
 def _is_type_var(annotation: object) -> bool:
     """Return whether an annotation is a `TypeVar`, on any supported Python version."""
     return type(annotation).__name__ == 'TypeVar' and hasattr(annotation, '__constraints__')

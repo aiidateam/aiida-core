@@ -10,7 +10,10 @@
 
 import builtins
 
-from aiida.engine import graph
+from aiida import orm
+from aiida.engine import graph, task
+from tests.engine.processes.graphs.programs.inline_strings import flag_ready
+from tests.engine.processes.graphs.programs.results import DivisionErrors
 from tests.engine.processes.graphs.programs.tasks import add
 
 absolute = abs
@@ -103,3 +106,47 @@ def ranged(size: int) -> int:
 def non_boolean_filter(values: list[int]) -> int:
     """Require a bool result from a comprehension filter."""
     return add(x=sum([item for item in values if item]), y=0)
+
+
+@graph
+def member_test(values: list[int], value: int) -> bool:
+    """Use typed membership and boolean composition in one expression."""
+    return flag_ready(flag=value in values and 0 not in values)
+
+
+@graph
+def wrong_member(values: list[int], value: str) -> bool:
+    """Do not compare incompatible membership types."""
+    return flag_ready(flag=value in values)
+
+
+@graph
+def scalar_node(value: orm.Int) -> int:
+    """Project the value of a declared scalar node."""
+    offset = 1
+    return add(x=value.value, y=offset)
+
+
+@graph
+def enum_match(value: orm.EnumData) -> bool:
+    """Compare a declared enum member as an inline task argument."""
+    return flag_ready(flag=value is DivisionErrors.ZERO_DENOMINATOR)
+
+
+@task
+def produce(values: list[int]) -> list[int]:
+    """Store a collection with its element contract."""
+    return values
+
+
+@graph
+def subgraph_collection(values: list[int]) -> list[int]:
+    """Pass the produced collection through a named graph boundary."""
+    return produce(values=values)
+
+
+@graph
+def graph_collection(values: list[int]) -> int:
+    """Index the result of a declared graph producing a collection."""
+    source = subgraph_collection(values=values)
+    return add(x=source[0], y=1)

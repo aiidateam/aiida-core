@@ -87,6 +87,7 @@ from aiida.engine.processes.graphs.python_operations import (
     iteration_types,
     method_operation,
     operation_spec,
+    projection_operation,
 )
 from aiida.engine.processes.graphs.shapes import (
     Forward,
@@ -739,13 +740,10 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
                 + 'assign each result a new name instead of reusing one'
             )
             _reject(state, node=statement, reason=msg)
-    reference = _lower_value(state, statement.value, allow_call=isinstance(statement.value, ast.Call))
-    if not isinstance(reference, _Reference):
-        msg = (
-            'only calls are recorded as work; plain values would run without leaving a trace; '
-            + 'each line must call a task or graph instead'
-        )
-        _reject(state, node=statement.value, reason=msg)
+    reference = _lower_value(
+        state, statement.value, allow_call=isinstance(statement.value, ast.Call), place_literal=True
+    )
+    assert isinstance(reference, _Reference)
     for name in names:
         state.names[name] = reference
     return names[0]
@@ -1060,8 +1058,8 @@ def _known_name(state: _LoweringState, node: ast.expr) -> bool:
 def _resolve_enum_member(state: _LoweringState, node: ast.expr) -> tuple[str, str] | None:
     """Return the enum identifier and member name behind a reference, or `None`."""
     base, parts = _attribute_path(node)
-    # A base shadowing an enclosing wire stays a wire, as with dotted calls.
-    if not isinstance(base, ast.Name) or base.id in state.names:
+    # A local binding shadows globals, as with dotted calls.
+    if not isinstance(base, ast.Name) or base.id in state.names or base.id in state.locals:
         return None
     try:
         resolved: t.Any = state.definition.function.__globals__[base.id]
@@ -1807,6 +1805,16 @@ def _lower_python_operator(
             )
         if len(source.ops) > 1:
             return _lower_chained_comparison(state, inputs, source)
+        if isinstance(source.ops[0], (ast.In, ast.NotIn)):
+            left = _lower_operand(state, inputs, source.left)
+            right = _lower_operand(state, inputs, source.comparators[0])
+            check = _application('membership', (left, right))
+            if isinstance(source.ops[0], ast.NotIn):
+                return _Operand(NotOperation(operand=check.expression), check.value_type)
+            return check
+        if isinstance(source.ops[0], (ast.Is, ast.IsNot)):
+            if (member := _lower_enum_test(state, inputs, source)) is not None:
+                return member
         if (comparison := _COMPARISON_SYNTAX.get(type(source.ops[0]))) is None:
             _reject(state, node=source, reason=_unsupported_reason(source))
         left = _lower_operand(state, inputs, source.left)
@@ -1817,6 +1825,18 @@ def _lower_python_operator(
         )
     except GraphTypeCheckError as exception:
         _reject(state, node=source, reason=str(exception))
+
+
+def _lower_enum_test(state: _LoweringState, inputs: _ExpressionInputs, source: ast.Compare) -> _Operand | None:
+    if (match := _match_member_test(state, source)) is None:
+        return None
+    operand, operation, (identifier, member) = match
+    value = _lower_operand(state, inputs, operand)
+    text = LeafType(types=(str,))
+    test = _application(
+        'enum_test', (value, _Operand(Literal(value=identifier), text), _Operand(Literal(value=member), text))
+    )
+    return test if operation == 'is_member' else _Operand(NotOperation(operand=test.expression), test.value_type)
 
 
 def _lower_chained_comparison(state: _LoweringState, inputs: _ExpressionInputs, source: ast.Compare) -> _Operand:
@@ -1975,13 +1995,15 @@ def _lower_member_call(
     return _Operand(expression, expression.value_type)
 
 
-def _lower_value(state: _LoweringState, expression: ast.expr, *, allow_call: bool = False) -> _Value:
+def _lower_value(
+    state: _LoweringState, expression: ast.expr, *, allow_call: bool = False, place_literal: bool = False
+) -> _Value:
     """Place any steps needed by the AST expression, or return an existing value."""
     inputs = _ExpressionInputs()
     value = _lower_expression(state, inputs, expression, allow_call=allow_call)
     if isinstance(value, _Reference):
         return value
-    if isinstance(value, Literal) and not isinstance(value.value, bytes):
+    if isinstance(value, Literal) and not place_literal and not isinstance(value.value, bytes):
         return value
     operand = inputs.read(state, value)
     instance = inputs.step_name(state)
@@ -2031,7 +2053,7 @@ def _lower_fstring(state: _LoweringState, inputs: _ExpressionInputs, source: ast
 def _lower_expression(
     state: _LoweringState, inputs: _ExpressionInputs, expression: ast.expr, *, allow_call: bool = False
 ) -> Literal | _Reference | _Operand:
-    """Resolve an AST expression to a literal, graph endpoint, or evaluator operand."""
+    """Resolve an AST node to a literal, a graph endpoint, or an evaluator operand."""
     if allow_call and isinstance(expression, ast.Call):
         return _lower_call_expression(state, inputs, expression)
     if isinstance(expression, (ast.BinOp, ast.Compare)):
@@ -2068,8 +2090,8 @@ def _lower_expression(
             _reject(state, node=expression, reason=msg)
         return state.names[expression.id]
     if isinstance(expression, ast.Attribute):
-        value = _lower_expression(state, inputs, expression.value, allow_call=allow_call)
-        return _select_field(state, inputs, value, expression.attr, expression)
+        receiver = _lower_expression(state, inputs, expression.value, allow_call=allow_call)
+        return _select_field(state, inputs, receiver, expression.attr, expression)
     if isinstance(expression, ast.Subscript):
         return _lower_subscript(state, inputs, expression, allow_call=allow_call)
     if isinstance(expression, (ast.List, ast.Dict)):
@@ -2208,6 +2230,8 @@ def _select_field(
             return value
         if isinstance(node, ast.Attribute):
             try:
+                if (operation := projection_operation(value_type, attr)) is not None:
+                    return _application(operation, (inputs.read(state, value),))
                 if attr in INT_PROPERTIES:
                     receiver = inputs.read(state, value)
                     if member_receiver_type(receiver.value_type) is not InlineType.INT:

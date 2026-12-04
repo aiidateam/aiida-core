@@ -39,8 +39,8 @@ if t.TYPE_CHECKING:
 
 def validate_graph(graph: GraphIR) -> None:
     """Check names, inputs, dependencies, regions, outputs, and acyclicity."""
-    if len(set(graph.task_names)) != len(graph.task_names):
-        duplicates = sorted({name for name in graph.task_names if graph.task_names.count(name) > 1})
+    if len(set(graph.step_names)) != len(graph.step_names):
+        duplicates = sorted({name for name in graph.step_names if graph.step_names.count(name) > 1})
         msg = f'task names must be unique; duplicated: {", ".join(duplicates)}.'
         raise GraphTypeCheckError(msg)
     boundary = graph.build_input_namespace()
@@ -70,7 +70,7 @@ def _validate_inputs(graph: GraphIR, boundary: PortNamespace) -> None:
 def _task_at(graph: GraphIR, name: str, context: str) -> GraphStep:
     """Return the named task, raising a diagnostic for dangling references."""
     try:
-        return graph.task(name)
+        return graph.step(name)
     except KeyError as exception:
         msg = f'{context} refers to unknown task `{name}`.'
         raise GraphTypeCheckError(msg) from exception
@@ -188,10 +188,10 @@ def _validate_output_tree(graph: GraphIR, tree: OutputTree, target: PortDeclarat
         for name, child in target.fields:
             _validate_output_tree(graph, tree[name], child, f'{context}.{name}')
         return
-    if tree.task is None:
+    if tree.step is None:
         scope = graph.input_declaration
     else:
-        step = graph.task(tree.task)
+        step = graph.step(tree.step)
         scope = step.output_declaration
     origin = declaration_at(scope, tree.port)
     assert isinstance(origin, LeafPortDeclaration)
@@ -200,7 +200,7 @@ def _validate_output_tree(graph: GraphIR, tree: OutputTree, target: PortDeclarat
 
 def _validate_acyclic(graph: GraphIR) -> None:
     """Check that the dependencies order every task."""
-    remaining = {name: graph.predecessors(name) for name in graph.task_names}
+    remaining = {name: graph.predecessors(name) for name in graph.step_names}
     while remaining:
         free = [name for name, waiting in remaining.items() if not waiting & remaining.keys()]
         if not free:

@@ -218,7 +218,7 @@ class _SourceDefinition:
 class _Reference:
     """A parsed reference to a leaf or fixed input namespace."""
 
-    task: str | None  # None denotes a graph input.
+    step: str | None  # None denotes a graph input.
     port: str
     shape: PortDeclaration
 
@@ -581,7 +581,7 @@ def _endpoint_tree(reference: _ReferenceTree) -> OutputTree:
         return {name: _endpoint_tree(item) for name, item in reference.items()}
     if isinstance(reference.shape, PortNamespaceDeclaration):
         return {name: _endpoint_tree(field) for name, field in _fields(reference).items()}
-    return Endpoint(task=reference.task, port=reference.port)
+    return Endpoint(step=reference.step, port=reference.port)
 
 
 def _fields(reference: _Reference) -> dict[str, _Reference]:
@@ -589,7 +589,7 @@ def _fields(reference: _Reference) -> dict[str, _Reference]:
     assert isinstance(reference.shape, PortNamespaceDeclaration)
     prefix = f'{reference.port}.' if reference.port else ''
     return {
-        name: _Reference(reference.task, port=f'{prefix}{name}', shape=shape) for name, shape in reference.shape.fields
+        name: _Reference(reference.step, port=f'{prefix}{name}', shape=shape) for name, shape in reference.shape.fields
     }
 
 
@@ -711,7 +711,7 @@ def _lower_unpack(state: _LoweringState, statement: ast.Assign, *, rebind: bool 
     for name, (field_name, field_shape) in zip(names, fields):
         # `_` discards its arm: it never becomes a wire, so regions never route it.
         if name != '_':
-            state.names[name] = _Reference(ref.task, port=field_name, shape=field_shape)
+            state.names[name] = _Reference(ref.step, port=field_name, shape=field_shape)
 
 
 def _lower_arm(state: _LoweringState, statements: list[ast.stmt]) -> _Arm:
@@ -1228,7 +1228,7 @@ def _select_subpath(value: _Reference, sub: str) -> _Reference:
         # Dotted region inputs arrive through `_select_field`, so the base shape is a namespace.
         assert isinstance(shape, PortNamespaceDeclaration)
         shape = input_field(shape, segment)
-    return _Reference(value.task, port=port, shape=shape)
+    return _Reference(value.step, port=port, shape=shape)
 
 
 def _bind_call_condition(state: _LoweringState, test: ast.Call) -> ast.Name:
@@ -1585,10 +1585,10 @@ def _wire(
     """Route a literal, input, or task output into a graph step."""
     if isinstance(value, ast.Constant):
         _place(given, port, value.value)
-    elif value.task is None:
+    elif value.step is None:
         state.inputs.setdefault(value.port, []).append(Route(instance, port=port))
     else:
-        state.dependencies.append(Dependency(value.task, target=instance, source_port=value.port, target_port=port))
+        state.dependencies.append(Dependency(value.step, target=instance, source_port=value.port, target_port=port))
 
 
 def _lower_input(
@@ -1713,7 +1713,7 @@ def _select_field(state: _LoweringState, value: _Value, attr: str, node: ast.exp
     port = value.port if isinstance(value, _Reference) else 'result'
     value_type = LeafType(types=(type(value.value),)) if isinstance(value, ast.Constant) else value.value_type
     if not isinstance(value_type, NamespaceType):
-        graph_input = isinstance(value, _Reference) and value.task is None
+        graph_input = isinstance(value, _Reference) and value.step is None
         if port == attr and not graph_input and not isinstance(value, ast.Constant):
             return value
         if isinstance(value, ast.Constant):
@@ -1734,7 +1734,7 @@ def _select_field(state: _LoweringState, value: _Value, attr: str, node: ast.exp
             + f'{path!r} is not a declared field; check the spelling instead'
         )
         _reject(state, node=node, reason=msg)
-    return _Reference(value.task, port=path, shape=shape)
+    return _Reference(value.step, port=path, shape=shape)
 
 
 def _lower_graph(handle: GraphHandle, stack: tuple[str, ...]) -> GraphIR:

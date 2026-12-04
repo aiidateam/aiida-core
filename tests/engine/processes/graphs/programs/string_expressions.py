@@ -131,3 +131,21 @@ def string_tuple_prefix(value: str) -> bool:
 def wrong_join_element(values: list[int]) -> str:
     """Reject an iterable whose element type is incompatible with join."""
     return echo_text(text=':'.join(values))  # type: ignore[arg-type]
+
+
+@graph
+def formatted_wire(value: str) -> str:
+    """Compose registered methods and arithmetic inside a format string."""
+    return echo_text(text=f'{value.lower():s} {2 / 3:.2f}')
+
+
+@graph
+def dynamic_spec(value: str, spec: str) -> str:
+    """Reject a format spec computed at runtime."""
+    return echo_text(text=f'{value:{spec}}')
+
+
+@graph
+def incorrect_spec(value: str) -> str:
+    """Reject a numeric format for a string operand."""
+    return echo_text(text=f'{value:d}')

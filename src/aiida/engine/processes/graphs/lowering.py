@@ -101,7 +101,6 @@ from aiida.engine.processes.graphs.process import GraphProcess
 from aiida.engine.processes.graphs.python_operations import (
     builtin_operation,
     iteration_types,
-    method_operation,
     operation_spec,
     projection_operation,
 )
@@ -1966,16 +1965,6 @@ def _lower_member_call(
         receiver = None if on_int_type else _lower_operand(state, inputs, target.value)
     except GraphTypeCheckError as exception:
         _reject(state, node=target, reason=str(exception))
-    if receiver is not None and (operation := method_operation(receiver.value_type, target.attr)) is not None:
-        if source.keywords or any(isinstance(item, ast.Starred) for item in source.args):
-            _reject(
-                state, node=source, reason='method calls in graph expressions require explicit positional arguments'
-            )
-        try:
-            return _application(operation, (receiver, *(_lower_operand(state, inputs, item) for item in source.args)))
-        except GraphTypeCheckError as exception:
-            _reject(state, node=source, reason=str(exception))
-
     try:
         receiver_type = InlineType.INT if receiver is None else member_receiver_type(receiver.value_type)
     except GraphTypeCheckError as exception:
@@ -1990,15 +1979,16 @@ def _lower_member_call(
         bound = bind_member_arguments(receiver_type, member, source.args, keywords, has_receiver=receiver is not None)
         arguments = {name: _lower_operand(state, inputs, node) for name, node in bound.items()}
         check_member_argument_types(receiver_type, member, {name: item.value_type for name, item in arguments.items()})
+        expression = MemberCall(
+            receiver_type=receiver_type,
+            member=member,
+            receiver=None if receiver is None else receiver.expression,
+            arguments={name: item.expression for name, item in arguments.items()},
+        )
+        result_type = expression.infer_result(None if receiver is None else receiver.value_type)
     except GraphTypeCheckError as exception:
         _reject(state, node=source, reason=str(exception))
-    expression = MemberCall(
-        receiver_type=receiver_type,
-        member=member,
-        receiver=None if receiver is None else receiver.expression,
-        arguments={name: item.expression for name, item in arguments.items()},
-    )
-    return _Operand(expression, expression.value_type)
+    return _Operand(expression, result_type)
 
 
 def _lower_value(

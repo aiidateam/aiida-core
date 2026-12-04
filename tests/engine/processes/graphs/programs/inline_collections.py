@@ -87,6 +87,18 @@ def rebuilt(mapping: dict[str, int]) -> int:
 
 
 @graph
+def mapping_keys(mapping: dict[str, int]) -> int:
+    """Try using an unsupported dict method."""
+    return add(x=len(mapping.keys()), y=0)
+
+
+@graph
+def mapping_values(mapping: dict[str, int]) -> int:
+    """Try using an unsupported dict method."""
+    return add(x=sum(mapping.values()), y=0)
+
+
+@graph
 def scoped(values: list[int], value: int, flag: bool) -> int:
     """Check that a comprehension target does not shadow the region capture."""
     if flag:

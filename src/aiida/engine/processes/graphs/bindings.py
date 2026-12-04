@@ -113,6 +113,8 @@ def expression_mutability(expression: ValueExpr, inputs: BindingMutability) -> B
     if isinstance(expression, Comprehension):
         # A result can contain aliases to members or captured nodes.
         return False
+    if isinstance(expression, MemberCall) and expression.aliases_receiver and expression.receiver is not None:
+        return expression_mutability(expression.receiver, inputs)
     if isinstance(expression, Application):
         aliases = operation_spec(expression.name).aliases
         if aliases == 'receiver':

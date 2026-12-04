@@ -15,7 +15,8 @@ import pytest
 from aiida import orm
 from aiida.common.exceptions import GraphLanguageError, GraphRuntimeError, GraphTypeCheckError, GraphValidationError
 from aiida.engine import _checkpoint_pickle, run_get_node
-from aiida.engine.processes.graphs.ir import GraphIR
+from aiida.engine.processes.graphs.expressions import MemberCall
+from aiida.engine.processes.graphs.ir import ExprStep, GraphIR
 from aiida.engine.processes.graphs.lowering import GraphHandle
 from aiida.engine.processes.graphs.run import GraphRun
 from aiida.engine.processes.persistence import CheckpointPayload
@@ -57,12 +58,23 @@ def test_collection_expressions(declaration: GraphHandle, given: dict[str, objec
         (inline_collections.non_boolean_filter, 'require non-nullable bool'),
         (inline_collections.wrong_member, 'compatible scalar member'),
         (inline_collections.shadowed_len, 'both a wire and a declaration'),
+        (inline_collections.mapping_keys, r'member `dict\.keys` is not supported'),
+        (inline_collections.mapping_values, r'member `dict\.values` is not supported'),
     ],
 )
 def test_collection_types_at_build(declaration: GraphHandle, message: str) -> None:
     """Reject unsound indexing and unsupported builtin calls at their source."""
     with pytest.raises(GraphLanguageError, match=message):
         declaration.build()
+
+
+def test_dict_items_lowers_to_member_call() -> None:
+    """Mapping iteration uses the same call representation as scalar methods."""
+    template = inline_collections.rebuilt.build()
+    saved = GraphIR.from_dict(json.loads(json.dumps(template.to_dict())))
+    calls = [step.expression for step in saved.steps if isinstance(step, ExprStep)]
+    assert isinstance(calls[0], MemberCall)
+    assert calls[0].member == 'items'
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')

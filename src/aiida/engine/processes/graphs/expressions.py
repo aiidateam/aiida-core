@@ -32,9 +32,12 @@ from aiida.engine.processes.graphs.python_operations import (
     execute_operation,
     iteration_rows,
     iteration_types,
+    mapping_items_type,
     operation_spec,
+    snapshot_mapping_items,
 )
 from aiida.orm.nodes.data.bool import Bool
+from aiida.orm.nodes.data.dict import Dict
 from aiida.orm.nodes.data.float import Float
 from aiida.orm.nodes.data.int import Int
 from aiida.orm.nodes.data.str import Str
@@ -181,10 +184,12 @@ class Conditional:
 
 
 class InlineType(str, Enum):
-    """Builtin types whose members can be called inline."""
+    """Builtin receiver types recognized by the member registry."""
 
     INT = 'int'
     STR = 'str'
+    LIST = 'list'
+    DICT = 'dict'
 
 
 INT_PROPERTIES: t.Final = frozenset({'denominator', 'imag', 'numerator', 'real'})
@@ -237,9 +242,19 @@ class MemberCall:
     arguments: Mapping[str, ValueExpr] = field(default_factory=dict)
 
     @property
-    def value_type(self) -> LeafType:
-        """Return the result type declared by the member registry."""
-        return LeafType(types=(_member_spec(self.receiver_type, self.member).result_type,))
+    def aliases_receiver(self) -> bool:
+        """Return whether the result can contain aliases to the receiver's members."""
+        return _member_spec(self.receiver_type, self.member).aliases_receiver
+
+    def infer_result(self, receiver: ValueType | None) -> LeafType:
+        """Infer the result using the receiver's element type when needed."""
+        result_type = _member_spec(self.receiver_type, self.member).result_type
+        if isinstance(result_type, type):
+            return LeafType(types=(result_type,))
+        if receiver is None:
+            msg = f'member `{self.receiver_type.value}.{self.member}` requires a receiver.'
+            raise GraphTypeCheckError(msg)
+        return result_type(receiver)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -281,9 +296,10 @@ ValueExpr: t.TypeAlias = (
 @dataclass(frozen=True, kw_only=True)
 class _MemberSpec:
     implementation: Callable[..., object]
-    result_type: type
+    result_type: type | Callable[[ValueType], LeafType]
     parameter_types: Mapping[str, type] = field(default_factory=dict)
     on_type: bool = False
+    aliases_receiver: bool = False
     explicit_signature: inspect.Signature | None = None
 
     @cached_property
@@ -350,8 +366,11 @@ _STR_MEMBERS: dict[str, _MemberSpec] = {
 _MEMBERS: dict[tuple[InlineType, str], _MemberSpec] = {
     **{(InlineType.INT, name): spec for name, spec in _INT_MEMBERS.items()},
     **{(InlineType.STR, name): spec for name, spec in _STR_MEMBERS.items()},
+    (InlineType.DICT, 'items'): _MemberSpec(
+        implementation=snapshot_mapping_items, result_type=mapping_items_type, aliases_receiver=True
+    ),
 }
-_NATIVE_TYPES = {InlineType.INT: int, InlineType.STR: str}
+_NATIVE_TYPES = {InlineType.INT: int, InlineType.STR: str, InlineType.LIST: list, InlineType.DICT: dict}
 _NODE_TYPES = {int: Int, float: Float, str: Str, bool: Bool}
 _SCALAR_TYPES: dict[type, type] = {node: native for native, node in _NODE_TYPES.items()}
 _T = t.TypeVar('_T')
@@ -359,11 +378,16 @@ _T = t.TypeVar('_T')
 
 def member_receiver_type(value_type: ValueType) -> InlineType:
     """Select a builtin interface from a receiver's declared type."""
-    if isinstance(value_type, LeafType) and value_type.types and all(kind in (int, Int) for kind in value_type.types):
-        return InlineType.INT
-    if isinstance(value_type, LeafType) and value_type.types and all(kind in (str, Str) for kind in value_type.types):
-        return InlineType.STR
-    msg = 'member calls in graph expressions require a receiver with a supported builtin type (currently int, str).'
+    if isinstance(value_type, LeafType) and value_type.types:
+        for receiver, kinds in (
+            (InlineType.INT, (int, Int)),
+            (InlineType.STR, (str, Str)),
+            (InlineType.LIST, (list,)),
+            (InlineType.DICT, (dict, Dict)),
+        ):
+            if all(kind in kinds for kind in value_type.types):
+                return receiver
+    msg = 'member calls in graph expressions require a receiver with a supported builtin type.'
     raise GraphTypeCheckError(msg)
 
 
@@ -685,8 +709,9 @@ def infer_expression(expression: ValueExpr, scope: NamespaceType) -> LeafType:
             infer_expression(expression.orelse, scope),
         )
     if isinstance(expression, MemberCall):
-        if expression.receiver is not None:
-            actual = member_receiver_type(infer_expression(expression.receiver, scope))
+        receiver = None if expression.receiver is None else infer_expression(expression.receiver, scope)
+        if receiver is not None:
+            actual = member_receiver_type(receiver)
             if actual is not expression.receiver_type:
                 msg = (
                     f'member `{expression.receiver_type.value}.{expression.member}` '
@@ -697,7 +722,7 @@ def infer_expression(expression: ValueExpr, scope: NamespaceType) -> LeafType:
         _check_stored_member_arguments(expression)
         arguments = {name: infer_expression(argument, scope) for name, argument in expression.arguments.items()}
         check_member_argument_types(expression.receiver_type, expression.member, arguments)
-        return expression.value_type
+        return expression.infer_result(receiver)
     if isinstance(expression, Comprehension):
         members = iteration_types(infer_expression(expression.source, scope))
         if len(members) != len(expression.slots) or set(expression.slots) & dict(scope.fields).keys():
@@ -1072,6 +1097,8 @@ def _member_value(value: object, expected: type) -> object:
     """Unwrap only declared node equivalents and never dispatch on arbitrary objects."""
     if type(value) is _NODE_TYPES.get(expected):
         value = t.cast(Int | Float | Str | Bool, value).value
+    elif expected is dict and type(value) is Dict:
+        value = value.get_dict()
     if type(value) is not expected:
         msg = f'member call expected `{expected.__name__}`, got `{type(value).__name__}`.'
         raise GraphRuntimeError(msg)

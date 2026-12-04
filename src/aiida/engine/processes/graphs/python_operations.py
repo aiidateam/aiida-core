@@ -249,18 +249,18 @@ def _dict_display(values: tuple[object, ...]) -> dict[str, object]:
     return {_text(key): value for key, value in zip(values[::2], values[1::2], strict=True)}
 
 
-def _items_type(values: tuple[ValueType, ...]) -> LeafType:
-    _arity(values, 1)
-    return LeafType(types=(MappingItems,), element=_element(values[0], _DICTS))
+def mapping_items_type(receiver: ValueType) -> LeafType:
+    """Preserve the mapping's declared value type when iterating over pairs."""
+    return LeafType(types=(MappingItems,), element=_element(receiver, _DICTS))
 
 
-def _items(values: tuple[object, ...]) -> MappingItems:
-    mapping = _collection(values[0])
-    if isinstance(mapping, dict):
-        _check_iteration_size(len(mapping))
-        return MappingItems(tuple(mapping.items()))
-    msg = '`dict.items()` requires a dict.'
-    raise GraphRuntimeError(msg)
+def snapshot_mapping_items(mapping: dict[str, object]) -> MappingItems:
+    """Return a bounded, checkpointable snapshot of a native mapping."""
+    _check_iteration_size(len(mapping))
+    if not all(type(key) is str for key in mapping):
+        msg = 'dictionaries require plain string keys.'
+        raise GraphRuntimeError(msg)
+    return MappingItems(tuple(mapping.items()))
 
 
 def _range_type(values: tuple[ValueType, ...]) -> LeafType:
@@ -418,7 +418,6 @@ _OPERATIONS = {
     'list_display': Operation(lambda args: _display_type(list, args), list, aliases='all'),
     'dict_display': Operation(_dict_display_type, _dict_display, aliases='all'),
     'range': Operation(_range_type, _range, builtin=range),
-    'items': Operation(_items_type, _items, aliases='receiver'),
     'scalar_value': Operation(_value_type, _value),
     'enum_test': Operation(_enum_test_type, _enum_test),
     'membership': Operation(_membership_type, _membership),
@@ -428,17 +427,6 @@ _OPERATIONS = {
 def builtin_operation(target: object) -> str | None:
     """Resolve by identity, including aliases without accepting shadowing callables."""
     return next((name for name, spec in _OPERATIONS.items() if spec.builtin is target and target is not None), None)
-
-
-_METHOD_OPERATIONS: dict[tuple[type, str], str] = {(kind, 'items'): 'items' for kind in _DICTS}
-
-
-def method_operation(receiver: ValueType, method: str) -> str | None:
-    """Resolve the same registered operation for every receiver alternative."""
-    if not isinstance(receiver, LeafType) or not receiver.types:
-        return None
-    operations = {_METHOD_OPERATIONS.get((kind, method)) for kind in receiver.types}
-    return next(iter(operations)) if len(operations) == 1 else None
 
 
 _PROJECTIONS: dict[tuple[type, str], str] = {(kind, 'value'): 'scalar_value' for kind in _NODE_SCALARS}

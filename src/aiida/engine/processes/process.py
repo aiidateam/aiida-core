@@ -412,7 +412,7 @@ class Process(ProcessBase):
         # Only kill children if we could be killed ourselves
         if result is not False and not had_been_terminated:
             killing = []
-            for child in self.node.called:
+            for child in self._active_called_processes():
                 if self.runner.controller is None:
                     self.logger.info('no controller available to kill child<%s>', child.pk)
                     continue
@@ -444,6 +444,10 @@ class Process(ProcessBase):
                 kill_future.add_done_callback(done)
 
         return result
+
+    def _active_called_processes(self) -> list[orm.ProcessNode]:
+        """Return called processes with independent executions that can be cancelled."""
+        return [child for child in self.node.called if not child.is_terminated]
 
     async def _launch_task(self, coro, *args, **kwargs):
         """Launch a coroutine as a task, making sure to make it interruptable."""

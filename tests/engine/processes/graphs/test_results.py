@@ -22,6 +22,7 @@ from aiida.engine.launch import run_get_node
 from aiida.engine.processes.graphs.ir import BranchControl, GraphIR, ProcessTask, TaskIR
 from aiida.engine.processes.graphs.results import RestartErrors, _error_types, _result_contract
 from aiida.orm import Int, SinglefileData
+from aiida.orm.nodes.process.workflow.graph import GraphNode
 from tests.engine.processes.graphs.programs import results, shelljobs, workchains
 from tests.engine.processes.graphs.programs.results import DivisionErrors, InputErrors
 
@@ -555,11 +556,12 @@ def test_declared_failure_branches(
     assert outputs['result'].value == expected
     assert node.base.links.get_outgoing(link_type=(LinkType.CALL_CALC, LinkType.CALL_WORK)).all() == []
     calls = node.base.links.get_outgoing(link_type=LinkType.CALL).all()
-    assert len(calls) == 1 + (branch_child is not None)
-    (fallible,) = [link.node for link in calls if '__' not in link.link_label]
+    tasks = [link for link in calls if not isinstance(link.node, GraphNode)]
+    assert len(tasks) == 1 + (branch_child is not None)
+    (fallible,) = [link.node for link in tasks if '__' not in link.link_label]
     assert fallible.exit_status == task_status
     assert set(fallible.outputs) == {task_arm}
-    assert all(link.node.is_finished_ok for link in calls if '__' in link.link_label)
+    assert all(link.node.is_finished_ok for link in tasks if '__' in link.link_label)
     assert _placed_call_labels(node) == ({branch_child} if branch_child is not None else set())
 
 
@@ -656,11 +658,12 @@ def test_single_name_binding_selects_arms(
     assert outputs['result'].value == expected
     assert node.base.links.get_outgoing(link_type=(LinkType.CALL_CALC, LinkType.CALL_WORK)).all() == []
     calls = node.base.links.get_outgoing(link_type=LinkType.CALL).all()
-    assert len(calls) == 2
-    (fallible,) = [link.node for link in calls if '__' not in link.link_label]
+    tasks = [link for link in calls if not isinstance(link.node, GraphNode)]
+    assert len(tasks) == 2
+    (fallible,) = [link.node for link in tasks if '__' not in link.link_label]
     assert fallible.exit_status == task_status
     assert set(fallible.outputs) == ({'value'} if task_status == 0 else {'error'})
-    assert all(link.node.is_finished_ok for link in calls if '__' in link.link_label)
+    assert all(link.node.is_finished_ok for link in tasks if '__' in link.link_label)
     assert _placed_call_labels(node) == {handler}
 
 
@@ -669,7 +672,7 @@ def _placed_call_labels(node: t.Any) -> set[str]:
     return {
         link.link_label.split('__')[-1]
         for link in node.base.links.get_outgoing(link_type=LinkType.CALL).all()
-        if '__' in link.link_label
+        if '__' in link.link_label and not isinstance(link.node, GraphNode)
     }
 
 

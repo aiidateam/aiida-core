@@ -760,7 +760,21 @@ def test_loop_iterations_share_one_graph_process() -> None:
         'loop_1_iteration_1__is_positive',
         'loop_1_iteration_2__decrement',
         'loop_1_iteration_2__is_positive',
+        'loop_1_iteration_0',
+        'loop_1_iteration_1',
+        'loop_1_iteration_2',
     }
+    scopes = [
+        child
+        for child in node.called
+        if isinstance(child, GraphNode) and child.base.attributes.get(GraphNode.EXECUTOR_UUID_KEY, None) == node.uuid
+    ]
+    assert {child.process_label for child in scopes} == {
+        'loop_1_iteration_0',
+        'loop_1_iteration_1',
+        'loop_1_iteration_2',
+    }
+    assert all(child.is_finished_ok and child.is_sealed for child in scopes)
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -845,13 +859,47 @@ def test_nested_graph_runs_in_single_process() -> None:
     assert isinstance(node, GraphNode)
     assert node.base.links.get_outgoing(link_type=(LinkType.CALL_CALC, LinkType.CALL_WORK)).all() == []
     by_label = {link.link_label: link.node for link in node.base.links.get_outgoing(link_type=LinkType.CALL).all()}
-    assert set(by_label) == {'multiply_add__multiply', 'multiply_add__add', 'add'}
+    assert set(by_label) == {'multiply_add', 'multiply_add__multiply', 'multiply_add__add', 'add'}
     assert all(child.is_finished_ok for child in by_label.values())
     assert by_label['multiply_add__multiply'].outputs.result.value == 6
     assert by_label['multiply_add__add'].outputs.result.value == 10
     assert by_label['multiply_add__add'].inputs.x.uuid == by_label['multiply_add__multiply'].outputs.result.uuid
     assert outputs['result'].uuid == by_label['add'].outputs.result.uuid
-    assert not [child for child in node.called_descendants if isinstance(child, GraphNode)]
+    scopes = [child for child in node.called_descendants if isinstance(child, GraphNode)]
+    assert len(scopes) == 1
+    scope = scopes[0]
+    assert scope.caller.uuid == node.uuid
+    assert scope.is_sealed
+    assert by_label['multiply_add'].uuid == scope.uuid
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_scope_nodes_record_nested_graph_provenance() -> None:
+    """A nested graph scope leaves its own sealed `GraphNode` with input, output and call links."""
+    outputs, node = run_get_node(call_programs.nested_multiply_add, x=2, y=3, z=4)
+    assert node.is_finished_ok
+    assert isinstance(node, GraphNode)
+    scopes = [
+        child
+        for child in node.called
+        if isinstance(child, GraphNode) and child.base.attributes.get(GraphNode.EXECUTOR_UUID_KEY, None) == node.uuid
+    ]
+    assert len(scopes) == 1
+    scope = scopes[0]
+    assert scope.caller.uuid == node.uuid
+    assert scope.is_sealed and scope.is_finished_ok
+    assert scope.process_label == call_programs.multiply_add.build().identifier
+    assert scope.base.attributes.get(GraphNode.GRAPH_DEFINITION_KEY, {}).get('identifier') == scope.process_label
+    assert {link.link_label for link in scope.base.links.get_incoming(link_type=LinkType.CALL).all()} == {
+        'multiply_add'
+    }
+    assert {link.link_label for link in scope.base.links.get_incoming(link_type=LinkType.INPUT).all()} >= {
+        'x',
+        'y',
+        'z',
+    }
+    assert scope.outputs.result.value == 10
+    assert outputs['result'].value == 11
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -862,8 +910,8 @@ def test_branch_children_carry_step_labels() -> None:
     assert outputs['result'].value == 3
     assert node.base.links.get_outgoing(link_type=(LinkType.CALL_CALC, LinkType.CALL_WORK)).all() == []
     calls = node.base.links.get_outgoing(link_type=LinkType.CALL).all()
-    assert [entry.link_label for entry in calls] == ['branch_1__add']
-    assert calls[0].node.is_finished_ok
+    assert {entry.link_label for entry in calls} == {'branch_1__add', 'branch_1'}
+    assert all(entry.node.is_finished_ok for entry in calls)
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -876,7 +924,7 @@ def test_loop_children_carry_step_labels() -> None:
     calls = node.base.links.get_outgoing(link_type=LinkType.CALL).all()
     assert {entry.link_label for entry in calls} == {
         f'loop_1_iteration_{index}__{task}' for index in range(2) for task in ('decrement', 'is_positive')
-    }
+    } | {f'loop_1_iteration_{index}' for index in range(2)}
     assert all(entry.node.is_finished_ok for entry in calls)
 
 

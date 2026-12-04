@@ -23,6 +23,9 @@ class GraphNode(WorkflowNode):
     ran where `process_type` alone cannot.
     """
 
+    GRAPH_DEFINITION_KEY = 'graph_definition'
+    EXECUTOR_UUID_KEY = 'graph_executor_uuid'
+    _updatable_attributes = (*WorkflowNode._updatable_attributes, GRAPH_DEFINITION_KEY, EXECUTOR_UUID_KEY)
     @property
     @override
     def inputs(self) -> NodeLinksManager:

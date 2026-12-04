@@ -17,17 +17,18 @@ from collections.abc import Mapping, MutableMapping
 from aiida.common.exceptions import GraphTypeCheckError, GraphValidationError
 from aiida.common.extendeddicts import AttributesFrozendict
 from aiida.common.lang import override
+from aiida.common.links import LinkType
 from aiida.common.processes import ProcessState
 from aiida.engine.processes.exit_code import ExitCode
 from aiida.engine.processes.graphs.inputs import _at, _prepare_graph_inputs
 from aiida.engine.processes.graphs.ir import Dependency, GraphIR, Source, TaskCall, _input_ports_at
 from aiida.engine.processes.graphs.run import GraphRun, _Start
 from aiida.engine.processes.graphs.tasks import TaskProcess, _merge_task_metadata, _needs_metadata
-from aiida.engine.processes.ports import PortNamespace
+from aiida.engine.processes.ports import PORT_NAMESPACE_SEPARATOR, PortNamespace
 from aiida.engine.processes.process import Process
 from aiida.engine.processes.process_spec import GraphProcessSpec, ProcessSpec
 from aiida.engine.processes.states import Wait
-from aiida.orm import Dict, GraphNode, Node
+from aiida.orm import Dict, GraphNode, Node, ProcessNode
 
 __all__ = ('GraphProcess',)
 
@@ -50,6 +51,19 @@ def _store_run_nodes(data: t.Any) -> None:
     elif isinstance(data, (list, tuple)):
         for value in data:
             _store_run_nodes(value)
+
+
+def _flatten_scope_nodes(data: t.Any, prefix: str = '') -> dict[str, Node]:
+    """Flatten nested scope values to link labels, keeping node values only."""
+    flattened: dict[str, Node] = {}
+    if isinstance(data, Node):
+        if prefix:
+            flattened[prefix] = data
+    elif isinstance(data, Mapping):
+        for name, value in data.items():
+            label = f'{prefix}{PORT_NAMESPACE_SEPARATOR}{name}' if prefix else str(name)
+            flattened.update(_flatten_scope_nodes(value, label))
+    return flattened
 
 
 def _serialize_graph_inputs(graph: GraphIR, given: Mapping[str, t.Any]) -> dict[str, t.Any]:
@@ -111,6 +125,7 @@ class GraphProcess(Process):
 
     def __init__(self, *args: t.Any, **kwargs: t.Any) -> None:
         self._run: GraphRun | None = None
+        self._scope_nodes: dict[str, GraphNode] = {}
         self._watched_pks: set[int] = set()
         super().__init__(*args, **kwargs)
 
@@ -170,6 +185,7 @@ class GraphProcess(Process):
     def load_instance_state(self, saved_state: MutableMapping[str, t.Any], load_context: t.Any) -> None:
         """Restore the scheduling progress and the graph input sources."""
         super().load_instance_state(saved_state, load_context)
+        self._scope_nodes = {}
         self._watched_pks = set()
         self._input_sources = AttributesFrozendict(
             {**self._input_sources, self._GRAPH_INPUTS: self._decode_input_args(saved_state['graph_input_sources'])}
@@ -201,6 +217,8 @@ class GraphProcess(Process):
         """Dispatch the ready tasks, running synchronous ones inline until children pend or settle."""
         while True:
             step = self._run_state.step()
+            if self.node.is_stored:
+                self._sync_scope_nodes()
             for start in step.starts:
                 self._submit(start)
             if self._run_state.pending:
@@ -253,6 +271,114 @@ class GraphProcess(Process):
         self._run_state.started(start.instance, node.pk)
         self._run_state.completed(start.instance, node.pk)
 
+    @staticmethod
+    def _called_at(caller: ProcessNode, label: str) -> ProcessNode | None:
+        """Return the child already called at one label, if any."""
+        links = caller.base.links.get_outgoing(link_type=LinkType.CALL, link_label_filter=label)
+        for entry in links:
+            if entry.link_label == label:
+                assert isinstance(entry.node, ProcessNode)
+                return entry.node
+        return None
+
+    def _enter_scope(self, scope_key: str) -> GraphNode:
+        """Record one in-process scope as a `GraphNode` without starting another process."""
+        state = self._run_state
+        scope = state.scopes[scope_key]
+        label = scope['prefix'].removesuffix(PORT_NAMESPACE_SEPARATOR)
+        given = scope.get('given', {})
+        _store_run_nodes(given)
+        node = self._called_at(self.node, label)
+        if node is None:
+            template = state._template_of(scope_key)
+            node = GraphNode(backend=self.node.backend)
+            node.set_process_type(self.build_process_type())
+            node.set_process_label(template.identifier or label)
+            node.set_process_state(ProcessState.RUNNING)
+            node.base.attributes.set_many(
+                {GraphNode.GRAPH_DEFINITION_KEY: template.to_dict(), GraphNode.EXECUTOR_UUID_KEY: self.node.uuid}
+            )
+            node.base.links.add_incoming(self.node, LinkType.CALL, label)
+            for name, value in _flatten_scope_nodes(given).items():
+                if not value.is_stored:
+                    value.store()
+                node.base.links.add_incoming(value, LinkType.INPUT, name)
+            node.store()
+        assert isinstance(node, GraphNode)
+        return node
+
+    def _sync_scope_nodes(self) -> None:
+        """Record one `GraphNode` per in-process scope and publish the outputs of finished scopes."""
+        state = self._run_state
+        for key, scope in state.scopes.items():
+            if scope.get('kind') in ('subgraph', 'branch', 'loop') and key not in self._scope_nodes:
+                self._scope_nodes[key] = self._enter_scope(key)
+        for key in reversed(list(self._scope_nodes)):
+            if key not in state.scopes:
+                continue
+            node = self._scope_nodes[key]
+            if node.is_sealed or not state._scope_complete(key):
+                continue
+            if state._scope_ok(key):
+                self._publish_scope_outputs(key, node)
+
+    def _publish_scope_outputs(self, key: str, node: GraphNode) -> None:
+        """Link one finished scope's outputs back to its record, then seal it."""
+        recorded = {entry.link_label for entry in node.base.links.get_outgoing(link_type=LinkType.RETURN)}
+        for label, value in _flatten_scope_nodes(self._run_state._scope_outputs(key)).items():
+            if label in recorded:
+                continue
+            if not value.is_stored:
+                value.store()
+            value.base.links.add_incoming(node, LinkType.RETURN, label)
+        if not node.is_sealed:
+            self._finish_scope(node, ExitCode())
+
+    @staticmethod
+    def _finish_scope(node: GraphNode, exit_code: ExitCode) -> None:
+        """Seal one scope record with its exit code."""
+        node.set_exit_status(exit_code.status)
+        node.set_exit_message(exit_code.message)
+        node.set_process_state(ProcessState.FINISHED)
+        node.seal()
+
+    def _graph_calls(self) -> t.Iterator[tuple[ProcessNode, bool]]:
+        """Walk calls through inline scope nodes, but not through independently scheduled children."""
+        pending = list(self.node.called)
+        while pending:
+            child = pending.pop()
+            inline = (
+                isinstance(child, GraphNode)
+                and child.base.attributes.get(GraphNode.EXECUTOR_UUID_KEY, None) == self.node.uuid
+            )
+            yield child, inline
+            if inline:
+                pending.extend(child.called)
+
+    @override
+    def _active_called_processes(self) -> list[ProcessNode]:
+        return [child for child, inline in self._graph_calls() if not inline and not child.is_terminated]
+
+    @override
+    def on_terminated(self) -> None:
+        """Seal any scope record still open when the graph process terminates."""
+        if self.node.is_stored:
+            for child, inline in self._graph_calls():
+                if not inline or child.is_sealed:
+                    continue
+                assert isinstance(child, GraphNode)
+                if self.node.is_failed:
+                    exit_code = ExitCode(self.node.exit_status or 0, self.node.exit_message)
+                    self._finish_scope(child, exit_code)
+                else:
+                    if (exception := self.node.exception) is not None:
+                        child.set_exception(exception)
+                    process_state = self.node.process_state
+                    assert process_state is not None
+                    child.set_process_state(ProcessState.KILLED if self.node.is_finished else process_state)
+                    child.seal()
+        super().on_terminated()
+
     def _stored_task_metadata(self) -> dict[str, t.Any]:
         """Return the launch metadata stored by call site name."""
         stored = self.inputs.get(self._TASK_METADATA, None)
@@ -282,6 +408,7 @@ class GraphProcess(Process):
 
     def _finish(self) -> ExitCode | None:
         """Return the step failure exit code, or expose the graph outputs."""
+        self._sync_scope_nodes()
         state = self._run_state
         if state.failed:
             failed = state.failed[0]

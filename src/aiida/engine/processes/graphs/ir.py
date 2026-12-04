@@ -497,17 +497,17 @@ class Endpoint:
     """A task output, or a graph input passed through unchanged."""
 
     port: str
-    task: str | None = None
+    step: str | None = None
 
     def to_dict(self) -> dict[str, str | None]:
         """Return the endpoint as a task name and port pair."""
-        return {'task': self.task, 'port': self.port}
+        return {'task': self.step, 'port': self.port}
 
     @classmethod
     def from_dict(cls, data: Mapping[str, t.Any]) -> Endpoint:
         """Rebuild an endpoint from its serialized form."""
         try:
-            return cls(task=data['task'], port=data['port'])
+            return cls(step=data['task'], port=data['port'])
         except KeyError as exception:
             msg = f'malformed endpoint declaration; missing key {exception}.'
             raise GraphTypeCheckError(msg) from exception
@@ -824,11 +824,11 @@ class GraphIR:
         validate_graph(self)
 
     @property
-    def task_names(self) -> tuple[str, ...]:
+    def step_names(self) -> tuple[str, ...]:
         """Return the step names in declaration order."""
         return tuple(task.name for task in self.steps)
 
-    def task(self, name: str) -> GraphStep:
+    def step(self, name: str) -> GraphStep:
         """Return the step with one name, or raise `KeyError`."""
         for task in self.steps:
             if task.name == name:
@@ -880,13 +880,13 @@ class GraphIR:
                 fields=tuple((name, self._output_binding(child, f'{path}.{name}')) for name, child in source.items())
             )
         step = None
-        if source.task is None:
+        if source.step is None:
             namespace = self.input_declaration
         else:
             try:
-                step = self.task(source.task)
+                step = self.step(source.step)
             except KeyError as exception:
-                msg = f'graph output `{path}` refers to unknown task `{source.task}`.'
+                msg = f'graph output `{path}` refers to unknown task `{source.step}`.'
                 raise GraphTypeCheckError(msg) from exception
             namespace = step.output_declaration
         origin = declaration_at(namespace, source.port)

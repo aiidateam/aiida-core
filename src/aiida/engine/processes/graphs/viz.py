@@ -104,7 +104,7 @@ def _render_output(tree: OutputTree, path: tuple[str, ...], lines: list[str]) ->
         return
     output = _node_id('out', *path)
     lines.append(f'    {output}[/{_label(".".join(path))}/]')
-    if tree.task is None:
+    if tree.step is None:
         lines.append(_edge(_node_id('in', tree.port.split('.')[0]), output, tree.port))
     else:
-        lines.append(_edge(_node_id(tree.task), output, tree.port))
+        lines.append(_edge(_node_id(tree.step), output, tree.port))

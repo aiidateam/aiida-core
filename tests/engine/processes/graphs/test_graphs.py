@@ -327,7 +327,7 @@ def test_orm_typed_inputs_arrive_as_nodes() -> None:
 def test_on_wait_registers_each_pending_task_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Repeated wake-ups register one finish callback per pending task."""
     process = GraphProcess(inputs=call_programs.chain.get_launch_inputs(x=Int(2), y=3))
-    name = call_programs.chain.build().task_names[0]
+    name = call_programs.chain.build().step_names[0]
     process._run_state.started(name, 123)
     calls: list[int] = []
     monkeypatch.setattr(process.runner, 'call_on_process_finish', lambda pk, _callback: calls.append(pk))
@@ -344,7 +344,7 @@ def test_load_waiting_checkpoint_rearms_child_callbacks(runner, monkeypatch: pyt
     calls: list[int] = []
     monkeypatch.setattr(type(runner), 'call_on_process_finish', lambda self, pk, _cb: calls.append(pk))
     process = GraphProcess(inputs=call_programs.chain.get_launch_inputs(x=Int(2), y=3))
-    name = call_programs.chain.build().task_names[0]
+    name = call_programs.chain.build().step_names[0]
     process._run_state.started(name, 123)
     bundle = CheckpointPayload.from_object(process)
     process.close()
@@ -1505,7 +1505,7 @@ def test_shelljob_task_declarations_round_trip() -> None:
     from aiida.calculations.shell import ShellJob
 
     rebuilt = _roundtrip(shelljobs.copy_and_count)
-    task = rebuilt.task('cat')
+    task = rebuilt.step('cat')
     assert sorted(task.spec.outputs) == ['remote_folder', 'remote_stash', 'retrieved', 'stdout']
     assert list(task.spec.inputs['nodes']) == ['text']
     assert ShellJob.spec().outputs.dynamic
@@ -1573,7 +1573,7 @@ def test_declared_optional_input_runs(
     shell_code, text_file, declaration: GraphHandle, linked: bool, launch: dict[str, t.Any]
 ) -> None:
     """An unwired optional input stays out of the launch; a wired one arrives."""
-    metadata = {name: {'options': {}} for name in declaration.build().task_names}
+    metadata = {name: {'options': {}} for name in declaration.build().step_names}
     outputs, node = run_get_node(
         declaration,
         text=text_file,

@@ -48,7 +48,7 @@ def test_build_does_not_invoke_graph_or_task_bodies(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(tasks.add.process_class, '_func', staticmethod(fail))
     spec = calls.chain.build()
-    assert spec.task_names == ('add', 'add_2')
+    assert spec.step_names == ('add', 'add_2')
     assert spec.dependencies == (Dependency('add', 'add_2', 'result', 'x'),)
     assert spec.inputs == {'x': (('add', 'x'),), 'y': (('add', 'y'), ('add_2', 'y'))}
     assert GraphIR.from_dict(spec.to_dict()).to_dict() == spec.to_dict()
@@ -78,7 +78,7 @@ def test_region_unknown_name_points_at_use() -> None:
 
 def test_reserved_branch_name_builds() -> None:
     """A task named like generated step names does not collide with branch controls."""
-    assert 'branch_2_2' in branches.reserved_branch_name.build().task_names
+    assert 'branch_2_2' in branches.reserved_branch_name.build().step_names
 
 
 def _prepared(spec: GraphIR, given: dict[str, t.Any]) -> dict[str, t.Any]:
@@ -512,18 +512,18 @@ def test_boundary_mismatch_names_expected_and_received() -> None:
         ),
         pytest.param(
             lambda spec: replace(
-                spec, dependencies=(*spec.dependencies, Dependency('missing', spec.task_names[0], 'result', 'x'))
+                spec, dependencies=(*spec.dependencies, Dependency('missing', spec.step_names[0], 'result', 'x'))
             ),
             'unknown task',
             id='dependency',
         ),
         pytest.param(
-            lambda spec: replace(spec, outputs={'result': Endpoint(port='result', task='missing')}),
+            lambda spec: replace(spec, outputs={'result': Endpoint(port='result', step='missing')}),
             'unknown task',
             id='output-task',
         ),
         pytest.param(
-            lambda spec: replace(spec, outputs={'result': Endpoint(port='nope', task=None)}),
+            lambda spec: replace(spec, outputs={'result': Endpoint(port='nope', step=None)}),
             'must reference a declared leaf',
             id='output-port',
         ),
@@ -543,7 +543,7 @@ def test_mutated_nested_inputs_fail_port_validation() -> None:
     from aiida.engine.processes.graphs.validate import validate_graph
 
     spec = copy.deepcopy(calls.nested.build())
-    task = spec.task('chain')
+    task = spec.step('chain')
     assert isinstance(task, SubgraphTask)
     task.body.inputs['zzz'] = ()
     with pytest.raises(GraphTypeCheckError, match='task `chain` declares ports'):

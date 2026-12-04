@@ -168,7 +168,7 @@ class _Start:
     """A run to dispatch under an explicit provenance call-link name."""
 
     instance: str
-    task: ProcessCall | BranchControl | LoopControl
+    step: ProcessCall | BranchControl | LoopControl
     inputs: dict[str, t.Any]
     body: GraphIR | None = None
     mutability: dict[str, BindingMutability] | None = None
@@ -196,7 +196,7 @@ class _Step:
         mutability: dict[str, BindingMutability] | None = None,
     ) -> None:
         """Record the dispatch of one task instance within this step."""
-        self.starts.append(_Start(instance=instance, task=task, inputs=inputs, body=body, mutability=mutability))
+        self.starts.append(_Start(instance=instance, step=task, inputs=inputs, body=body, mutability=mutability))
 
 
 class _GraphRunState(t.TypedDict, total=False):
@@ -270,7 +270,7 @@ class GraphRun:
         node = load_node(pk)
         if node.is_finished_ok:
             return True
-        task = self.graph.task(name)
+        task = self.graph.step(name)
         if not isinstance(task, TaskCall) or not task.spec.exit_codes or not node.is_failed:
             return False
         if 'error' not in node.outputs:
@@ -299,7 +299,7 @@ class GraphRun:
         A mapped failure carries its outcome on the `error` arm; its absent
         success arms are not missing outputs.
         """
-        task = self.graph.task(name)
+        task = self.graph.step(name)
         if not isinstance(task, TaskCall) or not task.spec.declared_outputs.fields:
             return []
         if self._is_mapped_failure(name):
@@ -308,7 +308,7 @@ class GraphRun:
 
     def mistyped_outputs(self, name: str) -> list[str]:
         """Return a message per declared output the latest instance of a finished task produced with another type."""
-        task = self.graph.task(name)
+        task = self.graph.step(name)
         if not isinstance(task, TaskCall) or not task.spec.declared_outputs.fields:
             return []
         return _mistyped_declared_outputs(task.spec.declared_outputs, self._produced_by(name))
@@ -317,7 +317,7 @@ class GraphRun:
     def failed(self) -> list[str]:
         """Return the finished tasks with at least one unsuccessful output, in graph order."""
         finished, succeeded = self.finished, self.succeeded
-        return [name for name in self.graph.task_names if name in finished and name not in succeeded]
+        return [name for name in self.graph.step_names if name in finished and name not in succeeded]
 
     def step(self) -> _Step:
         """Advance scheduling: continue loops, then dispatch every ready task."""
@@ -335,7 +335,7 @@ class GraphRun:
         """Return the undispatched tasks whose predecessors are all done."""
         return [
             name
-            for name in self.graph.task_names
+            for name in self.graph.step_names
             if name not in self.instances and self.graph.predecessors(name) <= done
         ]
 
@@ -356,12 +356,12 @@ class GraphRun:
         return output_mutability(
             self.graph.outputs,
             lambda end: select_mutability(
-                self.mutability if end.task is None else self._step_output_mutability(end.task), end.port
+                self.mutability if end.step is None else self._step_output_mutability(end.step), end.port
             ),
         )
 
     def _step_output_mutability(self, name: str) -> BindingMutability:
-        task = self.graph.task(name)
+        task = self.graph.step(name)
         if isinstance(task, TaskCall):
             return process_output_mutability(task)
         if name in self.passed:
@@ -384,11 +384,11 @@ class GraphRun:
                     regrouped[name] = resolved
             return regrouped
         assert isinstance(tree, Endpoint)
-        if tree.task is None:
+        if tree.step is None:
             return _at_or_none(self.given, tree.port)
-        if tree.task in self.passed:
-            return _at_or_none(self.passed[tree.task], tree.port)
-        return self._produced_value(tree.task, tree.port)
+        if tree.step in self.passed:
+            return _at_or_none(self.passed[tree.step], tree.port)
+        return self._produced_value(tree.step, tree.port)
 
     def to_dict(self) -> _GraphRunState:
         """Return the checkpointable scheduling progress, without the graph or inputs."""
@@ -427,7 +427,7 @@ class GraphRun:
 
     def _begin(self, name: str, step: _Step) -> None:
         """Dispatch one ready task."""
-        task = self.graph.task(name)
+        task = self.graph.step(name)
         inputs, mutability = self._bindings_for(task)
         if isinstance(task, BranchControl):
             self._begin_branch(task, inputs, mutability, step)
@@ -573,7 +573,7 @@ class GraphRun:
         like the missing arm of a `Result` task.
         """
         node = self._produced_by(name)
-        task = self.graph.task(name)
+        task = self.graph.step(name)
         outputs = node.outputs
         values = {key: outputs[key] for key, _ in task.output_type.fields if key in outputs}
         if isinstance(task, TaskCall) and 'error' not in values and self._is_mapped_failure(name):

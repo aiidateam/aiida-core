@@ -144,14 +144,14 @@ class _StaticBindings:
         return output_mutability(
             self.graph.outputs,
             lambda end: select_mutability(
-                self.given if end.task is None else self.step_output_mutability(end.task), end.port
+                self.given if end.step is None else self.step_output_mutability(end.step), end.port
             ),
         )
 
     def step_output_mutability(self, name: str) -> BindingMutability:
         """Return the write permissions for a step's outputs."""
         if name not in self.results:
-            task = self.graph.task(name)
+            task = self.graph.step(name)
             self.results[name] = self._step_outputs(
                 task, wired_input_mutability(self.graph, task, self.given, self.step_output_mutability)
             )

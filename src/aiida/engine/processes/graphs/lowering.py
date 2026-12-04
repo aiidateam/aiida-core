@@ -97,6 +97,7 @@ from aiida.engine.processes.graphs.port_declarations import (
 )
 from aiida.engine.processes.graphs.process import GraphProcess
 from aiida.engine.processes.graphs.python_operations import (
+    builtin_operation,
     operation_spec,
     projection_operation,
 )
@@ -1544,22 +1545,8 @@ def _lower_input(
         try:
             value = ast.literal_eval(expression)
         except (ValueError, TypeError):
-            for key, item in zip(expression.keys, expression.values, strict=True):
-                try:
-                    ast.literal_eval(item)
-                except (ValueError, TypeError):
-                    name = f' `{key.value}`' if isinstance(key, ast.Constant) and isinstance(key.value, str) else ''
-                    msg = (
-                        'dictionary syntax for fixed namespaces must be known before anything runs; '
-                        + f'dictionary entry{name} must be a literal value; '
-                        + 'compute it in a task or pass the whole mapping instead'
-                    )
-                    _reject(state, node=item, reason=msg)
-            msg = (
-                'a mapping here either spells out fixed inputs or points at a whole input, nothing in between; '
-                + 'dictionary-valued ports require a literal value or a reference to the whole port'
-            )
-            _reject(state, node=expression, reason=msg)
+            yield path, _lower_value(state, expression, allow_call=True)
+            return
         try:
             checked = json_default(value)
         except GraphTypeCheckError:
@@ -1640,6 +1627,13 @@ def _lower_python_operator(
             )
         if len(source.ops) > 1:
             return _lower_chained_comparison(state, inputs, source)
+        if isinstance(source.ops[0], (ast.In, ast.NotIn)):
+            left = _lower_operand(state, inputs, source.left)
+            right = _lower_operand(state, inputs, source.comparators[0])
+            check = _application('membership', (left, right))
+            if isinstance(source.ops[0], ast.NotIn):
+                return _Operand(NotOperation(operand=check.expression), check.value_type)
+            return check
         if isinstance(source.ops[0], (ast.Is, ast.IsNot)):
             if (member := _lower_enum_test(state, inputs, source)) is not None:
                 return member
@@ -1733,6 +1727,29 @@ def _application(name: str, operands: tuple[_Operand, ...]) -> _Operand:
 
 
 def _lower_call_expression(state: _LoweringState, inputs: _ExpressionInputs, source: ast.Call) -> _Reference | _Operand:
+    target = source.func
+    scope = state.definition.function.__globals__
+    candidate: object = None
+    if isinstance(target, ast.Name) and not state.has_name(target.id) and target.id not in state.locals:
+        candidate = scope.get(target.id, getattr(builtins, target.id, None))
+    elif (
+        isinstance(target, ast.Attribute)
+        and isinstance(target.value, ast.Name)
+        and not state.has_name(target.value.id)
+        and target.value.id not in state.locals
+        and scope.get(target.value.id) is builtins
+    ):
+        candidate = getattr(builtins, target.attr, None)
+    if (operation := builtin_operation(candidate)) is not None:
+        if source.keywords or any(isinstance(item, ast.Starred) for item in source.args):
+            _reject(
+                state, node=source, reason='builtin calls in graph expressions require explicit positional arguments'
+            )
+        inputs.step_name(state)
+        try:
+            return _application(operation, tuple(_lower_operand(state, inputs, item) for item in source.args))
+        except GraphTypeCheckError as exception:
+            _reject(state, node=source, reason=str(exception))
     if isinstance(source.func, ast.Attribute):
         parent = source.func.value
         if (
@@ -1888,13 +1905,10 @@ def _lower_expression(
     if isinstance(expression, ast.Attribute):
         receiver = _lower_expression(state, inputs, expression.value, allow_call=allow_call)
         return _select_field(state, inputs, receiver, expression.attr, expression)
-    if (
-        isinstance(expression, ast.Subscript)
-        and isinstance(expression.slice, ast.Constant)
-        and isinstance(expression.slice.value, str)
-    ):
-        receiver = _lower_expression(state, inputs, expression.value, allow_call=allow_call)
-        return _select_field(state, inputs, receiver, expression.slice.value, expression)
+    if isinstance(expression, ast.Subscript):
+        return _lower_subscript(state, inputs, expression, allow_call=allow_call)
+    if isinstance(expression, (ast.List, ast.Dict)):
+        return _lower_display(state, inputs, expression, allow_call=allow_call)
     if isinstance(expression, ast.Constant):
         try:
             value = ast.literal_eval(expression)
@@ -1918,6 +1932,53 @@ def _unsupported_reason(expression: ast.expr) -> str:
         if isinstance(expression, kinds):
             return guidance
     return 'put this calculation in a task instead'
+
+
+def _lower_display(
+    state: _LoweringState, inputs: _ExpressionInputs, source: ast.List | ast.Dict, *, allow_call: bool
+) -> _Operand:
+    inputs.step_name(state)
+    if isinstance(source, ast.List):
+        name = 'list_display'
+        nodes = source.elts
+    else:
+        name = 'dict_display'
+        nodes = []
+        for key, value in zip(source.keys, source.values, strict=True):
+            if key is None:
+                _reject(state, node=source, reason='dict displays do not support unpacking')
+            nodes.extend((key, value))
+    try:
+        return _application(name, tuple(_lower_operand(state, inputs, item, allow_call=allow_call) for item in nodes))
+    except GraphTypeCheckError as exception:
+        _reject(state, node=source, reason=str(exception))
+
+
+def _lower_subscript(
+    state: _LoweringState, inputs: _ExpressionInputs, source: ast.Subscript, *, allow_call: bool
+) -> Literal | _Reference | _Operand:
+    selector = source.slice
+    field = isinstance(selector, ast.Constant) and isinstance(selector.value, str)
+    if not field:
+        inputs.step_name(state)
+    value = _lower_expression(state, inputs, source.value, allow_call=allow_call)
+    if isinstance(selector, ast.Constant) and isinstance(selector.value, str):
+        kind = LeafType(types=(type(value.value),)) if isinstance(value, Literal) else value.value_type
+        if isinstance(kind, NamespaceType) or (not kind.element and not (kind.types and dict in kind.types)):
+            return _select_field(state, inputs, value, selector.value, source)
+    try:
+        receiver = inputs.read(state, value)
+        if isinstance(selector, ast.Slice):
+            none = _Operand(Literal(value=None), LeafType(types=(type(None),)))
+            bounds = tuple(
+                none if bound is None else _lower_operand(state, inputs, bound, allow_call=allow_call)
+                for bound in (selector.lower, selector.upper, selector.step)
+            )
+            return _application('slice', (receiver, *bounds))
+        index = _lower_operand(state, inputs, selector, allow_call=allow_call)
+        return _application('index', (receiver, index))
+    except GraphTypeCheckError as exception:
+        _reject(state, node=source, reason=str(exception))
 
 
 def _select_field(

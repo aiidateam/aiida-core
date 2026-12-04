@@ -152,6 +152,18 @@ def graph_collection(values: list[int]) -> int:
     return add(x=source[0], y=1)
 
 
+@task
+def node_collection(value: orm.Int) -> orm.DataList[orm.Int]:
+    """Declare a parameterized node collection output."""
+    return orm.DataList([orm.Int(value.value)])
+
+
+@graph
+def node_output(value: orm.Int) -> orm.Int:
+    """Index the parameterized output of a task."""
+    return add(x=node_collection(value=value)[0].value, y=0)
+
+
 @graph
 def select_in_branch(flag: bool, values: orm.DataList[orm.Int], result: orm.Int) -> orm.Int:
     """Select the actual member, rather than forwarding the index node."""

@@ -66,6 +66,13 @@ def test_collection_types_at_build(declaration: GraphHandle, message: str) -> No
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
+def test_node_collection_output_is_indexable() -> None:
+    outputs, node = run_get_node(inline_collections.node_output, value=orm.Int(9))
+    assert node.is_finished_ok
+    assert outputs['result'].value == 9
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
 def test_branch_selection_preserves_producer() -> None:
     template = inline_collections.select_in_branch.build()
     [branch] = template.steps

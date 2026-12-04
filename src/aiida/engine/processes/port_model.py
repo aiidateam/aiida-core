@@ -169,9 +169,9 @@ def _cached_pydantic_model(model: type[BaseModel]) -> type[PortModel]:
 
 def _reject_optional_structured(annotation: t.Any, *, name: str) -> None:
     """Reject optional structured values: optional namespaces are not supported yet."""
-    if t.get_origin(_without_marks(annotation)) in (t.Union, types.UnionType):
-        branches = [branch for branch in t.get_args(_without_marks(annotation)) if branch is not type(None)]
-        if any(_is_structured(_as_port_model(_without_marks(branch))) for branch in branches):
+    if t.get_origin(_unwrap_annotated(annotation)) in (t.Union, types.UnionType):
+        branches = [branch for branch in t.get_args(_unwrap_annotated(annotation)) if branch is not type(None)]
+        if any(_is_structured(_as_port_model(_unwrap_annotated(branch))) for branch in branches):
             msg = (
                 f'`{name}` is an optional structured value; '
                 'optional namespaces are not supported yet: declare a required namespace instead.'
@@ -208,7 +208,7 @@ def _cached_namedtuple_model(model: type) -> type[PortModel]:
     defaults: dict[str, t.Any] = {}
     for name in named._fields:
         hint = hints.get(name, t.Any)
-        bare = _without_marks(hint)
+        bare = _unwrap_annotated(hint)
         adapted = _as_port_model(bare)
         if adapted is bare:
             _reject_non_json_leaf(name, bare, kind='NamedTuple')
@@ -247,7 +247,7 @@ def _field_from_annotation(
     contract = _port_field(annotation)
     return _Field(
         name=name,
-        annotation=_as_port_model(_without_marks(annotation)),
+        annotation=_as_port_model(_unwrap_annotated(annotation)),
         default=default,
         help=contract.help or help,
         mutable=contract.mutable,
@@ -276,7 +276,7 @@ def _fields_of(annotation: t.Any) -> tuple[_Field, ...] | None:
 
     :param annotation: the parameter or return annotation.
     """
-    annotation = _as_port_model(_without_marks(annotation))
+    annotation = _as_port_model(_unwrap_annotated(annotation))
     if annotation is PortModel or not _is_structured(annotation):
         return None
     return _port_model_fields(annotation)
@@ -291,7 +291,7 @@ def _port_model_fields(annotation: t.Any) -> tuple[_Field, ...]:
         if not declared.init:
             continue
         hint = hints.get(declared.name)
-        bare = _without_marks(hint)
+        bare = _unwrap_annotated(hint)
         adapted = _as_port_model(bare)
         if adapted is not bare and _is_structured(adapted):
             if declared.default is not dataclasses.MISSING:
@@ -354,7 +354,7 @@ def _port_model_from_pydantic(annotation: t.Any) -> type[PortModel]:
     defaults: dict[str, t.Any] = {}
     for name, info in annotation.model_fields.items():
         hint = hints.get(name, info.annotation)
-        bare = _without_marks(hint)
+        bare = _unwrap_annotated(hint)
         adapted = _as_port_model(bare)
         _reject_pydantic_aliases(name, info)
         if adapted is bare:
@@ -403,7 +403,7 @@ def _reject_non_json_leaf(name: str, annotation: t.Any, *, kind: str) -> None:
     origin = t.get_origin(annotation)
     pending = t.get_args(annotation) if origin in (t.Union, types.UnionType) else (annotation,)
     for raw_option in pending:
-        option = _without_marks(raw_option)
+        option = _unwrap_annotated(raw_option)
         if option is type(None) or option in _JSON_LEAF_TYPES:
             continue
         label = str(option)
@@ -459,8 +459,8 @@ def _port_field(annotation: t.Any) -> PortField:
     return next((mark for mark in _marks(annotation) if isinstance(mark, PortField)), PortField())
 
 
-def _without_marks(annotation: t.Any) -> t.Any:
-    """Return an annotation without its metadata."""
+def _unwrap_annotated(annotation: t.Any) -> t.Any:
+    """Unwrap outer ``Annotated`` layers to get the underlying type."""
     while t.get_origin(annotation) is t.Annotated:
         annotation = t.get_args(annotation)[0]
     return annotation

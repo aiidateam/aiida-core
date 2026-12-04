@@ -22,7 +22,7 @@ from aiida.common.extendeddicts import AttributesFrozendict
 from aiida.common.links import validate_link_label
 from aiida.engine.processes.generic import ports
 from aiida.engine.processes.generic.ports import breadcrumbs_to_port
-from aiida.engine.processes.port_model import _is_a_plain_class, _is_structured, _namespace_value, _without_marks
+from aiida.engine.processes.port_model import _is_a_plain_class, _is_structured, _namespace_value, _unwrap_annotated
 from aiida.orm import Bool, Dict, EnumData, Float, Int, List, Node, Str, from_aiida_type, to_aiida_type
 from aiida.orm.nodes.data.container import DataDict, DataList
 from aiida.orm.nodes.data.data import Data
@@ -497,7 +497,7 @@ def _is_storable(annotation: t.Any) -> bool:
 
     :param annotation: a model field annotation.
     """
-    annotation = _without_marks(annotation)
+    annotation = _unwrap_annotated(annotation)
     if annotation is None or annotation is t.Any or annotation is type(None):
         return True
     if _is_structured(annotation):
@@ -545,7 +545,19 @@ def _infer_node_types(annotation: t.Any) -> tuple[t.Any, ...]:
     :returns: A tuple of valid types. If no valid types were defined or they could not be successfully parsed, an empty
         tuple is returned.
     """
-    return tuple(kind for declared in _infer_runtime_types(annotation) if (kind := _node_type(declared)) is not None)
+    annotation = _unwrap_annotated(annotation)
+    alternatives = t.get_args(annotation) if _is_union(annotation) else (annotation,)
+    kinds = []
+    for declared in alternatives:
+        alternative = _unwrap_annotated(declared)
+        origin = t.get_origin(alternative)
+        # Type arguments describe the contents, not the class of the stored node.
+        kind = (
+            origin if isinstance(origin, type) and issubclass(origin, Data) else _node_type(_runtime_type(alternative))
+        )
+        if kind is not None:
+            kinds.append(kind)
+    return tuple(kinds)
 
 
 def _infer_runtime_types(annotation: t.Any) -> tuple[t.Any, ...]:
@@ -555,7 +567,7 @@ def _infer_runtime_types(annotation: t.Any) -> tuple[t.Any, ...]:
     :returns: A tuple of valid types. If no valid types were defined or they could not be successfully parsed, an empty
         tuple is returned.
     """
-    annotation = _without_marks(annotation)
+    annotation = _unwrap_annotated(annotation)
     origin = t.get_origin(annotation)
     inferred: tuple[t.Any, ...] = ()
 
@@ -595,6 +607,7 @@ def _node_type(annotation: t.Any) -> t.Any | None:
 
 def _runtime_type(annotation: t.Any) -> t.Any | None:
     """Return the runtime type for one annotation, or None when it declares none."""
+    annotation = _unwrap_annotated(annotation)
     if annotation is t.Any:
         return None
     if t.get_origin(annotation) in (list, dict):

@@ -40,7 +40,7 @@ from aiida.engine.processes.port_model import (
     _field_from_annotation,
     _is_structured,
     _namespace_value,
-    _without_marks,
+    _unwrap_annotated,
 )
 from aiida.engine.processes.ports import InputPort, PortNamespace, _infer_node_types
 from aiida.engine.processes.process import Process
@@ -83,13 +83,13 @@ def _typevar_positions(function: Callable[..., t.Any]) -> tuple[TypevarPositions
         hint = hints.get(name, parameter.annotation)
         if hint is inspect.Parameter.empty:
             continue
-        bare = _without_marks(hint)
+        bare = _unwrap_annotated(hint)
         if _is_type_var(bare):
             inputs.setdefault(bare, []).append(name)
     returned = hints.get('return', inspect.Signature.empty)
     output = None
-    if returned is not inspect.Signature.empty and _is_type_var(_without_marks(returned)):
-        output = _without_marks(returned)
+    if returned is not inspect.Signature.empty and _is_type_var(_unwrap_annotated(returned)):
+        output = _unwrap_annotated(returned)
     return inputs, output
 
 

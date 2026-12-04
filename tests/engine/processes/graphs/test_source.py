@@ -448,15 +448,15 @@ def test_spec_version_and_unknown_task_kind_rejection() -> None:
     data['tasks'][0]['kind'] = 'map'
     with pytest.raises(GraphTypeCheckError, match='unsupported graph task kind'):
         GraphIR.from_dict(data)
-    with pytest.raises(GraphTypeCheckError, match='Unknown graph value shape'):
+    with pytest.raises(GraphTypeCheckError, match='Unknown graph port declaration'):
         load_declaration({'kind': 'many', 'required': True})
 
 
 def test_malformed_declarations_name_the_missing_key() -> None:
     """Corrupted templates fail as `GraphTypeCheckError`, not `KeyError` or `TypeError`."""
-    with pytest.raises(GraphTypeCheckError, match='malformed shape declaration'):
+    with pytest.raises(GraphTypeCheckError, match='malformed port declaration'):
         load_declaration({'kind': 'leaf'})
-    with pytest.raises(GraphTypeCheckError, match='malformed shape declaration'):
+    with pytest.raises(GraphTypeCheckError, match='malformed port declaration'):
         load_declaration({'kind': 'namespace', 'required': True})
     with pytest.raises(GraphTypeCheckError, match='malformed dependency declaration'):
         Dependency.from_dict({'source': 'add'})

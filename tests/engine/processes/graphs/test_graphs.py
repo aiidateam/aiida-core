@@ -27,7 +27,7 @@ from aiida.common.exceptions import (
 from aiida.common.links import LinkType
 from aiida.engine import Forward, task
 from aiida.engine.launch import run_get_node
-from aiida.engine.processes.graphs.ir import GraphIR
+from aiida.engine.processes.graphs.ir import CheckpointTask, Dependency, GraphIR
 from aiida.engine.processes.graphs.lowering import GraphHandle
 from aiida.engine.processes.graphs.process import GraphProcess
 from aiida.engine.processes.graphs.run import GraphRun
@@ -43,6 +43,7 @@ from tests.engine.processes.graphs.programs import (
     assignments,
     branches,
     calcjobs,
+    checkpoint_flags,
     loops,
     parameters,
     ports,
@@ -714,7 +715,7 @@ def test_loop_raises_after_max_iterations(monkeypatch: pytest.MonkeyPatch) -> No
     iteration.set_process_state('finished')
     iteration.set_exit_status(0)
     monkeypatch.setattr(run_module, 'load_node', lambda _pk: iteration)
-    monkeypatch.setattr(run_module, '_returned', lambda _node: {'condition': True, 'value': 3})
+    monkeypatch.setattr(run_module, '_child_outputs', lambda _task, _node: {'condition': True, 'value': 3})
     state.completed('loop_1_iteration_0', 111)
     # One finished iteration below the cap still dispatches: the bound is `>=`, not an early trigger.
     assert [start.instance for start in state.step().starts] == ['loop_1_iteration_1']
@@ -903,6 +904,99 @@ def test_checkpoint_preserves_boundary_node_and_runtime_values() -> None:
         process.close()
 
 
+def test_checkpoint_flag_lowers_as_ordered_boundary() -> None:
+    spec = _roundtrip(checkpoint_flags.flagged_chain)
+    assert [type(step) for step in spec.steps] == [
+        type(spec.steps[0]),
+        CheckpointTask,
+        type(spec.steps[0]),
+        CheckpointTask,
+    ]
+    assert spec.dependencies == (
+        Dependency('flagged_add', 'checkpoint', '', ''),
+        Dependency('checkpoint', 'flagged_add_2', '', ''),
+        Dependency('flagged_add', 'flagged_add_2', 'result', 'x'),
+        Dependency('checkpoint', 'checkpoint_2', '', ''),
+        Dependency('flagged_add', 'checkpoint_2', '', ''),
+        Dependency('flagged_add_2', 'checkpoint_2', '', ''),
+    )
+    assert _roundtrip(checkpoint_flags.unflagged_chain).task_names == ('unflagged_add', 'unflagged_add_2')
+
+
+def test_checkpoint_flag_rejects_bare_call() -> None:
+    """A bare `checkpoint()` line is rejected, as before the intrinsic."""
+    with pytest.raises(GraphLanguageError, match='only calls, branches, and loops belong here'):
+        checkpoint_flags.bare_intrinsic.build()
+
+
+def test_checkpoint_false_rejected_for_submitted_tasks() -> None:
+    """`checkpoint=False` is rejected for submitted sub-processes, which need their checkpoint."""
+    from aiida.engine.processes.calcjobs.calcjob import CalcJob
+    from aiida.engine.processes.workchains.workchain import WorkChain
+
+    class UncheckpointedCalc(CalcJob):
+        pass
+
+    class UncheckpointedChain(WorkChain):
+        pass
+
+    with pytest.raises(GraphTypeCheckError, match='need their checkpoint for resumability'):
+        task(UncheckpointedCalc, checkpoint=False)
+    with pytest.raises(GraphTypeCheckError, match='need their checkpoint for resumability'):
+        task(UncheckpointedChain, checkpoint=False)
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_checkpoint_flag_persists_without_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A default task stores resumable progress at its boundary before the scheduler advances past it."""
+    from aiida.engine.persistence import AiidaCheckpointPersister
+
+    original = AiidaCheckpointPersister.save_checkpoint
+    snapshots: list[tuple[set[str], set[str], set[str]]] = []
+
+    def save(persister: AiidaCheckpointPersister, process: GraphProcess, *args: t.Any, **kwargs: t.Any) -> t.Any:
+        payload = original(persister, process, *args, **kwargs)
+        if isinstance(process, GraphProcess) and len(process._run_state.passed) > len(snapshots):
+            restored = persister.load_checkpoint(process.pid).decode()
+            try:
+                assert isinstance(restored, GraphProcess)
+                state = restored._run_state
+                snapshots.append((set(state.passed), set(state.done), set(state.dispatched)))
+            finally:
+                restored.close()
+        return payload
+
+    monkeypatch.setattr(AiidaCheckpointPersister, 'save_checkpoint', save)
+    outputs, node = run_get_node(checkpoint_flags.flagged_chain, x=2, y=3)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 8
+    assert len(snapshots) == 2
+    assert [len(passed) for passed, _, _ in snapshots] == [1, 2]
+    assert snapshots[0][1] == snapshots[0][2] == {'flagged_add'}
+    assert snapshots[1][1] == snapshots[1][2] == {'flagged_add', 'flagged_add_2'}
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_checkpoint_flag_opt_out_persists_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An opted-out task emits no boundary, so no checkpoint records its progress."""
+    from aiida.engine.persistence import AiidaCheckpointPersister
+
+    original = AiidaCheckpointPersister.save_checkpoint
+    snapshots: list[tuple[set[str], set[str], set[str]]] = []
+
+    def save(persister: AiidaCheckpointPersister, process: GraphProcess, *args: t.Any, **kwargs: t.Any) -> t.Any:
+        payload = original(persister, process, *args, **kwargs)
+        if isinstance(process, GraphProcess) and len(process._run_state.passed) > len(snapshots):
+            snapshots.append((set(process._run_state.passed), set(), set()))
+        return payload
+
+    monkeypatch.setattr(AiidaCheckpointPersister, 'save_checkpoint', save)
+    outputs, node = run_get_node(checkpoint_flags.unflagged_chain, x=2, y=3)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 8
+    assert snapshots == []
+
+
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_checkpointed_scheduler_does_not_repeat_completed_tasks() -> None:
     state = GraphRun(call_programs.chain.build(), given={'x': Int(2), 'y': Int(3)})
@@ -912,6 +1006,9 @@ def test_checkpointed_scheduler_does_not_repeat_completed_tasks() -> None:
     state.started('add', completed.pk)
     state.completed('add', completed.pk)
     restored = GraphRun.from_dict(state.graph, state.given, state.to_dict())
+    boundary = restored.step()
+    assert boundary.starts == []
+    assert boundary.checkpoint is True
     assert [start.instance for start in restored.step().starts] == ['add_2']
 
 
@@ -1304,7 +1401,7 @@ def test_continue_loop_missing_condition_port_names_loop(monkeypatch: pytest.Mon
         is_finished_ok = True
 
     monkeypatch.setattr(run_module, 'load_node', lambda _pk: _Finished())
-    monkeypatch.setattr(run_module, '_returned', lambda _node: {})
+    monkeypatch.setattr(run_module, '_child_outputs', lambda _task, _node: {})
     state = GraphRun(loops.countdown.build(), given={'value': 3, 'condition': True})
     assert [start.instance for start in state.step().starts] == ['loop_1_iteration_0']
     state.completed('loop_1_iteration_0', 111)
@@ -1371,7 +1468,7 @@ def test_graph_with_unimportable_executors_runs_on_daemon(submit_and_await) -> N
 
     spec = call_programs.chain.build()
     spec = dataclasses.replace(
-        spec, steps=tuple(payload_task(task) for task in spec.steps if isinstance(task, ProcessTask))
+        spec, steps=tuple(payload_task(task) if isinstance(task, ProcessTask) else task for task in spec.steps)
     )
     node = submit_and_await(GraphProcess, graph=Dict(dict=spec.to_dict()), graph_inputs={'x': 2, 'y': 3}, timeout=120)
     assert node.is_finished_ok

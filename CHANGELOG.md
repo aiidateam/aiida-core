@@ -7,7 +7,13 @@
 `aiida.orm.DataList` and `aiida.orm.DataDict` store data nodes in ordered sequences and string-keyed mappings, respectively, and can be used as process inputs and outputs.
 See [Data containers](https://aiida-core.readthedocs.io/en/stable/topics/data_containers.html) for details.
 
+### Graph checkpoint flag
+
+`@task(checkpoint=True)` and `@graph(checkpoint=True)` (the default) persist scheduling progress at an internal boundary after each synchronous call site, independently of child-process dispatch. `checkpoint=False` opts out and emits none. The bare `checkpoint()` call is rejected, as before.
+
 ### Breaking changes
+
+Graph launch `checkpoint_config` entries now use independent `{'checkpoint': bool, 'durable': bool}` overrides instead of `{'helper': False}`. `checkpoint=True` submits a child process; `durable=True` stores its outputs. Either flag may be set on its own for a helper call site.
 
 #### Function-backed tasks have a dedicated node type
 
@@ -111,6 +117,14 @@ The `core.shell` calculation job and parser entry points keep the names they had
 
 Because the entry point names are the same, `aiida-shell` must be uninstalled before upgrading: with both installed, every one of the shared entry points resolves to two different values and raises `MultipleEntryPointError`.
 Replace `from aiida_shell import launch_shell_job` with `from aiida.tools import launch_shell_job`; see {ref}`how-to:run-shell-commands`.
+
+#### Checkpoint-only graph ports
+
+`Annotated[T, PortField(durable=False)]` keeps a value in workflow state without creating a data node or a data provenance link for that port.
+Checkpoint-only values can cross function task and nested graph boundaries and survive daemon restarts.
+Root graph outputs must still be durable.
+Durability is inferred from the annotation type: storable types default to durable, and picklable types without a node representation default to checkpoint-only.
+Existing ports remain durable by default.
 
 ### Behavior changes
 

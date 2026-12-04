@@ -67,11 +67,19 @@ def _place(inputs: dict[str, t.Any], path: str, value: t.Any) -> None:
 
 def _shape_from_port(port: InputPort | OutputPort | PortNamespace) -> PortDeclaration:
     """Capture only the graph-relevant static contract of a process port."""
-    options: dict[str, t.Any] = {'required': port.required, 'help': port.help}
+    options: dict[str, t.Any] = {
+        'required': port.value_required if isinstance(port, OutputPort) else port.required,
+        'help': port.help,
+    }
     if not isinstance(port, PortNamespace):
         kinds = port.valid_type
         types = (kinds,) if isinstance(kinds, type) else kinds
-        return LeafPortDeclaration(types=types, mutable=isinstance(port, InputPort) and port.mutable, **options)
+        return LeafPortDeclaration(
+            types=types,
+            mutable=isinstance(port, InputPort) and port.mutable,
+            durable=port.durable,
+            **options,
+        )
     return PortNamespaceDeclaration(
         fields=tuple(
             (name, _shape_from_port(child)) for name, child in port.items() if not getattr(child, 'is_metadata', False)
@@ -90,7 +98,9 @@ def _port_for_shape(name: str, shape: PortDeclaration) -> InputPort | PortNamesp
         else:
             options['default'] = value
     if isinstance(shape, LeafPortDeclaration):
-        port = InputPort(name, valid_type=shape.types, mutable=shape.mutable, **options)
+        port = InputPort(
+            name, valid_type=shape.types, mutable=shape.mutable, durable=shape.durable, **options
+        )
         # The constructor normalizes `valid_type`; restore the exact shape.
         port.valid_type = shape.types
         if not shape.required and port.valid_type is not None and type(None) not in port.valid_type:

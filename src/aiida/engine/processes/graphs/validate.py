@@ -17,6 +17,7 @@ from aiida.engine.processes.graphs.bindings import validate_binding_mutability
 from aiida.engine.processes.graphs.inputs import _shape_from_port
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
+    CheckpointTask,
     ExprStep,
     LoopControl,
     OutputTree,
@@ -111,6 +112,8 @@ def _validate_edge(graph: GraphIR, edge: Dependency) -> None:
     assert isinstance(edge.source, str)
     source = _task_at(graph, edge.source, 'dependency')
     target = _task_at(graph, edge.target, 'dependency')
+    if isinstance(source, CheckpointTask) or isinstance(target, CheckpointTask):
+        return
     if isinstance(source, ProcessCall) and isinstance(target, ProcessCall):
         origin = _port_at(source.output_ports(), edge.source_port)
         if origin is None:
@@ -295,6 +298,10 @@ def _check_types(source: t.Any, target: t.Any, context: str) -> None:
             raise GraphTypeCheckError(msg)
         _check_namespaces(source, target, context)
         return
+
+    if not source.durable and target.durable:
+        msg = f'{context} cannot wire a checkpoint-only value to a durable port.'
+        raise GraphTypeCheckError(msg)
 
     produced, accepted = _stored_types(source), _stored_types(target)
     if (

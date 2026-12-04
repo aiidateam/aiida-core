@@ -69,6 +69,7 @@ from aiida.engine.processes.graphs.inputs import _drops_none_value, _place
 from aiida.engine.processes.graphs.ir import (
     _CONDITION_PORT,
     BranchControl,
+    CheckpointTask,
     Dependency,
     Endpoint,
     ExprStep,
@@ -97,6 +98,7 @@ from aiida.engine.processes.graphs.shapes import (
     PortDeclaration,
     PortNamespaceDeclaration,
     ValueType,
+    _checkpoint_shape,
     input_field,
     input_guarantees_value,
     json_default,
@@ -113,7 +115,7 @@ from aiida.engine.processes.graphs.tasks import (
     _build_task,
     _typevar_solution,
 )
-from aiida.engine.processes.ports import _node_type
+from aiida.engine.processes.ports import _node_type, checkpoint_leaves
 from aiida.engine.processes.workchains.workchain import WorkChain
 
 __all__ = ('Forward', 'GraphHandle', 'graph', 'task')
@@ -147,7 +149,9 @@ _VALUE_REJECTIONS: dict[tuple[type[ast.expr], ...], str] = {
 class GraphHandle(t.Generic[P, R]):
     """An importable source declaration that builds without executing its body."""
 
-    def __init__(self, function: Callable[P, R]) -> None:
+    def __init__(self, function: Callable[P, R], *, checkpoint: bool = True, helper: bool = False) -> None:
+        self.checkpoint: bool = checkpoint
+        self.helper: bool = helper
         self._definition: _SourceDefinition = _SourceDefinition.capture(function)
         self._template: GraphIR | None = None
         # Copy name and docstring, not the function state: the handle owns its identifier.
@@ -185,10 +189,16 @@ class GraphHandle(t.Generic[P, R]):
         """Validate graph arguments and prepare the declaration and provenance inputs.
 
         Binds the function signature by name first, so every parameter arrives as a keyword.
-        `task_metadata` holds `CalcJob` options for each call site. Standard `metadata` passes through.
+        `task_metadata` holds `CalcJob` options for each call site. `checkpoint_config`
+        maps call-site paths to independent `checkpoint` and `durable` boolean overrides.
+        Standard `metadata` passes through.
         """
-        # `task_metadata` carries `CalcJob` options for each call site, not graph inputs.
+        if self.helper:
+            msg = f'helper graph `{self.identifier}` runs only inside a parent graph.'
+            raise GraphError(msg)
+        # Launch configuration belongs to this run, never the cached graph declaration.
         task_metadata = inputs.pop('task_metadata', None)
+        checkpoint_config = inputs.pop('checkpoint_config', None)
         metadata = inputs.pop('metadata', None)
         if isinstance(metadata, Mapping) and any(
             key != 'options' and isinstance(value, Mapping) and 'options' in value for key, value in metadata.items()
@@ -208,10 +218,80 @@ class GraphHandle(t.Generic[P, R]):
             for parameter in inspect.signature(self.function).parameters.values()
         ]
         bound = inspect.Signature(parameters).bind_partial(**inputs)
-        launch_inputs = GraphProcess._launch_inputs(self.build(), dict(bound.arguments), task_metadata=task_metadata)
+        body = self.build()
+        if checkpoint_config is not None:
+            body = _configure_checkpoints(body, checkpoint_config)
+        launch_inputs = GraphProcess._launch_inputs(body, dict(bound.arguments), task_metadata=task_metadata)
         if metadata is not None:
             launch_inputs['metadata'] = metadata
         return launch_inputs
+
+
+def _configure_checkpoints(body: GraphIR, config: object) -> GraphIR:
+    """Override helper execution and durability independently for this launch."""
+    if not isinstance(config, Mapping):
+        msg = '`checkpoint_config` must map call-site paths to checkpoint/durable boolean overrides.'
+        raise GraphValidationError(msg)
+    result = body
+    for path, override in t.cast(Mapping[object, object], config).items():
+        if (
+            not isinstance(path, str)
+            or not path
+            or not isinstance(override, Mapping)
+            or not override
+            or set(override) - {'checkpoint', 'durable'}
+            or any(type(value) is not bool for value in override.values())
+        ):
+            msg = f'checkpoint_config[{path!r}] must contain checkpoint/durable boolean overrides.'
+            raise GraphValidationError(msg)
+        result, found = _configure_task(result, path.split('.'), path, t.cast(Mapping[str, bool], override))
+        if not found:
+            msg = f'unknown checkpoint_config call-site path `{path}`.'
+            raise GraphValidationError(msg)
+    return result
+
+
+def _configure_task(body: GraphIR, parts: list[str], path: str, override: Mapping[str, bool]) -> tuple[GraphIR, bool]:
+    """Replace a matching helper task, retaining the original graph template."""
+    changed = False
+    steps: list[GraphTask] = []
+    for step in body.tasks:
+        configured: GraphTask = step
+        if step.name == parts[0]:
+            if len(parts) == 1:
+                if not isinstance(step, ProcessTask) or not step.spec.helper:
+                    msg = f'checkpoint_config call site `{path}` must name a helper task.'
+                    raise GraphValidationError(msg)
+                configured = replace(
+                    step,
+                    spec=replace(
+                        step.spec,
+                        helper=not override.get('checkpoint', False),
+                        checkpoint_only=not override.get('durable', False),
+                    ),
+                )
+                if override.get('durable', False) and (
+                    next(checkpoint_leaves(configured.spec.inputs), None) is not None
+                    or next(checkpoint_leaves(configured.spec.outputs), None) is not None
+                ):
+                    msg = f'checkpoint_config call site `{path}` has checkpoint-only ports that cannot become durable.'
+                    raise GraphValidationError(msg)
+                changed = True
+            elif isinstance(step, (SubgraphTask, BranchControl, LoopControl)):
+                if step.body.helper or (isinstance(step, BranchControl) and step.otherwise.helper):
+                    msg = f'checkpoint_config call site `{path}` cannot override inside an inline helper graph.'
+                    raise GraphValidationError(msg)
+                nested, found = _configure_task(step.body, parts[1:], path, override)
+                if isinstance(step, BranchControl):
+                    other, other_found = _configure_task(step.otherwise, parts[1:], path, override)
+                    if found or other_found:
+                        configured = replace(step, body=nested, otherwise=other)
+                        changed = True
+                elif found:
+                    configured = replace(step, body=nested)
+                    changed = True
+        steps.append(configured)
+    return (replace(body, tasks=tuple(steps)) if changed else body), changed
 
 
 @dataclass(frozen=True)
@@ -321,12 +401,14 @@ class _LoweringState:
     definition: _SourceDefinition
     stack: tuple[str, ...]
     tasks: list[GraphStep] = field(default_factory=list)
+    checkpoint: str | None = None
     dependencies: list[Dependency] = field(default_factory=list)
     input_shapes: dict[str, PortDeclaration] = field(default_factory=dict)
     names: dict[str, _Reference] = field(default_factory=dict)
     used: Counter[str] = field(default_factory=Counter)
     locals: Mapping[str, _Operand] = field(default_factory=dict)
     deferred: ast.expr | None = None
+    helper: bool = False
 
     @property
     def key(self) -> str:
@@ -354,6 +436,8 @@ def task(  # type: ignore[overload-overlap]
     inputs: PortDeclarationMapping | None = None,
     outputs: PortDeclarationMapping | None = None,
     errors: type[ExitCodeEnum] | UnionType | None = None,
+    checkpoint: bool = True,
+    helper: bool = False,
 ) -> CalcJobTaskHandle: ...
 
 
@@ -364,16 +448,21 @@ def task(  # type: ignore[overload-overlap]
     inputs: PortDeclarationMapping | None = None,
     outputs: PortDeclarationMapping | None = None,
     errors: type[ExitCodeEnum] | UnionType | None = None,
+    checkpoint: bool = True,
+    helper: bool = False,
 ) -> WorkChainTaskHandle: ...
 
 
 @t.overload
-def task(function: Callable[P, R]) -> FunctionTaskHandle[P, R]: ...
+def task(function: Callable[P, R], *, checkpoint: bool = True, helper: bool = False) -> FunctionTaskHandle[P, R]: ...
 
 
 @t.overload
 def task(
     function: None = None,
+    *,
+    checkpoint: bool = True,
+    helper: bool = False,
 ) -> Callable[
     [Callable[P, R] | type[CalcJob] | type[WorkChain]],
     FunctionTaskHandle[P, R] | CalcJobTaskHandle | WorkChainTaskHandle,
@@ -386,6 +475,8 @@ def task(
     inputs: PortDeclarationMapping | None = None,
     outputs: PortDeclarationMapping | None = None,
     errors: type[ExitCodeEnum] | UnionType | None = None,
+    checkpoint: bool = True,
+    helper: bool = False,
 ) -> t.Any:
     """Register an importable task with static ports and fixed graph inputs.
 
@@ -399,14 +490,16 @@ def task(
     :param outputs: names and node types of the dynamic outputs of a process class.
     :param errors: an `ExitCodeEnum` subclass, or a union of them, mapping the exit
         statuses a `CalcJob` or `WorkChain` task may finish with onto declared failures.
-    :return: a callable, launchable task handle.
+    :param checkpoint: persist scheduling progress after each synchronous call of this task.
+    :param helper: run synchronously inside the parent graph without provenance or child checkpointing.
+    :return: a callable task handle.
     """
 
     def decorate(target: Callable[..., t.Any] | type[CalcJob] | type[WorkChain]) -> t.Any:
         """Validate the importable task reference and construct its process wrapper."""
         if not inspect.isclass(target):
             _function_identifier(target)
-        return _build_task(target, inputs=inputs, outputs=outputs, errors=errors)
+        return _build_task(target, inputs=inputs, outputs=outputs, errors=errors, checkpoint=checkpoint, helper=helper)
 
     if function is not None:
         return decorate(function)
@@ -415,12 +508,16 @@ def task(
 
 
 @t.overload
-def graph(function: Callable[P, R]) -> GraphHandle[P, R]: ...
+def graph(function: Callable[P, R], *, checkpoint: bool = True, helper: bool = False) -> GraphHandle[P, R]: ...
 
 
 @t.overload
-def graph(function: None = None) -> Callable[[Callable[P, R]], GraphHandle[P, R]]: ...
-def graph(function: Callable[..., t.Any] | None = None) -> t.Any:
+def graph(
+    function: None = None, *, checkpoint: bool = True, helper: bool = False
+) -> Callable[[Callable[P, R]], GraphHandle[P, R]]: ...
+
+
+def graph(function: Callable[..., t.Any] | None = None, *, checkpoint: bool = True, helper: bool = False) -> t.Any:
     """Save a graph's source without executing its body.
 
     The body is never executed: its source is captured at decoration time and lowered to a declaration by
@@ -441,12 +538,14 @@ def graph(function: Callable[..., t.Any] | None = None) -> t.Any:
     A graph is launched like any other process, by passing it to ``run`` or ``submit``.
 
     :param function: The function to decorate.
-    :return: A handle that can build, run, or submit the graph.
+    :param checkpoint: persist scheduling progress after each synchronous call of this graph.
+    :param helper: run synchronously inside a parent graph; only other helpers may be called.
+    :return: A handle that can build a graph; non-helper graphs can also be run or submitted.
     """
 
     def decorate(target: Callable[..., t.Any]) -> GraphHandle[t.Any, t.Any]:
         """Capture the graph source without executing its body."""
-        return GraphHandle(target)
+        return GraphHandle(target, checkpoint=checkpoint, helper=helper)
 
     if function is not None:
         return decorate(function)
@@ -553,6 +652,8 @@ def _declare_graph_inputs(state: _LoweringState, function: ast.FunctionDef) -> P
     parameters = [*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs]
     defaults = _parameter_defaults(state, function=function)
     boundary = namespace_shape_for(state.definition.hints, tuple(arg.arg for arg in parameters), defaults=defaults)
+    if state.helper:
+        boundary = t.cast(PortNamespaceDeclaration, _checkpoint_shape(boundary))
     for arg in parameters:
         shape = boundary.select(arg.arg)
         state.input_shapes[arg.arg] = shape
@@ -576,6 +677,9 @@ def _lower_function(state: _LoweringState) -> GraphIR:
         )
         raise GraphLanguageError(msg)
     for statement in statements[:-1]:
+        if state.helper and isinstance(statement, (ast.If, ast.While)):
+            msg = f'helper graph `{state.key}` cannot contain non-helper or control-flow steps.'
+            raise GraphTypeCheckError(msg)
         if isinstance(statement, ast.If):
             _lower_branch(state, statement=statement)
         elif isinstance(statement, ast.While):
@@ -615,6 +719,15 @@ def _lower_function(state: _LoweringState) -> GraphIR:
         )
         _reject(state, node=statements[-1], reason=msg)
     outputs, output_typehints = _lower_outputs(state, result=result)
+    declaration = shape_for_annotation(state.definition.hints.get('return'))
+    if state.helper:
+        declaration = _checkpoint_shape(declaration)
+    prefix = 'result' if state.helper and len(outputs) == 1 and 'result' in outputs else ''
+    checkpoint_outputs = (
+        tuple(_checkpoint_paths(declaration, prefix))
+        if isinstance(declaration, PortNamespaceDeclaration)
+        else (() if declaration.durable else ('result',))
+    )
     return GraphIR(
         steps=tuple(state.tasks),
         dependencies=tuple(state.dependencies),
@@ -622,7 +735,30 @@ def _lower_function(state: _LoweringState) -> GraphIR:
         identifier=state.key,
         output_typehints=output_typehints,
         input_declaration=boundary,
+        checkpoint_outputs=checkpoint_outputs,
     )
+
+
+def _insert_checkpoint_boundary(state: _LoweringState) -> None:
+    """Order every earlier step before an internal boundary, and later steps after it."""
+    instance = _claim_name(state, 'checkpoint')
+    state.dependencies.extend(
+        Dependency(task.name, instance, source_port='', target_port='')
+        for task in state.tasks
+        if task.name != state.checkpoint
+    )
+    state.tasks.append(CheckpointTask(name=instance))
+    state.checkpoint = instance
+
+
+def _checkpoint_paths(shape: PortNamespaceDeclaration, prefix: str = '') -> t.Iterator[str]:
+    """Yield the dotted paths of checkpoint-only leaves in a declared shape."""
+    for name, child in shape.fields:
+        path = f'{prefix}{name}' if not prefix else f'{prefix}.{name}'
+        if isinstance(child, PortNamespaceDeclaration):
+            yield from _checkpoint_paths(child, path)
+        elif not child.durable:
+            yield path
 
 
 def _lower_outputs(
@@ -1450,6 +1586,8 @@ def _claim_name(state: _LoweringState, name: str) -> str:
         count += 1
         instance = f'{name}_{count}'
     state.used[name] = count
+    if state.checkpoint is not None:
+        state.dependencies.append(Dependency(state.checkpoint, instance, source_port='', target_port=''))
     return instance
 
 
@@ -1498,6 +1636,9 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
     """Add a process step after lowering the expressions that supply its inputs."""
     name = _call_target_name(state, expression=source)
     handle = _registered_target(state, expression=source, name=name)
+    if state.helper and not getattr(handle, 'helper', False):
+        msg = f'helper graph `{state.key}` cannot contain non-helper or control-flow step `{name}`.'
+        raise GraphTypeCheckError(msg)
     if state.deferred is not None:
         msg = (
             'deferred operands and branches run only when selected, so a call inside one would '
@@ -1527,6 +1668,14 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
         state.tasks.append(GraphCall(name=instance, inputs=given, body=target))
     else:
         state.tasks.append(TaskCall(name=instance, inputs=given, spec=target))
+    # Helpers evaluate inline with the parent step and keep no checkpoint of their own.
+    if (
+        (isinstance(handle, FunctionTaskHandle) or isinstance(handle, GraphHandle))
+        and handle.checkpoint
+        and not state.helper
+        and not handle.helper
+    ):
+        _insert_checkpoint_boundary(state)
     return _Reference(instance, port=target.result_port, shape=target.result_shape)
 
 
@@ -2272,4 +2421,5 @@ def _lower_graph(handle: GraphHandle, stack: tuple[str, ...]) -> GraphIR:
             + f'Recursive graph call: {" -> ".join((*stack, key))}; express repetition with a while loop instead'
         )
         raise GraphLanguageError(msg)
-    return _lower_function(_LoweringState(definition, stack=(*stack, key)))
+    result = _lower_function(_LoweringState(definition, stack=(*stack, key), helper=handle.helper))
+    return replace(result, helper=True) if handle.helper else result

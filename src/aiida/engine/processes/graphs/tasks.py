@@ -662,7 +662,7 @@ def _output_elements(annotation: object, name: str) -> tuple[tuple[str, PortDecl
             for key, field in t.get_type_hints(t.cast(type, annotation), include_extras=True).items()
             for element in _output_elements(field, f'{name}.{key}' if name else key)
         )
-    shape = shape_for_annotation(annotation)
+    shape = shape_for_annotation(annotation, include_defaults=False)
 
     def walk(node: PortDeclaration, path: str) -> t.Iterator[tuple[str, PortDeclaration]]:
         if isinstance(node, LeafPortDeclaration):

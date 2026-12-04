@@ -295,7 +295,7 @@ def _forwarded_shape(
     return _without_excluded(shape, exclude)
 
 
-def _element_shape(annotation: t.Any) -> PortDeclaration | None:
+def _element_shape(annotation: t.Any, *, include_defaults: bool) -> PortDeclaration | None:
     """Return the member contract of a `list[T]` or `dict[str, T]` declaration, if any."""
     from aiida.orm.nodes.data.container import DataDict as _DataDict
     from aiida.orm.nodes.data.container import DataList as _DataList
@@ -303,15 +303,10 @@ def _element_shape(annotation: t.Any) -> PortDeclaration | None:
     bare = _without_marks(annotation)
     origin = t.get_origin(bare)
     arguments = t.get_args(bare)
-    if origin is list and len(arguments) == 1:
-        return shape_for_annotation(arguments[0])
-    if origin is dict and len(arguments) == 2 and arguments[0] is str:
-        return shape_for_annotation(arguments[1])
-    if origin in (_DataList, _DataDict) and len(arguments) == 1:
-        return shape_for_annotation(arguments[0])
-    if origin is _DataDict and len(arguments) == 2 and arguments[0] is str:
-        # Tolerate a two-argument spelling; the container holds one member kind.
-        return shape_for_annotation(arguments[1])
+    if origin in (list, _DataList, _DataDict) and len(arguments) == 1:
+        return shape_for_annotation(arguments[0], include_defaults=include_defaults)
+    if origin in (dict, _DataDict) and len(arguments) == 2 and arguments[0] is str:
+        return shape_for_annotation(arguments[1], include_defaults=include_defaults)
     return None
 
 
@@ -340,8 +335,14 @@ def shape_for_annotation(
     default: object = UNSPECIFIED,
     help: str | None = None,
     mutable: bool = False,
+    include_defaults: bool = True,
 ) -> PortDeclaration:
-    """Capture a Python declaration without constructing engine input or output ports."""
+    """Capture a Python declaration without constructing engine input or output ports.
+
+    :param include_defaults: Whether to evaluate and retain defaults. Output contracts do not supply defaults.
+    """
+    if not include_defaults:
+        default = UNSPECIFIED
     if default is not UNSPECIFIED:
         if callable(default):
             try:
@@ -362,7 +363,7 @@ def shape_for_annotation(
         inferred = _infer_runtime_types(annotation) or _container_types(annotation)
         return LeafPortDeclaration(
             types=inferred or None,
-            element=_element_shape(annotation),
+            element=_element_shape(annotation, include_defaults=include_defaults),
             required=required,
             default=default,
             help=resolved_help,
@@ -378,6 +379,7 @@ def shape_for_annotation(
                     default=field.default,
                     help=field.help,
                     mutable=field.mutable,
+                    include_defaults=include_defaults,
                 ),
             )
             for field in fields

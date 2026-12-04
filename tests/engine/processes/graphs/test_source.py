@@ -476,12 +476,6 @@ def test_nonfinite_dict_value_rejected() -> None:
         ports.nonfinite_dict_value.build()
 
 
-def test_nonliteral_dict_entry_rejected() -> None:
-    """Dictionary entries holding names point at the offending value."""
-    with pytest.raises(GraphLanguageError, match='must be a literal value'):
-        ports.nonliteral_dict_value.build()
-
-
 def test_malformed_forward_ref_rejected() -> None:
     """Unresolvable hints raise a diagnostic instead of escaping as `SyntaxError`."""
     with pytest.raises(GraphLanguageError, match='Cannot resolve type hints'):

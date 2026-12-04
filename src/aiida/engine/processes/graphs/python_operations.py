@@ -181,13 +181,16 @@ def _sum(args: tuple[object, ...]) -> int | float:
     if not isinstance(collection, list):
         msg = '`sum()` expected a list.'
         raise GraphRuntimeError(msg)
-    total: int | float = 0
-    for item in collection:
-        value = _native(item)
-        if type(value) is not int and (type(value) is not float or not math.isfinite(value)):
-            msg = '`sum()` requires finite int or float values.'
-            raise GraphRuntimeError(msg)
-        total += value
+
+    def numbers() -> t.Iterator[int | float]:
+        for item in collection:
+            value = _native(item)
+            if type(value) is not int and (type(value) is not float or not math.isfinite(value)):
+                msg = '`sum()` requires finite int or float values.'
+                raise GraphRuntimeError(msg)
+            yield value
+
+    total = sum(numbers())
     if type(total) is float and not math.isfinite(total):
         msg = '`sum()` produced a non-finite result.'
         raise GraphRuntimeError(msg)

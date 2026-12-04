@@ -235,8 +235,7 @@ def nonfinite_dict_value() -> int:
     return read_answer(values={'answer': 1e999})
 
 
-# rejected at lowering: entries must be literal values.
 @graph
-def nonliteral_dict_value(value: int) -> int:
-    """Dictionary entries must be literal values."""
+def computed_dict_value(value: int) -> int:
+    """A dictionary-valued leaf accepts computed entries."""
     return read_answer(values={'answer': value})

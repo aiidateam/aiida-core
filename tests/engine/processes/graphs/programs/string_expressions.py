@@ -128,6 +128,12 @@ def string_tuple_prefix(value: str) -> bool:
 
 
 @graph
+def encoded_mapping_keys(values: dict[str, int]) -> int:
+    """Join the keys of a mapping and pass the encoded string to an integer member."""
+    return add(x=int.from_bytes(''.join(values).encode('ascii')), y=int.from_bytes(range(1, 2)))
+
+
+@graph
 def wrong_join_element(values: list[int]) -> str:
     """Reject an iterable whose element type is incompatible with join."""
     return echo_text(text=':'.join(values))  # type: ignore[arg-type]

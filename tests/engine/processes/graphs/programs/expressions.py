@@ -67,7 +67,7 @@ def integer_ratio(value: int) -> int:
 def integer_from_bytes(value: int) -> int:
     """Recapture bytes from another expression step and use a byte literal."""
     encoded = value.to_bytes()
-    return add(x=int.from_bytes(encoded), y=int.from_bytes(b'\x02'))
+    return add(x=int.from_bytes(encoded), y=int.from_bytes([2]))
 
 
 @graph

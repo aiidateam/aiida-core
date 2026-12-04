@@ -120,6 +120,7 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
             id='namespace-leaves',
         ),
         pytest.param(ports.literal_dictionary, {}, {'result': 42}, id='dictionary-literal'),
+        pytest.param(ports.computed_dict_value, {'value': 42}, {'result': 42}, id='dictionary-computed'),
         pytest.param(ports.dictionary_input, {'values': {'answer': 42}}, {'result': 42}, id='dictionary-leaf'),
         pytest.param(
             ports.summarize,

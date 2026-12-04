@@ -42,12 +42,18 @@ from aiida.engine.processes.graphs.port_declarations import (
     value_type_of,
 )
 from aiida.engine.processes.graphs.process import GraphProcess
+from aiida.engine.processes.graphs.python_operations import execute_operation
 from aiida.engine.processes.graphs.run import GraphRun
 from aiida.engine.processes.persistence import CheckpointPayload
 from tests.engine.processes.graphs.programs import expressions, tasks
 from tests.engine.processes.graphs.programs.mutability import expand
 
 pytestmark = pytest.mark.presto
+
+
+def test_sum_matches_python() -> None:
+    values = [1e16, 1.0, -1e16]
+    assert execute_operation('sum', (values,)) == sum(values)
 
 
 def test_nested_call_becomes_an_expression_dependency() -> None:

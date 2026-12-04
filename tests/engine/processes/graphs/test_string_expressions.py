@@ -98,6 +98,7 @@ def test_rejected_string_source_fails_during_build(declaration: GraphHandle, mes
         (string_expressions.string_pipeline, {'value': '  READY   Set! ', 'start': None}, {'text': 'ready-set.'}),
         (string_expressions.string_pipeline, {'value': '  READY   Set! ', 'start': 1}, {'text': ''}),
         (string_expressions.string_tuple_prefix, {'value': 'all set'}, {'flag': True}),
+        (string_expressions.encoded_mapping_keys, {'values': {'a': 0, 'b': 1}}, {'x': 0x6162, 'y': 1}),
     ],
 )
 def test_extended_string_members_round_trip(declaration: GraphHandle, given: dict, expected: dict) -> None:

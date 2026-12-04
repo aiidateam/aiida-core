@@ -46,7 +46,12 @@ from aiida.engine.processes.graphs.ir import (
     _require_version,
     input_declarations_at,
 )
-from aiida.engine.processes.graphs.port_declarations import LeafPortDeclaration, LeafType, PortNamespaceDeclaration
+from aiida.engine.processes.graphs.port_declarations import (
+    LeafPortDeclaration,
+    LeafType,
+    PortNamespaceDeclaration,
+    value_type_at,
+)
 from aiida.engine.processes.ports import PORT_NAMESPACE_SEPARATOR, _runtime_value
 from aiida.orm import EnumData, GraphNode, Node, from_aiida_type, load_node, to_aiida_type
 from aiida.orm.nodes.data.bool import Bool
@@ -576,6 +581,11 @@ class GraphRun:
                 origin = self.mutability
             if value is UNSPECIFIED or (value is None and _drops_none(graph_step, target)):
                 continue
+            if isinstance(graph_step, ExprStep) and isinstance(
+                leaf := value_type_at(graph_step.input_type, target), LeafType
+            ):
+                # Graph inputs retain stored nodes for provenance; expressions read the declared runtime type.
+                value = _runtime_value(leaf.types, value)
             _place(inputs, target, value)
             set_binding_mutability(mutability, target, select_mutability(origin, source))
         return inputs, mutability

@@ -13,7 +13,7 @@ import json
 import pytest
 
 from aiida import orm
-from aiida.common.exceptions import GraphLanguageError, GraphRuntimeError, GraphTypeCheckError
+from aiida.common.exceptions import GraphLanguageError, GraphRuntimeError, GraphTypeCheckError, GraphValidationError
 from aiida.engine import _checkpoint_pickle, run_get_node
 from aiida.engine.processes.graphs.ir import BranchControl, ExprStep, GraphIR
 from aiida.engine.processes.graphs.lowering import GraphHandle
@@ -63,6 +63,25 @@ def test_collection_types_at_build(declaration: GraphHandle, message: str) -> No
     """Reject unsound indexing and unsupported builtin calls at their source."""
     with pytest.raises(GraphLanguageError, match=message):
         declaration.build()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_node_collection_input_validates_nested_members() -> None:
+    valid = orm.DataList([orm.DataDict({'x': orm.Int(9)})])
+    outputs, node = run_get_node(inline_collections.node_members, values=valid)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 9
+
+    invalid = orm.DataList([orm.DataDict({'x': orm.Str('bad')})])
+    with pytest.raises(GraphValidationError, match=r"values\[0\]\['x'\].*expected Int.*got Str"):
+        run_get_node(inline_collections.node_members, values=invalid)
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize('value, kind', [('bad', 'str'), (True, 'bool')])
+def test_native_collection_input_validates_members(value: object, kind: str) -> None:
+    with pytest.raises(GraphValidationError, match=rf'values\[0\]: expected int, got {kind}'):
+        run_get_node(inline_collections.reverse, values=[value])
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')

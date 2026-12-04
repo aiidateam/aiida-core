@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from functools import partial
 
 from aiida.common.exceptions import GraphValidationError, MissingGraphInput, MissingRequiredInputsError
-from aiida.engine.processes.generic.ports import UNSPECIFIED
+from aiida.engine.processes.generic.ports import UNSPECIFIED, Port
 from aiida.engine.processes.graphs.shapes import (
     LeafPortDeclaration,
     PortDeclaration,
@@ -24,6 +24,10 @@ from aiida.engine.processes.graphs.shapes import (
 )
 from aiida.engine.processes.port_model import _namespace_value
 from aiida.engine.processes.ports import InputPort, OutputPort, PortNamespace
+from aiida.orm.nodes.data.container import DataDict, DataList
+from aiida.orm.nodes.data.data import Data
+from aiida.orm.nodes.data.dict import Dict
+from aiida.orm.nodes.data.list import List
 
 
 def _at(container: t.Any, path: str) -> t.Any:
@@ -80,6 +84,55 @@ def _shape_from_port(port: InputPort | OutputPort | PortNamespace) -> PortDeclar
     )
 
 
+def _collection_member_error(value: object, element: PortDeclaration, path: str) -> str | None:
+    """Validate typed members, including those inside an ORM wrapper for a native collection."""
+    if isinstance(value, List):
+        value = value.get_list()
+    elif isinstance(value, Dict):
+        value = value.get_dict()
+    members: t.Iterable[tuple[object, object]]
+    mapping = isinstance(value, (dict, DataDict))
+    if isinstance(value, (dict, DataDict)):
+        members = value.items()
+    elif isinstance(value, (list, DataList)):
+        members = enumerate(value)
+    else:
+        # The port checks the outer type, including whether None is legal.
+        return None
+    for key, member in members:
+        if mapping and type(key) is not str:
+            return f'{path}: expected plain string keys, got {type(key).__name__}'
+        if error := _member_error(member, element, f'{path}[{key!r}]'):
+            return error
+    return None
+
+
+def _member_error(value: object, shape: PortDeclaration, path: str) -> str | None:
+    """Find the first value that does not match an element declaration."""
+    if isinstance(shape, PortNamespaceDeclaration):
+        if not isinstance(value, Mapping):
+            return f'{path}: expected a namespace mapping, got {type(value).__name__}'
+        for name, child in shape.fields:
+            child_path = f'{path}.{name}'
+            if name not in value:
+                if child.required:
+                    return f'{child_path}: required member is missing'
+            elif error := _member_error(value[name], child, child_path):
+                return error
+        return None
+    if shape.types and not any(
+        isinstance(value, kind) if issubclass(kind, Data) else type(value) is kind for kind in shape.types
+    ):
+        expected = ' or '.join(kind.__name__ for kind in shape.types)
+        return f'{path}: expected {expected}, got {type(value).__name__}'
+    return _collection_member_error(value, shape.element, path) if shape.element is not None else None
+
+
+def _validate_collection_port(value: object, port: Port, *, element: PortDeclaration) -> str | None:
+    """Apply a collection member contract after the port checks the outer type."""
+    return _collection_member_error(value, element, port.name)
+
+
 def _port_for_shape(name: str, shape: PortDeclaration) -> InputPort | PortNamespace:
     """Rebuild a fixed boundary without mutating any shared process specification."""
     options: dict[str, t.Any] = {'required': shape.required, 'help': shape.help}
@@ -90,6 +143,8 @@ def _port_for_shape(name: str, shape: PortDeclaration) -> InputPort | PortNamesp
         else:
             options['default'] = value
     if isinstance(shape, LeafPortDeclaration):
+        if shape.element is not None:
+            options['validator'] = partial(_validate_collection_port, element=shape.element)
         port = InputPort(name, valid_type=shape.types, mutable=shape.mutable, **options)
         # The constructor normalizes `valid_type`; restore the exact shape.
         port.valid_type = shape.types

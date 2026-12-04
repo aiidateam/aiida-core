@@ -152,6 +152,12 @@ def graph_collection(values: list[int]) -> int:
     return add(x=source[0], y=1)
 
 
+@graph
+def node_members(values: orm.DataList[orm.DataDict[orm.Int]]) -> orm.Int:
+    """Read a nested node collection supplied at launch."""
+    return add(x=values[0]['x'].value, y=0)
+
+
 @task
 def node_collection(value: orm.Int) -> orm.DataList[orm.Int]:
     """Declare a parameterized node collection output."""

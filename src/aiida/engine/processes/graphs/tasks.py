@@ -17,8 +17,6 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from types import UnionType
 
-from typing_extensions import is_typeddict
-
 from aiida.common.exceptions import GraphError, GraphTypeCheckError, GraphValidationError
 from aiida.common.extendeddicts import AttributesFrozendict
 from aiida.common.lang import override
@@ -123,8 +121,8 @@ def _declared_shape(declaration: PortDeclaration | None, *, leaves: bool = False
 def _declare_output_ports(return_annotation: t.Any, spec: ProcessSpec) -> None:
     """Declare static output ports from the return annotation.
 
-    A scalar annotation declares one ``result`` port; a total ``TypedDict`` declares one
-    port per key. Task registration rejects missing declarations and dynamic namespaces.
+    A scalar annotation declares one ``result`` port; a ``PortModel`` declares named
+    outputs. Task registration rejects missing declarations and dynamic namespaces.
 
     :param return_annotation: the return annotation of the wrapped function, if it has one.
     :param spec: the spec to declare them on.
@@ -135,17 +133,8 @@ def _declare_output_ports(return_annotation: t.Any, spec: ProcessSpec) -> None:
         msg = 'forward declarations mirror inputs for graph inputs; return a task output instead.'
         raise GraphTypeCheckError(msg)
     return_annotation = _expanded_annotation(return_annotation)
-    if is_typeddict(return_annotation):
-        hints = t.get_type_hints(return_annotation, include_extras=True)
-        if set(hints) != set(return_annotation.__required_keys__):
-            msg = 'TypedDict task outputs must be total; declare every output.'
-            raise GraphTypeCheckError(msg)
-        for key, raw in hints.items():
-            hint = _expanded_annotation(raw)
-            spec.output(key, valid_type=_infer_node_types(hint) or (Data,))
-        return
     if t.get_origin(return_annotation) is tuple or return_annotation is tuple:
-        msg = 'name multiple task outputs with a TypedDict instead of a tuple.'
+        msg = 'name multiple task outputs with a PortModel instead of a tuple.'
         raise GraphTypeCheckError(msg)
     if _is_structured(return_annotation):
         spec.outputs_from(return_annotation)
@@ -176,7 +165,7 @@ class TaskProcess(FunctionProcessBase):
     """Task children checkpoint on daemon workers; the generated class travels as bytes."""
 
     _spec_class: type[GraphProcessSpec] = GraphProcessSpec
-    # Set at declaration: a total `TypedDict` or a `PortModel` return declares one port per field.
+    # A PortModel return declares named outputs.
     _named_outputs: t.ClassVar[bool] = False
 
     @classmethod
@@ -223,7 +212,7 @@ class TaskProcess(FunctionProcessBase):
             return
         _declare_output_ports(return_annotation, spec)
         spec.outputs.dynamic = False
-        cls._named_outputs = is_typeddict(return_annotation) or _is_structured(return_annotation)
+        cls._named_outputs = _is_structured(return_annotation)
 
     @override
     def _function_arguments(self) -> tuple[list[t.Any], dict[str, t.Any]]:
@@ -637,7 +626,7 @@ def _check_task_contract(
     returned = hints.get('return', inspect.Signature.empty)
     annotation, _ = _result_contract(returned)
     if t.get_origin(returned) is Result and (t.get_origin(annotation) is tuple or annotation is tuple):
-        msg = 'name multiple task outputs with a TypedDict instead of a tuple.'
+        msg = 'name multiple task outputs with a PortModel instead of a tuple.'
         raise GraphTypeCheckError(msg)
     if annotation is inspect.Signature.empty:
         msg = (

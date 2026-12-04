@@ -1040,8 +1040,8 @@ def test_task_body_runs_plain_python() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-def test_single_key_typeddict_task_unpacks_output() -> None:
-    """A single-key `TypedDict` task stores its value under the named port, not the whole mapping."""
+def test_single_field_model_uses_named_output() -> None:
+    """A single-field model stores its value under the field name, not `result`."""
     outputs, node = run_get_node(tasks.mismatched_alpha, value=2)
     assert node.is_finished_ok
     assert isinstance(outputs['alpha'], Int)
@@ -1068,13 +1068,12 @@ def test_named_task_output_mismatches_fail(declaration: t.Any, inputs: dict[str,
 @pytest.mark.parametrize(
     'declaration, match',
     [
-        pytest.param(tasks.partial_outputs, 'must be total', id='nontotal-typeddict'),
         pytest.param(tasks.pair_outputs, 'instead of a tuple', id='tuple-outputs'),
         pytest.param(tasks.bare_tuple_outputs, 'instead of a tuple', id='bare-tuple-outputs'),
     ],
 )
 def test_output_declarations_rejected(declaration: t.Any, match: str) -> None:
-    """Output declarations outside total `TypedDict` names fail."""
+    """Use a model rather than a tuple for multiple outputs."""
     with pytest.raises(GraphTypeCheckError, match=match):
         task(declaration)
 

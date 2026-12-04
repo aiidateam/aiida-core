@@ -28,6 +28,7 @@ from aiida.engine.processes.calcjobs import CalcJob
 from aiida.engine.processes.exit_code import ExitCode, ExitCodeEnum
 from aiida.engine.processes.functions import FunctionProcessBase, P, ProcessFunctionType, process_function
 from aiida.engine.processes.generic.ports import UNSPECIFIED, Port
+from aiida.engine.processes.graphs.inputs import _validate_collection_port
 from aiida.engine.processes.graphs.ir import TaskIR, TypevarPositions
 from aiida.engine.processes.graphs.results import Err, Ok, Result, _error_contract, _error_types, _result_contract
 from aiida.engine.processes.graphs.shapes import (
@@ -221,11 +222,13 @@ class TaskProcess(FunctionProcessBase):
                 spec.outputs['value'].required = False
             else:
                 spec.output('value', valid_type=_infer_node_types(annotation) or (Data,), required=False)
+            _declare_output_member_validators(spec, annotation, 'value')
             spec.output('error', valid_type=EnumData, required=False)
             spec.outputs.dynamic = False
             cls._named_outputs = False
             return
         _declare_output_ports(return_annotation, spec)
+        _declare_output_member_validators(spec, return_annotation, '')
         spec.outputs.dynamic = False
         cls._named_outputs = is_typeddict(return_annotation) or _is_structured(return_annotation)
 
@@ -673,6 +676,12 @@ def _output_elements(annotation: object, name: str) -> tuple[tuple[str, PortDecl
                 yield from walk(field, f'{path}.{key}' if path else key)
 
     return tuple(walk(shape, name))
+
+
+def _declare_output_member_validators(spec: ProcessSpec, annotation: object, name: str) -> None:
+    """Reject invalid task output members before exposing them to dependent steps."""
+    for path, element in _output_elements(annotation, name):
+        spec.outputs.get_port(path).validator = functools.partial(_validate_collection_port, element=element)
 
 
 def _build_task(

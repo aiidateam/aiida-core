@@ -92,6 +92,15 @@ def test_node_collection_output_is_indexable() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
+def test_task_rejects_invalid_output_members() -> None:
+    _, node = run_get_node(inline_collections.invalid_collection_output)
+    assert node.is_failed
+    [producer] = node.called
+    assert producer.is_excepted
+    assert 'result[0]: expected int, got str' in producer.exception
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
 def test_branch_selection_preserves_producer() -> None:
     template = inline_collections.select_in_branch.build()
     [branch] = template.steps

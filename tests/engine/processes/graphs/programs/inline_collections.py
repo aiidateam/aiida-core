@@ -170,6 +170,18 @@ def node_output(value: orm.Int) -> orm.Int:
     return add(x=node_collection(value=value)[0].value, y=0)
 
 
+@task
+def invalid_collection() -> list[int]:
+    """Violate the declared member contract while returning the right outer type."""
+    return ['bad']  # type: ignore[list-item]
+
+
+@graph
+def invalid_collection_output() -> int:
+    """The producer must fail before an expression consumes its output."""
+    return add(x=invalid_collection()[0], y=0)
+
+
 @graph
 def select_in_branch(flag: bool, values: orm.DataList[orm.Int], result: orm.Int) -> orm.Int:
     """Select the actual member, rather than forwarding the index node."""

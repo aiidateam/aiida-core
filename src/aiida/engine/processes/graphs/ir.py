@@ -739,15 +739,19 @@ class BranchControl(GraphStep):
     predicate: Endpoint | Literal
     condition_test: t.Literal['truthy', 'is_none', 'is_not_none', 'is_member', 'is_not_member'] = 'truthy'
     condition_member: tuple[str, str] | None = None
+    output_declaration: PortNamespaceDeclaration = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        """Reject unknown condition tests and member tests without exactly one error member."""
+        """Validate the predicate and join the bindings of both arms."""
         if self.condition_test not in ('truthy', 'is_none', 'is_not_none', 'is_member', 'is_not_member'):
             msg = f'unsupported branch condition test `{self.condition_test}`.'
             raise GraphTypeCheckError(msg)
         if (self.condition_test in ('is_member', 'is_not_member')) != (self.condition_member is not None):
             msg = 'member tests need exactly one declared error member.'
             raise GraphTypeCheckError(msg)
+        joined = self._join_bindings(self.body.output_declaration, self.otherwise.output_declaration)
+        assert isinstance(joined, PortNamespaceDeclaration)
+        object.__setattr__(self, 'output_declaration', joined)
 
     @property
     def branches(self) -> tuple[GraphIR, ...]:
@@ -765,10 +769,30 @@ class BranchControl(GraphStep):
         """Return the value types of the merged bindings."""
         return value_type_of(self.output_declaration)
 
-    @property
-    def output_declaration(self) -> PortNamespaceDeclaration:
-        """Describe the merged bindings; both bodies must agree on their contract."""
-        return self.body.output_declaration
+    def _join_bindings(self, first: PortDeclaration, second: PortDeclaration) -> PortDeclaration:
+        """Combine the possible values without changing the shape of the binding."""
+        required = first.required and second.required
+        if isinstance(first, LeafPortDeclaration) and isinstance(second, LeafPortDeclaration):
+            types = (
+                None
+                if first.types is None or second.types is None
+                else tuple(dict.fromkeys((*first.types, *second.types)))
+            )
+            element = (
+                self._join_bindings(first.element, second.element)
+                if first.element is not None and second.element is not None
+                else None
+            )
+            return LeafPortDeclaration(types=types, element=element, required=required)
+        if isinstance(first, PortNamespaceDeclaration) and isinstance(second, PortNamespaceDeclaration):
+            fields = dict(second.fields)
+            if fields.keys() == dict(first.fields).keys():
+                return PortNamespaceDeclaration(
+                    required=required,
+                    fields=tuple((name, self._join_bindings(child, fields[name])) for name, child in first.fields),
+                )
+        msg = f'both branches of `{self.name}` must return the same outputs (matching names and namespace structure).'
+        raise GraphTypeCheckError(msg)
 
     @override
     def to_dict(self) -> dict[str, t.Any]:

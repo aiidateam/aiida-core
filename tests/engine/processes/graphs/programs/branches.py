@@ -221,10 +221,9 @@ def forward_extra_field(value: int) -> int:
     return read_sum(pair=produced)
 
 
-# rejected at lowering: both sides must agree on types.
 @graph
 def mismatched_type_branches(value: int, flag: bool) -> float:
-    """Return different types per side, rejected."""
+    """Only one alternative of the joined type fits the return annotation."""
     if flag:
         chosen = add(x=value, y=1)
     else:
@@ -338,10 +337,18 @@ def loop_arm_two_names(value: int, flag: bool) -> int:
     return total
 
 
-# rejected at lowering: branch outputs have incompatible types.
 @graph
 def alias_mismatched(value: int, label: str, flag: bool) -> int:
-    """Alias values of different types; arms must agree on types."""
+    """Alias values of different types but declare an integer-only return."""
+    if flag:
+        chosen = value
+    else:
+        chosen = label
+    return chosen
+
+
+@graph
+def alias_union(value: int, label: str, flag: bool) -> int | str:
     if flag:
         chosen = value
     else:

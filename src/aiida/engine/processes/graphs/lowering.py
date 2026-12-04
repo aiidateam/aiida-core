@@ -786,21 +786,20 @@ def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
     instance = _claim_name(state, f'branch_{len(state.steps) + 1}')
     condition = _lower_value(state, test)
     _wire_captures(state, instance=instance, bodies=(first.body, second.body))
-    state.steps.append(
-        BranchControl(
-            name=instance,
-            predicate=Endpoint(step=condition.step, port=condition.port)
-            if isinstance(condition, _Reference)
-            else condition,
-            body=first.body,
-            otherwise=second.body,
-            condition_test=condition_test,
-            condition_member=condition_member,
-        )
+    branch = BranchControl(
+        name=instance,
+        predicate=Endpoint(step=condition.step, port=condition.port)
+        if isinstance(condition, _Reference)
+        else condition,
+        body=first.body,
+        otherwise=second.body,
+        condition_test=condition_test,
+        condition_member=condition_member,
     )
-    contract = first.contract
+    state.steps.append(branch)
     # Namespace arms expose their fields at the branch root.
-    port = '' if isinstance(contract, PortNamespaceDeclaration) else first.name
+    port = '' if isinstance(first.contract, PortNamespaceDeclaration) else first.name
+    contract = branch.output_declaration.select(port) if port else branch.output_declaration
     state.bind(first.name, _Reference(instance, port=port, contract=contract))
     return first.name
 

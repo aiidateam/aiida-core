@@ -149,18 +149,7 @@ def _validate_binding_edge(source: GraphStep, target: GraphStep, source_path: st
 
 
 def _validate_region(step: GraphStep) -> None:
-    """Check that control-flow bodies agree on their condition and outputs."""
-    if isinstance(step, BranchControl):
-        if step.body.outputs.keys() != step.otherwise.outputs.keys():
-            msg = (
-                f'both branches of `{step.name}` must return the same outputs; '
-                'convert outputs to a shared type in a task instead.'
-            )
-            raise GraphTypeCheckError(msg)
-        first, second = (branch.output_declaration for branch in step.branches)
-        context = f'branch `{step.name}`'
-        _check_value_types(first, second, context, across_boundary=True, region=True)
-        _check_value_types(second, first, context, across_boundary=True, region=True)
+    """Check that a loop preserves the declarations of its carried state."""
     if isinstance(step, LoopControl) and type(step.max_iterations) is not int:
         msg = f'loop `{step.name}` needs an integer `max_iterations`.'
         raise GraphTypeCheckError(msg)

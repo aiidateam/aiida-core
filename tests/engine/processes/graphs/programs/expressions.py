@@ -9,25 +9,24 @@
 """Expressions declarations shared by the graph behavior suites."""
 
 from aiida.engine.processes.graphs.lowering import graph
-from tests.engine.processes.graphs.programs.tasks import add
+from tests.engine.processes.graphs.programs.tasks import add, generic_add
 
 
-# rejected at lowering: every value needs a producing task.
 @graph
-def arithmetic_expression(value: int) -> int:
-    """Compute an input inline; every value needs a producing task."""
+def arithmetic_expression(value: int = 4) -> int:
+    """Compute a task argument with an expression."""
     return add(x=value + 1, y=2)
 
 
-# rejected at lowering: every value needs a producing task.
+# rejected at lowering: formatting has no expression operation yet.
 @graph
 def fstring_argument(value: int) -> int:
-    """Format a string inline; every value needs a producing task."""
+    """Format a string in a graph expression."""
     return add(x=value, y=f'{value}')
 
 
 # rejected at lowering: literals must be finite JSON.
 @graph
 def nonfinite_literal(value: int) -> int:
-    """Inline call literals must be finite; compute non-finite values in tasks instead."""
+    """Numeric literals in graph expressions must be finite; compute non-finite values in tasks instead."""
     return add(x=1e999, y=value)

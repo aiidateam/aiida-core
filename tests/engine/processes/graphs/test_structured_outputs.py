@@ -34,6 +34,13 @@ def test_mapping_return_omits_optional_field() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
+def test_output_contract_does_not_evaluate_default_factory() -> None:
+    outputs, node = run_get_node(structured_outputs.explicit_output)
+    assert node.is_finished_ok
+    assert outputs['value'].value == 9
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
 def test_required_output_rejects_none() -> None:
     """A nullable field without a default declares a required output, so `None` fails the task."""
     with pytest.raises(GraphValidationError, match='`value` is a required output'):

@@ -70,8 +70,8 @@ def computed_choice(value: int) -> int:
 
 
 @graph
-def inline_condition(value: int) -> int:
-    """Branch on an inline predicate call, bound like the explicit form."""
+def direct_condition(value: int) -> int:
+    """Branch on a direct predicate call, bound like the explicit form."""
     if is_positive(value=value):
         selected_branch = add(x=value, y=1)
     else:
@@ -92,10 +92,10 @@ def reserved_branch_name(value: int, flag: bool) -> int:
 
 @graph
 def overwrite_if(value: int, flag: bool) -> int:
-    """Overwrite a prior binding only when taken; keep it otherwise."""
+    """Overwrite a prior binding without reading it; keep it otherwise."""
     total = add(x=value, y=1)
     if flag:
-        total = add(x=total, y=10)
+        total = add(x=value, y=10)
     return total
 
 
@@ -146,11 +146,11 @@ def alias_both(value: int, flag: bool) -> int:
 
 
 @graph
-def alias_call(value: int, flag: bool) -> int:
+def alias_call(condition: int, flag: bool) -> int:
     """Select between a task output and an existing value."""
-    first = add(x=value, y=1)
+    first = add(x=condition, y=1)
     if flag:
-        chosen = add(x=value, y=10)
+        chosen = add(x=condition, y=10)
     else:
         chosen = first
     return chosen
@@ -188,6 +188,17 @@ def field_select_arm(value: int, flag: bool) -> int:
 
 
 @graph
+def chained_field_select_arm(value: int, flag: bool) -> int:
+    """Merge a field assigned to two names with a task output."""
+    pair = arithmetic_pair(x=value, y=3)
+    if flag:
+        selected = _alias = pair.sum
+    else:
+        selected = add(x=value, y=1)
+    return selected
+
+
+@graph
 def forward_pair(value: int) -> int:
     """Wire a whole task outputs namespace into a whole task input namespace."""
     produced = arithmetic_pair(x=value, y=3)
@@ -221,10 +232,9 @@ def mismatched_type_branches(value: int, flag: bool) -> float:
     return chosen
 
 
-# rejected at lowering: both sides must return the same output names.
 @graph
-def mismatched_branches(value: int, condition: bool) -> int:
-    """Return different output keys per side, rejected."""
+def distinct_producer_ports(value: int, condition: bool) -> int:
+    """Bind outputs from differently named task ports to the same name."""
     if condition:
         selected_branch = mismatched_alpha(value=value)
     else:
@@ -246,7 +256,7 @@ def boolean_condition(value: int, flag: bool) -> int:
 # rejected at lowering: conditions are calls or names.
 @graph
 def compare_condition(value: int) -> int:
-    """Compare inline; conditions are calls or names."""
+    """Compare values directly in a branch condition."""
     if value > 0:
         chosen = add(x=value, y=1)
     else:
@@ -256,8 +266,8 @@ def compare_condition(value: int) -> int:
 
 # rejected at lowering: branch explicitly instead.
 @graph
-def inline_conditional(value: int, flag: bool) -> int:
-    """Select inline; branch explicitly instead."""
+def conditional_expression(value: int, flag: bool) -> int:
+    """Try conditional task calls in a Python expression."""
     return add(x=value, y=1) if flag else add(x=value, y=2)
 
 
@@ -353,7 +363,7 @@ def alias_namespace_both(value: int, flag: bool) -> ArithmeticPair:
 
 @graph
 def alias_namespace_mixed(value: int, flag: bool) -> ArithmeticPair:
-    """Select between a whole namespace alias and a call producing the same shape."""
+    """Select between a whole namespace alias and a call producing the same declaration."""
     pair = arithmetic_pair(x=value, y=3)
     if flag:
         chosen = pair
@@ -362,7 +372,7 @@ def alias_namespace_mixed(value: int, flag: bool) -> ArithmeticPair:
     return chosen
 
 
-# rejected at lowering: branch outputs must agree on namespace shapes.
+# rejected at lowering: branch outputs must agree on namespace declarations.
 @graph
 def alias_namespace_mismatched(value: int, flag: bool) -> int:
     """Alias a namespace on one arm and a leaf on the other; arms must agree."""
@@ -375,16 +385,15 @@ def alias_namespace_mismatched(value: int, flag: bool) -> int:
     return chosen
 
 
-# rejected at lowering: branch outputs must agree on namespace shapes.
+# rejected at lowering: branch outputs must agree on namespace declarations.
 @graph
-def alias_namespace_call_mismatched(value: int, flag: bool) -> int:
-    """Alias a namespace on one arm and call a leaf on the other; arms must agree."""
-    pair = arithmetic_pair(x=value, y=3)
+def alias_namespace_call_mismatched(pair: PartialBundle, value: int, flag: bool) -> int:
+    """Matching output keys do not make a namespace and scalar interchangeable."""
     if flag:
-        chosen = pair
+        x = pair
     else:
-        chosen = add(x=value, y=1)
-    return chosen
+        x = add(x=value, y=1)
+    return x
 
 
 @graph

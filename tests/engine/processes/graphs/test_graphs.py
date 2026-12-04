@@ -195,14 +195,17 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
         ),
         pytest.param(branches.computed_choice, {'value': 2}, {'result': 3}, id='computed-true'),
         pytest.param(branches.computed_choice, {'value': -2}, {'result': 0}, id='computed-false'),
-        pytest.param(branches.inline_condition, {'value': 2}, {'result': 3}, id='inline-true'),
-        pytest.param(branches.inline_condition, {'value': -2}, {'result': 0}, id='inline-false'),
+        pytest.param(branches.direct_condition, {'value': 2}, {'result': 3}, id='direct-true'),
+        pytest.param(branches.direct_condition, {'value': -2}, {'result': 0}, id='direct-false'),
         pytest.param(loops.countdown, {'value': 3, 'condition': True}, {'result': 0}, id='loop'),
         pytest.param(loops.countdown_call, {'value': 3}, {'result': 0}, id='loop-call'),
         pytest.param(loops.countdown_call, {'value': -2}, {'result': -2}, id='loop-call-zero'),
         pytest.param(loops.namespaced_loop, {'value': 3}, {'result': 0}, id='loop-namespaced'),
         pytest.param(branches.field_select_arm, {'value': 2, 'flag': True}, {'result': 5}, id='branch-field-true'),
         pytest.param(branches.field_select_arm, {'value': 2, 'flag': False}, {'result': 6}, id='branch-field-false'),
+        pytest.param(
+            branches.chained_field_select_arm, {'value': 2, 'flag': True}, {'result': 5}, id='branch-chained-field'
+        ),
         pytest.param(branches.forward_pair, {'value': 2}, {'result': 11}, id='branch-namespace-forward'),
         pytest.param(
             branches.alias_namespace_single,
@@ -375,14 +378,15 @@ def test_branch_condition_rejects_non_bool() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-def test_missing_else_keeps_prior_binding() -> None:
-    """A missing `else` arm keeps the prior binding when skipped."""
-    outputs, node = run_get_node(branches.overwrite_if, value=2, flag=True)
+@pytest.mark.parametrize(('flag', 'expected'), [(True, 12), (False, 3)], ids=['overwrite', 'keep'])
+def test_missing_else_keeps_prior_binding(flag: bool, expected: int) -> None:
+    """Only the implicit else needs the previous binding."""
+    state = GraphRun(branches.overwrite_if.build(), given={'value': Int(2), 'flag': flag})
+    assert [start.instance for start in state.step().starts] == (['add', 'branch_2'] if flag else ['add'])
+
+    outputs, node = run_get_node(branches.overwrite_if, value=2, flag=flag)
     assert node.is_finished_ok
-    assert outputs['result'].value == 13
-    outputs, node = run_get_node(branches.overwrite_if, value=2, flag=False)
-    assert node.is_finished_ok
-    assert outputs['result'].value == 3
+    assert outputs['result'].value == expected
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -444,14 +448,15 @@ def test_alias_both_runs() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-def test_alias_call_runs() -> None:
-    """A call arm and an alias arm merge on one port."""
-    outputs, node = run_get_node(branches.alias_call, value=2, flag=True)
+@pytest.mark.parametrize(('flag', 'expected'), [(True, 12), (False, 3)], ids=['call', 'alias'])
+def test_alias_call_runs(flag: bool, expected: int) -> None:
+    """Only the alias arm waits for the upstream result; both arms expose the same output."""
+    state = GraphRun(branches.alias_call.build(), given={'condition': Int(2), 'flag': flag})
+    assert [start.instance for start in state.step().starts] == (['add', 'branch_2'] if flag else ['add'])
+
+    outputs, node = run_get_node(branches.alias_call, condition=2, flag=flag)
     assert node.is_finished_ok
-    assert outputs['result'].value == 12
-    outputs, node = run_get_node(branches.alias_call, value=2, flag=False)
-    assert node.is_finished_ok
-    assert outputs['result'].value == 3
+    assert outputs['result'].value == expected
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -701,7 +706,7 @@ def test_loop_max_iterations_validated(cap: t.Any, match: str) -> None:
     spec = loops.countdown.build()
     loop = spec.steps[0]
     assert isinstance(loop, LoopControl)
-    patched = [dataclasses.replace(loop, max_iterations=cap) if task is loop else task for task in spec.steps]
+    patched = [dataclasses.replace(loop, max_iterations=cap) if step is loop else step for step in spec.steps]
     with pytest.raises(GraphTypeCheckError, match=match):
         dataclasses.replace(spec, steps=tuple(patched))
 
@@ -1094,8 +1099,8 @@ def test_typevar_inputs_expanded() -> None:
     """A constrained type variable declares the union of its constraints."""
     from aiida.engine.processes.graphs.port_declarations import declaration_for_annotation
 
-    shape = declaration_for_annotation(t.TypeVar('T', int, float))
-    assert getattr(shape, 'types', None) == (int, float)
+    declaration = declaration_for_annotation(t.TypeVar('T', int, float))
+    assert getattr(declaration, 'types', None) == (int, float)
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -1354,7 +1359,7 @@ def test_merge_task_metadata_rejects_non_mapping() -> None:
 
 
 @pytest.mark.requires_broker
-def test_new_template_shapes_run_on_daemon(submit_and_await) -> None:
+def test_generic_loop_template_runs_on_daemon(submit_and_await) -> None:
     """Solved generics with a loop arm survive template serialization."""
     spec = call_programs.daemon_proving.build()
     node = submit_and_await(GraphProcess, graph=Dict(dict=spec.to_dict()), graph_inputs={'x': 2, 'flag': True})
@@ -1469,7 +1474,7 @@ def test_shelljob_task_missing_declared_output_fails_task(shell_code, text_file)
     assert child.is_finished_ok
     reports = [log.message for log in orm.Log.collection.get_logs_for(node)]
     assert any(
-        report.endswith("task `unproduced` finished without its declared outputs ['missing_txt']") for report in reports
+        report.endswith("step `unproduced` finished without its declared outputs ['missing_txt']") for report in reports
     )
 
 
@@ -1607,5 +1612,5 @@ def test_generic_task_breaking_narrowed_type_fails_task(declaration: GraphHandle
     assert called == ['to_float']
     reports = [log.message for log in orm.Log.collection.get_logs_for(node)]
     assert any(
-        report.endswith('task `to_float` returned `Float` for port `result`, expected `Int`') for report in reports
+        report.endswith('step `to_float` returned `Float` for port `result`, expected `Int`') for report in reports
     )

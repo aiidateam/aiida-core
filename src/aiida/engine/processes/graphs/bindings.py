@@ -54,7 +54,7 @@ def declared_input_mutability(ports: PortNamespace) -> dict[str, BindingMutabili
 
 
 def set_binding_mutability(inputs: dict[str, BindingMutability], path: str, mutability: BindingMutability) -> None:
-    """Wire one descendant without changing permissions for its siblings."""
+    """Set permissions for one descendant without changing its siblings."""
     *parents, leaf = path.split('.')
     for name in parents:
         child = select_mutability(inputs, name)
@@ -65,17 +65,15 @@ def set_binding_mutability(inputs: dict[str, BindingMutability], path: str, muta
 
 
 def wired_input_mutability(
-    graph: GraphIR, task: GraphStep, given: BindingMutability, output: Callable[[str], BindingMutability]
+    graph: GraphIR, step: GraphStep, given: BindingMutability, output: Callable[[str], BindingMutability]
 ) -> dict[str, BindingMutability]:
-    """Follow graph routes and dependencies alongside the corresponding values."""
+    """Follow graph dependencies alongside the corresponding values."""
     inputs: dict[str, BindingMutability] = {}
-    for name, routes in graph.inputs.items():
-        for route in routes:
-            if route.task == task.name:
-                set_binding_mutability(inputs, route.port, select_mutability(given, name))
     for edge in graph.dependencies:
-        if edge.target == task.name:
-            set_binding_mutability(inputs, edge.target_port, select_mutability(output(edge.source), edge.source_port))
+        if edge.target == step.name:
+            source, target = edge.source_port, edge.target_port
+            origin = output(edge.source) if isinstance(edge.source, str) else given
+            set_binding_mutability(inputs, target, select_mutability(origin, source))
     return inputs
 
 
@@ -139,8 +137,8 @@ class _StaticBindings:
 
     def outputs(self) -> BindingMutability:
         """Check all graph steps, even those not used in the return."""
-        for task in self.graph.steps:
-            self.step_output_mutability(task.name)
+        for step in self.graph.steps:
+            self.step_output_mutability(step.name)
         return output_mutability(
             self.graph.outputs,
             lambda end: select_mutability(
@@ -151,28 +149,28 @@ class _StaticBindings:
     def step_output_mutability(self, name: str) -> BindingMutability:
         """Return the write permissions for a step's outputs."""
         if name not in self.results:
-            task = self.graph.step(name)
+            step = self.graph.step(name)
             self.results[name] = self._step_outputs(
-                task, wired_input_mutability(self.graph, task, self.given, self.step_output_mutability)
+                step, wired_input_mutability(self.graph, step, self.given, self.step_output_mutability)
             )
         return self.results[name]
 
-    def _step_outputs(self, task: GraphStep, inputs: dict[str, BindingMutability]) -> BindingMutability:
-        if isinstance(task, (TaskCall, GraphCall)):
-            for ports in task.input_ports():
-                check_write_permissions(ports, inputs, task.name)
-        if isinstance(task, TaskCall):
-            return process_output_mutability(task)
-        if isinstance(task, GraphCall):
-            return _StaticBindings(task.body, declared_input_mutability(task.body.build_input_namespace())).outputs()
-        if isinstance(task, BranchControl):
-            return _merge(*(_StaticBindings(arm, inputs).outputs() for arm in task.branches))
-        if isinstance(task, LoopControl):
+    def _step_outputs(self, step: GraphStep, inputs: dict[str, BindingMutability]) -> BindingMutability:
+        if isinstance(step, (TaskCall, GraphCall)):
+            for ports in step.input_ports():
+                check_write_permissions(ports, inputs, step.name)
+        if isinstance(step, TaskCall):
+            return process_output_mutability(step)
+        if isinstance(step, GraphCall):
+            return _StaticBindings(step.body, declared_input_mutability(step.body.build_input_namespace())).outputs()
+        if isinstance(step, BranchControl):
+            return _merge(*(_StaticBindings(arm, inputs).outputs() for arm in step.branches))
+        if isinstance(step, LoopControl):
             # Future iterations may carry different bindings. Check the first
             # iteration now and let the scheduler check subsequent ones.
-            _StaticBindings(task.body, inputs).outputs()
+            _StaticBindings(step.body, inputs).outputs()
             return None
-        msg = f'unhandled graph step: {task!r}'
+        msg = f'unhandled graph step: {step!r}'
         raise AssertionError(msg)
 
 

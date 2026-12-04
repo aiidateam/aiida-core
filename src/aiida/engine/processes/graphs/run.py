@@ -6,18 +6,19 @@
 # For further information on the license, see the LICENSE.txt file        #
 # For further information please visit http://www.aiida.net               #
 ###########################################################################
-"""Checkpointable scheduling decisions for static task graphs."""
+"""Checkpointable scheduling decisions for static graphs."""
 
 from __future__ import annotations
 
 import typing as t
-from collections.abc import Mapping, Set
+from collections.abc import Collection, Mapping, Set
 from dataclasses import dataclass, field
 
 from aiida.common.exceptions import GraphMaxIterationsError, GraphRuntimeError
 from aiida.common.links import LinkType
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.exit_code import ExitCode
+from aiida.engine.processes.generic.ports import UNSPECIFIED
 from aiida.engine.processes.graphs.bindings import (
     BindingMutability,
     check_write_permissions,
@@ -85,16 +86,16 @@ def _mistyped_declared_outputs(declared: PortNamespaceDeclaration, node: Node) -
         ).all()
     }
     messages: list[str] = []
-    for name, shape in declared.fields:
+    for name, declaration in declared.fields:
         value: Node | None = produced.get(name)
         if (
             value is None
-            or not isinstance(shape, LeafPortDeclaration)
-            or not shape.types
-            or isinstance(value, shape.types)
+            or not isinstance(declaration, LeafPortDeclaration)
+            or not declaration.types
+            or isinstance(value, declaration.types)
         ):
             continue
-        expected: str = ', '.join(kind.__name__ for kind in shape.types)
+        expected: str = ', '.join(kind.__name__ for kind in declaration.types)
         messages.append(f'returned `{type(value).__name__}` for port `{name}`, expected `{expected}`')
     return messages
 
@@ -109,7 +110,7 @@ def _regroup_returned_outputs(body: GraphIR, returned: dict[str, t.Any]) -> dict
     """Regroup nested loop outputs from their flat iteration link labels.
 
     A finished iteration stores nested outputs under separator-joined
-    labels (`pair__sum`), but the next iteration wires whole namespaces.
+    labels (`pair__sum`), but the next iteration receives whole namespaces.
     Without regrouping, the carried name keeps its initial value and a
     second iteration reuses stale namespace state.
     """
@@ -131,22 +132,18 @@ def _regroup_returned(tree: dict[str, OutputTree], prefix: str, returned: dict[s
     return regrouped
 
 
-def _at_or_none(container: t.Any, path: str) -> t.Any:
-    """Read a value inside a namespace, or `None` where an optional source left it absent.
-
-    Input filling, loop entry, and output validation reject a missing
-    required value earlier, so a missing key marks an absent optional one.
-    """
+def _at_or_default(container: t.Any, path: str, *, default: object = None) -> t.Any:
+    """Read a value and distinguish an absent key from an explicit `None` when needed."""
     try:
         return _at(container, path)
     except KeyError:
-        return None
+        return default
 
 
-def _holds_member(task: BranchControl, condition: t.Any) -> bool:
+def _holds_member(graph_step: BranchControl, condition: t.Any) -> bool:
     """Return whether a condition is the member a branch test names."""
-    assert task.condition_member is not None
-    identifier, name = task.condition_member
+    assert graph_step.condition_member is not None
+    identifier, name = graph_step.condition_member
     expected = get_object_loader().load_object(identifier).__members__[name]
     actual = from_aiida_type(condition) if isinstance(condition, EnumData) else condition
     return actual is expected
@@ -189,14 +186,14 @@ class _Step:
     def begin(
         self,
         instance: str,
-        task: ProcessCall | BranchControl | LoopControl,
+        step: ProcessCall | BranchControl | LoopControl,
         inputs: dict[str, t.Any],
         body: GraphIR | None = None,
         *,
         mutability: dict[str, BindingMutability] | None = None,
     ) -> None:
-        """Record the dispatch of one task instance within this step."""
-        self.starts.append(_Start(instance=instance, step=task, inputs=inputs, body=body, mutability=mutability))
+        """Record one graph step instance to dispatch."""
+        self.starts.append(_Start(instance=instance, step=step, inputs=inputs, body=body, mutability=mutability))
 
 
 class _GraphRunState(t.TypedDict, total=False):
@@ -229,7 +226,7 @@ class GraphRun:
 
     @property
     def finished(self) -> set[str]:
-        """Return the tasks whose instances all completed or passed state through."""
+        """Return the steps whose instances all completed or passed state through."""
         return {
             name
             for name, runs in self.instances.items()
@@ -244,7 +241,7 @@ class GraphRun:
 
     @property
     def succeeded(self) -> set[str]:
-        """Return the finished tasks whose outputs all completed successfully.
+        """Return the finished steps whose outputs all completed successfully.
 
         A declared `Result` failure counts as completed: the error arm carries the
         declared outcome, so dependents still run and branch on it.
@@ -261,7 +258,7 @@ class GraphRun:
         }
 
     def _has_result(self, name: str, pk: int) -> bool:
-        """Return whether a finished task completed, counting declared failures as completed.
+        """Return whether a finished step completed, counting declared failures as completed.
 
         Function tasks store the declared member on an `error` output. Process
         tasks cannot gain outputs, so their declaration matches the child exit
@@ -315,40 +312,38 @@ class GraphRun:
 
     @property
     def failed(self) -> list[str]:
-        """Return the finished tasks with at least one unsuccessful output, in graph order."""
+        """Return the finished steps with at least one unsuccessful output, in graph order."""
         finished, succeeded = self.finished, self.succeeded
         return [name for name in self.graph.step_names if name in finished and name not in succeeded]
 
     def step(self) -> _Step:
-        """Advance scheduling: continue loops, then dispatch every ready task."""
+        """Advance scheduling: continue loops, then dispatch every ready step."""
         step = _Step()
-        for task in self.graph.steps:
-            if isinstance(task, LoopControl) and task.name in self.instances:
-                self._continue_loop(task, step)
+        for graph_step in self.graph.steps:
+            if isinstance(graph_step, LoopControl) and graph_step.name in self.instances:
+                self._continue_loop(graph_step, step)
         succeeded = self.succeeded
-        while ready := self._ready(succeeded | self.passed.keys()):
-            for name in ready:
-                self._begin(name, step)
+        # Each productive pass starts at least one previously undispatched step.
+        for _ in range(len(self.graph.steps)):
+            done = succeeded | self.passed.keys()
+            advanced = False
+            for graph_step in self.graph.steps:
+                if graph_step.name not in self.instances and self._try_begin(graph_step, done, step):
+                    advanced = True
+            if not advanced:
+                break
         return step
 
-    def _ready(self, done: Set[str]) -> list[str]:
-        """Return the undispatched tasks whose predecessors are all done."""
-        return [
-            name
-            for name in self.graph.step_names
-            if name not in self.instances and self.graph.predecessors(name) <= done
-        ]
-
     def started(self, instance: str, pk: int) -> None:
-        """Record the node dispatched for one task instance."""
+        """Record the node dispatched for one step instance."""
         self.dispatched[instance] = pk
 
     def completed(self, instance: str, pk: int) -> None:
-        """Record the node produced by one task instance."""
+        """Record the node produced by one step instance."""
         self.done[instance] = pk
 
     def outputs(self) -> dict[str, t.Any]:
-        """Collect the graph outputs from passthrough inputs and task results."""
+        """Collect the graph outputs from passthrough inputs and step outputs."""
         return self._resolve_output_tree(self.graph.outputs)
 
     def output_mutability(self) -> BindingMutability:
@@ -361,11 +356,11 @@ class GraphRun:
         )
 
     def _step_output_mutability(self, name: str) -> BindingMutability:
-        task = self.graph.step(name)
-        if isinstance(task, TaskCall):
-            return process_output_mutability(task)
+        step = self.graph.step(name)
+        if isinstance(step, TaskCall):
+            return process_output_mutability(step)
         if name in self.passed:
-            _, mutability = self._bindings_for(task)
+            _, mutability = self._bindings_for(step)
             return mutability
         node = self._produced_by(name)
         return node.base.attributes.get(GraphNode.OUTPUT_MUTABILITY_KEY, False)
@@ -385,9 +380,9 @@ class GraphRun:
             return regrouped
         assert isinstance(tree, Endpoint)
         if tree.step is None:
-            return _at_or_none(self.given, tree.port)
+            return _at_or_default(self.given, tree.port)
         if tree.step in self.passed:
-            return _at_or_none(self.passed[tree.step], tree.port)
+            return _at_or_default(self.passed[tree.step], tree.port)
         return self._produced_value(tree.step, tree.port)
 
     def to_dict(self) -> _GraphRunState:
@@ -425,144 +420,146 @@ class GraphRun:
             passed={name: dict(outputs) for name, outputs in data.get('passed', {}).items()},
         )
 
-    def _begin(self, name: str, step: _Step) -> None:
-        """Dispatch one ready task."""
-        task = self.graph.step(name)
-        inputs, mutability = self._bindings_for(task)
-        if isinstance(task, BranchControl):
-            self._begin_branch(task, inputs, mutability, step)
-        elif isinstance(task, LoopControl):
-            self._begin_loop(task, inputs, mutability, step)
+    def _try_begin(self, graph_step: GraphStep, done: Set[str], step: _Step) -> bool:
+        """Advance one step if the upstream values it needs are ready."""
+        if isinstance(graph_step, BranchControl):
+            return self._try_begin_branch(graph_step, done, step)
+        name = graph_step.name
+        if not self.graph.predecessors(name) <= done:
+            return False
+        inputs, mutability = self._bindings_for(graph_step)
+        if isinstance(graph_step, LoopControl):
+            self._begin_loop(graph_step, inputs, mutability, step)
         else:
-            assert isinstance(task, ProcessCall)
-            for ports in task.input_ports():
+            assert isinstance(graph_step, ProcessCall)
+            for ports in graph_step.input_ports():
                 check_write_permissions(ports, mutability, name, values=inputs)
             self.instances[name] = [name]
-            step.begin(name, task, inputs, task.body if isinstance(task, GraphCall) else None)
+            step.begin(name, graph_step, inputs, graph_step.body if isinstance(graph_step, GraphCall) else None)
+        return True
 
-    def _begin_branch(
-        self, task: BranchControl, inputs: dict[str, t.Any], mutability: dict[str, BindingMutability], step: _Step
-    ) -> None:
-        """Dispatch the taken side of a branch, testing presence without truthiness coercion."""
-        condition = inputs.pop(task.condition_port, None)
-        if task.condition_test == 'is_none':
+    def _try_begin_branch(self, graph_step: BranchControl, done: Set[str], step: _Step) -> bool:
+        """Wait for the predicate, then for inputs of the chosen arm only."""
+        predicate = graph_step.predicate
+        if isinstance(predicate, Endpoint):
+            if predicate.step is not None and predicate.step not in done:
+                return False
+            condition = self._resolve_output_tree(predicate)
+        else:
+            condition = predicate.value
+        if graph_step.condition_test == 'is_none':
             selected = condition is None
-        elif task.condition_test == 'is_not_none':
+        elif graph_step.condition_test == 'is_not_none':
             selected = condition is not None
-        elif task.condition_test in ('is_member', 'is_not_member'):
-            matched = _holds_member(task, condition)
-            selected = matched if task.condition_test == 'is_member' else not matched
+        elif graph_step.condition_test in ('is_member', 'is_not_member'):
+            matched = _holds_member(graph_step, condition)
+            selected = matched if graph_step.condition_test == 'is_member' else not matched
         else:
             selected = _holds(condition)
-        taken = task.body if selected else task.otherwise
-        self.instances[task.name] = [task.name]
-        # Each side may consume a different subset of the enclosing inputs.
-        step.begin(
-            task.name,
-            task,
-            {key: value for key, value in inputs.items() if key in taken.inputs},
-            taken,
-            mutability=mutability,
-        )
+        taken = graph_step.body if selected else graph_step.otherwise
+        ports = taken.input_names
+        if any(
+            isinstance(edge.source, str) and edge.source not in done
+            for edge in self.graph.incoming(graph_step.name, inputs=ports)
+        ):
+            return False
+        inputs, mutability = self._bindings_for(graph_step, ports=ports)
+        self.instances[graph_step.name] = [graph_step.name]
+        step.begin(graph_step.name, graph_step, inputs, taken, mutability=mutability)
+        return True
 
     def _begin_loop(
-        self, task: LoopControl, inputs: dict[str, t.Any], mutability: dict[str, BindingMutability], step: _Step
+        self, graph_step: LoopControl, inputs: dict[str, t.Any], mutability: dict[str, BindingMutability], step: _Step
     ) -> None:
         """Start iterating a loop, or pass through never-entered initial state."""
-        if task.condition_port not in inputs:
-            msg = f'loop `{task.name}` is missing its condition port `{task.condition_port}`.'
+        if graph_step.condition_port not in inputs:
+            msg = f'loop `{graph_step.name}` is missing its condition port `{graph_step.condition_port}`.'
             raise GraphRuntimeError(msg)
-        if not _holds(inputs[task.condition_port]):
-            self._pass_initial_state(task, inputs)
+        if not _holds(inputs[graph_step.condition_port]):
+            self._pass_initial_state(graph_step, inputs)
             return
-        self.instances[task.name] = []
-        self._begin_iteration(task, inputs, mutability, step)
+        self.instances[graph_step.name] = []
+        self._begin_iteration(graph_step, inputs, mutability, step)
 
-    def _pass_initial_state(self, task: LoopControl, inputs: dict[str, t.Any]) -> None:
+    def _pass_initial_state(self, graph_step: LoopControl, inputs: dict[str, t.Any]) -> None:
         """Complete a never-entered loop with its initial state, like Python would."""
-        self.instances[task.name] = [task.name]
-        self.passed[task.name] = {name: inputs[name] for name in task.body.outputs if name in inputs}
+        self.instances[graph_step.name] = [graph_step.name]
+        self.passed[graph_step.name] = {name: inputs[name] for name in graph_step.body.outputs if name in inputs}
 
-    def _continue_loop(self, task: LoopControl, step: _Step) -> None:
+    def _continue_loop(self, graph_step: LoopControl, step: _Step) -> None:
         """Dispatch the next iteration once the previous one finished successfully."""
-        runs = self.instances[task.name]
+        runs = self.instances[graph_step.name]
         if not runs or any(instance not in self.done for instance in runs):
             return
         if not self._is_finished_ok(self.done[runs[-1]]):
             return
         last = load_node(self.done[runs[-1]])
         outputs = _returned(last)
-        if task.condition_port not in outputs:
-            msg = f'loop `{task.name}` is missing its condition port `{task.condition_port}`.'
+        if graph_step.condition_port not in outputs:
+            msg = f'loop `{graph_step.name}` is missing its condition port `{graph_step.condition_port}`.'
             raise GraphRuntimeError(msg)
-        if not _holds(outputs[task.condition_port]):
+        if not _holds(outputs[graph_step.condition_port]):
             return
-        if len(runs) >= task.max_iterations:
-            msg = f'loop `{task.name}` exceeded {task.max_iterations} iterations; check that its condition terminates.'
+        if len(runs) >= graph_step.max_iterations:
+            msg = (
+                f'loop `{graph_step.name}` exceeded {graph_step.max_iterations} iterations; '
+                'check that its condition terminates.'
+            )
             raise GraphMaxIterationsError(msg)
         # An iteration stores only the arms it produces; rebind every other body output
         # to `None` so the next iteration cannot read stale state from before the loop,
         # and regroup nested outputs from their flat iteration labels.
-        carried = _regroup_returned_outputs(task.body, outputs)
-        absent = {name: None for name in task.body.outputs if name not in outputs and name not in carried}
-        inputs, mutability = self._bindings_for(task)
+        carried = _regroup_returned_outputs(graph_step.body, outputs)
+        absent = {name: None for name in graph_step.body.outputs if name not in outputs and name not in carried}
+        inputs, mutability = self._bindings_for(graph_step)
         updated = last.base.attributes.get(GraphNode.OUTPUT_MUTABILITY_KEY, False)
-        mutability.update({name: select_mutability(updated, name) for name in task.body.outputs})
-        self._begin_iteration(task, {**inputs, **absent, **outputs, **carried}, mutability, step)
+        mutability.update({name: select_mutability(updated, name) for name in graph_step.body.outputs})
+        self._begin_iteration(graph_step, {**inputs, **absent, **outputs, **carried}, mutability, step)
 
     def _begin_iteration(
-        self, task: LoopControl, inputs: dict[str, t.Any], mutability: dict[str, BindingMutability], step: _Step
+        self, graph_step: LoopControl, inputs: dict[str, t.Any], mutability: dict[str, BindingMutability], step: _Step
     ) -> None:
         """Dispatch one numbered loop iteration over the loop body."""
-        instance = f'{task.name}_iteration_{len(self.instances[task.name])}'
-        self.instances[task.name].append(instance)
+        instance = f'{graph_step.name}_iteration_{len(self.instances[graph_step.name])}'
+        self.instances[graph_step.name].append(instance)
         step.begin(
             instance,
-            task,
-            {name: value for name, value in inputs.items() if name in task.body.inputs},
-            task.body,
+            graph_step,
+            {name: value for name, value in inputs.items() if name in graph_step.body.input_names},
+            graph_step.body,
             mutability=mutability,
         )
 
-    def _bindings_for(self, task: GraphStep) -> tuple[dict[str, t.Any], dict[str, BindingMutability]]:
-        """Wire values and their permissions into the declared task inputs."""
+    def _bindings_for(
+        self, graph_step: GraphStep, *, ports: Collection[str] | None = None
+    ) -> tuple[dict[str, t.Any], dict[str, BindingMutability]]:
+        """Resolve the requested step inputs and permissions from their dependencies."""
 
         # Namespace dictionaries are mutable during wiring; never mutate the saved declaration.
         def copy(value: t.Any) -> t.Any:
             return {name: copy(item) for name, item in value.items()} if isinstance(value, dict) else value
 
-        inputs = copy(task.inputs)
+        inputs = {name: copy(value) for name, value in graph_step.inputs.items() if ports is None or name in ports}
         mutability: dict[str, BindingMutability] = {}
-        for name, targets in self.graph.inputs.items():
-            try:
-                value = _at(self.given, name)
-            except KeyError:
-                continue
-            for target, port in targets:
-                if target == task.name:
-                    if value is None and _drops_none(task, port):
-                        # An explicit `None` on an optional input leaves the input unwired.
-                        continue
-                    _place(inputs, port, value)
-                    set_binding_mutability(mutability, port, select_mutability(self.mutability, name))
-        for edge in self.graph.dependencies:
-            if edge.target == task.name:
-                source, target = edge.source_port, edge.target_port
+        for edge in self.graph.incoming(graph_step.name, inputs=ports):
+            source, target = edge.source_port, edge.target_port
+            if isinstance(edge.source, str):
                 if edge.source in self.passed:
-                    value = _at_or_none(self.passed[edge.source], source)
+                    value = _at_or_default(self.passed[edge.source], source)
                 else:
                     value = self._produced_value(edge.source, source)
-                if value is None and _drops_none(task, target):
-                    # An absent arm on an optional input means the input is unwired.
-                    continue
-                _place(inputs, target, value)
-                set_binding_mutability(
-                    mutability, target, select_mutability(self._step_output_mutability(edge.source), source)
-                )
+                origin = self._step_output_mutability(edge.source)
+            else:
+                value = _at_or_default(self.given, source, default=UNSPECIFIED)
+                origin = self.mutability
+            if value is UNSPECIFIED or (value is None and _drops_none(graph_step, target)):
+                continue
+            _place(inputs, target, value)
+            set_binding_mutability(mutability, target, select_mutability(origin, source))
         return inputs, mutability
 
-    def _produced_value(self, name: str, path: str) -> t.Any:
-        """Return the value one task produced at a path, or `None` for an omitted output.
+    def _produced_value(self, name: str, path: str, *, default: object = None) -> t.Any:
+        """Return the value one step produced at a path, or the fallback for an omitted output.
 
         An empty path names the whole declared outputs namespace, resolved to
         a plain mapping so region inputs receive values instead of a link
@@ -573,13 +570,13 @@ class GraphRun:
         like the missing arm of a `Result` task.
         """
         node = self._produced_by(name)
-        task = self.graph.step(name)
+        step = self.graph.step(name)
         outputs = node.outputs
-        values = {key: outputs[key] for key, _ in task.output_type.fields if key in outputs}
-        if isinstance(task, TaskCall) and 'error' not in values and self._is_mapped_failure(name):
-            values['error'] = _error_member(task, node)
-        return _at_or_none(values, path)
+        values = {key: outputs[key] for key, _ in step.output_type.fields if key in outputs}
+        if isinstance(step, TaskCall) and 'error' not in values and self._is_mapped_failure(name):
+            values['error'] = _error_member(step, node)
+        return _at_or_default(values, path, default=default)
 
     def _produced_by(self, name: str) -> Node:
-        """Return the node produced by the latest instance of one task."""
+        """Return the node produced by the latest instance of one step."""
         return load_node(self.done[self.instances[name][-1]])

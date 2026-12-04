@@ -6,7 +6,7 @@
 # For further information on the license, see the LICENSE.txt file        #
 # For further information please visit http://www.aiida.net               #
 ###########################################################################
-"""Inline definitions shared by the graph behavior suites; rejected at lowering."""
+"""Local definitions shared by the graph behavior suites; rejected at lowering."""
 
 from aiida.engine.processes.graphs.lowering import graph
 from tests.engine.processes.graphs.programs.tasks import add
@@ -14,10 +14,10 @@ from tests.engine.processes.graphs.programs.tasks import add
 
 # rejected at lowering: nested declarations have no importable source.
 @graph
-def inline_class(value: int) -> int:
+def local_class(value: int) -> int:
     """Reject class definitions inside the body."""
 
-    class InlineHelper:
+    class LocalHelper:
         pass
 
     return add(x=value, y=1)

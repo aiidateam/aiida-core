@@ -286,8 +286,8 @@ def test_defaulted_none_falls_back_to_default() -> None:
         pytest.param(statements.assert_statement, 'move it into a task', id='assert'),
         pytest.param(branches.early_return, 'only calls, branches, and loops belong here', id='early-return'),
         pytest.param(branches.match_statement, 'end the graph with a return', id='match'),
-        pytest.param(branches.boolean_condition, 'put this calculation in a task', id='boolop'),
-        pytest.param(branches.conditional_expression, 'put this calculation in a task', id='ifexp'),
+        pytest.param(branches.boolean_condition, 'require non-nullable bool', id='boolop'),
+        pytest.param(branches.conditional_expression, 'deferred.*speculatively', id='ifexp'),
         pytest.param(branches.walrus_condition, 'on its own line', id='walrus'),
     ],
 )

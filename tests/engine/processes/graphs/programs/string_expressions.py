@@ -113,6 +113,15 @@ def echo_text(text: str) -> str:
 
 
 @graph
+def string_pipeline(value: str, start: int | None) -> str:
+    """Compose string methods with typed collection results and optional bounds."""
+    parts = value.strip(None).split(maxsplit=2)
+    normalized = '-'.join(parts).casefold().replace('!', '.')
+    matches = normalized.startswith('ready', start, None)
+    return echo_text(text=normalized if matches else '')
+
+
+@graph
 def string_tuple_prefix(value: str) -> bool:
     """Use a typed tuple returned by a member as the argument to another member."""
     return flag_ready(flag=value.endswith('ready:set'.partition(':')))

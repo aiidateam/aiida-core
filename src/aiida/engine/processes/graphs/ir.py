@@ -37,6 +37,7 @@ from aiida.engine.processes.graphs.port_declarations import (
     ValueType,
     declaration_at,
     dump_declaration,
+    join_declarations,
     load_declaration,
     required_declaration,
     value_type_of,
@@ -656,8 +657,13 @@ class GraphStep(abc.ABC):
                 if body is None:
                     msg = 'malformed graph step declaration; missing body.'
                     raise GraphTypeCheckError(msg)
+                initial_state = load_declaration(data['initial_state'])
+                if not isinstance(initial_state, PortNamespaceDeclaration):
+                    msg = 'a loop initial state must be a namespace.'
+                    raise GraphTypeCheckError(msg)
                 return LoopControl(
                     body=body,
+                    initial_state=initial_state,
                     condition_port=data.get('condition_port', _CONDITION_PORT),
                     max_iterations=data['max_iterations'],
                     **common,
@@ -749,7 +755,8 @@ class BranchControl(GraphStep):
         if (self.condition_test in ('is_member', 'is_not_member')) != (self.condition_member is not None):
             msg = 'member tests need exactly one declared error member.'
             raise GraphTypeCheckError(msg)
-        joined = self._join_bindings(self.body.output_declaration, self.otherwise.output_declaration)
+        msg = f'both branches of `{self.name}` must return the same outputs (matching names and namespace structure).'
+        joined = join_declarations(self.body.output_declaration, self.otherwise.output_declaration, context=msg)
         assert isinstance(joined, PortNamespaceDeclaration)
         object.__setattr__(self, 'output_declaration', joined)
 
@@ -768,31 +775,6 @@ class BranchControl(GraphStep):
     def output_type(self) -> NamespaceType:
         """Return the value types of the merged bindings."""
         return value_type_of(self.output_declaration)
-
-    def _join_bindings(self, first: PortDeclaration, second: PortDeclaration) -> PortDeclaration:
-        """Combine the possible values without changing the shape of the binding."""
-        required = first.required and second.required
-        if isinstance(first, LeafPortDeclaration) and isinstance(second, LeafPortDeclaration):
-            types = (
-                None
-                if first.types is None or second.types is None
-                else tuple(dict.fromkeys((*first.types, *second.types)))
-            )
-            element = (
-                self._join_bindings(first.element, second.element)
-                if first.element is not None and second.element is not None
-                else None
-            )
-            return LeafPortDeclaration(types=types, element=element, required=required)
-        if isinstance(first, PortNamespaceDeclaration) and isinstance(second, PortNamespaceDeclaration):
-            fields = dict(second.fields)
-            if fields.keys() == dict(first.fields).keys():
-                return PortNamespaceDeclaration(
-                    required=required,
-                    fields=tuple((name, self._join_bindings(child, fields[name])) for name, child in first.fields),
-                )
-        msg = f'both branches of `{self.name}` must return the same outputs (matching names and namespace structure).'
-        raise GraphTypeCheckError(msg)
 
     @override
     def to_dict(self) -> dict[str, t.Any]:
@@ -819,6 +801,7 @@ class LoopControl(GraphStep):
 
     KIND: t.ClassVar[_StepKind] = 'loop'
     body: GraphIR
+    initial_state: PortNamespaceDeclaration
     condition_port: str = _CONDITION_PORT
     max_iterations: int = 1000
 
@@ -833,10 +816,13 @@ class LoopControl(GraphStep):
         """Return the value types of the carried bindings."""
         return value_type_of(self.output_declaration)
 
-    @property
+    @cached_property
     def output_declaration(self) -> PortNamespaceDeclaration:
-        """Describe the bindings available once iteration stops."""
-        return self.body.output_declaration
+        """Combine the skipped path and the final iteration's bindings."""
+        msg = f'loop `{self.name}` must preserve the shape of its carried state.'
+        joined = join_declarations(self.initial_state, self.body.output_declaration, context=msg)
+        assert isinstance(joined, PortNamespaceDeclaration)
+        return joined
 
     @override
     def to_dict(self) -> dict[str, t.Any]:
@@ -844,6 +830,7 @@ class LoopControl(GraphStep):
         return {
             **super().to_dict(),
             'body': self.body.to_dict(),
+            'initial_state': dump_declaration(self.initial_state),
             'condition_port': self.condition_port,
             'max_iterations': self.max_iterations,
         }
@@ -989,6 +976,11 @@ class GraphIR:
             msg = f'graph output `{path}` must reference a declared leaf.'
             raise GraphTypeCheckError(msg)
         types = origin.types
+        if isinstance(step, LoopControl) and (
+            not types or not all(issubclass(kind, Data) or kind is type(None) for kind in types)
+        ):
+            msg = f'graph output `{path}` cannot return a plain Python value; return a stored node from a task.'
+            raise GraphTypeCheckError(msg)
         present = isinstance(origin, LeafType) or origin.required
         required = present and (step is not None if types is None else type(None) not in types)
         top = path.split('.', maxsplit=1)[0]

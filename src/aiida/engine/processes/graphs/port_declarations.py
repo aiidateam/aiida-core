@@ -21,8 +21,9 @@ from aiida.common.exceptions import GraphLanguageError, GraphTypeCheckError
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.generic.ports import UNSPECIFIED
 from aiida.engine.processes.port_model import _fields_of, _namespace_value, _port_field, _unwrap_annotated
-from aiida.engine.processes.ports import _infer_runtime_types, _is_union
+from aiida.engine.processes.ports import _infer_node_types, _infer_runtime_types, _is_union
 from aiida.orm.nodes.data.container import DataDict, DataList
+from aiida.orm.nodes.data.data import Data
 
 if t.TYPE_CHECKING:
     from aiida.engine.processes.graphs.lowering import GraphHandle
@@ -98,6 +99,45 @@ class PortNamespaceDeclaration(_PortDeclarationFields):
 
 
 PortDeclaration: t.TypeAlias = LeafPortDeclaration | PortNamespaceDeclaration
+
+
+def join_declarations(first: PortDeclaration, second: PortDeclaration, *, context: str) -> PortDeclaration:
+    """Combine the alternatives for a binding with the same shape on both paths."""
+    required = first.required and second.required
+    if isinstance(first, LeafPortDeclaration) and isinstance(second, LeafPortDeclaration):
+        types = (
+            None if first.types is None or second.types is None else tuple(dict.fromkeys((*first.types, *second.types)))
+        )
+        element = (
+            join_declarations(first.element, second.element, context=context)
+            if first.element is not None and second.element is not None
+            else None
+        )
+        return LeafPortDeclaration(types=types, element=element, required=required)
+    if isinstance(first, PortNamespaceDeclaration) and isinstance(second, PortNamespaceDeclaration):
+        fields = dict(second.fields)
+        if fields.keys() == dict(first.fields).keys():
+            return PortNamespaceDeclaration(
+                required=required,
+                fields=tuple(
+                    (name, join_declarations(child, fields[name], context=context)) for name, child in first.fields
+                ),
+            )
+    raise GraphTypeCheckError(context)
+
+
+def stored_declaration(declaration: PortDeclaration) -> PortDeclaration:
+    """Describe the value after graph input serialization, without converting collection members."""
+    if isinstance(declaration, PortNamespaceDeclaration):
+        return replace(
+            declaration, fields=tuple((name, stored_declaration(value)) for name, value in declaration.fields)
+        )
+    kinds = tuple(
+        node_type
+        for kind in declaration.types or ()
+        for node_type in ((type(None),) if kind is type(None) else _infer_node_types(kind) or (Data,))
+    )
+    return replace(declaration, types=tuple(dict.fromkeys(kinds)) or (Data,))
 
 
 @t.overload

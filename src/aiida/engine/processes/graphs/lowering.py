@@ -59,6 +59,7 @@ from aiida.engine.processes.graphs.port_declarations import (
     json_default,
     namespace_declaration_for,
     required_declaration,
+    stored_declaration,
     value_type_of,
 )
 from aiida.engine.processes.graphs.process import GraphProcess
@@ -985,11 +986,9 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
         )
         _reject(state, node=statement, reason=msg)
     condition = test.id
-    child = _LoweringState(state.definition, stack=state.stack, enclosing=state)
-    # Loop state is read from the previous iteration, including values rebound in the body.
-    # Branches in the body assign loop state through their arms, and nested loops through
-    # their own state, so both join it; every name still starts from an enclosing binding.
     assigned = _body_state_names(body)
+    header: dict[str, PortDeclaration] = {}
+    initial = []
     for name in sorted(assigned):
         if not state.has_name(name):
             msg = (
@@ -997,10 +996,33 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
                 + f'set {name!r} before the loop instead'
             )
             _reject(state, node=statement, reason=msg)
-        child.resolve(name)
+        source = state.resolve(name)
+        declaration = source.boundary_declaration
+        header[name] = declaration
+        initial.append((name, stored_declaration(declaration) if source.step is None else declaration))
     if condition not in assigned:
         msg = 'without an update the loop never ends; ' + 'update the check inside the loop body instead'
         _reject(state, node=statement, reason=msg)
+    # Validate feedback against the same contract used to lower the body.
+    body_spec = _lower_loop_body(state, body, header=header)
+    instance = _claim_name(state, f'loop_{len(state.steps) + 1}')
+    _wire_captures(state, instance=instance, bodies=(body_spec,))
+    loop = LoopControl(
+        name=instance,
+        body=body_spec,
+        condition_port=condition,
+        initial_state=PortNamespaceDeclaration(fields=tuple(initial)),
+    )
+    state.steps.append(loop)
+    for name, declaration in loop.output_declaration.fields:
+        state.bind(name, _Reference(instance, port=name, contract=declaration))
+
+
+def _lower_loop_body(state: _LoweringState, body: list[ast.stmt], *, header: Mapping[str, PortDeclaration]) -> GraphIR:
+    """Lower the loop body against the contracts of its initial bindings."""
+    child = _LoweringState(state.definition, stack=state.stack, enclosing=state, input_declarations=dict(header))
+    for name, declaration in header.items():
+        child.bind(name, _Reference(None, port=name, contract=declaration))
     for node in body:
         if isinstance(node, ast.If):
             _lower_branch(child, statement=node)
@@ -1015,13 +1037,7 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
             _lower_unpack(child, node, rebind=True)
             continue
         _lower_assignment(child, node, rebind=True)
-    outputs = {name: child.resolve(name) for name in assigned}
-    body_spec = _lower_region_body(child, outputs=outputs)
-    instance = _claim_name(state, f'loop_{len(state.steps) + 1}')
-    _wire_captures(state, instance=instance, bodies=(body_spec,))
-    state.steps.append(LoopControl(name=instance, body=body_spec, condition_port=condition))
-    for name, output in outputs.items():
-        state.bind(name, _Reference(instance, port=name, contract=output.contract))
+    return _lower_region_body(child, outputs={name: child.resolve(name) for name in header})
 
 
 def _wire_captures(state: _LoweringState, *, instance: str, bodies: tuple[GraphIR, ...]) -> None:

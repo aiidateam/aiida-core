@@ -8,7 +8,7 @@
 ###########################################################################
 """Loops declarations shared by the graph behavior suites."""
 
-from aiida.engine.processes.graphs.lowering import graph
+from aiida.engine.processes.graphs.lowering import graph, task
 from tests.engine.processes.graphs.programs import tasks as task_module
 from tests.engine.processes.graphs.programs.port_models import Settings
 from tests.engine.processes.graphs.programs.ports import nullable_return
@@ -164,3 +164,33 @@ def loop_nullable_namespace(first: Settings, second: Settings, rounds: int) -> i
             first = second
         count = decrement(value=count)
     return first.count
+
+
+@task
+def increment_union(value: str | int) -> int:
+    return int(value) + 1
+
+
+@graph
+def undeclared_loop_alternative(value: str, condition: bool) -> str | int:
+    while condition:
+        value = increment_union(value=value)
+        condition = is_positive(value=value)
+    return value
+
+
+@graph
+def missing_required_feedback(value: int, condition: bool) -> int | None:
+    while condition:
+        condition = is_positive(value=value)
+        value = nullable_return()
+    return value
+
+
+@graph
+def loop_join(value: str | int, rounds: int) -> str | int:
+    count = add(x=rounds, y=0)
+    while is_positive(value=count):
+        value = increment_union(value=value)
+        count = decrement(value=count)
+    return value

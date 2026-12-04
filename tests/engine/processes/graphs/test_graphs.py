@@ -653,9 +653,11 @@ def test_task_can_run_without_retrievable_source(monkeypatch: pytest.MonkeyPatch
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_zero_iteration_loop_returns_initial_state() -> None:
     """A never-entered loop returns its initial state like the equivalent Python loop."""
-    outputs, node = run_get_node(loops.countdown, value=3, condition=False)
+    value = Int(3).store()
+    outputs, node = run_get_node(loops.countdown, value=value, condition=False)
     assert node.is_finished_ok
-    assert outputs['result'].value == 3
+    assert outputs['result'].uuid == value.uuid
+    assert not node.called
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -1621,6 +1623,26 @@ def test_generic_task_breaking_narrowed_type_fails_task(declaration: GraphHandle
 def test_branch_joins_different_types(flag: bool, expected: int | str) -> None:
     spec = _roundtrip(branches.alias_union)
     inputs = {'value': 3, 'label': 'label', 'flag': flag}
+    outputs, node = run_get_node(GraphProcess, **GraphProcess._launch_inputs(spec, inputs))
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+
+
+def test_loop_rejects_feedback_outside_initial_contract() -> None:
+    with pytest.raises(GraphTypeCheckError, match=r'loop `loop_1` state `value` has incompatible types'):
+        loops.undeclared_loop_alternative.build()
+
+
+def test_loop_rejects_missing_required_feedback() -> None:
+    with pytest.raises(GraphTypeCheckError, match=r'loop .* state `value` may omit a required value on feedback'):
+        loops.missing_required_feedback.build()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(('rounds', 'expected'), [(0, '3'), (2, 5)])
+def test_loop_accepts_feedback_within_declared_union(rounds: int, expected: str | int) -> None:
+    spec = _roundtrip(loops.loop_join)
+    inputs = {'value': '3', 'rounds': rounds}
     outputs, node = run_get_node(GraphProcess, **GraphProcess._launch_inputs(spec, inputs))
     assert node.is_finished_ok
     assert outputs['result'].value == expected

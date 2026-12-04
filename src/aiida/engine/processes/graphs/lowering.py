@@ -31,6 +31,10 @@ from aiida.common.links import validate_link_label
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.calcjobs import CalcJob
 from aiida.engine.processes.exit_code import ExitCodeEnum
+from aiida.engine.processes.graphs.expressions import (
+    Literal,
+    Scalar,
+)
 from aiida.engine.processes.graphs.inputs import _drops_none_value, _place
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
@@ -45,7 +49,6 @@ from aiida.engine.processes.graphs.ir import (
     TaskCall,
     TaskIR,
 )
-from aiida.engine.processes.graphs.literals import Literal, Scalar
 from aiida.engine.processes.graphs.port_declarations import (
     Forward,
     LeafPortDeclaration,

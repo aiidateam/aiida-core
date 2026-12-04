@@ -23,15 +23,18 @@ from aiida.engine.processes.graphs.bindings import (
     BindingMutability,
     check_write_permissions,
     declared_input_mutability,
+    expression_mutability,
     output_mutability,
     process_output_mutability,
     select_mutability,
     set_binding_mutability,
 )
+from aiida.engine.processes.graphs.expressions import evaluate_expression
 from aiida.engine.processes.graphs.inputs import _at, _drops_none_value, _place
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
     Endpoint,
+    ExprStep,
     GraphCall,
     GraphIR,
     GraphStep,
@@ -43,8 +46,8 @@ from aiida.engine.processes.graphs.ir import (
     _require_version,
     input_declarations_at,
 )
-from aiida.engine.processes.graphs.port_declarations import LeafPortDeclaration, PortNamespaceDeclaration
-from aiida.engine.processes.ports import PORT_NAMESPACE_SEPARATOR
+from aiida.engine.processes.graphs.port_declarations import LeafPortDeclaration, LeafType, PortNamespaceDeclaration
+from aiida.engine.processes.ports import PORT_NAMESPACE_SEPARATOR, _runtime_value
 from aiida.orm import EnumData, GraphNode, Node, from_aiida_type, load_node, to_aiida_type
 from aiida.orm.nodes.data.bool import Bool
 
@@ -359,6 +362,9 @@ class GraphRun:
         step = self.graph.step(name)
         if isinstance(step, TaskCall):
             return process_output_mutability(step)
+        if isinstance(step, ExprStep):
+            _, mutability = self._bindings_for(step)
+            return {'result': expression_mutability(step.expression, mutability)}
         if name in self.passed:
             _, mutability = self._bindings_for(step)
             return mutability
@@ -430,6 +436,8 @@ class GraphRun:
         inputs, mutability = self._bindings_for(graph_step)
         if isinstance(graph_step, LoopControl):
             self._begin_loop(graph_step, inputs, mutability, step)
+        elif isinstance(graph_step, ExprStep):
+            self._evaluate_expression(graph_step, inputs)
         else:
             assert isinstance(graph_step, ProcessCall)
             for ports in graph_step.input_ports():
@@ -437,6 +445,19 @@ class GraphRun:
             self.instances[name] = [name]
             step.begin(name, graph_step, inputs, graph_step.body if isinstance(graph_step, GraphCall) else None)
         return True
+
+    def _evaluate_expression(self, step: ExprStep, inputs: dict[str, t.Any]) -> None:
+        """Evaluate an expression without dispatching a process or storing an output node."""
+        result_type = step.output_type.select('result')
+        assert isinstance(result_type, LeafType)
+        types = result_type.types
+        value = _runtime_value(types, evaluate_expression(step.expression, inputs))
+        if types is not None and not isinstance(value, types):
+            expected = ', '.join(kind.__name__ for kind in types)
+            msg = f'expression step `{step.name}` expected {expected}, got {type(value).__name__}.'
+            raise GraphRuntimeError(msg)
+        self.instances[step.name] = [step.name]
+        self.passed[step.name] = {'result': value}
 
     def _try_begin_branch(self, graph_step: BranchControl, done: Set[str], step: _Step) -> bool:
         """Wait for the predicate, then for inputs of the chosen arm only."""
@@ -544,10 +565,11 @@ class GraphRun:
         for edge in self.graph.incoming(graph_step.name, inputs=ports):
             source, target = edge.source_port, edge.target_port
             if isinstance(edge.source, str):
+                default = UNSPECIFIED if isinstance(graph_step, ExprStep) else None
                 if edge.source in self.passed:
-                    value = _at_or_default(self.passed[edge.source], source)
+                    value = _at_or_default(self.passed[edge.source], source, default=default)
                 else:
-                    value = self._produced_value(edge.source, source)
+                    value = self._produced_value(edge.source, source, default=default)
                 origin = self._step_output_mutability(edge.source)
             else:
                 value = _at_or_default(self.given, source, default=UNSPECIFIED)

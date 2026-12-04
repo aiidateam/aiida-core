@@ -8,6 +8,7 @@
 ###########################################################################
 """Runtime contracts for graph expression steps."""
 
+import io
 import json
 
 import pytest
@@ -233,6 +234,54 @@ def test_member_load_rejects_unregistered_name() -> None:
     template = expressions.encode_integer.build().to_dict()
     template['tasks'][0]['expression']['member'] = '__getattribute__'
     with pytest.raises(GraphTypeCheckError, match='is not supported'):
+        GraphIR.from_dict(template)
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    ('declaration', 'argument', 'expected'),
+    [
+        pytest.param(expressions.structure_cell_component, 'structure', 2.5, id='nested-collection'),
+        pytest.param(expressions.singlefile_name, 'file', 'input:example.txt', id='inherited-property'),
+    ],
+)
+def test_data_property_round_trip(declaration: GraphHandle, argument: str, expected: float | str) -> None:
+    """A worker reads typed properties directly from the supplied ORM node."""
+    if argument == 'structure':
+        value = orm.StructureData(cell=[[2.5, 0, 0], [0, 1, 0], [0, 0, 1]])
+    else:
+        value = orm.SinglefileData(file=io.BytesIO(b'example'), filename='example.txt')
+        value.label = 'input'
+    template = declaration.build()
+    rebuilt = GraphIR.from_dict(json.loads(json.dumps(template.to_dict())))
+    assert rebuilt == template
+    outputs, node = run_get_node(GraphProcess, **GraphProcess._launch_inputs(rebuilt, {argument: value}))
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+    assert len(node.called) == 1
+
+
+@pytest.mark.parametrize(
+    ('declaration', 'message'),
+    [
+        pytest.param(expressions.untyped_data_property, 'requires a return annotation', id='untyped'),
+        pytest.param(expressions.data_method_as_attribute, 'not a public property', id='method'),
+        pytest.param(expressions.nullable_data_property, 'non-nullable ORM Data receiver', id='nullable'),
+    ],
+)
+def test_invalid_data_property_reads(declaration: GraphHandle, message: str) -> None:
+    with pytest.raises(GraphLanguageError, match=message):
+        declaration.build()
+
+
+def test_data_property_load_checks_public_contract() -> None:
+    template = expressions.structure_cell_component.build().to_dict()
+    projection = next(task['expression'] for task in template['tasks'] if task['kind'] == 'expression')
+    assert projection['kind'] == 'application'
+    attribute = projection['operands'][0]['operands'][0]
+    assert attribute['kind'] == 'attribute'
+    attribute['attribute'] = '__class__'
+    with pytest.raises(GraphTypeCheckError, match='not a public property'):
         GraphIR.from_dict(template)
 
 

@@ -40,6 +40,7 @@ from aiida.engine.processes.exit_code import ExitCodeEnum
 from aiida.engine.processes.graphs.expressions import (
     INT_PROPERTIES,
     Application,
+    AttributeAccess,
     BinaryOperation,
     BinaryOperator,
     BooleanOperation,
@@ -64,6 +65,7 @@ from aiida.engine.processes.graphs.expressions import (
     check_format_type,
     check_member_argument_types,
     comprehension_result,
+    data_attribute_type,
     infer_arithmetic_type,
     infer_comparison_type,
     infer_conditional_type,
@@ -125,6 +127,8 @@ from aiida.engine.processes.graphs.tasks import (
 )
 from aiida.engine.processes.ports import _node_type
 from aiida.engine.processes.workchains.workchain import WorkChain
+from aiida.orm.nodes.data.data import Data
+from aiida.orm.nodes.data.int import Int
 
 __all__ = ('Forward', 'GraphHandle', 'graph', 'task')
 
@@ -2451,14 +2455,21 @@ def _select_field(
             try:
                 if (operation := projection_operation(value_type, attr)) is not None:
                     return _application(operation, (inputs.read(state, value),))
-                if attr in INT_PROPERTIES:
+                kinds = value_type.types or ()
+                if attr in INT_PROPERTIES and kinds and all(kind in (int, Int) for kind in kinds):
                     receiver = inputs.read(state, value)
-                    if member_receiver_type(receiver.value_type) is not MemberReceiverType.INT:
-                        msg = 'integer properties in graph expressions require an int receiver.'
-                        raise GraphTypeCheckError(msg)
                     return _Operand(
                         lambda resolve: MemberAccess(member=attr, receiver=resolve(receiver)), LeafType(types=(int,))
                     )
+                if any(issubclass(kind, Data) for kind in kinds):
+                    result_type = data_attribute_type(value_type, attr)
+                    receiver = inputs.read(state, value)
+                    return _Operand(
+                        lambda resolve: AttributeAccess(receiver=resolve(receiver), attribute=attr), result_type
+                    )
+                if attr in INT_PROPERTIES:
+                    msg = 'integer properties in graph expressions require an int receiver.'
+                    raise GraphTypeCheckError(msg)
             except GraphTypeCheckError as exception:
                 _reject(state, node=node, reason=str(exception))
         if isinstance(value, Literal):

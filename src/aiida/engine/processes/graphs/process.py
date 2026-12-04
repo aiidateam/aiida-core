@@ -228,37 +228,54 @@ class GraphProcess(Process):
         return self._finish()
 
     def _submit(self, start: _Start) -> None:
-        """Run one function task synchronously, or submit any other task as a child process."""
+        """Submit one task under the scope node that owns it, or run it inline."""
         process_class: type[Process]
         if isinstance(start.step, TaskCall):
             process_class, inputs = start.step.spec.process_class, start.inputs
         else:
             msg = f'unsupported step `{start.step.name}`.'
             raise GraphTypeCheckError(msg)
+        scope_key, _ = self._run_state._locate(start.instance)
+        caller, prefix = self._scope_owner(scope_key)
+        label = start.instance.removeprefix(prefix)
         if _needs_metadata(start.step):
             stored = self._stored_task_metadata()
             inputs = _merge_task_metadata(start.step, stored, inputs)
-        metadata = {**inputs.get('metadata', {}), 'call_link_label': start.instance}
+        metadata = {**inputs.get('metadata', {}), 'call_link_label': label}
         if issubclass(process_class, TaskProcess):
-            self._run_inline(start, process_class, inputs, metadata)
+            self._run_inline(start, process_class, inputs, metadata, caller)
             return
-        node = self.submit(process_class, **{**inputs, 'metadata': metadata})
+        node = self._submit_for(caller, process_class, {**inputs, 'metadata': metadata})
         assert node.pk is not None
         self._run_state.started(start.instance, node.pk)
         self.report(f'dispatched step `{start.instance}` as {node.pk}')
 
+    def _submit_for(self, caller: ProcessNode, process: type[Process], inputs: dict[str, t.Any]) -> ProcessNode:
+        """Submit one task so its `CALL` link records the scope node, not the root."""
+        if caller is self.node:
+            return self.submit(process, **inputs)
+        assert caller.pk is not None
+        with self._call_as(caller.pk):
+            return self.submit(process, **inputs)
+
     def _run_inline(
-        self, start: _Start, process_class: type[TaskProcess], inputs: dict[str, t.Any], metadata: dict[str, t.Any]
+        self,
+        start: _Start,
+        process_class: type[TaskProcess],
+        inputs: dict[str, t.Any],
+        metadata: dict[str, t.Any],
+        caller: ProcessNode,
     ) -> None:
         """Execute one function task synchronously, recording its node like a finished child.
 
-        The task runs on this runner with this process as its parent, so its node
-        carries the same input, output, and hierarchical call links a submitted
-        child would. A raising task excepts its node instead of the graph, so the
-        run records the failure and exits with `ERROR_TASK_FAILED` like any
-        unsuccessful task run.
+        The task runs on this runner with its scope node as its parent, so its node carries
+        the same input, output, and call links a submitted child would. A raising task
+        excepts its node instead of the graph, so the run records the failure and exits
+        with `ERROR_TASK_FAILED` like any unsuccessful task run.
         """
-        process = process_class(inputs={**inputs, 'metadata': metadata}, runner=self.runner, parent_pid=self.pid)
+        parent = self.node if caller is self.node else caller
+        assert parent.pk is not None
+        process = process_class(inputs={**inputs, 'metadata': metadata}, runner=self.runner, parent_pid=parent.pk)
         try:
             process.execute()
         except Exception as exception:
@@ -271,6 +288,20 @@ class GraphProcess(Process):
         self._run_state.started(start.instance, node.pk)
         self._run_state.completed(start.instance, node.pk)
 
+    def _scope_owner(self, scope_key: str) -> tuple[ProcessNode, str]:
+        """Return the nearest scope node owning `scope_key` and its prefix in the label space."""
+        state = self._run_state
+        key = scope_key
+        while True:
+            scope = state.scopes[key]
+            if self.node.is_stored and scope.get('kind') in ('subgraph', 'branch', 'loop'):
+                if key not in self._scope_nodes:
+                    self._scope_nodes[key] = self._enter_scope(key)
+                return self._scope_nodes[key], scope['prefix']
+            if (parent := scope['parent']) is None:
+                return self.node, ''
+            key = parent
+
     @staticmethod
     def _called_at(caller: ProcessNode, label: str) -> ProcessNode | None:
         """Return the child already called at one label, if any."""
@@ -282,13 +313,16 @@ class GraphProcess(Process):
         return None
 
     def _enter_scope(self, scope_key: str) -> GraphNode:
-        """Record one in-process scope as a `GraphNode` without starting another process."""
+        """Record one in-process scope as a `GraphNode` called by its enclosing scope."""
         state = self._run_state
         scope = state.scopes[scope_key]
-        label = scope['prefix'].removesuffix(PORT_NAMESPACE_SEPARATOR)
+        parent = scope['parent']
+        assert parent is not None
+        caller, prefix = self._scope_owner(parent)
+        label = scope['prefix'].removeprefix(prefix).removesuffix(PORT_NAMESPACE_SEPARATOR)
         given = scope.get('given', {})
         _store_run_nodes(given)
-        node = self._called_at(self.node, label)
+        node = self._called_at(caller, label)
         if node is None:
             template = state._template_of(scope_key)
             node = GraphNode(backend=self.node.backend)
@@ -298,7 +332,7 @@ class GraphProcess(Process):
             node.base.attributes.set_many(
                 {GraphNode.GRAPH_DEFINITION_KEY: template.to_dict(), GraphNode.EXECUTOR_UUID_KEY: self.node.uuid}
             )
-            node.base.links.add_incoming(self.node, LinkType.CALL, label)
+            node.base.links.add_incoming(caller, LinkType.CALL, label)
             for name, value in _flatten_scope_nodes(given).items():
                 if not value.is_stored:
                     value.store()

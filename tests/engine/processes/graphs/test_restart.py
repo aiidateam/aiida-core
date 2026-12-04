@@ -16,7 +16,7 @@ from aiida.common.links import LinkType
 from aiida.engine.launch import run_get_node
 from aiida.engine.processes.graphs.ir import LoopControl
 from aiida.engine.processes.graphs.results import RestartErrors
-from aiida.orm import StructureData
+from aiida.orm import GraphNode, StructureData
 from tests.engine.processes.graphs.programs import restart
 from tests.engine.processes.graphs.programs.restart import CalculationFailure, StepErrors
 
@@ -39,11 +39,14 @@ def test_restartable_recovers_within_attempts(structure: StructureData) -> None:
     by_label = {link.link_label: link.node for link in node.base.links.get_outgoing(link_type=LinkType.CALL).all()}
     # The initial attempt runs at the root; retries run in numbered loop iteration scopes.
     assert by_label['run_step'].exit_status == 410
-    retried = [
-        by_label[label].exit_status
-        for label in sorted(by_label)
-        if '__' in label and label.split('__')[-1] == 'run_step'
-    ]
+    retried = []
+    for label in sorted(by_label):
+        child = by_label[label]
+        if not isinstance(child, GraphNode):
+            continue
+        scoped = {link.link_label: link.node for link in child.base.links.get_outgoing(link_type=LinkType.CALL).all()}
+        if 'run_step' in scoped:
+            retried.append(scoped['run_step'].exit_status)
     assert retried == [410, 0]
 
 

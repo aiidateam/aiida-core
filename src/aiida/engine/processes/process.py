@@ -19,6 +19,8 @@ import logging
 import traceback
 import typing as t
 from collections.abc import Hashable, Iterable, Iterator, Mapping, MutableMapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import partial
 from types import TracebackType
 from uuid import UUID
@@ -54,6 +56,8 @@ if t.TYPE_CHECKING:
     from aiida.engine.runners import Runner
 
 __all__ = ('Process', 'ProcessState')
+
+_CALL_PARENT: ContextVar[tuple[Process, int] | None] = ContextVar('_CALL_PARENT', default=None)
 
 
 def _with_runtime_values(port: InputPort | PortNamespace | None, original: t.Any, runtime: t.Any) -> t.Any:
@@ -527,7 +531,10 @@ class Process(ProcessBase):
         if self._parent_pid is None and Process.current():
             current = Process.current()
             if isinstance(current, Process):
-                self._parent_pid = current.pid  # type: ignore[assignment]
+                caller = _CALL_PARENT.get()
+                self._parent_pid = (
+                    caller[1] if caller is not None and caller[0] is current else t.cast(int, current.pid)
+                )
         self._pid = self._create_and_setup_db_record()
 
     @override
@@ -694,6 +701,15 @@ class Process(ProcessBase):
         :return: The process node.
         """
         return self.runner.submit(process, inputs, **kwargs)
+
+    @contextmanager
+    def _call_as(self, caller_pk: int) -> Iterator[None]:
+        """Attribute a child submission to a provenance scope of this process."""
+        token = _CALL_PARENT.set((self, caller_pk))
+        try:
+            yield
+        finally:
+            _CALL_PARENT.reset(token)
 
     @property
     def runner(self) -> Runner:

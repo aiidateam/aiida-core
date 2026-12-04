@@ -557,12 +557,11 @@ def test_declared_failure_branches(
     assert node.base.links.get_outgoing(link_type=(LinkType.CALL_CALC, LinkType.CALL_WORK)).all() == []
     calls = node.base.links.get_outgoing(link_type=LinkType.CALL).all()
     tasks = [link for link in calls if not isinstance(link.node, GraphNode)]
-    assert len(tasks) == 1 + (branch_child is not None)
-    (fallible,) = [link.node for link in tasks if '__' not in link.link_label]
-    assert fallible.exit_status == task_status
-    assert set(fallible.outputs) == {task_arm}
-    assert all(link.node.is_finished_ok for link in tasks if '__' in link.link_label)
-    assert _placed_call_labels(node) == ({branch_child} if branch_child is not None else set())
+    assert len(tasks) == 1
+    (fallible,) = tasks
+    assert fallible.node.exit_status == task_status
+    assert set(fallible.node.outputs) == {task_arm}
+    assert _scoped_call_labels(node) == ({branch_child} if branch_child is not None else set())
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -659,21 +658,28 @@ def test_single_name_binding_selects_arms(
     assert node.base.links.get_outgoing(link_type=(LinkType.CALL_CALC, LinkType.CALL_WORK)).all() == []
     calls = node.base.links.get_outgoing(link_type=LinkType.CALL).all()
     tasks = [link for link in calls if not isinstance(link.node, GraphNode)]
-    assert len(tasks) == 2
-    (fallible,) = [link.node for link in tasks if '__' not in link.link_label]
-    assert fallible.exit_status == task_status
-    assert set(fallible.outputs) == ({'value'} if task_status == 0 else {'error'})
-    assert all(link.node.is_finished_ok for link in tasks if '__' in link.link_label)
-    assert _placed_call_labels(node) == {handler}
+    assert len(tasks) == 1
+    (fallible,) = tasks
+    assert fallible.node.exit_status == task_status
+    assert set(fallible.node.outputs) == ({'value'} if task_status == 0 else {'error'})
+    assert _scoped_call_labels(node) == {handler}
 
 
-def _placed_call_labels(node: t.Any) -> set[str]:
-    """Return task names placed inside branch scopes of the single graph root."""
-    return {
-        link.link_label.split('__')[-1]
-        for link in node.base.links.get_outgoing(link_type=LinkType.CALL).all()
-        if '__' in link.link_label and not isinstance(link.node, GraphNode)
-    }
+def _scoped_call_labels(node: t.Any) -> set[str]:
+    """Return task labels called anywhere under the scope nodes of the graph root."""
+    labels: set[str] = set()
+
+    def _collect(scope: t.Any) -> None:
+        for link in scope.base.links.get_outgoing(link_type=LinkType.CALL).all():
+            if isinstance(link.node, GraphNode):
+                _collect(link.node)
+            else:
+                labels.add(link.link_label)
+
+    for link in node.base.links.get_outgoing(link_type=LinkType.CALL).all():
+        if isinstance(link.node, GraphNode):
+            _collect(link.node)
+    return labels
 
 
 def test_result_task_handle_call_raises() -> None:

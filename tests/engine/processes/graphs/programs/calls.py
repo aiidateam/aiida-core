@@ -108,6 +108,17 @@ def spread_bundle(bundle: AddBundle) -> int:
 
 
 @graph
+def forward_add_bundle(bundle: AddBundle) -> AddBundle:
+    return bundle
+
+
+@graph
+def spread_call(bundle: AddBundle) -> int:
+    """A spread must read an existing namespace, not schedule a new call."""
+    return add(**forward_add_bundle(bundle=bundle))
+
+
+@graph
 def spread_nested(bundle: ConfigBundle) -> int:
     """Spread a namespace-typed port whole."""
     return read_nested_count(**bundle)
@@ -184,7 +195,7 @@ def missing_task_input(x: int) -> int:
 # rejected at lowering: collections enter as declared inputs.
 @graph
 def list_argument(value: int) -> int:
-    """Pass a collection inline; collections enter as declared inputs."""
+    """Try passing a collection to a scalar input."""
     return add(x=[1, 2], y=value)
 
 

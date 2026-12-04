@@ -45,23 +45,25 @@ def _serialize_graph_inputs(graph: GraphIR, given: Mapping[str, t.Any]) -> dict[
     error = namespace.validate(runtime)
     if error is not None:
         raise GraphValidationError(error)
-    for name, targets in graph.inputs.items():
+    for edge in graph.dependencies:
+        if isinstance(edge.source, str):
+            continue
+        name, path = edge.source_port, edge.target_port
         try:
             value = _at(serialized, name)
         except KeyError:
             continue
-        for task, path in targets:
-            for port in _input_ports_at(graph.step(task), path):
-                prepared_value = port.prepare(value).runtime
-                if isinstance(port, PortNamespace):
-                    if prepared_value is not None and not isinstance(prepared_value, Mapping):
-                        msg = f'process input `{task}.{path}` expects a namespace.'
-                        raise GraphValidationError(msg)
-                    error = port.validate(prepared_value)
-                else:
-                    error = port.validate(prepared_value)
-                if error is not None:
-                    raise GraphValidationError(error)
+        for port in _input_ports_at(graph.step(edge.target), path):
+            prepared_value = port.prepare(value).runtime
+            if isinstance(port, PortNamespace):
+                if prepared_value is not None and not isinstance(prepared_value, Mapping):
+                    msg = f'process input `{edge.target}.{path}` expects a namespace.'
+                    raise GraphValidationError(msg)
+                error = port.validate(prepared_value)
+            else:
+                error = port.validate(prepared_value)
+            if error is not None:
+                raise GraphValidationError(error)
     return serialized
 
 
@@ -86,7 +88,7 @@ class GraphProcess(Process):
         spec.input(cls._TASK_METADATA, valid_type=Dict, required=False, is_metadata=False)
         spec.input(cls._BINDING_MUTABILITY_INPUT, valid_type=dict, non_db=True, required=False)
         spec.outputs.dynamic = True
-        spec.exit_code(400, 'ERROR_TASK_FAILED', message='The task `{task}` did not finish successfully.')
+        spec.exit_code(400, 'ERROR_TASK_FAILED', message='The step `{task}` did not finish successfully.')
 
     def __init__(self, *args: t.Any, **kwargs: t.Any) -> None:
         self._run: GraphRun | None = None
@@ -182,20 +184,20 @@ class GraphProcess(Process):
 
     @override
     async def run(self) -> t.Any:
-        """Dispatch one scheduling step; the engine re-enters `_do_step` until no tasks pend."""
+        """Dispatch one scheduling step; the engine re-enters `_do_step` until no steps pend."""
         return self._do_step()
 
     def _do_step(self) -> t.Any:
-        """Dispatch the ready tasks, then wait for them or finish the graph."""
+        """Dispatch the ready steps, then wait for them or finish the graph."""
         step = self._run_state.step()
         for start in step.starts:
             self._submit(start)
         if self._run_state.pending:
-            return Wait(self._do_step, 'waiting for dispatched tasks')
+            return Wait(self._do_step, 'waiting for dispatched steps')
         return self._finish()
 
     def _submit(self, start: _Start) -> None:
-        """Submit one task instance as a child process with an explicit call link."""
+        """Submit one step instance as a child process with an explicit call link."""
         process_class: type[Process]
         if start.body is not None:
             process_class = GraphProcess
@@ -204,7 +206,7 @@ class GraphProcess(Process):
         elif isinstance(start.step, TaskCall):
             process_class, inputs = start.step.spec.process_class, start.inputs
         else:
-            msg = f'unsupported task `{start.step.name}`.'
+            msg = f'unsupported step `{start.step.name}`.'
             raise GraphTypeCheckError(msg)
         if _needs_metadata(start.step):
             stored = self._stored_task_metadata()
@@ -215,7 +217,7 @@ class GraphProcess(Process):
         node = self.submit(process_class, **{**inputs, 'metadata': metadata})
         assert node.pk is not None
         self._run_state.started(start.instance, node.pk)
-        self.report(f'dispatched task `{start.instance}` as {node.pk}')
+        self.report(f'dispatched step `{start.instance}` as {node.pk}')
 
     def _stored_body(self, body: GraphIR, declaration: Dict) -> Dict:
         """Return the stored declaration node for a body, storing it on first dispatch.
@@ -236,12 +238,12 @@ class GraphProcess(Process):
 
     @override
     def on_wait(self, awaitables: t.Sequence[t.Awaitable]) -> None:
-        """Watch the dispatched tasks so their finish resumes this process."""
+        """Watch the dispatched steps so their finish resumes this process."""
         super().on_wait(awaitables)
         self._watch_pending()
 
     def _watch_pending(self) -> None:
-        """Register one finish callback per pending task."""
+        """Register one finish callback per pending step."""
         for instance, pk in self._run_state.pending.items():
             if pk in self._watched_pks:
                 continue
@@ -251,20 +253,20 @@ class GraphProcess(Process):
             )
 
     def _on_step_finished(self, instance: str, pk: int) -> None:
-        """Record one finished task instance and resume a waiting graph."""
+        """Record one finished step instance and resume a waiting graph."""
         self._run_state.completed(instance, pk)
         if self.state == ProcessState.WAITING:
             self.resume()
 
     def _finish(self) -> ExitCode | None:
-        """Return the task failure exit code, or expose the graph outputs."""
+        """Return the step failure exit code, or expose the graph outputs."""
         state = self._run_state
         if state.failed:
             failed = state.failed[0]
             if missing := state.missing_outputs(failed):
-                self.report(f'task `{failed}` finished without its declared outputs {missing}')
+                self.report(f'step `{failed}` finished without its declared outputs {missing}')
             for message in state.mistyped_outputs(failed):
-                self.report(f'task `{failed}` {message}')
+                self.report(f'step `{failed}` {message}')
             return self.exit_codes.ERROR_TASK_FAILED.format(task=failed)
         self.node.base.attributes.set(GraphNode.OUTPUT_MUTABILITY_KEY, state.output_mutability())
         for name, value in state.outputs().items():

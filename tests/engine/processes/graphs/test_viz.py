@@ -53,7 +53,7 @@ pytestmark = pytest.mark.presto
                 'branch_1__in__value -->|x| branch_1__add',
                 'branch_1 --> branch_1__otherwise__in__value',
                 'branch_1__otherwise__in__value -->|x| branch_1__otherwise__add',
-                'branch_1 -->|result| out__result',
+                'branch_1 -->|selected_branch| out__result',
             ],
             ['-.->'],
             id='branch',

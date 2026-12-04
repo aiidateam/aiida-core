@@ -6,9 +6,9 @@
 # For further information on the license, see the LICENSE.txt file        #
 # For further information please visit http://www.aiida.net               #
 ###########################################################################
-"""Source, wiring, execution, and restart contracts for inline string methods.
+"""Source, wiring, execution, and restart contracts for string methods in graph expressions.
 
-Covers :mod:`tests.engine.processes.graphs.programs.inline_strings`: the registered
+Covers :mod:`tests.engine.processes.graphs.programs.string_expressions`: the registered
 ``str.lower()`` and ``str.startswith(prefix)`` members lower to the shared member-call
 expression (no per-method branches in the binder, serializer, or evaluator), reject
 unknown members, bad arguments, and non-string or nullable receivers at the source
@@ -30,7 +30,7 @@ from aiida.engine.processes.graphs.ir import ExprStep, GraphIR
 from aiida.engine.processes.graphs.lowering import GraphHandle
 from aiida.engine.processes.graphs.run import GraphRun
 from aiida.engine.processes.persistence import CheckpointPayload
-from tests.engine.processes.graphs.programs import inline_strings
+from tests.engine.processes.graphs.programs import string_expressions
 
 pytestmark = pytest.mark.presto
 
@@ -38,18 +38,18 @@ pytestmark = pytest.mark.presto
 @pytest.mark.parametrize(
     ('declaration', 'member'),
     [
-        pytest.param(inline_strings.check_label, 'lower', id='lower'),
-        pytest.param(inline_strings.check_prefix, 'startswith', id='startswith'),
-        pytest.param(inline_strings.lower_wire, 'lower', id='lower-wire'),
-        pytest.param(inline_strings.startswith_wire, 'startswith', id='startswith-wire'),
+        pytest.param(string_expressions.check_label, 'lower', id='lower'),
+        pytest.param(string_expressions.check_prefix, 'startswith', id='startswith'),
+        pytest.param(string_expressions.lower_wire, 'lower', id='lower-wire'),
+        pytest.param(string_expressions.startswith_wire, 'startswith', id='startswith-wire'),
     ],
 )
 def test_registered_string_members_share_the_member_call(declaration: GraphHandle, member: str) -> None:
     """Both string methods lower to one `MemberCall` step and survive a JSON round-trip."""
     template = declaration.build()
-    inline = [step for step in template.steps if isinstance(step, ExprStep)]
-    assert len(inline) == 1
-    expression = inline[0].expression
+    steps = [step for step in template.steps if isinstance(step, ExprStep)]
+    assert len(steps) == 1
+    expression = steps[0].expression
     assert isinstance(expression, MemberCall)
     assert expression.member == member
     assert GraphIR.from_dict(json.loads(json.dumps(template.to_dict()))) == template
@@ -57,27 +57,29 @@ def test_registered_string_members_share_the_member_call(declaration: GraphHandl
 
 def test_startswith_binds_positional_prefix() -> None:
     """The single positional argument binds to the declared `prefix` parameter."""
-    template = inline_strings.check_prefix.build()
-    [inline] = [step for step in template.steps if isinstance(step, ExprStep)]
-    assert isinstance(inline.expression, MemberCall)
-    assert set(inline.expression.arguments) == {'prefix'}
+    template = string_expressions.check_prefix.build()
+    [step] = [step for step in template.steps if isinstance(step, ExprStep)]
+    assert isinstance(step.expression, MemberCall)
+    assert set(step.expression.arguments) == {'prefix'}
 
 
 @pytest.mark.parametrize(
     ('declaration', 'message'),
     [
-        pytest.param(inline_strings.dynamic_spec, 'literal format spec', id='dynamic-format'),
-        pytest.param(inline_strings.incorrect_spec, 'does not accept this operand', id='format-type'),
-        pytest.param(inline_strings.unknown_string_member, 'is not supported', id='unknown-member'),
-        pytest.param(inline_strings.lower_with_argument, 'invalid arguments for member', id='lower-args'),
-        pytest.param(inline_strings.lower_on_int, 'is not supported', id='int-receiver'),
+        pytest.param(string_expressions.dynamic_spec, 'literal format spec', id='dynamic-format'),
+        pytest.param(string_expressions.incorrect_spec, 'does not accept this operand', id='format-type'),
+        pytest.param(string_expressions.unknown_string_member, 'is not supported', id='unknown-member'),
+        pytest.param(string_expressions.lower_with_argument, 'invalid arguments for member', id='lower-args'),
+        pytest.param(string_expressions.lower_on_int, 'is not supported', id='int-receiver'),
         pytest.param(
-            inline_strings.lower_on_nullable, 'require a receiver with a supported builtin type', id='nullable-receiver'
+            string_expressions.lower_on_nullable,
+            'require a receiver with a supported builtin type',
+            id='nullable-receiver',
         ),
-        pytest.param(inline_strings.startswith_missing_prefix, 'invalid arguments for member', id='missing-prefix'),
-        pytest.param(inline_strings.startswith_keyword_prefix, 'invalid arguments for member', id='keyword-prefix'),
+        pytest.param(string_expressions.startswith_missing_prefix, 'invalid arguments for member', id='missing-prefix'),
+        pytest.param(string_expressions.startswith_keyword_prefix, 'invalid arguments for member', id='keyword-prefix'),
         pytest.param(
-            inline_strings.startswith_wrong_prefix_type,
+            string_expressions.startswith_wrong_prefix_type,
             r'requires non-nullable `str`',
             id='prefix-arg-type',
         ),
@@ -90,8 +92,8 @@ def test_rejected_string_source_fails_during_build(declaration: GraphHandle, mes
 
 
 def test_check_label_round_trip_keeps_producer_dependency() -> None:
-    """The saved IR keeps the `read_label` producer behind the inline step."""
-    template = inline_strings.check_label.build()
+    """The saved IR keeps the `read_label` producer behind the expression step."""
+    template = string_expressions.check_label.build()
     assert {'read_label', 'is_ready'} <= set(template.task_names)
     assert any(edge.source == 'read_label' for edge in template.dependencies)
     assert any(edge.target == 'is_ready' for edge in template.dependencies)
@@ -102,12 +104,12 @@ def test_check_label_round_trip_keeps_producer_dependency() -> None:
 @pytest.mark.parametrize(
     ('declaration', 'consumer'),
     [
-        pytest.param(inline_strings.check_label, 'is_ready', id='lower'),
-        pytest.param(inline_strings.check_prefix, 'flag_ready', id='startswith'),
+        pytest.param(string_expressions.check_label, 'is_ready', id='lower'),
+        pytest.param(string_expressions.check_prefix, 'flag_ready', id='startswith'),
     ],
 )
 def test_string_execution_launches_only_declared_tasks(declaration: GraphHandle, consumer: str) -> None:
-    """The inline step evaluates in the runner: only the two tasks dispatch as children."""
+    """The runner evaluates the expression: only the two tasks dispatch as children."""
     outputs, node = run_get_node(declaration)
     assert node.is_finished_ok
     assert isinstance(outputs['result'], orm.Bool)
@@ -119,7 +121,7 @@ def test_string_execution_launches_only_declared_tasks(declaration: GraphHandle,
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_graph_returns_consuming_task_node_not_native_string() -> None:
     """The graph output is the node returned by `is_ready`, not the native lowered string."""
-    outputs, node = run_get_node(inline_strings.check_label)
+    outputs, node = run_get_node(string_expressions.check_label)
     assert node.is_finished_ok
     assert isinstance(outputs['result'], orm.Bool)
     assert outputs['result'].value is True
@@ -130,7 +132,7 @@ def test_graph_returns_consuming_task_node_not_native_string() -> None:
     ('declaration', 'given', 'expected', 'consumer', 'inputs'),
     [
         pytest.param(
-            inline_strings.formatted_wire,
+            string_expressions.formatted_wire,
             {'value': 'Ready'},
             'ready 0.67',
             'echo_text',
@@ -138,7 +140,7 @@ def test_graph_returns_consuming_task_node_not_native_string() -> None:
             id='format',
         ),
         pytest.param(
-            inline_strings.lower_wire,
+            string_expressions.lower_wire,
             {'value': 'Ready'},
             'ready',
             'is_ready',
@@ -146,7 +148,7 @@ def test_graph_returns_consuming_task_node_not_native_string() -> None:
             id='lower',
         ),
         pytest.param(
-            inline_strings.startswith_wire,
+            string_expressions.startswith_wire,
             {'value': 'Ready'},
             True,
             'flag_ready',
@@ -155,33 +157,33 @@ def test_graph_returns_consuming_task_node_not_native_string() -> None:
         ),
     ],
 )
-def test_inline_string_survives_checkpoint_without_reevaluation(
+def test_string_expression_survives_checkpoint_without_reevaluation(
     declaration: GraphHandle, given: dict, expected: object, consumer: str, inputs: dict
 ) -> None:
     """A checkpointed native result reaches its consumer without re-running the producer."""
     template = GraphIR.from_dict(declaration.build().to_dict())
     state = GraphRun(template, given=given)
     first = state.step()
-    assert state.passed == {'inline': {'result': expected}}
+    assert state.passed == {'expression': {'result': expected}}
     assert [start.instance for start in first.starts] == [consumer]
     assert first.starts[0].inputs == inputs
     payload = CheckpointPayload({'run': state.to_dict()})
     saved = _checkpoint_pickle.loads_unsafe(_checkpoint_pickle.dumps(payload))['run']
     restored = GraphRun.from_dict(template, state.given, saved)
-    assert restored.passed == {'inline': {'result': expected}}
+    assert restored.passed == {'expression': {'result': expected}}
     assert restored.instances == state.instances
     assert restored.step().starts == []
-    assert restored.passed == {'inline': {'result': expected}}
+    assert restored.passed == {'expression': {'result': expected}}
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_checkpoint_keeps_completed_string_producer() -> None:
     """Restoring a live lowercase result does not dispatch its producer again."""
-    template = GraphIR.from_dict(inline_strings.check_label.build().to_dict())
+    template = GraphIR.from_dict(string_expressions.check_label.build().to_dict())
     run = GraphRun(template, given={})
     [producer] = run.step().starts
     assert producer.instance == 'read_label'
-    _, node = run_get_node(inline_strings.read_label, **producer.inputs)
+    _, node = run_get_node(string_expressions.read_label, **producer.inputs)
     assert node.pk is not None
     run.started(producer.instance, node.pk)
     run.completed(producer.instance, node.pk)
@@ -193,5 +195,5 @@ def test_checkpoint_keeps_completed_string_producer() -> None:
     saved = _checkpoint_pickle.loads_unsafe(_checkpoint_pickle.dumps(payload))['run']
     restored = GraphRun.from_dict(template, {}, saved)
     assert restored.done == {'read_label': node.pk}
-    assert restored.passed == {'inline': {'result': 'ready'}}
+    assert restored.passed == {'expression': {'result': 'ready'}}
     assert restored.step().starts == []

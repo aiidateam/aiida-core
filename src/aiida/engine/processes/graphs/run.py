@@ -446,7 +446,7 @@ class GraphRun:
             step.begin(name, task, inputs, task.body if isinstance(task, GraphCall) else None)
 
     def _evaluate_expression(self, step: ExprStep, inputs: dict[str, t.Any]) -> None:
-        """Evaluate inline without dispatching a process or storing an output node."""
+        """Evaluate an expression without dispatching a process or storing an output node."""
         result_type = step.output_type.select('result')
         assert isinstance(result_type, LeafType)
         types = result_type.types

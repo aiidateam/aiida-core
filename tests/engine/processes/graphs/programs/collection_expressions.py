@@ -12,8 +12,8 @@ import builtins
 
 from aiida import orm
 from aiida.engine import graph, task
-from tests.engine.processes.graphs.programs.inline_strings import flag_ready
 from tests.engine.processes.graphs.programs.results import DivisionErrors
+from tests.engine.processes.graphs.programs.string_expressions import flag_ready
 from tests.engine.processes.graphs.programs.tasks import add
 
 absolute = abs
@@ -141,7 +141,7 @@ def scalar_node(value: orm.Int) -> int:
 
 @graph
 def enum_match(value: orm.EnumData) -> bool:
-    """Compare a declared enum member as an inline task argument."""
+    """Compare a declared enum member as a task argument."""
     return flag_ready(flag=value is DivisionErrors.ZERO_DENOMINATOR)
 
 

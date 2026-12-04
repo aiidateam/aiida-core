@@ -44,7 +44,7 @@ def countdown_then_add(value: int, condition: bool) -> int:
 
 @graph
 def countdown_call(value: int) -> int:
-    """Loop on an inline predicate call, re-evaluated every iteration."""
+    """Loop on a direct predicate call, re-evaluated every iteration."""
     while is_positive(value=value):
         value = decrement(value=value)
     return value
@@ -90,7 +90,7 @@ def fanout(values: list[int]) -> int:
 # rejected at lowering: write out one call per value instead.
 @graph
 def list_comprehension(values: list[int]) -> int:
-    """Map over inputs inline; scatter is a runtime control, not syntax.
+    """Try mapping over inputs with syntax that does not express scatter.
 
     Unroll the calls instead.
     """

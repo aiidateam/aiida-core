@@ -14,7 +14,7 @@ from tests.engine.processes.graphs.programs.tasks import add, generic_add
 
 @graph
 def arithmetic_expression(value: int = 4) -> int:
-    """Compute a task argument inline."""
+    """Compute a task argument with an expression."""
     return add(x=value + 1, y=2)
 
 
@@ -39,13 +39,13 @@ def generic_expression(value: int) -> int:
 
 @graph
 def member_expression(value: int) -> int:
-    """Keep arithmetic and nested member calls around a task in one inline step."""
+    """Keep arithmetic and nested member calls around a task in one expression step."""
     return add(x=(add(x=value, y=1) + 1).bit_count().bit_length(), y=value.bit_count())
 
 
 @graph
 def encode_integer(value: int) -> int:
-    """Use positional and keyword arguments in an inline member call."""
+    """Use positional and keyword arguments in a member call."""
     _encoded = value.to_bytes(2, byteorder='little', signed=True)
     return value
 
@@ -65,7 +65,7 @@ def integer_ratio(value: int) -> int:
 
 @graph
 def integer_from_bytes(value: int) -> int:
-    """Recapture bytes from another inline step and use a byte literal."""
+    """Recapture bytes from another expression step and use a byte literal."""
     encoded = value.to_bytes()
     return add(x=int.from_bytes(encoded), y=int.from_bytes(b'\x02'))
 
@@ -126,15 +126,15 @@ def invalid_operand(value: str) -> int:
     return add(x=value + 1, y=2)
 
 
-# rejected at lowering: formatting has no inline operation yet.
+# rejected at lowering: formatting has no expression operation yet.
 @graph
 def fstring_argument(value: int) -> int:
-    """Format a string inline; every value needs a producing task."""
+    """Format a string in a graph expression."""
     return add(x=value, y=f'{value}')
 
 
 # rejected at lowering: literals must be finite JSON.
 @graph
 def nonfinite_literal(value: int) -> int:
-    """Inline call literals must be finite; compute non-finite values in tasks instead."""
+    """Numeric literals in graph expressions must be finite; compute non-finite values in tasks instead."""
     return add(x=1e999, y=value)

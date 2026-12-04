@@ -175,7 +175,7 @@ class BooleanOperation:
 class Conditional:
     """Select one of two pure branches on a strict boolean condition.
 
-    Only the taken branch evaluates, so short-circuited inline failures never run.
+    Only the taken branch evaluates, so errors in the untaken expression are not raised.
     """
 
     condition: ValueExpr
@@ -183,7 +183,7 @@ class Conditional:
     orelse: ValueExpr
 
 
-class InlineType(str, Enum):
+class MemberReceiverType(str, Enum):
     """Builtin receiver types recognized by the member registry."""
 
     INT = 'int'
@@ -236,7 +236,7 @@ class FormatValue:
 class MemberCall:
     """Call a registered builtin member during expression evaluation."""
 
-    receiver_type: InlineType
+    receiver_type: MemberReceiverType
     member: str
     receiver: ValueExpr | None
     arguments: Mapping[str, ValueExpr] = field(default_factory=dict)
@@ -354,7 +354,7 @@ _STR_MEMBERS: dict[str, _MemberSpec] = {
         result_type=bool,
         parameter_types={'prefix': str},
         # `str.startswith` exposes no inspectable signature and also accepts `start`/`end`;
-        # the inline contract is exactly one positional `prefix` with no keywords.
+        # the graph expression contract is exactly one positional `prefix` with no keywords.
         explicit_signature=inspect.Signature(
             (
                 inspect.Parameter('self', inspect.Parameter.POSITIONAL_ONLY),
@@ -363,27 +363,32 @@ _STR_MEMBERS: dict[str, _MemberSpec] = {
         ),
     ),
 }
-_MEMBERS: dict[tuple[InlineType, str], _MemberSpec] = {
-    **{(InlineType.INT, name): spec for name, spec in _INT_MEMBERS.items()},
-    **{(InlineType.STR, name): spec for name, spec in _STR_MEMBERS.items()},
-    (InlineType.DICT, 'items'): _MemberSpec(
+_MEMBERS: dict[tuple[MemberReceiverType, str], _MemberSpec] = {
+    **{(MemberReceiverType.INT, name): spec for name, spec in _INT_MEMBERS.items()},
+    **{(MemberReceiverType.STR, name): spec for name, spec in _STR_MEMBERS.items()},
+    (MemberReceiverType.DICT, 'items'): _MemberSpec(
         implementation=snapshot_mapping_items, result_type=mapping_items_type, aliases_receiver=True
     ),
 }
-_NATIVE_TYPES = {InlineType.INT: int, InlineType.STR: str, InlineType.LIST: list, InlineType.DICT: dict}
+_NATIVE_TYPES = {
+    MemberReceiverType.INT: int,
+    MemberReceiverType.STR: str,
+    MemberReceiverType.LIST: list,
+    MemberReceiverType.DICT: dict,
+}
 _NODE_TYPES = {int: Int, float: Float, str: Str, bool: Bool}
 _SCALAR_TYPES: dict[type, type] = {node: native for native, node in _NODE_TYPES.items()}
 _T = t.TypeVar('_T')
 
 
-def member_receiver_type(value_type: ValueType) -> InlineType:
+def member_receiver_type(value_type: ValueType) -> MemberReceiverType:
     """Select a builtin interface from a receiver's declared type."""
     if isinstance(value_type, LeafType) and value_type.types:
         for receiver, kinds in (
-            (InlineType.INT, (int, Int)),
-            (InlineType.STR, (str, Str)),
-            (InlineType.LIST, (list,)),
-            (InlineType.DICT, (dict, Dict)),
+            (MemberReceiverType.INT, (int, Int)),
+            (MemberReceiverType.STR, (str, Str)),
+            (MemberReceiverType.LIST, (list,)),
+            (MemberReceiverType.DICT, (dict, Dict)),
         ):
             if all(kind in kinds for kind in value_type.types):
                 return receiver
@@ -391,13 +396,13 @@ def member_receiver_type(value_type: ValueType) -> InlineType:
     raise GraphTypeCheckError(msg)
 
 
-def _member_spec(receiver_type: InlineType, member: str) -> _MemberSpec:
+def _member_spec(receiver_type: MemberReceiverType, member: str) -> _MemberSpec:
     if (spec := _MEMBERS.get((receiver_type, member))) is not None:
-        if receiver_type is InlineType.INT and member == 'is_integer' and not hasattr(int, 'is_integer'):
+        if receiver_type is MemberReceiverType.INT and member == 'is_integer' and not hasattr(int, 'is_integer'):
             msg = 'member `int.is_integer` requires Python 3.12 or later.'
             raise GraphTypeCheckError(msg)
         return spec
-    if receiver_type is InlineType.INT and member == 'is_integer':
+    if receiver_type is MemberReceiverType.INT and member == 'is_integer':
         msg = 'member `int.is_integer` requires Python 3.12 or later.'
     else:
         msg = f'member `{receiver_type.value}.{member}` is not supported.'
@@ -405,12 +410,12 @@ def _member_spec(receiver_type: InlineType, member: str) -> _MemberSpec:
 
 
 def bind_member_arguments(
-    receiver_type: InlineType, member: str, args: Sequence[_T], kwargs: Mapping[str, _T], *, has_receiver: bool
+    receiver_type: MemberReceiverType, member: str, args: Sequence[_T], kwargs: Mapping[str, _T], *, has_receiver: bool
 ) -> dict[str, _T]:
     """Bind positional and keyword syntax to the builtin's parameter names."""
     spec = _member_spec(receiver_type, member)
     if not has_receiver and not spec.on_type:
-        if receiver_type is InlineType.INT:
+        if receiver_type is MemberReceiverType.INT:
             msg = f'member `int.{member}` requires an integer instance.'
         else:
             msg = f'member `{receiver_type.value}.{member}` requires a {receiver_type.value} instance.'
@@ -427,7 +432,9 @@ def bind_member_arguments(
     return t.cast('dict[str, _T]', bound.arguments)
 
 
-def check_member_argument_types(receiver_type: InlineType, member: str, arguments: Mapping[str, ValueType]) -> None:
+def check_member_argument_types(
+    receiver_type: MemberReceiverType, member: str, arguments: Mapping[str, ValueType]
+) -> None:
     """Check bound argument types against the member's declared parameter types."""
     spec = _member_spec(receiver_type, member)
     for name, value_type in arguments.items():
@@ -743,7 +750,7 @@ def infer_expression(expression: ValueExpr, scope: NamespaceType) -> LeafType:
         check_format_type(expression.spec, infer_expression(expression.operand, scope))
         return expression.value_type
     if isinstance(expression, MemberAccess):
-        if member_receiver_type(infer_expression(expression.receiver, scope)) is not InlineType.INT:
+        if member_receiver_type(infer_expression(expression.receiver, scope)) is not MemberReceiverType.INT:
             msg = 'integer properties in graph expressions require an int receiver.'
             raise GraphTypeCheckError(msg)
         return expression.value_type
@@ -899,7 +906,7 @@ def load_expression(data: object) -> ValueExpr:
             )
         if data.get('kind') == 'member_call' and 'receiver' in data:
             try:
-                receiver_type = InlineType(data.get('receiver_type'))
+                receiver_type = MemberReceiverType(data.get('receiver_type'))
             except ValueError as exception:
                 msg = 'unsupported member receiver type.'
                 raise GraphTypeCheckError(msg) from exception

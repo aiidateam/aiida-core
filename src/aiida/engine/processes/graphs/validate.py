@@ -93,7 +93,7 @@ def _validate_graph_input(graph: GraphIR, boundary: PortNamespace, edge: Depende
     if isinstance(task, ExprStep):
         source = declaration_at(graph.input_declaration, name, use_input_defaults=True)
         assert source is not None
-        _check_value_types(source, _inline_input(task, path), f'graph input `{name}`', across_boundary=True)
+        _check_value_types(source, _expression_input(task, path), f'graph input `{name}`', across_boundary=True)
         return
     ports = _input_ports_at(task, path)
     declarations = input_declarations_at(task, path)
@@ -126,7 +126,7 @@ def _validate_edge(graph: GraphIR, edge: Dependency) -> None:
     _validate_binding_edge(source, target, edge.source_port, edge.target_port)
 
 
-def _inline_input(step: ExprStep, path: str) -> ValueType:
+def _expression_input(step: ExprStep, path: str) -> ValueType:
     if not path or (value_type := value_type_at(step.input_type, path)) is None:
         msg = f'dependency refers to unknown input `{step.name}.{path}`.'
         raise GraphTypeCheckError(msg)
@@ -151,7 +151,7 @@ def _validate_binding_edge(source: GraphStep, target: GraphStep, source_path: st
         return
     declarations: tuple[PortDeclaration | ValueType, ...]
     if isinstance(target, ExprStep):
-        declarations = (_inline_input(target, target_path),)
+        declarations = (_expression_input(target, target_path),)
     elif isinstance(target, ProcessCall):
         declarations = tuple(_declaration_from_port(port) for port in _input_ports_at(target, target_path))
     else:

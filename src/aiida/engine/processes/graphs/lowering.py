@@ -44,10 +44,10 @@ from aiida.engine.processes.graphs.expressions import (
     Comprehension,
     Conditional,
     FormatValue,
-    InlineType,
     Literal,
     MemberAccess,
     MemberCall,
+    MemberReceiverType,
     NotOperation,
     Reference,
     Scalar,
@@ -292,7 +292,7 @@ class _ExpressionInputs:
     def step_name(self, state: _LoweringState) -> str:
         """Reserve the step name before creating its dependencies."""
         if self.instance is None:
-            self.instance = _claim_name(state, 'inline')
+            self.instance = _claim_name(state, 'expression')
         return self.instance
 
     def read(self, state: _LoweringState, value: Literal | _Reference | _Operand) -> _Operand:
@@ -1966,7 +1966,7 @@ def _lower_member_call(
     except GraphTypeCheckError as exception:
         _reject(state, node=target, reason=str(exception))
     try:
-        receiver_type = InlineType.INT if receiver is None else member_receiver_type(receiver.value_type)
+        receiver_type = MemberReceiverType.INT if receiver is None else member_receiver_type(receiver.value_type)
     except GraphTypeCheckError as exception:
         _reject(state, node=target, reason=str(exception))
     member = target.attr
@@ -2230,7 +2230,7 @@ def _select_field(
                     return _application(operation, (inputs.read(state, value),))
                 if attr in INT_PROPERTIES:
                     receiver = inputs.read(state, value)
-                    if member_receiver_type(receiver.value_type) is not InlineType.INT:
+                    if member_receiver_type(receiver.value_type) is not MemberReceiverType.INT:
                         msg = 'integer properties in graph expressions require an int receiver.'
                         raise GraphTypeCheckError(msg)
                     member = MemberAccess(member=attr, receiver=receiver.expression)

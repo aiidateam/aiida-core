@@ -22,31 +22,31 @@ from tests.engine.processes.graphs.programs.tasks import add, is_positive
 
 @task
 def consume_logic(value: bool) -> bool:
-    """Forward an inline boolean through a stored node."""
+    """Store a boolean expression's result."""
     return value
 
 
 @task
 def consume_number(value: int) -> int:
-    """Forward an inline integer through a stored node."""
+    """Store an integer expression's result."""
     return value
 
 
 @task
 def consume_ratio(value: float) -> float:
-    """Forward an inline float through a stored node."""
+    """Store a floating-point expression's result."""
     return value
 
 
 @graph
 def logic_not(flag: bool) -> bool:
-    """Negate a boolean wire inline."""
+    """Negate a boolean input."""
     return consume_logic(value=not flag)
 
 
 @graph
 def logic_not_comparison(value: int) -> bool:
-    """Negate an inline comparison without a task predicate."""
+    """Negate a comparison without a task predicate."""
     return consume_logic(value=not (value > 0))
 
 

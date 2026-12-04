@@ -8,12 +8,12 @@
 ###########################################################################
 """Scalar operator and comparison declarations shared by the graph behavior suites.
 
-Covers eager inline ``+,-,*,//,%,/`` on finite numerics, ``+`` between strings,
+Covers eager evaluation of ``+,-,*,//,%,/`` on finite numerics, ``+`` between strings,
 ``bool + int`` in either order (never ``bool + bool``), unary ``+,-`` on finite
 ``int``/``float``, integer-only ``**``, ``&``, ``|``, ``^``, ``<<``, ``>>``, numeric
 ordering and equality, boolean equality, string equality, and ``is``/``is not``
-against ``None``. Every graph feeds its inline result into a task so the graph
-returns a stored node; inline results never cross the boundary directly. The
+against ``None``. Every graph feeds its expression result into a task so the graph
+returns a stored node; expression results never cross the boundary directly. The
 remaining declarations are rejected at build time: general ``bool`` arithmetic,
 mismatched operand categories, matrix multiplication, chained comparisons,
 short-circuit ``and``/``or``, and non-``None`` identity tests.
@@ -25,25 +25,25 @@ from tests.engine.processes.graphs.programs.tasks import add
 
 @task
 def consume_int(value: int) -> int:
-    """Forward an inline integer through a stored node."""
+    """Store an integer expression's result."""
     return value
 
 
 @task
 def consume_float(value: float) -> float:
-    """Forward an inline float through a stored node."""
+    """Store a floating-point expression's result."""
     return value
 
 
 @task
 def consume_bool(flag: bool) -> bool:
-    """Forward an inline boolean through a stored node."""
+    """Store a boolean expression's result."""
     return flag
 
 
 @task
 def consume_str(label: str) -> str:
-    """Forward an inline string through a stored node."""
+    """Store a string expression's result."""
     return label
 
 
@@ -55,7 +55,7 @@ def is_ready(label: str) -> bool:
 
 @task
 def flag_ready(flag: bool) -> bool:
-    """Forward an inline boolean decision."""
+    """Store the result of a boolean expression."""
     return flag
 
 
@@ -85,13 +85,13 @@ def floor_mod(value: int) -> int:
 
 @graph
 def true_divide(value: int) -> float:
-    """Divide integers inline; the result is always a float."""
+    """Divide integers; the result is always a float."""
     return consume_float(value=value / 2)
 
 
 @graph
 def string_concat(first: str, second: str) -> str:
-    """Concatenate two string wires inline."""
+    """Concatenate two strings."""
     return consume_str(label=first + second)
 
 
@@ -104,7 +104,7 @@ def bool_int_add(flag: bool, count: int) -> int:
 
 @graph
 def task_operand(value: int) -> int:
-    """Use a task result as an inline operand without speculative execution."""
+    """Use a task result as an operand without speculative execution."""
     return add(x=add(x=value, y=1) + 1, y=2)
 
 
@@ -152,13 +152,13 @@ def numeric_inequality(value: float) -> bool:
 
 @graph
 def bool_equality(first: bool, second: bool) -> bool:
-    """Test boolean equality inline."""
+    """Compare two booleans for equality."""
     return consume_bool(flag=first == second)
 
 
 @graph
 def string_equality(first: str, second: str) -> bool:
-    """Test string equality inline."""
+    """Compare two strings for equality."""
     return consume_bool(flag=first == second)
 
 
@@ -176,7 +176,7 @@ def is_not_none_check(value: int | None) -> bool:
 
 @graph
 def branch_on_comparison(value: int) -> int:
-    """Branch on an inline numeric comparison."""
+    """Branch on a numeric comparison."""
     if value > 0:
         chosen = add(x=value, y=1)
     else:
@@ -246,7 +246,7 @@ def int_bool_compare(value: int, flag: bool) -> bool:
 
 @graph
 def matrix_multiply(value: int) -> int:
-    """Reject matrix multiplication without an inline contract."""
+    """Try the unsupported matrix multiplication operator."""
     return add(x=value @ 2, y=0)  # type: ignore[operator]
 
 

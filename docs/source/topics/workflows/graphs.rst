@@ -42,7 +42,7 @@ For workflows that pass data from step to step, graphs have these advantages ove
 Graph language
 --------------
 
-AiiDA reads the source of a ``@graph`` function and builds an intermediate representation from it: a JSON-serializable graph of process calls, inline computations, and the dependencies between them.
+AiiDA reads the source of a ``@graph`` function and builds an intermediate representation from it: a JSON-serializable graph of process calls, expressions, and the dependencies between them.
 The engine executes this intermediate representation.
 
 .. important::
@@ -55,12 +55,12 @@ The graph body supports:
 * ``name = task(...)`` assignments, with keyword or positional arguments; positional arguments follow the declared input order. Calling another graph works the same way.
 * Graph inputs and names bound on an earlier line, such as ``product`` in ``add(x=product, y=z)``, as arguments.
 * Literal numbers, strings, booleans, and ``None`` as arguments, such as ``y=1``.
-* Inline ``+``, ``-``, and ``*`` on non-nullable integers and finite floats, including declared task or subgraph results.
-* Inline integer methods: ``as_integer_ratio()``, ``bit_count()``, ``bit_length()``, ``conjugate()``, and ``to_bytes(length=1, byteorder='big', signed=False)``.
+* Arithmetic expressions using ``+``, ``-``, and ``*`` on non-nullable integers and finite floats, including declared task or subgraph results.
+* Integer methods: ``as_integer_ratio()``, ``bit_count()``, ``bit_length()``, ``conjugate()``, and ``to_bytes(length=1, byteorder='big', signed=False)``.
   The ``is_integer()`` method is available on Python 3.12 and later.
   The ``real``, ``imag``, ``numerator``, and ``denominator`` properties are also available.
   Use ``int.from_bytes(data, byteorder='big', signed=False)`` to decode a ``bytes`` value, including a bytes literal or the result of ``to_bytes()``.
-  Unlike Python's full interface, inline calls do not accept arbitrary objects implementing conversion protocols.
+  Unlike Python's full interface, these methods do not accept arbitrary objects implementing conversion protocols.
   The tuple from ``as_integer_ratio()`` is a native value; graph syntax does not yet support indexing or unpacking it.
   For example, ``add(x=(value + 1).bit_count(), y=0)`` computes the task argument without launching a child process for the method call.
   Value-dependent errors, such as an integer not fitting in the requested byte length, are reported at runtime.
@@ -73,13 +73,13 @@ The graph body supports:
 * ``**bundle`` to spread a namespace-typed name across the ports of a call, see :ref:`topics:workflows:graphs:spreading`.
 * A docstring as the first statement.
 
-A call with a result can be used in an assignment, a return, an inline arithmetic expression, or as an argument to another declared call.
+A call with a result can be used in an assignment, a return, an arithmetic expression, or as an argument to another declared call.
 A call without a result must still be assigned to a name.
 Each name is bound once; only ``if`` arms and ``while`` bodies rebind names bound before them.
 
-For example, ``return add(x=1 + add(x=x, y=2) * 3, y=0)`` schedules two task calls, with one inline computation between them.
-The computation produces a Python value inside the graph runner, not a child process or a new data node.
-A plain inline result can feed a task, but it cannot be returned as a graph output: the graph can only return existing nodes.
+For example, ``return add(x=1 + add(x=x, y=2) * 3, y=0)`` schedules two task calls and evaluates the arithmetic expression between them.
+The graph runner evaluates the expression without launching a child process or creating a data node.
+A Python value produced by an expression can feed a task, but it cannot be returned as a graph output: the graph can only return existing nodes.
 See :ref:`reference:graph_python` for the supported Python expressions and their operand types.
 Unsupported syntax raises a ``GraphLanguageError`` naming its source line when the intermediate representation is built.
 

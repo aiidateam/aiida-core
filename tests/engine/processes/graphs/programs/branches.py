@@ -70,8 +70,8 @@ def computed_choice(value: int) -> int:
 
 
 @graph
-def inline_condition(value: int) -> int:
-    """Branch on an inline predicate call, bound like the explicit form."""
+def direct_condition(value: int) -> int:
+    """Branch on a direct predicate call, bound like the explicit form."""
     if is_positive(value=value):
         selected_branch = add(x=value, y=1)
     else:
@@ -246,7 +246,7 @@ def boolean_condition(value: int, flag: bool) -> int:
 # rejected at lowering: conditions are calls or names.
 @graph
 def compare_condition(value: int) -> int:
-    """Compare inline; conditions are calls or names."""
+    """Compare values directly in a branch condition."""
     if value > 0:
         chosen = add(x=value, y=1)
     else:
@@ -256,8 +256,8 @@ def compare_condition(value: int) -> int:
 
 # rejected at lowering: branch explicitly instead.
 @graph
-def inline_conditional(value: int, flag: bool) -> int:
-    """Select inline; branch explicitly instead."""
+def conditional_expression(value: int, flag: bool) -> int:
+    """Try conditional task calls in a Python expression."""
     return add(x=value, y=1) if flag else add(x=value, y=2)
 
 

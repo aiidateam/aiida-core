@@ -839,7 +839,7 @@ class LoopControl(GraphStep):
 
 @dataclass(frozen=True, kw_only=True)
 class ExprStep(GraphStep):
-    """A pure expression evaluated inline by the scheduler, never as a child process."""
+    """An expression the scheduler evaluates without launching a child process."""
 
     KIND: t.ClassVar[_StepKind] = 'expression'
     expression: ValueExpr

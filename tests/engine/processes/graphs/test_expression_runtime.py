@@ -6,7 +6,7 @@
 # For further information on the license, see the LICENSE.txt file        #
 # For further information please visit http://www.aiida.net               #
 ###########################################################################
-"""Runtime contracts for inline expression steps."""
+"""Runtime contracts for graph expression steps."""
 
 import json
 
@@ -19,9 +19,9 @@ from aiida.engine.launch import run_get_node
 from aiida.engine.processes.graphs.expressions import (
     BinaryOperation,
     BinaryOperator,
-    InlineType,
     Literal,
     MemberCall,
+    MemberReceiverType,
     Reference,
     load_expression,
 )
@@ -100,11 +100,11 @@ def test_lower_and_evaluate_nested_expressions(
 ) -> None:
     """Materialize process calls once and keep nested Python operations in the same tree."""
     template = declaration.build()
-    inline = [step for step in template.steps if isinstance(step, ExprStep)]
-    assert len(inline) == evaluations
-    assert all(isinstance(step.expression, BinaryOperation) for step in inline)
+    evaluation = [step for step in template.steps if isinstance(step, ExprStep)]
+    assert len(evaluation) == evaluations
+    assert all(isinstance(step.expression, BinaryOperation) for step in evaluation)
     if declaration is expressions.mixed_expression:
-        assert isinstance(inline[0].expression.right, BinaryOperation)
+        assert isinstance(evaluation[0].expression.right, BinaryOperation)
     assert GraphIR.from_dict(json.loads(json.dumps(template.to_dict()))) == template
     given = {} if declaration is expressions.arithmetic_expression else {'value': 4}
     outputs, node = run_get_node(declaration, **given)
@@ -115,13 +115,13 @@ def test_lower_and_evaluate_nested_expressions(
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_lower_and_evaluate_builtin_members() -> None:
-    """A method chain stays inline even when its receiver depends on a task."""
+    """A method chain needs no additional task even when its receiver depends on a task."""
     template = expressions.member_expression.build()
-    inline = [step for step in template.steps if isinstance(step, ExprStep)]
-    assert len(inline) == 2
-    outer = inline[0].expression
+    evaluation = [step for step in template.steps if isinstance(step, ExprStep)]
+    assert len(evaluation) == 2
+    outer = evaluation[0].expression
     assert isinstance(outer, MemberCall)
-    assert outer.receiver_type is InlineType.INT
+    assert outer.receiver_type is MemberReceiverType.INT
     assert outer.member == 'bit_length'
     assert isinstance(outer.receiver, MemberCall)
     assert outer.receiver.member == 'bit_count'
@@ -129,7 +129,7 @@ def test_lower_and_evaluate_builtin_members() -> None:
     assert outer.receiver.receiver.left == Reference(path='operand_0')
     producer = template.steps[0]
     assert isinstance(producer, ProcessTask)
-    assert Dependency(producer.name, inline[0].name, 'result', 'operand_0') in template.dependencies
+    assert Dependency(producer.name, evaluation[0].name, 'result', 'operand_0') in template.dependencies
     assert GraphIR.from_dict(json.loads(json.dumps(template.to_dict()))) == template
 
     outputs, node = run_get_node(expressions.member_expression, value=5)
@@ -142,17 +142,17 @@ def test_lower_and_evaluate_builtin_members() -> None:
 def test_member_argument_binding(value: int) -> None:
     """Positional and keyword syntax bind to the same parameter mapping used by the runner."""
     template = expressions.encode_integer.build()
-    inline = template.steps[0]
-    assert isinstance(inline, ExprStep)
-    assert isinstance(inline.expression, MemberCall)
-    assert inline.expression.arguments == {
+    evaluation = template.steps[0]
+    assert isinstance(evaluation, ExprStep)
+    assert isinstance(evaluation.expression, MemberCall)
+    assert evaluation.expression.arguments == {
         'length': Literal(value=2),
         'byteorder': Literal(value='little'),
         'signed': Literal(value=True),
     }
     state = GraphRun(GraphIR.from_dict(template.to_dict()), given={'value': value})
     assert not state.step().starts
-    assert state.passed[inline.name]['result'] == value.to_bytes(2, 'little', signed=True)
+    assert state.passed[evaluation.name]['result'] == value.to_bytes(2, 'little', signed=True)
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -176,7 +176,7 @@ def test_integer_ratio_retains_tuple_in_checkpoint() -> None:
     payload = CheckpointPayload({'run': state.to_dict()})
     saved = _checkpoint_pickle.loads_unsafe(_checkpoint_pickle.dumps(payload))['run']
     restored = GraphRun.from_dict(template, state.given, saved)
-    assert restored.passed == {'inline': {'result': (-5, 1)}}
+    assert restored.passed == {'expression': {'result': (-5, 1)}}
 
 
 def test_is_integer_follows_python_version() -> None:
@@ -188,7 +188,7 @@ def test_is_integer_follows_python_version() -> None:
     template = GraphIR.from_dict(expressions.integer_is_integer.build().to_dict())
     state = GraphRun(template, given={'value': 5})
     assert not state.step().starts
-    assert state.passed['inline']['result'] is True
+    assert state.passed['expression']['result'] is True
 
 
 def test_member_reports_value_dependent_failure() -> None:
@@ -238,7 +238,7 @@ def test_member_load_rejects_mistyped_argument() -> None:
 
 
 def test_evaluation_checks_finite_results() -> None:
-    """A finite input can still overflow during inline evaluation."""
+    """A finite input can still overflow during expression evaluation."""
     step = ExprStep(
         name='product',
         expression=BinaryOperation(
@@ -330,7 +330,7 @@ def test_expression_result_type_checks_wiring(value: str | bytes) -> None:
 
 
 def _native_chain(target_type: type) -> GraphIR:
-    """Wire a bytes literal into a second inline step through a native input."""
+    """Wire a bytes literal into a second expression step through a native input."""
     return GraphIR(
         steps=(
             ExprStep(name='literal', expression=Literal(value=b'abc')),
@@ -368,7 +368,7 @@ def test_expression_edge_checks_native_types() -> None:
 
 @pytest.mark.parametrize('value', [5, b'abc'])
 def test_plain_expression_cannot_be_graph_output(value: int | bytes) -> None:
-    """A graph can return an existing node but cannot create one from an inline result."""
+    """A graph can return an existing node but cannot create one from an expression result."""
     with pytest.raises(GraphTypeCheckError, match='cannot return a plain Python value'):
         GraphIR(
             steps=(ExprStep(name='five', expression=Literal(value=value)),),
@@ -377,7 +377,7 @@ def test_plain_expression_cannot_be_graph_output(value: int | bytes) -> None:
         )
 
 
-def test_inline_distinguishes_none_from_absence() -> None:
+def test_expression_distinguishes_none_from_absence() -> None:
     """A nullable type admits explicit None, not an absent input."""
     nullable = LeafType(types=(type(None),))
     alias = ExprStep(
@@ -397,8 +397,8 @@ def test_inline_distinguishes_none_from_absence() -> None:
         GraphRun(template, given={}).step()
 
 
-def test_omittable_input_cannot_feed_inline_evaluation() -> None:
-    """Presence is checked on the incoming port, not on the inline type."""
+def test_omittable_input_cannot_feed_an_expression() -> None:
+    """Presence is checked on the incoming port, not on the expression type."""
     template = _alias_graph()
     with pytest.raises(GraphTypeCheckError, match='may supply no value to an expression input'):
         GraphIR(
@@ -412,7 +412,7 @@ def test_omittable_input_cannot_feed_inline_evaluation() -> None:
 
 
 def test_field_default_does_not_fill_omitted_namespace() -> None:
-    """An absent parent namespace does not make its defaulted field available inline."""
+    """An absent parent namespace does not make its defaulted field available to an expression."""
     alias = ExprStep(
         name='alias',
         expression=Reference(path='value'),
@@ -431,7 +431,7 @@ def test_field_default_does_not_fill_omitted_namespace() -> None:
 
 
 def test_expression_evaluation_wiring() -> None:
-    """An alias evaluates inline and wires its value into the consumer."""
+    """An expression computes an argument for the consumer."""
     template = _alias_graph()
     state = GraphRun(template, given={'x': 2})
     step = state.step()
@@ -455,7 +455,7 @@ def test_expression_checkpoint_restoration_without_reexecution() -> None:
 @pytest.mark.usefixtures('aiida_profile_clean')
 @pytest.mark.parametrize('source', ['literal', 'input'])
 def test_expression_no_child_dispatch(source: str) -> None:
-    """An expression runs inline: only the consuming task dispatches a child."""
+    """Evaluating an expression does not dispatch a child; only the consuming task does."""
     template, given = (_literal_graph(), {}) if source == 'literal' else (_alias_graph(), {'x': 5})
     launch = GraphProcess._launch_inputs(template, given)
     outputs, node = run_get_node(GraphProcess, **launch)

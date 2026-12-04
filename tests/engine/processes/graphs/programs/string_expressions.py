@@ -8,11 +8,11 @@
 ###########################################################################
 """String declarations shared by the graph behavior suites.
 
-Covers the registered inline string methods ``str.lower()`` and
+Covers the supported string methods ``str.lower()`` and
 ``str.startswith(prefix)``: the ``check_label`` graph is the design-target example from
 ``docs/source/reference/graph_python.rst``, with ``check_prefix`` exercising the
 single positional ``prefix`` form. ``lower_wire`` and
-``startswith_wire`` expose the same inline steps over a graph input so scheduling and
+``startswith_wire`` expose the same expression steps over a graph input so scheduling and
 checkpoint tests can hold the native result live without dispatching a producer task.
 The remaining declarations are rejected at build time: an unregistered member, extra or
 missing arguments, a non-string or nullable receiver, and a mistyped ``prefix``.
@@ -24,7 +24,7 @@ from tests.engine.processes.graphs.programs.tasks import add
 
 @task
 def read_label() -> str:
-    """Return a mixed-case label for inline normalization."""
+    """Return a mixed-case label to normalize in a graph expression."""
     return 'Ready'
 
 
@@ -36,31 +36,31 @@ def is_ready(label: str) -> bool:
 
 @task
 def flag_ready(flag: bool) -> bool:
-    """Forward an inline boolean decision."""
+    """Store the result of a boolean expression."""
     return flag
 
 
 @graph
 def check_label() -> bool:
-    """Normalize a produced label inline before deciding readiness."""
+    """Normalize a produced label before deciding readiness."""
     return is_ready(label=read_label().lower())
 
 
 @graph
 def check_prefix() -> bool:
-    """Test a produced label against a positional prefix inline."""
+    """Test a produced label against a positional prefix."""
     return flag_ready(flag=read_label().startswith('Re'))
 
 
 @graph
 def lower_wire(value: str) -> bool:
-    """Normalize a graph input inline so checkpoints can hold the native result."""
+    """Normalize a graph input so checkpoints can hold the native result."""
     return is_ready(label=value.lower())
 
 
 @graph
 def startswith_wire(value: str) -> bool:
-    """Test a graph input against a literal prefix inline."""
+    """Test a graph input against a literal prefix."""
     return flag_ready(flag=value.startswith('Re'))
 
 
@@ -96,7 +96,7 @@ def startswith_missing_prefix() -> bool:
 
 @graph
 def startswith_keyword_prefix() -> bool:
-    """Reject a keyword ``prefix``: the inline contract takes exactly one positional prefix."""
+    """Reject a keyword ``prefix``: the graph expression contract takes exactly one positional prefix."""
     return flag_ready(flag=read_label().startswith(prefix='Re'))
 
 

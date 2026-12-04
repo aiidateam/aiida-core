@@ -238,7 +238,7 @@ def test_defaulted_none_falls_back_to_default() -> None:
         pytest.param(branches.early_return, 'only calls, branches, and loops belong here', id='early-return'),
         pytest.param(branches.match_statement, 'end the graph with a return', id='match'),
         pytest.param(branches.boolean_condition, 'require non-nullable bool', id='boolop'),
-        pytest.param(branches.inline_conditional, 'deferred.*speculatively', id='ifexp'),
+        pytest.param(branches.conditional_expression, 'deferred.*speculatively', id='ifexp'),
         pytest.param(branches.walrus_condition, 'on its own line', id='walrus'),
     ],
 )
@@ -305,13 +305,13 @@ def test_call_namespace_arms_build() -> None:
     assert GraphIR.from_dict(spec.to_dict()).to_dict() == spec.to_dict()
 
 
-def test_inline_condition_matches_bound_form() -> None:
-    """An inline predicate call lowers like its explicit assignment form."""
-    inline = branches.inline_condition.build().to_dict()
+def test_direct_condition_matches_bound_form() -> None:
+    """An evaluation predicate call lowers like its explicit assignment form."""
+    evaluation = branches.direct_condition.build().to_dict()
     bound = branches.computed_choice.build().to_dict()
-    inline.pop('identifier')
+    evaluation.pop('identifier')
     bound.pop('identifier')
-    assert inline == bound
+    assert evaluation == bound
 
 
 @pytest.mark.parametrize(
@@ -676,12 +676,12 @@ def test_task_registration_rejects_nested_dynamic_output_namespace() -> None:
         task(NestedDynamicOutputsWorkChain)
 
 
-def test_graph_body_rejects_inline_class_definition() -> None:
-    """Inline process class definitions are rejected with module-scope guidance."""
-    from tests.engine.processes.graphs.programs import inline_definitions
+def test_graph_body_rejects_local_class_definition() -> None:
+    """Local process class definitions are rejected with module-scope guidance."""
+    from tests.engine.processes.graphs.programs import local_definitions
 
     with pytest.raises(GraphLanguageError, match='define process classes at module scope'):
-        inline_definitions.inline_class.build()
+        local_definitions.local_class.build()
 
 
 def test_task_registration_rejects_local_function() -> None:

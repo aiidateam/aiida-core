@@ -207,6 +207,24 @@ def mismatched_implicit_else(flag: bool, values: list[int]) -> int:
 
 
 @graph
+def mismatched_loop(flag: bool, value: str) -> int:
+    """A never-entered loop would return the initial string as an integer."""
+    while flag:
+        value = add(x=1, y=0)
+        flag = flag_ready(flag=False)
+    return add(x=value, y=0)
+
+
+@graph
+def mismatched_loop_members(flag: bool, values: list[int]) -> int:
+    """A carried collection must retain its member type after each iteration."""
+    while flag:
+        values = string_collection()
+        flag = flag_ready(flag=False)
+    return add(x=len(values), y=0)
+
+
+@graph
 def select_in_branch(flag: bool, values: orm.DataList[orm.Int], result: orm.Int) -> orm.Int:
     """Select the actual member, rather than forwarding the index node."""
     if flag:

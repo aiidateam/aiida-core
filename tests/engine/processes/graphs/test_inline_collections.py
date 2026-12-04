@@ -105,6 +105,8 @@ def test_task_rejects_invalid_output_members() -> None:
     [
         (inline_collections.mismatched_branch, 'branch.*members.*incompatible'),
         (inline_collections.mismatched_implicit_else, 'branch.*members.*incompatible'),
+        (inline_collections.mismatched_loop, 'loop.*incompatible'),
+        (inline_collections.mismatched_loop_members, 'loop.*members.*incompatible'),
     ],
 )
 def test_control_flow_rejects_incompatible_contracts(declaration: GraphHandle, message: str) -> None:

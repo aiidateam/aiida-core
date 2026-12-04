@@ -197,6 +197,15 @@ def _validate_region(task: GraphStep) -> None:
             'allowing at least one iteration.'
         )
         raise GraphTypeCheckError(msg)
+    if isinstance(task, LoopControl):
+        for name, output in task.output_shape.fields:
+            initial = shape_at(task.body.input_declaration, name, use_input_defaults=True)
+            if initial is None:
+                msg = f'loop `{task.name}` output `{name}` has no initial binding.'
+                raise GraphTypeCheckError(msg)
+            context = f'loop `{task.name}` state `{name}`'
+            _check_value_types(initial, output, context, across_boundary=True, region=True)
+            _check_value_types(output, initial, context, across_boundary=True, region=True)
 
 
 def _validate_outputs(graph: GraphIR) -> None:

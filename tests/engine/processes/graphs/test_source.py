@@ -379,7 +379,7 @@ def test_namespace_alias_arms_build() -> None:
     [
         pytest.param(
             branches.mismatched_type_branches,
-            'branch `branch_1` has incompatible types: `Int` cannot feed `Float`.',
+            'graph output `result` has incompatible types: `Int` or `Float` cannot feed `Float`.',
             id='mismatched-types',
         ),
         pytest.param(
@@ -389,7 +389,7 @@ def test_namespace_alias_arms_build() -> None:
         ),
         pytest.param(
             branches.alias_mismatched,
-            'branch `branch_1` has incompatible types: `Int` cannot feed `Str`.',
+            'graph output `result` has incompatible types: `Int` or `Str` cannot feed `Int`.',
             id='alias-mismatched',
         ),
         pytest.param(
@@ -409,12 +409,6 @@ def test_mismatched_contracts_fail_during_build(declaration: GraphHandle, messag
     with pytest.raises(GraphTypeCheckError) as excinfo:
         declaration.build()
     assert str(excinfo.value) == message
-
-
-def test_mismatched_branch_types_fail_during_build() -> None:
-    """Branches returning incompatible types fail naming the context."""
-    with pytest.raises(GraphTypeCheckError, match='incompatible types'):
-        branches.mismatched_type_branches.build()
 
 
 def test_incompatible_boundary_types_fail_during_build() -> None:

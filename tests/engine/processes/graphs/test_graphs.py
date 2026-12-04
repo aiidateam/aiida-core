@@ -1614,3 +1614,13 @@ def test_generic_task_breaking_narrowed_type_fails_task(declaration: GraphHandle
     assert any(
         report.endswith('step `to_float` returned `Float` for port `result`, expected `Int`') for report in reports
     )
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(('flag', 'expected'), [(True, 3), (False, 'label')])
+def test_branch_joins_different_types(flag: bool, expected: int | str) -> None:
+    spec = _roundtrip(branches.alias_union)
+    inputs = {'value': 3, 'label': 'label', 'flag': flag}
+    outputs, node = run_get_node(GraphProcess, **GraphProcess._launch_inputs(spec, inputs))
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected

@@ -34,15 +34,15 @@ from aiida.engine.processes.graphs.ir import (
     Source,
 )
 from aiida.engine.processes.graphs.lowering import GraphHandle
-from aiida.engine.processes.graphs.process import GraphProcess
-from aiida.engine.processes.graphs.run import GraphRun
-from aiida.engine.processes.graphs.shapes import (
+from aiida.engine.processes.graphs.port_declarations import (
     LeafPortDeclaration,
     LeafType,
     NamespaceType,
     PortNamespaceDeclaration,
     value_type_of,
 )
+from aiida.engine.processes.graphs.process import GraphProcess
+from aiida.engine.processes.graphs.run import GraphRun
 from aiida.engine.processes.persistence import CheckpointPayload
 from tests.engine.processes.graphs.programs import expressions, tasks
 from tests.engine.processes.graphs.programs.mutability import expand
@@ -301,14 +301,6 @@ def test_expression_json_roundtrip() -> None:
         assert isinstance(expressions[0], (Literal, Reference))
 
 
-def test_load_legacy_inline_shape_as_type() -> None:
-    """Old type metadata round-trips without granting the evaluation its own defaults."""
-    template = _alias_graph()
-    stored = template.to_dict()
-    stored['tasks'][0]['input_shape']['fields']['value'].update(required=False, default=2)
-    assert GraphIR.from_dict(stored) == template
-
-
 @pytest.mark.parametrize('value', [float('inf'), float('nan'), [1], {'x': 1}])
 def test_invalid_literal(value: object) -> None:
     """Serialized constants cannot bypass the scalar literal contract."""
@@ -475,12 +467,12 @@ def test_expression_no_child_dispatch(source: str) -> None:
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_expression_can_return_existing_node() -> None:
     """A node alias can cross the graph boundary without creating a new node."""
-    shape = PortNamespaceDeclaration(fields=(('value', LeafPortDeclaration(types=(orm.Int,))),))
+    declaration = PortNamespaceDeclaration(fields=(('value', LeafPortDeclaration(types=(orm.Int,))),))
     template = GraphIR(
-        steps=(ExprStep(name='alias', expression=Reference(path='value'), input_type=value_type_of(shape)),),
+        steps=(ExprStep(name='alias', expression=Reference(path='value'), input_type=value_type_of(declaration)),),
         dependencies=(Dependency(Source.GRAPH_INPUT, 'alias', 'value', 'value'),),
         outputs={'result': Endpoint(task='alias', port='result')},
-        input_declaration=shape,
+        input_declaration=declaration,
         identifier='test:expression-node-alias',
     )
     value = orm.Int(5).store()

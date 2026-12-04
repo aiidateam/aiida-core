@@ -44,9 +44,9 @@ from aiida.engine.processes.graphs.ir import (
     TaskCall,
     _input_ports_at,
     _require_version,
-    input_shapes_at,
+    input_declarations_at,
 )
-from aiida.engine.processes.graphs.shapes import LeafPortDeclaration, LeafType, PortNamespaceDeclaration
+from aiida.engine.processes.graphs.port_declarations import LeafPortDeclaration, LeafType, PortNamespaceDeclaration
 from aiida.engine.processes.ports import PORT_NAMESPACE_SEPARATOR, _runtime_value
 from aiida.orm import EnumData, GraphNode, Node, from_aiida_type, load_node, to_aiida_type
 from aiida.orm.nodes.data.bool import Bool
@@ -89,16 +89,16 @@ def _mistyped_declared_outputs(declared: PortNamespaceDeclaration, node: Node) -
         ).all()
     }
     messages: list[str] = []
-    for name, shape in declared.fields:
+    for name, declaration in declared.fields:
         value: Node | None = produced.get(name)
         if (
             value is None
-            or not isinstance(shape, LeafPortDeclaration)
-            or not shape.types
-            or isinstance(value, shape.types)
+            or not isinstance(declaration, LeafPortDeclaration)
+            or not declaration.types
+            or isinstance(value, declaration.types)
         ):
             continue
-        expected: str = ', '.join(kind.__name__ for kind in shape.types)
+        expected: str = ', '.join(kind.__name__ for kind in declaration.types)
         messages.append(f'returned `{type(value).__name__}` for port `{name}`, expected `{expected}`')
     return messages
 
@@ -176,7 +176,7 @@ class _Start:
 
 def _drops_none(step: GraphStep, path: str) -> bool:
     """Return whether a `None` value leaves an input unwired instead of failing validation."""
-    contracts = _input_ports_at(step, path) if isinstance(step, ProcessCall) else input_shapes_at(step, path)
+    contracts = _input_ports_at(step, path) if isinstance(step, ProcessCall) else input_declarations_at(step, path)
     return bool(contracts) and all(_drops_none_value(contract) for contract in contracts)
 
 

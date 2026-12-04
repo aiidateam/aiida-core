@@ -353,7 +353,7 @@ def alias_namespace_both(value: int, flag: bool) -> ArithmeticPair:
 
 @graph
 def alias_namespace_mixed(value: int, flag: bool) -> ArithmeticPair:
-    """Select between a whole namespace alias and a call producing the same shape."""
+    """Select between a whole namespace alias and a call producing the same declaration."""
     pair = arithmetic_pair(x=value, y=3)
     if flag:
         chosen = pair
@@ -362,7 +362,7 @@ def alias_namespace_mixed(value: int, flag: bool) -> ArithmeticPair:
     return chosen
 
 
-# rejected at lowering: branch outputs must agree on namespace shapes.
+# rejected at lowering: branch outputs must agree on namespace declarations.
 @graph
 def alias_namespace_mismatched(value: int, flag: bool) -> int:
     """Alias a namespace on one arm and a leaf on the other; arms must agree."""
@@ -375,7 +375,7 @@ def alias_namespace_mismatched(value: int, flag: bool) -> int:
     return chosen
 
 
-# rejected at lowering: branch outputs must agree on namespace shapes.
+# rejected at lowering: branch outputs must agree on namespace declarations.
 @graph
 def alias_namespace_call_mismatched(value: int, flag: bool) -> int:
     """Alias a namespace on one arm and call a leaf on the other; arms must agree."""

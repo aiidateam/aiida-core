@@ -27,13 +27,13 @@ from typing_extensions import assert_never
 
 from aiida.common.exceptions import GraphRuntimeError, GraphTypeCheckError
 from aiida.engine.processes.graphs.inputs import _at
+from aiida.engine.processes.graphs.port_declarations import LeafType, NamespaceType, ValueType, value_type_at
 from aiida.engine.processes.graphs.python_operations import (
     execute_operation,
     iteration_rows,
     iteration_types,
     operation_spec,
 )
-from aiida.engine.processes.graphs.shapes import LeafType, NamespaceType, ValueType, value_type_at
 from aiida.orm.nodes.data.bool import Bool
 from aiida.orm.nodes.data.float import Float
 from aiida.orm.nodes.data.int import Int

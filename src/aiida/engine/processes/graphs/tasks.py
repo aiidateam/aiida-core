@@ -30,16 +30,16 @@ from aiida.engine.processes.functions import FunctionProcessBase, P, ProcessFunc
 from aiida.engine.processes.generic.ports import UNSPECIFIED, Port
 from aiida.engine.processes.graphs.inputs import _validate_collection_port
 from aiida.engine.processes.graphs.ir import TaskIR, TypevarPositions
-from aiida.engine.processes.graphs.results import Err, Ok, Result, _error_contract, _error_types, _result_contract
-from aiida.engine.processes.graphs.shapes import (
+from aiida.engine.processes.graphs.port_declarations import (
     LeafPortDeclaration,
     PortDeclaration,
     PortNamespaceDeclaration,
     _expanded_annotation,
     _forward_marker,
     _is_type_var,
-    shape_for_annotation,
+    declaration_for_annotation,
 )
+from aiida.engine.processes.graphs.results import Err, Ok, Result, _error_contract, _error_types, _result_contract
 from aiida.engine.processes.port_model import (
     _as_port_model,
     _field_from_annotation,
@@ -102,10 +102,10 @@ PortDeclarationMapping: t.TypeAlias = Mapping[str, 'type[Data] | tuple[type[Data
 """Names and node types inside dynamic namespaces, nested like the namespaces they fill."""
 
 
-def _declared_shape(
+def _declared_namespace(
     declaration: PortDeclarationMapping | None, *, leaves: bool = False, path: str = ''
 ) -> PortNamespaceDeclaration:
-    """Return the static shape a dynamic-namespace declaration fixes, rejecting non-node types."""
+    """Return the static declaration a dynamic-namespace declaration fixes, rejecting non-node types."""
     fields: list[tuple[str, LeafPortDeclaration | PortNamespaceDeclaration]] = []
     for name, value in (declaration or {}).items():
         location = f'{path}.{name}' if path else name
@@ -113,7 +113,7 @@ def _declared_shape(
             if leaves:
                 msg = f'declared output `{location}` is a namespace; task outputs are leaves with one node type each.'
                 raise GraphTypeCheckError(msg)
-            fields.append((name, _declared_shape(value, path=location)))
+            fields.append((name, _declared_namespace(value, path=location)))
             continue
         # Callers outside type checking pass arbitrary objects, so check every entry at runtime.
         given: tuple[object, ...] = value if isinstance(value, tuple) else (value,)
@@ -475,8 +475,8 @@ class CalcJobTaskHandle:
         self._process_class: type[CalcJob] = process_class
         self._task_spec: TaskIR = TaskIR.from_process(
             process_class,
-            declared_inputs=_declared_shape(inputs),
-            declared_outputs=_declared_shape(outputs, leaves=True),
+            declared_inputs=_declared_namespace(inputs),
+            declared_outputs=_declared_namespace(outputs, leaves=True),
             exit_codes=exit_codes,
             error_enums=error_enums,
         )
@@ -529,8 +529,8 @@ class WorkChainTaskHandle:
         self._process_class: type[WorkChain] = process_class
         self._task_spec: TaskIR = TaskIR.from_process(
             process_class,
-            declared_inputs=_declared_shape(inputs),
-            declared_outputs=_declared_shape(outputs, leaves=True),
+            declared_inputs=_declared_namespace(inputs),
+            declared_outputs=_declared_namespace(outputs, leaves=True),
             exit_codes=exit_codes,
             error_enums=error_enums,
         )
@@ -665,7 +665,7 @@ def _output_elements(annotation: object, name: str) -> tuple[tuple[str, PortDecl
             for key, field in t.get_type_hints(t.cast(type, annotation), include_extras=True).items()
             for element in _output_elements(field, f'{name}.{key}' if name else key)
         )
-    shape = shape_for_annotation(annotation, include_defaults=False)
+    declaration = declaration_for_annotation(annotation, include_defaults=False)
 
     def walk(node: PortDeclaration, path: str) -> t.Iterator[tuple[str, PortDeclaration]]:
         if isinstance(node, LeafPortDeclaration):
@@ -675,7 +675,7 @@ def _output_elements(annotation: object, name: str) -> tuple[tuple[str, PortDecl
             for key, field in node.fields:
                 yield from walk(field, f'{path}.{key}' if path else key)
 
-    return tuple(walk(shape, name))
+    return tuple(walk(declaration, name))
 
 
 def _declare_output_member_validators(spec: ProcessSpec, annotation: object, name: str) -> None:

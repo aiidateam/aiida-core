@@ -32,10 +32,10 @@ __all__ = (
     'LeafPortDeclaration',
     'PortDeclaration',
     'PortNamespaceDeclaration',
-    'dump_shape',
-    'load_shape',
-    'namespace_shape_for',
-    'shape_for_annotation',
+    'declaration_for_annotation',
+    'dump_declaration',
+    'load_declaration',
+    'namespace_declaration_for',
 )
 
 
@@ -90,9 +90,9 @@ class PortNamespaceDeclaration(_PortDeclarationFields):
 
     def select(self, name: str) -> PortDeclaration:
         """Return a declared field's contract, or reject an unknown field."""
-        for field_name, shape in self.fields:
+        for field_name, declaration in self.fields:
             if name == field_name:
-                return shape
+                return declaration
         raise KeyError(name)
 
 
@@ -100,31 +100,33 @@ PortDeclaration: t.TypeAlias = LeafPortDeclaration | PortNamespaceDeclaration
 
 
 @t.overload
-def value_type_of(shape: LeafPortDeclaration) -> LeafType: ...
+def value_type_of(declaration: LeafPortDeclaration) -> LeafType: ...
 
 
 @t.overload
-def value_type_of(shape: PortNamespaceDeclaration) -> NamespaceType: ...
+def value_type_of(declaration: PortNamespaceDeclaration) -> NamespaceType: ...
 
 
-def value_type_of(shape: PortDeclaration) -> ValueType:
+def value_type_of(declaration: PortDeclaration) -> ValueType:
     """Project a boundary declaration onto its value type without its port policies."""
-    if isinstance(shape, LeafPortDeclaration):
+    if isinstance(declaration, LeafPortDeclaration):
         return LeafType(
-            types=shape.types,
-            element=value_type_of(shape.element) if shape.element is not None else None,
+            types=declaration.types,
+            element=value_type_of(declaration.element) if declaration.element is not None else None,
         )
-    return NamespaceType(fields=tuple((name, value_type_of(child)) for name, child in shape.fields))
+    return NamespaceType(fields=tuple((name, value_type_of(child)) for name, child in declaration.fields))
 
 
-def required_shape(value_type: ValueType) -> PortDeclaration:
+def required_declaration(value_type: ValueType) -> PortDeclaration:
     """Declare a value at a boundary that is guaranteed to supply it."""
     if isinstance(value_type, LeafType):
         return LeafPortDeclaration(
             types=value_type.types,
-            element=required_shape(value_type.element) if value_type.element is not None else None,
+            element=required_declaration(value_type.element) if value_type.element is not None else None,
         )
-    return PortNamespaceDeclaration(fields=tuple((name, required_shape(child)) for name, child in value_type.fields))
+    return PortNamespaceDeclaration(
+        fields=tuple((name, required_declaration(child)) for name, child in value_type.fields)
+    )
 
 
 def value_type_at(scope: NamespaceType, path: str) -> ValueType | None:
@@ -140,9 +142,9 @@ def value_type_at(scope: NamespaceType, path: str) -> ValueType | None:
     return value_type
 
 
-def input_guarantees_value(shape: PortDeclaration) -> bool:
+def input_guarantees_value(declaration: PortDeclaration) -> bool:
     """Return whether launch preparation supplies a value even if the caller omits it."""
-    return shape.required or shape.default is not UNSPECIFIED
+    return declaration.required or declaration.default is not UNSPECIFIED
 
 
 def input_field(namespace: PortNamespaceDeclaration, name: str) -> PortDeclaration:
@@ -153,21 +155,23 @@ def input_field(namespace: PortNamespaceDeclaration, name: str) -> PortDeclarati
     return replace(child, required=False, default=UNSPECIFIED)
 
 
-def shape_at(scope: PortNamespaceDeclaration, path: str, *, use_input_defaults: bool = False) -> PortDeclaration | None:
+def declaration_at(
+    scope: PortNamespaceDeclaration, path: str, *, use_input_defaults: bool = False
+) -> PortDeclaration | None:
     """Find a declaration, accounting for ancestor presence and input defaults if applicable."""
-    shape: PortDeclaration = scope
+    declaration: PortDeclaration = scope
     for segment in path.split('.') if path else ():
-        if not isinstance(shape, PortNamespaceDeclaration):
+        if not isinstance(declaration, PortNamespaceDeclaration):
             return None
         try:
             if use_input_defaults:
-                shape = input_field(shape, segment)
+                declaration = input_field(declaration, segment)
             else:
-                child = shape.select(segment)
-                shape = child if shape.required or not child.required else replace(child, required=False)
+                child = declaration.select(segment)
+                declaration = child if declaration.required or not child.required else replace(child, required=False)
         except KeyError:
             return None
-    return shape
+    return declaration
 
 
 def _is_type_var(annotation: object) -> bool:
@@ -236,23 +240,23 @@ def _forward_marker(annotation: t.Any) -> Forward | None:
     return None
 
 
-def _shape_paths(shape: PortNamespaceDeclaration, *, path: str = '') -> set[str]:
-    """Return every input path of a namespace shape."""
+def _declaration_paths(declaration: PortNamespaceDeclaration, *, path: str = '') -> set[str]:
+    """Return every input path of a namespace declaration."""
     paths = set()
-    for name, child in shape.fields:
+    for name, child in declaration.fields:
         location = f'{path}.{name}' if path else name
         paths.add(location)
         if isinstance(child, PortNamespaceDeclaration):
-            paths |= _shape_paths(child, path=location)
+            paths |= _declaration_paths(child, path=location)
     return paths
 
 
 def _without_excluded(
-    shape: PortNamespaceDeclaration, excludes: tuple[str, ...], *, path: str = ''
+    declaration: PortNamespaceDeclaration, excludes: tuple[str, ...], *, path: str = ''
 ) -> PortNamespaceDeclaration:
-    """Drop excluded input paths from a namespace shape."""
+    """Drop excluded input paths from a namespace declaration."""
     fields: list[tuple[str, PortDeclaration]] = []
-    for name, child in shape.fields:
+    for name, child in declaration.fields:
         location = f'{path}.{name}' if path else name
         if location in excludes:
             continue
@@ -262,11 +266,11 @@ def _without_excluded(
             continue
         fields.append((name, child))
     return PortNamespaceDeclaration(
-        fields=tuple(fields), required=shape.required, help=shape.help, default=shape.default
+        fields=tuple(fields), required=declaration.required, help=declaration.help, default=declaration.default
     )
 
 
-def _forwarded_shape(
+def _forwarded_declaration(
     task: FunctionTaskHandle[t.Any, t.Any] | CalcJobTaskHandle | WorkChainTaskHandle | GraphHandle,
     exclude: tuple[str, ...],
 ) -> PortNamespaceDeclaration:
@@ -274,7 +278,7 @@ def _forwarded_shape(
     from aiida.engine.processes.graphs.lowering import GraphHandle
 
     if isinstance(task, GraphHandle):
-        shape = task.build().input_declaration
+        declaration = task.build().input_declaration
     else:
         spec = getattr(task, '_task_spec', None)
         if spec is None:
@@ -283,8 +287,8 @@ def _forwarded_shape(
                 + f'{task!r} is neither; pass a task handle instead'
             )
             raise GraphLanguageError(msg)
-        shape = spec.input_declaration
-    paths = _shape_paths(shape)
+        declaration = spec.input_declaration
+    paths = _declaration_paths(declaration)
     for excluded in exclude:
         if excluded not in paths and not any(path.startswith(excluded + '.') for path in paths):
             msg = (
@@ -292,10 +296,10 @@ def _forwarded_shape(
                 + f'`{excluded}` matches no input here; exclude a declared input path instead'
             )
             raise GraphLanguageError(msg)
-    return _without_excluded(shape, exclude)
+    return _without_excluded(declaration, exclude)
 
 
-def _element_shape(annotation: t.Any, *, include_defaults: bool) -> PortDeclaration | None:
+def _element_declaration(annotation: t.Any, *, include_defaults: bool) -> PortDeclaration | None:
     """Return the member contract of a `list[T]` or `dict[str, T]` declaration, if any."""
     from aiida.orm.nodes.data.container import DataDict as _DataDict
     from aiida.orm.nodes.data.container import DataList as _DataList
@@ -304,9 +308,9 @@ def _element_shape(annotation: t.Any, *, include_defaults: bool) -> PortDeclarat
     origin = t.get_origin(bare)
     arguments = t.get_args(bare)
     if origin in (list, _DataList, _DataDict) and len(arguments) == 1:
-        return shape_for_annotation(arguments[0], include_defaults=include_defaults)
+        return declaration_for_annotation(arguments[0], include_defaults=include_defaults)
     if origin in (dict, _DataDict) and len(arguments) == 2 and arguments[0] is str:
-        return shape_for_annotation(arguments[1], include_defaults=include_defaults)
+        return declaration_for_annotation(arguments[1], include_defaults=include_defaults)
     return None
 
 
@@ -328,7 +332,7 @@ def _container_types(annotation: t.Any) -> tuple[type, ...] | None:
     return None
 
 
-def shape_for_annotation(
+def declaration_for_annotation(
     annotation: object,
     *,
     required: bool = True,
@@ -355,7 +359,7 @@ def shape_for_annotation(
     resolved_help = help or contract.help
     marker = _forward_marker(annotation)
     if marker is not None:
-        return _forwarded_shape(marker.task, marker.exclude)
+        return _forwarded_declaration(marker.task, marker.exclude)
     annotation = _without_marks(annotation)
     annotation = _expanded_annotation(annotation)
     fields = _fields_of(annotation)
@@ -363,7 +367,7 @@ def shape_for_annotation(
         inferred = _infer_runtime_types(annotation) or _container_types(annotation)
         return LeafPortDeclaration(
             types=inferred or None,
-            element=_element_shape(annotation, include_defaults=include_defaults),
+            element=_element_declaration(annotation, include_defaults=include_defaults),
             required=required,
             default=default,
             help=resolved_help,
@@ -373,7 +377,7 @@ def shape_for_annotation(
         fields=tuple(
             (
                 field.name,
-                shape_for_annotation(
+                declaration_for_annotation(
                     field.annotation,
                     required=field.required,
                     default=field.default,
@@ -390,7 +394,7 @@ def shape_for_annotation(
     )
 
 
-def namespace_shape_for(
+def namespace_declaration_for(
     hints: Mapping[str, object], names: tuple[str, ...], defaults: Mapping[str, object] | None = None
 ) -> PortNamespaceDeclaration:
     """Capture the named inputs of a source graph."""
@@ -399,7 +403,9 @@ def namespace_shape_for(
         fields=tuple(
             (
                 name,
-                shape_for_annotation(hints.get(name), required=name not in given, default=given.get(name, UNSPECIFIED)),
+                declaration_for_annotation(
+                    hints.get(name), required=name not in given, default=given.get(name, UNSPECIFIED)
+                ),
             )
             for name in names
         )
@@ -421,45 +427,48 @@ def json_default(value: object) -> object:
     raise GraphTypeCheckError(msg)
 
 
-def dump_shape(shape: PortDeclaration, *, defaults: bool = True) -> dict[str, t.Any]:
+def dump_declaration(declaration: PortDeclaration, *, defaults: bool = True) -> dict[str, t.Any]:
     """Serialize a native value contract; no process-port properties are persisted."""
-    result: dict[str, t.Any] = {'required': shape.required, 'help': shape.help}
-    if defaults and shape.default is not UNSPECIFIED:
-        result['default'] = json_default(shape.default)
-    if isinstance(shape, LeafPortDeclaration):
+    result: dict[str, t.Any] = {'required': declaration.required, 'help': declaration.help}
+    if defaults and declaration.default is not UNSPECIFIED:
+        result['default'] = json_default(declaration.default)
+    if isinstance(declaration, LeafPortDeclaration):
         result.update(
             kind='leaf',
             types=None
-            if shape.types is None
-            else [None if kind is type(None) else get_object_loader().identify_object(kind) for kind in shape.types],
+            if declaration.types is None
+            else [
+                None if kind is type(None) else get_object_loader().identify_object(kind) for kind in declaration.types
+            ],
         )
-        if shape.mutable:
+        if declaration.mutable:
             result['mutable'] = True
-        if shape.element is not None:
-            result['element'] = dump_shape(shape.element, defaults=defaults)
-    elif isinstance(shape, PortNamespaceDeclaration):
+        if declaration.element is not None:
+            result['element'] = dump_declaration(declaration.element, defaults=defaults)
+    elif isinstance(declaration, PortNamespaceDeclaration):
         result.update(
-            kind='namespace', fields={name: dump_shape(field, defaults=defaults) for name, field in shape.fields}
+            kind='namespace',
+            fields={name: dump_declaration(field, defaults=defaults) for name, field in declaration.fields},
         )
     return result
 
 
-def load_shape(data: Mapping[str, t.Any]) -> PortDeclaration:
+def load_declaration(data: Mapping[str, t.Any]) -> PortDeclaration:
     """Restore a native contract without importing or constructing process ports."""
     for key in ('required', 'kind'):
         if key not in data:
-            msg = f'malformed shape declaration; missing key {key!r}.'
+            msg = f'malformed port declaration; missing key {key!r}.'
             raise GraphTypeCheckError(msg)
     required, help = data['required'], data.get('help')
     if not isinstance(required, bool) or (help is not None and not isinstance(help, str)):
-        msg = 'shape declarations require boolean requiredness and string help.'
+        msg = 'port declarations require boolean requiredness and string help.'
         raise GraphTypeCheckError(msg)
     default = json_default(data['default']) if 'default' in data else UNSPECIFIED
     if data['kind'] == 'leaf':
         types = data.get('types')
         mutable = data.get('mutable', False)
         if not isinstance(mutable, bool):
-            msg = 'shape declarations require a boolean mutable flag.'
+            msg = 'port declarations require a boolean mutable flag.'
             raise GraphTypeCheckError(msg)
         element_data = data.get('element')
         return LeafPortDeclaration(
@@ -467,7 +476,7 @@ def load_shape(data: Mapping[str, t.Any]) -> PortDeclaration:
             types=None
             if types is None
             else tuple(type(None) if kind is None else get_object_loader().load_object(kind) for kind in types),
-            element=load_shape(element_data) if element_data is not None else None,
+            element=load_declaration(element_data) if element_data is not None else None,
             required=required,
             help=help,
             default=default,
@@ -477,13 +486,13 @@ def load_shape(data: Mapping[str, t.Any]) -> PortDeclaration:
             msg = 'dynamic graph namespaces are not supported.'
             raise GraphTypeCheckError(msg)
         if 'fields' not in data:
-            msg = "malformed shape declaration; missing key 'fields'."
+            msg = "malformed port declaration; missing key 'fields'."
             raise GraphTypeCheckError(msg)
         return PortNamespaceDeclaration(
-            fields=tuple((name, load_shape(field)) for name, field in data['fields'].items()),
+            fields=tuple((name, load_declaration(field)) for name, field in data['fields'].items()),
             required=required,
             help=help,
             default=default,
         )
-    msg = f'Unknown graph value shape `{data["kind"]}`.'
+    msg = f'Unknown graph port declaration `{data["kind"]}`.'
     raise GraphTypeCheckError(msg)

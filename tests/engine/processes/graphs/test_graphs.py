@@ -1082,10 +1082,10 @@ def test_output_declarations_rejected(declaration: t.Any, match: str) -> None:
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_typevar_inputs_expanded() -> None:
     """A constrained type variable declares the union of its constraints."""
-    from aiida.engine.processes.graphs.shapes import shape_for_annotation
+    from aiida.engine.processes.graphs.port_declarations import declaration_for_annotation
 
-    shape = shape_for_annotation(t.TypeVar('T', int, float))
-    assert getattr(shape, 'types', None) == (int, float)
+    declaration = declaration_for_annotation(t.TypeVar('T', int, float))
+    assert getattr(declaration, 'types', None) == (int, float)
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -1102,10 +1102,10 @@ def test_typevar_output_expanded() -> None:
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_nested_typevar_rejected() -> None:
     """A type variable inside a generic annotation is rejected."""
-    from aiida.engine.processes.graphs.shapes import shape_for_annotation
+    from aiida.engine.processes.graphs.port_declarations import declaration_for_annotation
 
     with pytest.raises(GraphTypeCheckError, match='not nested generics'):
-        shape_for_annotation(list[t.TypeVar('T')])
+        declaration_for_annotation(list[t.TypeVar('T')])
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -1344,7 +1344,7 @@ def test_merge_task_metadata_rejects_non_mapping() -> None:
 
 
 @pytest.mark.requires_broker
-def test_new_template_shapes_run_on_daemon(submit_and_await) -> None:
+def test_generic_loop_template_runs_on_daemon(submit_and_await) -> None:
     """Solved generics with a loop arm survive template serialization."""
     spec = call_programs.daemon_proving.build()
     node = submit_and_await(GraphProcess, graph=Dict(dict=spec.to_dict()), graph_inputs={'x': 2, 'flag': True})

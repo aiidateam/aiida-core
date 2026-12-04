@@ -20,7 +20,7 @@ from aiida.common.exceptions import GraphError, GraphLanguageError, GraphTypeChe
 from aiida.engine.processes.graphs.inputs import _prepare_graph_inputs
 from aiida.engine.processes.graphs.ir import Dependency, Endpoint, GraphIR, LoopControl, Source, TaskIR
 from aiida.engine.processes.graphs.lowering import GraphHandle
-from aiida.engine.processes.graphs.shapes import load_shape
+from aiida.engine.processes.graphs.port_declarations import load_declaration
 from tests.engine.processes.graphs.programs import (
     assignments,
     branches,
@@ -266,8 +266,8 @@ def test_branches_expose_region_bindings() -> None:
     assert isinstance(branch, BranchControl)
     assert not isinstance(branch, ProcessCall)
     assert not hasattr(branch, 'input_ports')
-    assert branch.input_shapes == (branch.body.input_declaration, branch.otherwise.input_declaration)
-    assert branch.output_shape == branch.body.output_shape == branch.otherwise.output_shape
+    assert branch.input_declarations == (branch.body.input_declaration, branch.otherwise.input_declaration)
+    assert branch.output_declaration == branch.body.output_declaration == branch.otherwise.output_declaration
     assert set(branch.body.outputs) == {'result'}
     assert GraphIR.from_dict(spec.to_dict()).to_dict() == spec.to_dict()
 
@@ -280,8 +280,8 @@ def test_loops_expose_carried_bindings() -> None:
     assert isinstance(loop, LoopControl)
     assert not isinstance(loop, ProcessCall)
     assert not hasattr(loop, 'output_ports')
-    assert loop.input_shapes == (loop.body.input_declaration,)
-    assert {name for name, _ in loop.output_shape.fields} == {'value', 'condition'}
+    assert loop.input_declarations == (loop.body.input_declaration,)
+    assert {name for name, _ in loop.output_declaration.fields} == {'value', 'condition'}
     called = loops.countdown_call.build()
     assert isinstance(called.steps[1], LoopControl)
     assert set(called.steps[1].body.outputs) == {'value', 'condition'}
@@ -380,7 +380,7 @@ def test_namespace_alias_arms_build() -> None:
         ),
         pytest.param(
             branches.forward_mismatch,
-            'dependency `arithmetic_pair` to `add` has incompatible value and namespace shapes.',
+            'dependency `arithmetic_pair` to `add` has incompatible value and namespace declarations.',
             id='namespace-to-leaf',
         ),
         pytest.param(
@@ -447,16 +447,16 @@ def test_spec_version_and_unknown_task_kind_rejection() -> None:
     data['tasks'][0]['kind'] = 'map'
     with pytest.raises(GraphTypeCheckError, match='unsupported graph task kind'):
         GraphIR.from_dict(data)
-    with pytest.raises(GraphTypeCheckError, match='Unknown graph value shape'):
-        load_shape({'kind': 'many', 'required': True})
+    with pytest.raises(GraphTypeCheckError, match='Unknown graph port declaration'):
+        load_declaration({'kind': 'many', 'required': True})
 
 
 def test_malformed_declarations_name_the_missing_key() -> None:
     """Corrupted templates fail as `GraphTypeCheckError`, not `KeyError` or `TypeError`."""
-    with pytest.raises(GraphTypeCheckError, match='malformed shape declaration'):
-        load_shape({'kind': 'leaf'})
-    with pytest.raises(GraphTypeCheckError, match='malformed shape declaration'):
-        load_shape({'kind': 'namespace', 'required': True})
+    with pytest.raises(GraphTypeCheckError, match='malformed port declaration'):
+        load_declaration({'kind': 'leaf'})
+    with pytest.raises(GraphTypeCheckError, match='malformed port declaration'):
+        load_declaration({'kind': 'namespace', 'required': True})
     with pytest.raises(GraphTypeCheckError, match='malformed dependency declaration'):
         Dependency.from_dict({'source': 'add'})
     with pytest.raises(GraphTypeCheckError, match='malformed endpoint declaration'):
@@ -469,13 +469,13 @@ def test_malformed_declarations_name_the_missing_key() -> None:
 
 def test_failing_default_factory_rejected() -> None:
     """A default factory that raises fails as `GraphTypeCheckError`."""
-    from aiida.engine.processes.graphs.shapes import shape_for_annotation
+    from aiida.engine.processes.graphs.port_declarations import declaration_for_annotation
 
     def boom() -> int:
         raise ValueError('nope')
 
     with pytest.raises(GraphTypeCheckError, match='default factory failed'):
-        shape_for_annotation(int, default=boom)
+        declaration_for_annotation(int, default=boom)
 
 
 def test_cyclic_and_invalid_dependencies() -> None:
@@ -553,7 +553,7 @@ def test_invalid_endpoint_fails_validation(mutate, message) -> None:
 
 
 def test_stored_nested_input_routes_must_match_boundary() -> None:
-    """The stored routes and shape must agree at a nested boundary too."""
+    """The stored routes and declaration must agree at a nested boundary too."""
     stored = calls.nested.build().to_dict()
     call = next(step for step in stored['tasks'] if step['name'] == 'chain')
     call['body']['inputs']['zzz'] = []

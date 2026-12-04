@@ -6,7 +6,7 @@
 # For further information on the license, see the LICENSE.txt file        #
 # For further information please visit http://www.aiida.net               #
 ###########################################################################
-"""Adapters between fixed graph shapes and process ports."""
+"""Adapters between fixed graph declarations and process ports."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from functools import partial
 
 from aiida.common.exceptions import GraphValidationError, MissingGraphInput, MissingRequiredInputsError
 from aiida.engine.processes.generic.ports import UNSPECIFIED, Port
-from aiida.engine.processes.graphs.shapes import (
+from aiida.engine.processes.graphs.port_declarations import (
     LeafPortDeclaration,
     PortDeclaration,
     PortNamespaceDeclaration,
@@ -69,7 +69,7 @@ def _place(inputs: dict[str, t.Any], path: str, value: t.Any) -> None:
     target[name] = value
 
 
-def _shape_from_port(port: InputPort | OutputPort | PortNamespace) -> PortDeclaration:
+def _declaration_from_port(port: InputPort | OutputPort | PortNamespace) -> PortDeclaration:
     """Capture only the graph-relevant static contract of a process port."""
     options: dict[str, t.Any] = {'required': port.required, 'help': port.help}
     if not isinstance(port, PortNamespace):
@@ -78,7 +78,9 @@ def _shape_from_port(port: InputPort | OutputPort | PortNamespace) -> PortDeclar
         return LeafPortDeclaration(types=types, mutable=isinstance(port, InputPort) and port.mutable, **options)
     return PortNamespaceDeclaration(
         fields=tuple(
-            (name, _shape_from_port(child)) for name, child in port.items() if not getattr(child, 'is_metadata', False)
+            (name, _declaration_from_port(child))
+            for name, child in port.items()
+            if not getattr(child, 'is_metadata', False)
         ),
         **options,
     )
@@ -107,12 +109,12 @@ def _collection_member_error(value: object, element: PortDeclaration, path: str)
     return None
 
 
-def _member_error(value: object, shape: PortDeclaration, path: str) -> str | None:
+def _member_error(value: object, declaration: PortDeclaration, path: str) -> str | None:
     """Find the first value that does not match an element declaration."""
-    if isinstance(shape, PortNamespaceDeclaration):
+    if isinstance(declaration, PortNamespaceDeclaration):
         if not isinstance(value, Mapping):
             return f'{path}: expected a namespace mapping, got {type(value).__name__}'
-        for name, child in shape.fields:
+        for name, child in declaration.fields:
             child_path = f'{path}.{name}'
             if name not in value:
                 if child.required:
@@ -120,12 +122,12 @@ def _member_error(value: object, shape: PortDeclaration, path: str) -> str | Non
             elif error := _member_error(value[name], child, child_path):
                 return error
         return None
-    if shape.types and not any(
-        isinstance(value, kind) if issubclass(kind, Data) else type(value) is kind for kind in shape.types
+    if declaration.types and not any(
+        isinstance(value, kind) if issubclass(kind, Data) else type(value) is kind for kind in declaration.types
     ):
-        expected = ' or '.join(kind.__name__ for kind in shape.types)
+        expected = ' or '.join(kind.__name__ for kind in declaration.types)
         return f'{path}: expected {expected}, got {type(value).__name__}'
-    return _collection_member_error(value, shape.element, path) if shape.element is not None else None
+    return _collection_member_error(value, declaration.element, path) if declaration.element is not None else None
 
 
 def _validate_collection_port(value: object, port: Port, *, element: PortDeclaration) -> str | None:
@@ -133,28 +135,28 @@ def _validate_collection_port(value: object, port: Port, *, element: PortDeclara
     return _collection_member_error(value, element, port.name)
 
 
-def _port_for_shape(name: str, shape: PortDeclaration) -> InputPort | PortNamespace:
+def _port_for_declaration(name: str, declaration: PortDeclaration) -> InputPort | PortNamespace:
     """Rebuild a fixed boundary without mutating any shared process specification."""
-    options: dict[str, t.Any] = {'required': shape.required, 'help': shape.help}
-    if shape.default is not UNSPECIFIED:
-        value = json_default(shape.default)
-        if isinstance(shape, LeafPortDeclaration):
+    options: dict[str, t.Any] = {'required': declaration.required, 'help': declaration.help}
+    if declaration.default is not UNSPECIFIED:
+        value = json_default(declaration.default)
+        if isinstance(declaration, LeafPortDeclaration):
             options['default'] = partial(json_default, value)
         else:
             options['default'] = value
-    if isinstance(shape, LeafPortDeclaration):
-        if shape.element is not None:
-            options['validator'] = partial(_validate_collection_port, element=shape.element)
-        port = InputPort(name, valid_type=shape.types, mutable=shape.mutable, **options)
-        # The constructor normalizes `valid_type`; restore the exact shape.
-        port.valid_type = shape.types
-        if not shape.required and port.valid_type is not None and type(None) not in port.valid_type:
+    if isinstance(declaration, LeafPortDeclaration):
+        if declaration.element is not None:
+            options['validator'] = partial(_validate_collection_port, element=declaration.element)
+        port = InputPort(name, valid_type=declaration.types, mutable=declaration.mutable, **options)
+        # The constructor normalizes `valid_type`; restore the declared types.
+        port.valid_type = declaration.types
+        if not declaration.required and port.valid_type is not None and type(None) not in port.valid_type:
             # An optional leaf carries absent `Result` arms as `None`.
             port.valid_type = (*port.valid_type, type(None))
         return port
-    namespace = PortNamespace(name, populate_defaults=shape.required, **options)
-    for field, child in shape.fields:
-        namespace[field] = _port_for_shape(field, child)
+    namespace = PortNamespace(name, populate_defaults=declaration.required, **options)
+    for field, child in declaration.fields:
+        namespace[field] = _port_for_declaration(field, child)
     return namespace
 
 
@@ -168,7 +170,7 @@ class _InputResolver:
     def fill(self, namespace: PortNamespace, given: Mapping[str, t.Any]) -> dict[str, t.Any]:
         """Return filled inputs, raising together all missing required fields.
 
-        Filling applies defaults and checks shape only; converting filled
+        Filling applies defaults and checks namespace fields; converting filled
         inputs to runtime values belongs to `PortNamespace.prepare`.
         """
         prepared = self.visit(namespace, given, '')

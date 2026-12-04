@@ -18,7 +18,7 @@ from enum import Enum
 
 from aiida.common.exceptions import GraphRuntimeError, GraphTypeCheckError
 from aiida.common.loaders import get_object_loader
-from aiida.engine.processes.graphs.shapes import LeafType, ValueType
+from aiida.engine.processes.graphs.port_declarations import LeafType, ValueType
 from aiida.orm.nodes.data.bool import Bool
 from aiida.orm.nodes.data.container import DataDict, DataList
 from aiida.orm.nodes.data.dict import Dict

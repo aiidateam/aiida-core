@@ -93,6 +93,8 @@ def test_rejected_string_source_fails_during_build(declaration: GraphHandle, mes
 @pytest.mark.parametrize(
     ('declaration', 'given', 'expected'),
     [
+        (string_expressions.string_pipeline, {'value': '  READY   Set! ', 'start': None}, {'text': 'ready-set.'}),
+        (string_expressions.string_pipeline, {'value': '  READY   Set! ', 'start': 1}, {'text': ''}),
         (string_expressions.string_tuple_prefix, {'value': 'all set'}, {'flag': True}),
     ],
 )

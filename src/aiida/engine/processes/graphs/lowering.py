@@ -36,8 +36,12 @@ from aiida.engine.processes.graphs.expressions import (
     Application,
     BinaryOperation,
     BinaryOperator,
+    BooleanOperation,
+    BooleanOperator,
     Comparison,
+    ComparisonChain,
     ComparisonOperator,
+    Conditional,
     Literal,
     MemberAccess,
     MemberCall,
@@ -52,6 +56,7 @@ from aiida.engine.processes.graphs.expressions import (
     check_member_argument_types,
     infer_arithmetic_type,
     infer_comparison_type,
+    infer_conditional_type,
     infer_not_type,
     infer_unary_type,
     member_receiver_type,
@@ -1632,7 +1637,7 @@ def _lower_python_operator(
                 UnaryOperation(operation=unary, operand=operand.expression), infer_unary_type(unary, operand.value_type)
             )
         if len(source.ops) > 1:
-            _reject(state, node=source, reason=_unsupported_reason(source))
+            return _lower_chained_comparison(state, inputs, source)
         if isinstance(source.ops[0], (ast.Is, ast.IsNot)):
             if (member := _lower_enum_test(state, inputs, source)) is not None:
                 return member
@@ -1658,6 +1663,64 @@ def _lower_enum_test(state: _LoweringState, inputs: _ExpressionInputs, source: a
         'enum_test', (value, _Operand(Literal(value=identifier), text), _Operand(Literal(value=member), text))
     )
     return test if operation == 'is_member' else _Operand(NotOperation(operand=test.expression), test.value_type)
+
+
+def _lower_chained_comparison(state: _LoweringState, inputs: _ExpressionInputs, source: ast.Compare) -> _Operand:
+    """Lower a chain, permitting process calls only in the first two operands."""
+    operations: list[ComparisonOperator] = []
+    for operation in source.ops:
+        if (comparison := _COMPARISON_SYNTAX.get(type(operation))) is None or isinstance(
+            operation, (ast.Is, ast.IsNot)
+        ):
+            msg = 'chained comparisons support ordering and equality only; compare two values at a time instead'
+            _reject(state, node=source, reason=msg)
+        operations.append(comparison)
+    deferred = replace(state, deferred=state.deferred or source)
+    operands = tuple(
+        _lower_operand(state if index < 2 else deferred, inputs, operand)
+        for index, operand in enumerate((source.left, *source.comparators))
+    )
+    for index, comparison in enumerate(operations):
+        infer_comparison_type(comparison, operands[index].value_type, operands[index + 1].value_type)
+    return _Operand(
+        ComparisonChain(operations=tuple(operations), operands=tuple(operand.expression for operand in operands)),
+        LeafType(types=(bool,)),
+    )
+
+
+def _lower_boolop(state: _LoweringState, inputs: _ExpressionInputs, source: ast.BoolOp) -> _Operand:
+    """Lower `and`/`or` left-associatively, keeping every deferred side pure."""
+    inputs.step_name(state)
+    operation = BooleanOperator.AND if isinstance(source.op, ast.And) else BooleanOperator.OR
+    deferred = replace(state, deferred=state.deferred or source)
+    try:
+        operands = [
+            _lower_operand(state if index == 0 else deferred, inputs, value)
+            for index, value in enumerate(source.values)
+        ]
+        for operand in operands:
+            infer_not_type(operand.value_type)
+    except GraphTypeCheckError as exception:
+        _reject(state, node=source, reason=str(exception))
+    combined = operands[0].expression
+    for following in operands[1:]:
+        combined = BooleanOperation(operation=operation, left=combined, right=following.expression)
+    return _Operand(combined, LeafType(types=(bool,)))
+
+
+def _lower_ifexp(state: _LoweringState, inputs: _ExpressionInputs, source: ast.IfExp) -> _Operand:
+    """Lower a ternary, allowing process calls in the condition but not the branches."""
+    inputs.step_name(state)
+    try:
+        condition = _lower_operand(state, inputs, source.test)
+        body = _lower_operand(replace(state, deferred=state.deferred or source.body), inputs, source.body)
+        orelse = _lower_operand(replace(state, deferred=state.deferred or source.orelse), inputs, source.orelse)
+        value_type = infer_conditional_type(condition.value_type, body.value_type, orelse.value_type)
+    except GraphTypeCheckError as exception:
+        _reject(state, node=source, reason=str(exception))
+    return _Operand(
+        Conditional(condition=condition.expression, body=body.expression, orelse=orelse.expression), value_type
+    )
 
 
 def _application(name: str, operands: tuple[_Operand, ...]) -> _Operand:
@@ -1755,6 +1818,10 @@ def _lower_expression(
         return _lower_call_expression(state, inputs, expression)
     if isinstance(expression, (ast.BinOp, ast.Compare)):
         return _lower_python_operator(state, inputs, expression)
+    if isinstance(expression, ast.BoolOp):
+        return _lower_boolop(state, inputs, expression)
+    if isinstance(expression, ast.IfExp):
+        return _lower_ifexp(state, inputs, expression)
     if isinstance(expression, ast.UnaryOp):
         try:
             folded: object = ast.literal_eval(expression)

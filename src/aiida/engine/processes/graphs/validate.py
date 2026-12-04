@@ -14,7 +14,7 @@ import typing as t
 
 from aiida.common.exceptions import GraphTypeCheckError
 from aiida.engine.processes.graphs.bindings import validate_binding_mutability
-from aiida.engine.processes.graphs.inputs import _declaration_from_port
+from aiida.engine.processes.graphs.inputs import _declaration_from_port, _drops_none_value
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
     Endpoint,
@@ -36,8 +36,11 @@ from aiida.engine.processes.graphs.port_declarations import (
     ValueType,
     declaration_at,
     input_guarantees_value,
+    required_declaration,
+    stored_declaration,
 )
 from aiida.engine.processes.ports import PortNamespace, _infer_node_types
+from aiida.orm.nodes.data.bool import Bool
 from aiida.orm.nodes.data.data import Data
 
 if t.TYPE_CHECKING:
@@ -66,7 +69,8 @@ def validate_graph(graph: GraphIR) -> None:
                 raise GraphTypeCheckError(msg) from exception
         if isinstance(step, BranchControl):
             _validate_predicate(graph, boundary, step)
-        _validate_region(step)
+        if isinstance(step, LoopControl):
+            _validate_loop(graph, step)
     _validate_outputs(graph)
     _validate_acyclic(graph)
     validate_binding_mutability(graph, boundary)
@@ -97,7 +101,9 @@ def _validate_graph_input(graph: GraphIR, boundary: PortNamespace, edge: Depende
     for target in ports:
         _check_types(origin, target, f'graph input `{name}`')
     for declaration in declarations:
-        _check_value_types(_declaration_from_port(origin), declaration, f'graph input `{name}`', across_boundary=True)
+        _check_value_types(
+            _declaration_from_port(origin), declaration, f'graph input `{name}`', allow_orm_conversion=True
+        )
 
 
 def _validate_edge(graph: GraphIR, edge: Dependency) -> None:
@@ -144,16 +150,16 @@ def _validate_binding_edge(source: GraphStep, target: GraphStep, source_path: st
             origin,
             declaration,
             context,
-            across_boundary=True,
+            allow_orm_conversion=True,
         )
 
 
-def _validate_region(step: GraphStep) -> None:
-    """Check that a loop preserves the declarations of its carried state."""
-    if isinstance(step, LoopControl) and type(step.max_iterations) is not int:
+def _validate_loop(graph: GraphIR, step: LoopControl) -> None:
+    """Check the types on entry, feedback, and exit without treating them as equal."""
+    if type(step.max_iterations) is not int:
         msg = f'loop `{step.name}` needs an integer `max_iterations`.'
         raise GraphTypeCheckError(msg)
-    if isinstance(step, LoopControl) and (
+    if (
         step.condition_port not in step.body.outputs
         or step.condition_port not in step.body.input_names
         or step.max_iterations < 1
@@ -163,15 +169,40 @@ def _validate_region(step: GraphStep) -> None:
             'allowing at least one iteration.'
         )
         raise GraphTypeCheckError(msg)
-    if isinstance(step, LoopControl):
-        for name, output in step.output_declaration.fields:
-            initial = declaration_at(step.body.input_declaration, name, use_input_defaults=True)
-            if initial is None:
-                msg = f'loop `{step.name}` output `{name}` has no initial binding.'
-                raise GraphTypeCheckError(msg)
-            context = f'loop `{step.name}` state `{name}`'
-            _check_value_types(initial, output, context, across_boundary=True, region=True)
-            _check_value_types(output, initial, context, across_boundary=True, region=True)
+    _check_value_types(
+        step.output_declaration.select(step.condition_port),
+        LeafType(types=(bool, Bool)),
+        f'loop `{step.name}` condition',
+        allow_orm_conversion=False,
+    )
+    incoming = {edge.target_port: edge for edge in graph.incoming(step.name)}
+    feedback = step.body.output_declaration
+    for name, _ in step.output_declaration.fields:
+        edge = incoming.get(name)
+        header = declaration_at(step.body.input_declaration, name, use_input_defaults=True)
+        if edge is None or header is None:
+            msg = f'loop `{step.name}` output `{name}` has no initial binding.'
+            raise GraphTypeCheckError(msg)
+        context = f'loop `{step.name}` state `{name}`'
+        if edge.source is Source.GRAPH_INPUT:
+            declaration = declaration_at(graph.input_declaration, edge.source_port)
+            assert declaration is not None
+            origin = stored_declaration(declaration)
+        else:
+            binding = output_binding_at(graph.step(edge.source), edge.source_port)
+            assert binding is not None
+            origin = required_declaration(binding) if isinstance(binding, (LeafType, NamespaceType)) else binding
+        initial = step.initial_state.select(name)
+        _check_value_types(
+            origin, initial, context, allow_orm_conversion=False, require_static_port_type_compatibility=True
+        )
+        _check_value_types(
+            feedback.select(name),
+            header,
+            context,
+            allow_orm_conversion=True,
+            require_static_port_type_compatibility=True,
+        )
 
 
 def _validate_outputs(graph: GraphIR) -> None:
@@ -189,13 +220,13 @@ def _validate_output_tree(graph: GraphIR, tree: OutputTree, target: PortDeclarat
     origin: PortDeclaration | ValueType | None
     if tree.step is None:
         origin = declaration_at(graph.input_declaration, tree.port)
-        across_boundary = True
+        allow_orm_conversion = True
     else:
         step = graph.step(tree.step)
         origin = output_binding_at(step, tree.port)
-        across_boundary = True
+        allow_orm_conversion = True
     assert isinstance(origin, (LeafPortDeclaration, LeafType))
-    _check_value_types(origin, target, context, across_boundary=across_boundary)
+    _check_value_types(origin, target, context, allow_orm_conversion=allow_orm_conversion)
 
 
 def _validate_acyclic(graph: GraphIR) -> None:
@@ -215,16 +246,28 @@ def _check_value_types(
     target: PortDeclaration | ValueType,
     context: str,
     *,
-    across_boundary: bool,
-    region: bool = False,
+    allow_orm_conversion: bool,
+    require_static_port_type_compatibility: bool = False,
 ) -> None:
-    """Compare wire types; a region must preserve the same contract on every path."""
+    """Check port types, optionally allowing ORM conversion or requiring static compatibility."""
     if (
         isinstance(target, (LeafType, NamespaceType))
         and isinstance(source, (LeafPortDeclaration, PortNamespaceDeclaration))
         and not input_guarantees_value(source)
     ):
         msg = f'{context} may supply no value to an expression input.'
+        raise GraphTypeCheckError(msg)
+    if (
+        require_static_port_type_compatibility
+        and allow_orm_conversion
+        and isinstance(source, (LeafPortDeclaration, PortNamespaceDeclaration))
+        and isinstance(target, (LeafPortDeclaration, PortNamespaceDeclaration))
+        and target.required
+        and not source.required
+        and _drops_none_value(target)
+    ):
+        # The scheduler feeds an omitted output back as None.
+        msg = f'{context} may omit a required value on feedback.'
         raise GraphTypeCheckError(msg)
     if isinstance(source, (PortNamespaceDeclaration, NamespaceType)) or isinstance(
         target, (PortNamespaceDeclaration, NamespaceType)
@@ -237,7 +280,13 @@ def _check_value_types(
         children = dict(source.fields)
         for name, child in target.fields:
             if name in children:
-                _check_value_types(children.pop(name), child, context, across_boundary=across_boundary, region=region)
+                _check_value_types(
+                    children.pop(name),
+                    child,
+                    context,
+                    allow_orm_conversion=allow_orm_conversion,
+                    require_static_port_type_compatibility=require_static_port_type_compatibility,
+                )
             elif isinstance(child, (LeafType, NamespaceType)) or child.required:
                 msg = f'{context} is missing required field `{name}`.'
                 raise GraphTypeCheckError(msg)
@@ -245,34 +294,47 @@ def _check_value_types(
             msg = f'{context} has unexpected fields {sorted(children)}.'
             raise GraphTypeCheckError(msg)
         return
-    if region and target.element is not None:
+    if require_static_port_type_compatibility and target.element is not None:
         if source.element is None:
             msg = f'{context} has incompatible collection member contracts.'
             raise GraphTypeCheckError(msg)
-        _check_value_types(source.element, target.element, f'{context} members', across_boundary=False, region=True)
+        _check_value_types(
+            source.element,
+            target.element,
+            f'{context} members',
+            allow_orm_conversion=False,
+            require_static_port_type_compatibility=True,
+        )
     if target.types is None:
         return
     if source.types is None:
-        if not region:
+        if not require_static_port_type_compatibility:
             return
         msg = f'{context} has incompatible types: an undeclared type cannot feed {_type_names(target.types)}.'
         raise GraphTypeCheckError(msg)
-    if across_boundary and Data in source.types and not region:
+    if allow_orm_conversion and Data in source.types and not require_static_port_type_compatibility:
         return
     for kind in source.types:
         if (
             kind is type(None)
             and isinstance(target, LeafPortDeclaration)
-            and (not target.required or (across_boundary and isinstance(source, LeafPortDeclaration)))
+            and (
+                not target.required
+                or (
+                    allow_orm_conversion
+                    and not require_static_port_type_compatibility
+                    and isinstance(source, LeafPortDeclaration)
+                )
+            )
         ):
             continue
-        if region and not across_boundary and not issubclass(kind, Data):
+        if require_static_port_type_compatibility and not allow_orm_conversion and not issubclass(kind, Data):
             # Collection members are not converted; in particular bool is not int here.
             if kind in target.types:
                 continue
         elif any(issubclass(kind, accepted) for accepted in target.types):
             continue
-        if across_boundary and any(
+        if allow_orm_conversion and any(
             issubclass(produced, accepted)
             for produced in _infer_node_types(kind)
             for declared in target.types

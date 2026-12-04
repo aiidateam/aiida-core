@@ -171,6 +171,12 @@ def node_output(value: orm.Int) -> orm.Int:
 
 
 @task
+def string_collection() -> list[str]:
+    """Produce string members for an incompatible branch."""
+    return ['bad']
+
+
+@task
 def invalid_collection() -> list[int]:
     """Violate the declared member contract while returning the right outer type."""
     return ['bad']  # type: ignore[list-item]
@@ -180,6 +186,24 @@ def invalid_collection() -> list[int]:
 def invalid_collection_output() -> int:
     """The producer must fail before an expression consumes its output."""
     return add(x=invalid_collection()[0], y=0)
+
+
+@graph
+def mismatched_branch(flag: bool, values: list[int]) -> int:
+    """Both arms have the same outer node type, but different member types."""
+    if flag:
+        selected = produce(values=values)
+    else:
+        selected = string_collection()
+    return add(x=selected[0], y=0)
+
+
+@graph
+def mismatched_implicit_else(flag: bool, values: list[int]) -> int:
+    """The untaken arm keeps the actual type of the pre-branch binding."""
+    if flag:
+        values = string_collection()
+    return add(x=len(values), y=0)
 
 
 @graph

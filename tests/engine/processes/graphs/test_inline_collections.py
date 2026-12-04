@@ -100,6 +100,18 @@ def test_task_rejects_invalid_output_members() -> None:
     assert 'result[0]: expected int, got str' in producer.exception
 
 
+@pytest.mark.parametrize(
+    ('declaration', 'message'),
+    [
+        (inline_collections.mismatched_branch, 'branch.*members.*incompatible'),
+        (inline_collections.mismatched_implicit_else, 'branch.*members.*incompatible'),
+    ],
+)
+def test_control_flow_rejects_incompatible_contracts(declaration: GraphHandle, message: str) -> None:
+    with pytest.raises(GraphTypeCheckError, match=message):
+        declaration.build()
+
+
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_branch_selection_preserves_producer() -> None:
     template = inline_collections.select_in_branch.build()

@@ -931,7 +931,8 @@ def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
             )
             _reject(state, node=statement, reason=msg)
         selected = first.child.names[first.name]
-        second = _passthrough_arm(state, name=first.name, port=selected.port, shape=selected.boundary_shape)
+        prior = state.names[first.name]
+        second = _passthrough_arm(state, name=first.name, port=selected.port, shape=prior.boundary_shape)
     _check_arms_agree(state, statement=statement, first=first, second=second)
     port = _merge_port(first, second)
     if port is not None:

@@ -182,8 +182,8 @@ def _validate_region(task: GraphStep) -> None:
             raise GraphTypeCheckError(msg)
         first, second = (branch.output_shape for branch in task.branches)
         context = f'branch `{task.name}`'
-        _check_value_types(first, second, context, across_boundary=True)
-        _check_value_types(second, first, context, across_boundary=True)
+        _check_value_types(first, second, context, across_boundary=True, region=True)
+        _check_value_types(second, first, context, across_boundary=True, region=True)
     if isinstance(task, LoopControl) and type(task.max_iterations) is not int:
         msg = f'loop `{task.name}` needs an integer `max_iterations`.'
         raise GraphTypeCheckError(msg)
@@ -236,9 +236,14 @@ def _validate_acyclic(graph: GraphIR) -> None:
 
 
 def _check_value_types(
-    source: PortDeclaration | ValueType, target: PortDeclaration | ValueType, context: str, *, across_boundary: bool
+    source: PortDeclaration | ValueType,
+    target: PortDeclaration | ValueType,
+    context: str,
+    *,
+    across_boundary: bool,
+    region: bool = False,
 ) -> None:
-    """Compare native alternatives before considering a port's node conversion."""
+    """Compare wire types; a region must preserve the same contract on every path."""
     if (
         isinstance(target, (LeafType, NamespaceType))
         and isinstance(source, (LeafPortDeclaration, PortNamespaceDeclaration))
@@ -257,7 +262,7 @@ def _check_value_types(
         children = dict(source.fields)
         for name, child in target.fields:
             if name in children:
-                _check_value_types(children.pop(name), child, context, across_boundary=across_boundary)
+                _check_value_types(children.pop(name), child, context, across_boundary=across_boundary, region=region)
             elif isinstance(child, (LeafType, NamespaceType)) or child.required:
                 msg = f'{context} is missing required field `{name}`.'
                 raise GraphTypeCheckError(msg)
@@ -265,7 +270,19 @@ def _check_value_types(
             msg = f'{context} has unexpected fields {sorted(children)}.'
             raise GraphTypeCheckError(msg)
         return
-    if source.types is None or target.types is None or (across_boundary and Data in source.types):
+    if region and target.element is not None:
+        if source.element is None:
+            msg = f'{context} has incompatible collection member contracts.'
+            raise GraphTypeCheckError(msg)
+        _check_value_types(source.element, target.element, f'{context} members', across_boundary=False, region=True)
+    if target.types is None:
+        return
+    if source.types is None:
+        if not region:
+            return
+        msg = f'{context} has incompatible types: an undeclared type cannot feed {_type_names(target.types)}.'
+        raise GraphTypeCheckError(msg)
+    if across_boundary and Data in source.types and not region:
         return
     for kind in source.types:
         if (
@@ -274,7 +291,11 @@ def _check_value_types(
             and (not target.required or (across_boundary and isinstance(source, LeafPortDeclaration)))
         ):
             continue
-        if any(issubclass(kind, accepted) for accepted in target.types):
+        if region and not across_boundary and not issubclass(kind, Data):
+            # Collection members are not converted; in particular bool is not int here.
+            if kind in target.types:
+                continue
+        elif any(issubclass(kind, accepted) for accepted in target.types):
             continue
         if across_boundary and any(
             issubclass(produced, accepted)

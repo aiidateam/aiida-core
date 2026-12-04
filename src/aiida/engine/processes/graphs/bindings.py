@@ -18,16 +18,19 @@ import typing as t
 from collections.abc import Callable, Mapping
 
 from aiida.common.exceptions import GraphRuntimeError, GraphTypeCheckError
+from aiida.engine.processes.graphs.expressions import ValueExpr
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
     Endpoint,
+    ExprStep,
+    GraphCall,
     GraphIR,
-    GraphTask,
+    GraphStep,
     LoopControl,
     OutputTree,
-    ProcessTask,
-    SubgraphTask,
+    TaskCall,
 )
+from aiida.engine.processes.graphs.python_operations import operation_spec
 from aiida.engine.processes.ports import InputPort, PortNamespace
 from aiida.orm import CalculationNode
 
@@ -54,7 +57,7 @@ def declared_input_mutability(ports: PortNamespace) -> dict[str, BindingMutabili
 
 
 def set_binding_mutability(inputs: dict[str, BindingMutability], path: str, mutability: BindingMutability) -> None:
-    """Wire one descendant without changing permissions for its siblings."""
+    """Set permissions for one descendant without changing its siblings."""
     *parents, leaf = path.split('.')
     for name in parents:
         child = select_mutability(inputs, name)
@@ -65,17 +68,15 @@ def set_binding_mutability(inputs: dict[str, BindingMutability], path: str, muta
 
 
 def wired_input_mutability(
-    graph: GraphIR, task: GraphTask, given: BindingMutability, output: Callable[[str], BindingMutability]
+    graph: GraphIR, task: GraphStep, given: BindingMutability, output: Callable[[str], BindingMutability]
 ) -> dict[str, BindingMutability]:
-    """Follow graph routes and dependencies alongside the corresponding values."""
+    """Follow graph dependencies alongside the corresponding values."""
     inputs: dict[str, BindingMutability] = {}
-    for name, routes in graph.inputs.items():
-        for route in routes:
-            if route.task == task.name:
-                set_binding_mutability(inputs, route.port, select_mutability(given, name))
     for edge in graph.dependencies:
         if edge.target == task.name:
-            set_binding_mutability(inputs, edge.target_port, select_mutability(output(edge.source), edge.source_port))
+            source, target = edge.source_port, edge.target_port
+            origin = output(edge.source) if isinstance(edge.source, str) else given
+            set_binding_mutability(inputs, target, select_mutability(origin, source))
     return inputs
 
 
@@ -84,6 +85,59 @@ def output_mutability(tree: OutputTree, resolve: Callable[[Endpoint], BindingMut
     if isinstance(tree, Endpoint):
         return resolve(tree)
     return {name: output_mutability(child, resolve) for name, child in tree.items()}
+
+
+def expression_mutability(expression: ValueExpr, inputs: BindingMutability) -> BindingMutability:
+    """Return the write permission of an evaluated expression leaf."""
+    from typing_extensions import assert_never
+
+    from aiida.engine.processes.graphs.expressions import (
+        Application,
+        BinaryOperation,
+        BooleanOperation,
+        Comparison,
+        ComparisonChain,
+        Comprehension,
+        Conditional,
+        FormatValue,
+        Literal,
+        MemberAccess,
+        MemberCall,
+        NotOperation,
+        Reference,
+        UnaryOperation,
+    )
+
+    if isinstance(expression, Reference):
+        return select_mutability(inputs, expression.path)
+    if isinstance(expression, Comprehension):
+        # A result can contain aliases to members or captured nodes.
+        return False
+    if isinstance(expression, Application):
+        aliases = operation_spec(expression.name).aliases
+        if aliases == 'receiver':
+            return expression_mutability(expression.operands[0], inputs)
+        if aliases == 'all':
+            return all(expression_mutability(item, inputs) is True for item in expression.operands)
+        return True
+    if isinstance(
+        expression,
+        (
+            BinaryOperation,
+            BooleanOperation,
+            Comparison,
+            ComparisonChain,
+            Conditional,
+            FormatValue,
+            Literal,
+            MemberAccess,
+            MemberCall,
+            NotOperation,
+            UnaryOperation,
+        ),
+    ):
+        return True
+    assert_never(expression)
 
 
 def check_write_permissions(
@@ -111,7 +165,7 @@ def check_write_permissions(
             raise GraphTypeCheckError(msg)
 
 
-def process_output_mutability(task: ProcessTask) -> bool:
+def process_output_mutability(task: TaskCall) -> bool:
     """Calculation outputs are fresh sources; workflow outputs are references."""
     return issubclass(task.spec.process_class._node_class, CalculationNode)
 
@@ -139,7 +193,7 @@ class _StaticBindings:
 
     def outputs(self) -> BindingMutability:
         """Check all graph steps, even those not used in the return."""
-        for task in self.graph.tasks:
+        for task in self.graph.steps:
             self.step_output_mutability(task.name)
         return output_mutability(
             self.graph.outputs,
@@ -157,13 +211,15 @@ class _StaticBindings:
             )
         return self.results[name]
 
-    def _step_outputs(self, task: GraphTask, inputs: dict[str, BindingMutability]) -> BindingMutability:
-        if isinstance(task, (ProcessTask, SubgraphTask)):
+    def _step_outputs(self, task: GraphStep, inputs: dict[str, BindingMutability]) -> BindingMutability:
+        if isinstance(task, (TaskCall, GraphCall)):
             for ports in task.input_ports():
                 check_write_permissions(ports, inputs, task.name)
-        if isinstance(task, ProcessTask):
+        if isinstance(task, TaskCall):
             return process_output_mutability(task)
-        if isinstance(task, SubgraphTask):
+        if isinstance(task, ExprStep):
+            return {'result': expression_mutability(task.expression, inputs)}
+        if isinstance(task, GraphCall):
             return _StaticBindings(task.body, declared_input_mutability(task.body.build_input_namespace())).outputs()
         if isinstance(task, BranchControl):
             return _merge(*(_StaticBindings(arm, inputs).outputs() for arm in task.branches))

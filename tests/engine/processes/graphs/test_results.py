@@ -335,12 +335,12 @@ def test_legacy_exit_code_preserved() -> None:
 def test_contract_in_ir(declaration: t.Any, handle: t.Any, labels: set[str]) -> None:
     """The declared exit codes and the presence test survive an IR round trip."""
     spec = declaration.build()
-    placed = next(entry for entry in spec.tasks if isinstance(entry, ProcessTask))
+    placed = next(entry for entry in spec.steps if isinstance(entry, ProcessTask))
     assert isinstance(placed, ProcessTask)
     assert isinstance(placed.spec, TaskIR)
     assert set(placed.spec.exit_codes) == labels
     assert placed.spec.exit_codes == {label: handle.spec().exit_codes[label] for label in labels}
-    branch = next(entry for entry in spec.tasks if isinstance(entry, BranchControl))
+    branch = next(entry for entry in spec.steps if isinstance(entry, BranchControl))
     assert isinstance(branch, BranchControl)
     assert branch.condition_test in ('is_none', 'is_not_none')
     assert branch.condition_member is None
@@ -359,7 +359,7 @@ def test_matched_condition_in_ir(declaration: t.Any, test: str) -> None:
     spec = declaration.build()
 
     def branches(template: t.Any) -> t.Iterator[BranchControl]:
-        for entry in template.tasks:
+        for entry in template.steps:
             if isinstance(entry, BranchControl):
                 yield entry
                 yield from branches(entry.body)
@@ -377,7 +377,7 @@ def test_matched_condition_in_ir(declaration: t.Any, test: str) -> None:
 @pytest.mark.parametrize(
     'declaration, match',
     [
-        pytest.param(results.matched_equality, 'put this check in a task', id='equality-test'),
+        pytest.param(results.matched_equality, 'an expression operand may be absent', id='equality-test'),
         pytest.param(results.matched_unknown_member, 'not a known enum member', id='unknown-member'),
         pytest.param(results.matched_member_typo, 'not a member of its enum', id='member-typo'),
     ],

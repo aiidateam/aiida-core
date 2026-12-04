@@ -31,11 +31,13 @@ from aiida.engine.processes.generic.ports import UNSPECIFIED, Port
 from aiida.engine.processes.graphs.ir import TaskIR, TypevarPositions
 from aiida.engine.processes.graphs.results import Err, Ok, Result, _error_contract, _error_types, _result_contract
 from aiida.engine.processes.graphs.shapes import (
-    LeafShape,
-    NamespaceShape,
+    LeafPortDeclaration,
+    PortDeclaration,
+    PortNamespaceDeclaration,
     _expanded_annotation,
     _forward_marker,
     _is_type_var,
+    shape_for_annotation,
 )
 from aiida.engine.processes.port_model import (
     _as_port_model,
@@ -52,12 +54,12 @@ from aiida.engine.utils import is_process_function
 from aiida.orm import CalcJobNode, Data, EnumData, TaskNode, WorkChainNode, to_aiida_type
 
 if t.TYPE_CHECKING:
-    from aiida.engine.processes.graphs.ir import ProcessTask
+    from aiida.engine.processes.graphs.ir import TaskCall
 
 __all__ = (
     'CalcJobTaskHandle',
     'FunctionTaskHandle',
-    'PortDeclaration',
+    'PortDeclarationMapping',
     'TaskProcess',
     'WorkChainTaskHandle',
 )
@@ -95,13 +97,15 @@ def _typevar_positions(function: Callable[..., t.Any]) -> tuple[TypevarPositions
     return inputs, output
 
 
-PortDeclaration: t.TypeAlias = Mapping[str, 'type[Data] | tuple[type[Data], ...] | PortDeclaration']
+PortDeclarationMapping: t.TypeAlias = Mapping[str, 'type[Data] | tuple[type[Data], ...] | PortDeclarationMapping']
 """Names and node types inside dynamic namespaces, nested like the namespaces they fill."""
 
 
-def _declared_shape(declaration: PortDeclaration | None, *, leaves: bool = False, path: str = '') -> NamespaceShape:
+def _declared_shape(
+    declaration: PortDeclarationMapping | None, *, leaves: bool = False, path: str = ''
+) -> PortNamespaceDeclaration:
     """Return the static shape a dynamic-namespace declaration fixes, rejecting non-node types."""
-    fields: list[tuple[str, LeafShape | NamespaceShape]] = []
+    fields: list[tuple[str, LeafPortDeclaration | PortNamespaceDeclaration]] = []
     for name, value in (declaration or {}).items():
         location = f'{path}.{name}' if path else name
         if isinstance(value, Mapping):
@@ -116,8 +120,8 @@ def _declared_shape(declaration: PortDeclaration | None, *, leaves: bool = False
         if not types or len(types) != len(given):
             msg = f'declared port `{location}` takes `Data` subclasses, not `{value!r}`.'
             raise GraphTypeCheckError(msg)
-        fields.append((name, LeafShape(types=types)))
-    return NamespaceShape(fields=tuple(fields))
+        fields.append((name, LeafPortDeclaration(types=types)))
+    return PortNamespaceDeclaration(fields=tuple(fields))
 
 
 def _declare_output_ports(return_annotation: t.Any, spec: ProcessSpec) -> None:
@@ -385,10 +389,15 @@ class FunctionTaskHandle(t.Generic[P, R]):
         typevar_inputs: TypevarPositions | None = None,
         typevar_output: t.Any | None = None,
         exit_codes: Mapping[str, ExitCode] | None = None,
+        output_elements: tuple[tuple[str, PortDeclaration], ...] = (),
     ) -> None:
         self._function: ProcessFunctionType[P, R, TaskNode] = function
         self._task_spec: TaskIR = TaskIR.from_process(
-            function, typevar_inputs=typevar_inputs, typevar_output=typevar_output, exit_codes=exit_codes
+            function,
+            typevar_inputs=typevar_inputs,
+            typevar_output=typevar_output,
+            exit_codes=exit_codes,
+            output_elements=output_elements,
         )
         # Copy name and docstring, not the function state: the handle owns its task spec.
         functools.update_wrapper(self, function, updated=())
@@ -455,8 +464,8 @@ class CalcJobTaskHandle:
         self,
         process_class: type[CalcJob],
         *,
-        inputs: PortDeclaration | None = None,
-        outputs: PortDeclaration | None = None,
+        inputs: PortDeclarationMapping | None = None,
+        outputs: PortDeclarationMapping | None = None,
         exit_codes: Mapping[str, ExitCode] | None = None,
         error_enums: tuple[str, ...] | None = None,
     ) -> None:
@@ -501,7 +510,7 @@ class CalcJobTaskHandle:
 
 
 class WorkChainTaskHandle:
-    """A `WorkChain` subclass carrying its graph declaration, wired on graph inputs only."""
+    """A `WorkChain` subclass paired with its graph port declaration."""
 
     is_process_function: t.ClassVar[bool] = False
 
@@ -509,8 +518,8 @@ class WorkChainTaskHandle:
         self,
         process_class: type[WorkChain],
         *,
-        inputs: PortDeclaration | None = None,
-        outputs: PortDeclaration | None = None,
+        inputs: PortDeclarationMapping | None = None,
+        outputs: PortDeclarationMapping | None = None,
         exit_codes: Mapping[str, ExitCode] | None = None,
         error_enums: tuple[str, ...] | None = None,
     ) -> None:
@@ -554,18 +563,16 @@ class WorkChainTaskHandle:
         return self._process_class.spec()
 
 
-def _needs_metadata(task: t.Any) -> t.TypeGuard[ProcessTask]:
+def _needs_metadata(task: t.Any) -> t.TypeGuard[TaskCall]:
     """Return whether a graph step dispatches a `CalcJob` directly."""
-    from aiida.engine.processes.graphs.ir import ProcessTask
+    from aiida.engine.processes.graphs.ir import TaskCall
 
-    if not isinstance(task, ProcessTask):
+    if not isinstance(task, TaskCall):
         return False
     return issubclass(task.spec.process_class, CalcJob)
 
 
-def _merge_task_metadata(
-    task: ProcessTask, provided: Mapping[str, t.Any], inputs: dict[str, t.Any]
-) -> dict[str, t.Any]:
+def _merge_task_metadata(task: TaskCall, provided: Mapping[str, t.Any], inputs: dict[str, t.Any]) -> dict[str, t.Any]:
     """Merge the `CalcJob` metadata for this call site, failing loudly when absent."""
     call_site_name = task.name
     try:
@@ -598,7 +605,7 @@ def _check_task_contract(
     function: type[CalcJob] | type[WorkChain] | Callable[..., t.Any],
     *,
     declares_ports: bool,
-    outputs: PortDeclaration | None = None,
+    outputs: PortDeclarationMapping | None = None,
     errors: type[ExitCodeEnum] | UnionType | None = None,
 ) -> None:
     """Reject task declarations the graph runtime cannot represent.
@@ -647,11 +654,32 @@ def _check_task_contract(
         raise GraphTypeCheckError(msg)
 
 
+def _output_elements(annotation: object, name: str) -> tuple[tuple[str, PortDeclaration], ...]:
+    """Extract member contracts at task declaration time, not when a bound value is read."""
+    if is_typeddict(annotation):
+        return tuple(
+            element
+            for key, field in t.get_type_hints(t.cast(type, annotation), include_extras=True).items()
+            for element in _output_elements(field, f'{name}.{key}' if name else key)
+        )
+    shape = shape_for_annotation(annotation)
+
+    def walk(node: PortDeclaration, path: str) -> t.Iterator[tuple[str, PortDeclaration]]:
+        if isinstance(node, LeafPortDeclaration):
+            if node.element is not None:
+                yield path or Process.SINGLE_OUTPUT_LINKNAME, node.element
+        else:
+            for key, field in node.fields:
+                yield from walk(field, f'{path}.{key}' if path else key)
+
+    return tuple(walk(shape, name))
+
+
 def _build_task(
     function: type[CalcJob] | type[WorkChain] | Callable[P, R],
     *,
-    inputs: PortDeclaration | None = None,
-    outputs: PortDeclaration | None = None,
+    inputs: PortDeclarationMapping | None = None,
+    outputs: PortDeclarationMapping | None = None,
     errors: type[ExitCodeEnum] | UnionType | None = None,
 ) -> CalcJobTaskHandle | WorkChainTaskHandle | FunctionTaskHandle[P, R]:
     """Construct a task handle with static outputs and fixed graph inputs."""
@@ -669,7 +697,13 @@ def _build_task(
     assert not inspect.isclass(function)
     decorated = process_function(node_class=TaskNode, base_class=TaskProcess)(function)
     typevar_inputs, typevar_output = _typevar_positions(function)
-    _, exit_codes = _result_contract(t.get_type_hints(function, include_extras=True).get('return'))
+    returned = t.get_type_hints(function, include_extras=True).get('return')
+    success, exit_codes = _result_contract(returned)
+    elements = _output_elements(success, 'value' if t.get_origin(returned) is Result else '')
     return FunctionTaskHandle(
-        decorated, typevar_inputs=typevar_inputs, typevar_output=typevar_output, exit_codes=exit_codes
+        decorated,
+        typevar_inputs=typevar_inputs,
+        typevar_output=typevar_output,
+        exit_codes=exit_codes,
+        output_elements=elements,
     )

@@ -42,7 +42,7 @@ For workflows that pass data from step to step, graphs have these advantages ove
 Graph language
 --------------
 
-AiiDA reads the source of a ``@graph`` function and builds an intermediate representation from it: a JSON-serializable graph of tasks, their typed ports, and the dependencies between them.
+AiiDA reads the source of a ``@graph`` function and builds an intermediate representation from it: a JSON-serializable graph of process calls, inline computations, and the dependencies between them.
 The engine executes this intermediate representation.
 
 .. important::
@@ -55,6 +55,15 @@ The graph body supports:
 * ``name = task(...)`` assignments, with keyword or positional arguments; positional arguments follow the declared input order. Calling another graph works the same way.
 * Graph inputs and names bound on an earlier line, such as ``product`` in ``add(x=product, y=z)``, as arguments.
 * Literal numbers, strings, booleans, and ``None`` as arguments, such as ``y=1``.
+* Inline ``+``, ``-``, and ``*`` on non-nullable integers and finite floats, including declared task or subgraph results.
+* Inline integer methods: ``as_integer_ratio()``, ``bit_count()``, ``bit_length()``, ``conjugate()``, and ``to_bytes(length=1, byteorder='big', signed=False)``.
+  The ``is_integer()`` method is available on Python 3.12 and later.
+  The ``real``, ``imag``, ``numerator``, and ``denominator`` properties are also available.
+  Use ``int.from_bytes(data, byteorder='big', signed=False)`` to decode a ``bytes`` value, including a bytes literal or the result of ``to_bytes()``.
+  Unlike Python's full interface, inline calls do not accept arbitrary objects implementing conversion protocols.
+  The tuple from ``as_integer_ratio()`` is a native value; graph syntax does not yet support indexing or unpacking it.
+  For example, ``add(x=(value + 1).bit_count(), y=0)`` computes the task argument without launching a child process for the method call.
+  Value-dependent errors, such as an integer not fitting in the requested byte length, are reported at runtime.
 * ``if``, with or without ``elif`` and ``else``, and ``while``, see :ref:`topics:workflows:graphs:control_flow`.
 * One final ``return`` of a name, a field, or a call, or of a ``dict`` of those, possibly nested, with literal string keys.
 * ``.key`` or ``['key']`` to select an output of a multi-output call or a field of a namespace input; ``.result`` on a single-output call is optional.
@@ -64,10 +73,17 @@ The graph body supports:
 * ``**bundle`` to spread a namespace-typed name across the ports of a call, see :ref:`topics:workflows:graphs:spreading`.
 * A docstring as the first statement.
 
-Every call is assigned to a name, including calls to tasks without outputs; only ``return`` and the test of an ``if`` or ``while`` take a call directly.
+A call with a result can be used in an assignment, a return, an inline arithmetic expression, or as an argument to another declared call.
+A call without a result must still be assigned to a name.
 Each name is bound once; only ``if`` arms and ``while`` bodies rebind names bound before them.
-Any other construct raises a ``GraphLanguageError`` naming its source line when the intermediate representation is built.
-For example, an inline comparison in an ``if`` condition:
+
+For example, ``return add(x=1 + add(x=x, y=2) * 3, y=0)`` schedules two task calls, with one inline computation between them.
+The computation produces a Python value inside the graph runner, not a child process or a new data node.
+A plain inline result can feed a task, but it cannot be returned as a graph output: the graph can only return existing nodes.
+See :ref:`reference:graph_python` for the supported Python expressions and their operand types.
+Unsupported syntax raises a ``GraphLanguageError`` naming its source line when the intermediate representation is built.
+
+A graph can also use a comparison directly as the condition of an ``if``:
 
 .. code:: python
 
@@ -79,36 +95,8 @@ For example, an inline comparison in an ``if`` condition:
             chosen = add(x=x, y=2)
         return chosen
 
-fails with:
-
-.. code:: text
-
-    GraphLanguageError my_module.py:3:8: my_module:choose_by_sign: operators compute a new value, which only a task can create and record; put this check in a task and use its result instead
-        if x > 0:
-           ^
-
-Computations such as ``x > 0`` belong in tasks for three reasons:
-
-* **Provenance:** every data node in AiiDA is created by a calculation that records its inputs (see :ref:`topics:provenance:concepts`). The ``Bool`` result of ``x > 0`` computed inline would have no creator.
-* **Explicit tasks:** every calculation in the provenance graph is a call written in the graph body. Compiling ``x > 0`` into an implicit task would record a calculation absent from the source.
-* **Non-blocking execution:** tasks run as separate processes, on daemon workers when submitted. Inline code would run inside the graph process and could block it, and AiiDA cannot tell in advance how expensive an expression is.
-
-Instead, a task returning the check creates the node, and the ``if`` branches on it:
-
-.. code:: python
-
-    @task
-    def is_positive(x: int) -> bool:
-        return x > 0
-
-    @graph
-    def choose_by_sign(x: int) -> int:
-        positive = is_positive(x=x)
-        if positive:
-            chosen = add(x=x, y=1)
-        else:
-            chosen = add(x=x, y=2)
-        return chosen
+The runner evaluates ``x > 0`` to a Python boolean without launching a task for the comparison.
+Only the selected branch runs its ``add`` task, and the graph returns that task's output node.
 
 Launching
 ---------
@@ -158,7 +146,7 @@ The ``task`` decorator accepts three kinds of objects:
 * **CalcJob**, ``add_calc = task(MyCalcJob)``: places a ``CalcJob`` subclass in the graph.
 * **WorkChain**, ``add_chain = task(MyWorkChain)``: places a ``WorkChain`` subclass in the graph.
 
-Each call site uses a task in the graph, with its own input wiring and a fixed set of outputs.
+Each call site places a task step in the graph with its own input bindings and a fixed set of outputs.
 When the call site executes, it runs the task as a child process of the graph.
 A work chain keeps its own outline and child processes, so it appears in the provenance as a workflow nested under the graph.
 Task and graph names become link labels in the provenance graph, so they must consist of alphanumerics and underscores and must not start or end with an underscore.
@@ -191,9 +179,8 @@ Every ``CalcJob`` call site needs an entry. A missing entry fails the launch wit
 Nested graphs receive the same ``task_metadata``, keyed by their inner call site names, so give call sites with different options distinct names.
 Standard ``metadata`` such as ``label`` applies to the graph process itself.
 
-Static optional inputs, such as a restart folder, need no declaration: wire `None`
-and the input stays out of the launch; wire a node and it arrives. Unwired
-optional inputs were already left out; `None` now means the same.
+Static optional inputs, such as a restart folder, need no declaration.
+Omit the argument or pass ``None`` to leave the input out of the launch, or pass a node to supply it.
 
 .. _topics:workflows:graphs:dynamic_namespaces:
 
@@ -277,7 +264,7 @@ Each field must match an input of the called task or graph, and each port is giv
     def spread(bundle: AddBundle) -> int:
         return add(**bundle)
 
-To pass a subset of fields or replace one, wire the ports one by one, such as ``add(x=1, y=bundle.y)``.
+To pass a subset of fields or replace one, pass the arguments individually, as in ``add(x=1, y=bundle.y)``.
 
 ``Forward`` declares a namespace input with the same inputs as a task or graph, so a graph passes a whole input contract on without restating its ports.
 It is ``Annotated`` metadata, like ``PortField``; the marker declares the namespace, so the base type is ``Any``:
@@ -293,7 +280,7 @@ It is ``Annotated`` metadata, like ``PortField``; the marker declares the namesp
         result = multiply_add(**bundle)
         return add(x=result, y=1)
 
-``exclude`` leaves out ports that the graph wires itself; it takes one port name or a tuple of them, with dots for nested ports, such as ``exclude=('structure', 'pw.parameters')``.
+``exclude`` leaves out ports that the graph supplies itself; it takes one port name or a tuple of them, with dots for nested ports, such as ``exclude=('structure', 'pw.parameters')``.
 An alias reuses one declaration across graphs:
 
 .. code:: python
@@ -350,7 +337,7 @@ A nested ``dict`` declares nested outputs, and returning a whole namespace regro
 A leaf without a node, such as a ``None`` value for a nullable field, stays out of the emitted outputs.
 
 A ``TypeVar`` annotation, such as ``def scale(value: T, factor: T) -> T`` with ``T = TypeVar('T', int, float)``, accepts any of its constraints.
-When all values wired to ``T`` share one type, the output takes that type at this call.
+When all arguments for ports annotated with ``T`` share one type, the output takes that type at this call.
 
 .. _topics:workflows:graphs:declared_failures:
 
@@ -669,7 +656,7 @@ These are gaps in the current implementation, expected to be closed with further
 * **Coarse error handling:** an undeclared task failure fails the graph, see `Failures and restarts`_. Declared failures branch and retry in the graph, see :ref:`topics:workflows:graphs:retries`; reusable error handlers and partial reruns are not yet available.
 * **Stored provenance only:** graphs and their tasks always store their nodes; unstored runs and unstored intermediate nodes are not supported.
 * **No dry runs:** graph metadata rejects ``dry_run``.
-* **No monitors yet:** ``CalcJob`` monitor mappings cannot be wired yet, since dictionary syntax only fills fixed namespaces.
+* **No monitors yet:** Graphs cannot supply ``CalcJob`` monitor mappings yet, since dictionary syntax only fills fixed namespaces.
 * **Local function tasks:** a function task runs in the interpreter that runs the graph, on a daemon worker when submitted. Running it on a remote computer is not yet supported.
 * **Serial loops:** a ``while`` runs one iteration at a time. Running a task over each item of a collection in parallel requires container data types, which are in development.
 * **No per-iteration outputs:** a graph output holds one node, so a loop cannot return one result per iteration, such as the trajectory of each relaxation step. A task can copy the values into one list node, without links to the original nodes. Container data types, in development, will hold the original nodes in one output.

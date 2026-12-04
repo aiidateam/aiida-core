@@ -93,6 +93,7 @@ def expression_mutability(expression: ValueExpr, inputs: BindingMutability) -> B
 
     from aiida.engine.processes.graphs.expressions import (
         Application,
+        AttributeAccess,
         BinaryOperation,
         BooleanOperation,
         Comparison,
@@ -110,8 +111,8 @@ def expression_mutability(expression: ValueExpr, inputs: BindingMutability) -> B
 
     if isinstance(expression, Reference):
         return select_mutability(inputs, expression.path)
-    if isinstance(expression, Comprehension):
-        # A result can contain aliases to members or captured nodes.
+    if isinstance(expression, (AttributeAccess, Comprehension)):
+        # A read can return references to existing nodes rather than newly created values.
         return False
     if isinstance(expression, MemberCall) and expression.aliases_receiver and expression.receiver is not None:
         return expression_mutability(expression.receiver, inputs)

@@ -8,7 +8,6 @@
 ###########################################################################
 """Build-only contracts for straight-line source graphs."""
 
-import copy
 import importlib
 import json
 import re
@@ -19,9 +18,9 @@ import pytest
 
 from aiida.common.exceptions import GraphError, GraphLanguageError, GraphTypeCheckError, MissingRequiredInputsError
 from aiida.engine.processes.graphs.inputs import _prepare_graph_inputs
-from aiida.engine.processes.graphs.ir import Dependency, Endpoint, GraphIR, LoopControl, Route, TaskIR
+from aiida.engine.processes.graphs.ir import Dependency, Endpoint, GraphIR, LoopControl, Source, TaskIR
 from aiida.engine.processes.graphs.lowering import GraphHandle
-from aiida.engine.processes.graphs.shapes import load_shape
+from aiida.engine.processes.graphs.port_declarations import load_declaration
 from tests.engine.processes.graphs.programs import (
     assignments,
     branches,
@@ -48,13 +47,22 @@ def test_build_does_not_invoke_graph_or_task_bodies(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(tasks.add.process_class, '_func', staticmethod(fail))
     spec = calls.chain.build()
     assert spec.task_names == ('add', 'add_2')
-    assert spec.dependencies == (Dependency('add', 'add_2', 'result', 'x'),)
-    assert spec.inputs == {'x': (('add', 'x'),), 'y': (('add', 'y'), ('add_2', 'y'))}
-    assert GraphIR.from_dict(spec.to_dict()).to_dict() == spec.to_dict()
+    assert spec.dependencies == (
+        Dependency(Source.GRAPH_INPUT, 'add', 'x', 'x'),
+        Dependency(Source.GRAPH_INPUT, 'add', 'y', 'y'),
+        Dependency(Source.GRAPH_INPUT, 'add_2', 'y', 'y'),
+        Dependency('add', 'add_2', 'result', 'x'),
+    )
+    assert spec.predecessors('add') == set()
+    assert spec.predecessors('add_2') == {'add'}
+    stored = spec.to_dict()
+    assert stored['inputs'] == {'x': [['add', 'x']], 'y': [['add', 'y'], ['add_2', 'y']]}
+    assert stored['dependencies'] == [Dependency('add', 'add_2', 'result', 'x').to_dict()]
+    assert GraphIR.from_dict(stored) == spec
 
 
 def test_signed_literals_keep_their_sign() -> None:
-    assert parameters.signed_literals.build().tasks[0].inputs == {'x': -3, 'y': 1}
+    assert parameters.signed_literals.build().steps[0].inputs == {'x': -3, 'y': 1}
 
 
 def test_optional_collection_keeps_both_types() -> None:
@@ -152,7 +160,7 @@ def test_graph_rejects_identifier_argument() -> None:
 
 
 def test_task_alias_does_not_collide_with_generated_name() -> None:
-    assert len(calls.collision.build().tasks) == 3
+    assert len(calls.collision.build().steps) == 3
 
 
 def test_parameter_defaults_fill_missing_inputs() -> None:
@@ -188,7 +196,6 @@ def test_defaulted_none_falls_back_to_default() -> None:
         pytest.param(calls.recursive_call, 'Recursive graph call', id='recursive'),
         pytest.param(calls.missing_task_input, 'is missing required inputs', id='missing-input'),
         pytest.param(calls.unregistered_call, 'unregistered call', id='unregistered'),
-        pytest.param(calls.builtin_call, 'wrap it in a task', id='builtin'),
         pytest.param(calls.unknown_call, 'check the spelling', id='unknown'),
         pytest.param(calls.starred_call, 'list each input by name', id='starred'),
         pytest.param(calls.spread_missing, 'is missing required inputs', id='spread-missing'),
@@ -201,10 +208,12 @@ def test_defaulted_none_falls_back_to_default() -> None:
         pytest.param(calls.namespaced_unknown, 'unknown name', id='namespaced-unknown'),
         pytest.param(calls.namespaced_shadowed, 'both a wire and a declaration', id='namespaced-shadowed'),
         pytest.param(branches.namespaced_shadowed, 'both a wire and a declaration', id='namespaced-shadowed-branch'),
-        pytest.param(calls.list_argument, 'provide collections as graph inputs', id='list'),
-        pytest.param(expressions.arithmetic_expression, 'put this calculation in a task', id='expression'),
-        pytest.param(expressions.nonfinite_literal, 'inline numbers must be finite', id='nonfinite-literal'),
-        pytest.param(expressions.fstring_argument, 'build this text in a task', id='fstring'),
+        pytest.param(expressions.invalid_operand, 'requires non-nullable int or float', id='expression-type'),
+        pytest.param(
+            expressions.nonfinite_literal,
+            'numeric literals in graph expressions must be finite',
+            id='nonfinite-literal',
+        ),
         pytest.param(assignments.reassigned_name, 'assign each result a new name', id='rebound'),
         pytest.param(assignments.input_reassignment, 'recorded once at launch', id='input-rebind'),
         pytest.param(assignments.unbound, 'is not known here', id='unbound'),
@@ -212,7 +221,7 @@ def test_defaulted_none_falls_back_to_default() -> None:
         pytest.param(assignments.augmented_assignment, 'move it into a task', id='aug-assign'),
         pytest.param(assignments.annotated_assignment, 'drop the annotation', id='ann-assign'),
         pytest.param(loops.fanout, 'for loops are not supported', id='fanout'),
-        pytest.param(loops.list_comprehension, 'write out one call per value', id='listcomp'),
+        pytest.param(loops.list_comprehension, 'speculatively dispatch a child process', id='listcomp'),
         pytest.param(loops.fresh_name_in_loop, 'before the loop instead', id='loop-fresh-name'),
         pytest.param(branches.loop_arm_two_names, 'exposes one wire', id='loop-arm-names'),
         pytest.param(parameters.variadic_parameters, 'list each input separately', id='variadic'),
@@ -220,7 +229,6 @@ def test_defaulted_none_falls_back_to_default() -> None:
         pytest.param(ports.literal_return, 'return a task output or graph input', id='literal'),
         pytest.param(ports.make_config, "unregistered call 'Configuration'", id='make-config'),
         pytest.param(ports.missing_final_return, 'end the graph with a return', id='missing-return'),
-        pytest.param(ports.subscript_load, 'pass the whole collection', id='subscript-load'),
         pytest.param(ports.nonfinite_dict_value, 'finite JSON', id='nonfinite-dict'),
         pytest.param(statements.nested_definition, 'move it into a task', id='nested-def'),
         pytest.param(statements.with_block, 'move it into a task', id='with'),
@@ -229,9 +237,8 @@ def test_defaulted_none_falls_back_to_default() -> None:
         pytest.param(statements.assert_statement, 'move it into a task', id='assert'),
         pytest.param(branches.early_return, 'only calls, branches, and loops belong here', id='early-return'),
         pytest.param(branches.match_statement, 'end the graph with a return', id='match'),
-        pytest.param(branches.boolean_condition, 'put this check in a task', id='boolop'),
-        pytest.param(branches.compare_condition, 'put this check in a task', id='compare'),
-        pytest.param(branches.inline_conditional, 'as if and else', id='ifexp'),
+        pytest.param(branches.boolean_condition, 'require non-nullable bool', id='boolop'),
+        pytest.param(branches.conditional_expression, 'deferred.*speculatively', id='ifexp'),
         pytest.param(branches.walrus_condition, 'on its own line', id='walrus'),
     ],
 )
@@ -241,32 +248,43 @@ def test_rejected_source_syntax_fails_during_build(declaration: GraphHandle, mes
         declaration.build()
 
 
-def test_nested_graph_builds_subgraph_task() -> None:
-    from aiida.engine.processes.graphs.ir import SubgraphTask
+def test_nested_graph_builds_process_call() -> None:
+    from aiida.engine.processes.graphs.ir import GraphCall, ProcessCall
 
     spec = calls.nested_multiply_add.build()
-    assert isinstance(spec.tasks[0], SubgraphTask)
-    assert spec.tasks[0].body.identifier == f'{calls.__name__}:multiply_add'
+    call = spec.steps[0]
+    assert issubclass(GraphCall, ProcessCall)
+    assert isinstance(call, GraphCall)
+    assert call.body.identifier == f'{calls.__name__}:multiply_add'
 
 
-def test_branches_build_control_tasks() -> None:
-    from aiida.engine.processes.graphs.ir import BranchControl
+def test_branches_expose_region_bindings() -> None:
+    from aiida.engine.processes.graphs.ir import BranchControl, ProcessCall
 
     spec = branches.external_choice.build()
-    assert isinstance(spec.tasks[0], BranchControl)
-    assert set(spec.tasks[0].body.outputs) == {'result'}
-    assert set(spec.tasks[0].otherwise.outputs) == {'result'}
+    branch = spec.steps[0]
+    assert isinstance(branch, BranchControl)
+    assert not isinstance(branch, ProcessCall)
+    assert not hasattr(branch, 'input_ports')
+    assert branch.input_declarations == (branch.body.input_declaration, branch.otherwise.input_declaration)
+    assert branch.output_declaration == branch.body.output_declaration == branch.otherwise.output_declaration
+    assert set(branch.body.outputs) == {'result'}
+    assert GraphIR.from_dict(spec.to_dict()).to_dict() == spec.to_dict()
 
 
-def test_loops_build_control_tasks() -> None:
-    from aiida.engine.processes.graphs.ir import LoopControl
+def test_loops_expose_carried_bindings() -> None:
+    from aiida.engine.processes.graphs.ir import LoopControl, ProcessCall
 
     spec = loops.countdown.build()
-    assert isinstance(spec.tasks[0], LoopControl)
-    assert set(spec.tasks[0].body.outputs) == {'value', 'condition'}
+    loop = spec.steps[0]
+    assert isinstance(loop, LoopControl)
+    assert not isinstance(loop, ProcessCall)
+    assert not hasattr(loop, 'output_ports')
+    assert loop.input_declarations == (loop.body.input_declaration,)
+    assert {name for name, _ in loop.output_declaration.fields} == {'value', 'condition'}
     called = loops.countdown_call.build()
-    assert isinstance(called.tasks[1], LoopControl)
-    assert set(called.tasks[1].body.outputs) == {'value', 'condition'}
+    assert isinstance(called.steps[1], LoopControl)
+    assert set(called.steps[1].body.outputs) == {'value', 'condition'}
 
 
 def test_namespace_loop_body_builds_nested_outputs() -> None:
@@ -274,7 +292,7 @@ def test_namespace_loop_body_builds_nested_outputs() -> None:
     from aiida.engine.processes.graphs.ir import LoopControl
 
     spec = loops.loop_pair_sum.build()
-    [task] = [task for task in spec.tasks if isinstance(task, LoopControl)]
+    [task] = [task for task in spec.steps if isinstance(task, LoopControl)]
     assert set(task.body.outputs) == {'pair', 'count', 'condition'}
     assert isinstance(task.body.outputs['pair'], dict)
     assert GraphIR.from_dict(spec.to_dict()).to_dict() == spec.to_dict()
@@ -287,13 +305,13 @@ def test_call_namespace_arms_build() -> None:
     assert GraphIR.from_dict(spec.to_dict()).to_dict() == spec.to_dict()
 
 
-def test_inline_condition_matches_bound_form() -> None:
-    """An inline predicate call lowers like its explicit assignment form."""
-    inline = branches.inline_condition.build().to_dict()
+def test_direct_condition_matches_bound_form() -> None:
+    """An evaluation predicate call lowers like its explicit assignment form."""
+    evaluation = branches.direct_condition.build().to_dict()
     bound = branches.computed_choice.build().to_dict()
-    inline.pop('identifier')
+    evaluation.pop('identifier')
     bound.pop('identifier')
-    assert inline == bound
+    assert evaluation == bound
 
 
 @pytest.mark.parametrize(
@@ -338,7 +356,7 @@ def test_namespace_alias_arms_build() -> None:
 
     for declaration in (branches.alias_namespace_both, branches.alias_namespace_mixed):
         spec = declaration.build()
-        assert any(isinstance(task, BranchControl) for task in spec.tasks)
+        assert any(isinstance(task, BranchControl) for task in spec.steps)
         assert GraphIR.from_dict(spec.to_dict()).to_dict() == spec.to_dict()
 
 
@@ -362,7 +380,7 @@ def test_namespace_alias_arms_build() -> None:
         ),
         pytest.param(
             branches.forward_mismatch,
-            'dependency `arithmetic_pair` to `add` has incompatible value and namespace shapes.',
+            'dependency `arithmetic_pair` to `add` has incompatible value and namespace declarations.',
             id='namespace-to-leaf',
         ),
         pytest.param(
@@ -429,16 +447,16 @@ def test_spec_version_and_unknown_task_kind_rejection() -> None:
     data['tasks'][0]['kind'] = 'map'
     with pytest.raises(GraphTypeCheckError, match='unsupported graph task kind'):
         GraphIR.from_dict(data)
-    with pytest.raises(GraphTypeCheckError, match='Unknown graph value shape'):
-        load_shape({'kind': 'many', 'required': True})
+    with pytest.raises(GraphTypeCheckError, match='Unknown graph port declaration'):
+        load_declaration({'kind': 'many', 'required': True})
 
 
 def test_malformed_declarations_name_the_missing_key() -> None:
     """Corrupted templates fail as `GraphTypeCheckError`, not `KeyError` or `TypeError`."""
-    with pytest.raises(GraphTypeCheckError, match='malformed shape declaration'):
-        load_shape({'kind': 'leaf'})
-    with pytest.raises(GraphTypeCheckError, match='malformed shape declaration'):
-        load_shape({'kind': 'namespace', 'required': True})
+    with pytest.raises(GraphTypeCheckError, match='malformed port declaration'):
+        load_declaration({'kind': 'leaf'})
+    with pytest.raises(GraphTypeCheckError, match='malformed port declaration'):
+        load_declaration({'kind': 'namespace', 'required': True})
     with pytest.raises(GraphTypeCheckError, match='malformed dependency declaration'):
         Dependency.from_dict({'source': 'add'})
     with pytest.raises(GraphTypeCheckError, match='malformed endpoint declaration'):
@@ -451,30 +469,41 @@ def test_malformed_declarations_name_the_missing_key() -> None:
 
 def test_failing_default_factory_rejected() -> None:
     """A default factory that raises fails as `GraphTypeCheckError`."""
-    from aiida.engine.processes.graphs.shapes import shape_for_annotation
+    from aiida.engine.processes.graphs.port_declarations import declaration_for_annotation
 
     def boom() -> int:
         raise ValueError('nope')
 
     with pytest.raises(GraphTypeCheckError, match='default factory failed'):
-        shape_for_annotation(int, default=boom)
+        declaration_for_annotation(int, default=boom)
+
+
+def test_cyclic_and_invalid_dependencies() -> None:
+    spec = calls.chain.build()
+    with pytest.raises(GraphTypeCheckError, match='contain a cycle between'):
+        replace(spec, dependencies=(*spec.dependencies, Dependency('add_2', 'add', 'result', 'x')))
+    with pytest.raises(GraphTypeCheckError, match='must name both ports as strings'):
+        Dependency('add', 'add_2', source_port='result', target_port=None)  # type: ignore[arg-type]
+    with pytest.raises(GraphTypeCheckError, match='graph-input dependency must name an input port'):
+        Dependency(Source.GRAPH_INPUT, 'add', source_port='', target_port='x')
 
 
 def test_duplicate_task_names_name_the_duplicates() -> None:
     """Duplicate step names fail naming every duplicated name."""
     spec = calls.chain.build()
-    duplicated = spec.tasks[0].name
+    duplicated = spec.steps[0].name
     with pytest.raises(GraphTypeCheckError, match=f'duplicated: {duplicated}'):
-        replace(spec, tasks=(*spec.tasks, spec.tasks[0]))
+        replace(spec, steps=(*spec.steps, spec.steps[0]))
 
 
 def test_boundary_mismatch_names_expected_and_received() -> None:
-    """A boundary declaring the wrong inputs fails naming both sides."""
-    spec = calls.chain.build()
-    expected = sorted(spec.build_input_namespace().keys())
+    """Stored input routes must agree with the declared graph boundary."""
+    stored = calls.chain.build().to_dict()
+    expected = sorted(stored['inputs'])
     received = sorted([*expected, 'zzz'])
+    stored['inputs']['zzz'] = []
     with pytest.raises(GraphTypeCheckError, match=re.escape(f'expected {expected}, received {received}')):
-        replace(spec, inputs={**spec.inputs, 'zzz': ()})
+        GraphIR.from_dict(stored)
 
 
 @pytest.mark.parametrize(
@@ -483,13 +512,18 @@ def test_boundary_mismatch_names_expected_and_received() -> None:
         pytest.param(
             lambda spec: replace(
                 spec,
-                inputs={
-                    name: tuple(Route('missing', route.port) for route in routes)
-                    for name, routes in spec.inputs.items()
-                },
+                dependencies=(*spec.dependencies, Dependency(Source.GRAPH_INPUT, 'missing', 'x', 'x')),
             ),
             'unknown task',
             id='input',
+        ),
+        pytest.param(
+            lambda spec: replace(
+                spec,
+                dependencies=(*spec.dependencies, Dependency(Source.GRAPH_INPUT, 'add', 'missing', 'x')),
+            ),
+            'unknown graph input',
+            id='input-source',
         ),
         pytest.param(
             lambda spec: replace(
@@ -518,17 +552,13 @@ def test_invalid_endpoint_fails_validation(mutate, message) -> None:
         mutate(spec)
 
 
-def test_mutated_nested_inputs_fail_port_validation() -> None:
-    """Mutating a nested body past its boundary fails validation naming the task."""
-    from aiida.engine.processes.graphs.ir import SubgraphTask
-    from aiida.engine.processes.graphs.validate import validate_graph
-
-    spec = copy.deepcopy(calls.nested.build())
-    task = spec.task('chain')
-    assert isinstance(task, SubgraphTask)
-    task.body.inputs['zzz'] = ()
-    with pytest.raises(GraphTypeCheckError, match='task `chain` declares ports'):
-        validate_graph(spec)
+def test_stored_nested_input_routes_must_match_boundary() -> None:
+    """The stored routes and declaration must agree at a nested boundary too."""
+    stored = calls.nested.build().to_dict()
+    call = next(step for step in stored['tasks'] if step['name'] == 'chain')
+    call['body']['inputs']['zzz'] = []
+    with pytest.raises(GraphTypeCheckError, match='graph boundary namespace must declare exactly the graph inputs'):
+        GraphIR.from_dict(stored)
 
 
 def test_dunder_main_function_gets_identifier() -> None:
@@ -646,12 +676,12 @@ def test_task_registration_rejects_nested_dynamic_output_namespace() -> None:
         task(NestedDynamicOutputsWorkChain)
 
 
-def test_graph_body_rejects_inline_class_definition() -> None:
-    """Inline process class definitions are rejected with module-scope guidance."""
-    from tests.engine.processes.graphs.programs import inline_definitions
+def test_graph_body_rejects_local_class_definition() -> None:
+    """Local process class definitions are rejected with module-scope guidance."""
+    from tests.engine.processes.graphs.programs import local_definitions
 
     with pytest.raises(GraphLanguageError, match='define process classes at module scope'):
-        inline_definitions.inline_class.build()
+        local_definitions.local_class.build()
 
 
 def test_task_registration_rejects_local_function() -> None:
@@ -668,8 +698,8 @@ def test_task_registration_rejects_local_function() -> None:
 def test_loop_condition_must_be_threaded_state() -> None:
     """A loop whose condition is not loop state fails naming the loop."""
     spec = loops.countdown.build()
-    tasks = list(spec.tasks)
+    tasks = list(spec.steps)
     index = next(n for n, task in enumerate(tasks) if isinstance(task, LoopControl))
     tasks[index] = replace(tasks[index], condition_port='zzz')
     with pytest.raises(GraphTypeCheckError, match='must take its condition as state'):
-        replace(spec, tasks=tuple(tasks))
+        replace(spec, steps=tuple(tasks))

@@ -545,7 +545,15 @@ def _infer_node_types(annotation: t.Any) -> tuple[t.Any, ...]:
     :returns: A tuple of valid types. If no valid types were defined or they could not be successfully parsed, an empty
         tuple is returned.
     """
-    return tuple(kind for declared in _infer_runtime_types(annotation) if (kind := _node_type(declared)) is not None)
+    annotation = _without_marks(annotation)
+    alternatives = t.get_args(annotation) if _is_union(annotation) else (annotation,)
+    kinds = []
+    for alternative in alternatives:
+        origin = t.get_origin(alternative)
+        kind = origin if origin in (DataList, DataDict) else _node_type(_runtime_type(alternative))
+        if kind is not None:
+            kinds.append(kind)
+    return tuple(kinds)
 
 
 def _infer_runtime_types(annotation: t.Any) -> tuple[t.Any, ...]:

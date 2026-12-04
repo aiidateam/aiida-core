@@ -12,6 +12,7 @@ import pytest
 
 from aiida import orm
 from aiida.common.exceptions import GraphRuntimeError, GraphTypeCheckError, ModificationNotAllowed
+from aiida.common.links import LinkType
 from aiida.engine import run_get_node
 from tests.engine.processes.graphs.programs import mutability as programs
 
@@ -93,7 +94,8 @@ def test_nested_calculation_output_can_feed_writable_input() -> None:
     """Returning a fresh calculation output through a graph keeps it writable."""
     original = orm.StructureData(cell=programs.UNIT_CELL)
     outputs, node = run_get_node(programs.fresh_source, structure=original)
-    prepared = node.called[0].outputs.result
+    calls = node.base.links.get_outgoing(link_type=LinkType.CALL).nested()
+    prepared = calls['prepare'].outputs.result
     assert prepared.uuid != original.uuid
     assert outputs['result'].uuid != prepared.uuid
     assert outputs['result'].creator.inputs.structure.uuid == prepared.uuid
@@ -111,7 +113,8 @@ def test_loop_output_preserves_actual_binding(running: bool) -> None:
         assert orm.QueryBuilder().append(orm.TaskNode).count() == 0
     else:
         outputs, node = run_get_node(programs.loop_source, structure=original, running=running)
-        prepared = node.called[0].outputs.structure
+        calls = node.base.links.get_outgoing(link_type=LinkType.CALL).nested()
+        prepared = calls['loop_1_iteration_0'].outputs.structure
         assert prepared.uuid != original.uuid
         assert outputs['result'].creator.inputs.structure.uuid == prepared.uuid
 

@@ -9,25 +9,132 @@
 """Expressions declarations shared by the graph behavior suites."""
 
 from aiida.engine.processes.graphs.lowering import graph
-from tests.engine.processes.graphs.programs.tasks import add
+from tests.engine.processes.graphs.programs.tasks import add, generic_add
 
 
-# rejected at lowering: every value needs a producing task.
 @graph
-def arithmetic_expression(value: int) -> int:
-    """Compute an input inline; every value needs a producing task."""
+def arithmetic_expression(value: int = 4) -> int:
+    """Compute a task argument with an expression."""
     return add(x=value + 1, y=2)
 
 
-# rejected at lowering: every value needs a producing task.
+@graph
+def mixed_expression(value: int) -> int:
+    """Compose nested Python operations with declared task calls in both directions."""
+    computed = 1 + 3 * add(x=value, y=2)
+    return add(x=computed - 2, y=add(x=1, y=2))
+
+
+@graph
+def repeated_expression_input(value: int) -> int:
+    """Read the same graph input on either side of a nested task call."""
+    return add(x=value + add(x=value, y=1) * value, y=0)
+
+
+@graph
+def generic_expression(value: int) -> int:
+    """Solve the generic return type from an argument containing a placement."""
+    return generic_add(a=1 + add(x=value, y=2), b=2)
+
+
+@graph
+def member_expression(value: int) -> int:
+    """Keep arithmetic and nested member calls around a task in one expression step."""
+    return add(x=(add(x=value, y=1) + 1).bit_count().bit_length(), y=value.bit_count())
+
+
+@graph
+def encode_integer(value: int) -> int:
+    """Use positional and keyword arguments in a member call."""
+    _encoded = value.to_bytes(2, byteorder='little', signed=True)
+    return value
+
+
+@graph
+def integer_properties(value: int) -> int:
+    """Read scalar properties on an integer wire, a call result and a literal."""
+    return add(x=value.real + add(x=value, y=1).conjugate().numerator, y=(0).imag + value.denominator)
+
+
+@graph
+def integer_ratio(value: int) -> int:
+    """Compute a native tuple without returning it as a graph output."""
+    _ratio = value.as_integer_ratio()
+    return value
+
+
+@graph
+def integer_from_bytes(value: int) -> int:
+    """Recapture bytes from another expression step and use a byte literal."""
+    encoded = value.to_bytes()
+    return add(x=int.from_bytes(encoded), y=int.from_bytes(b'\x02'))
+
+
+@graph
+def integer_is_integer(value: int) -> int:
+    """Use the integer predicate when Python provides it."""
+    _predicate = value.is_integer()
+    return value
+
+
+@graph
+def unsupported_member(value: int) -> int:
+    """Reject methods absent from the member registry."""
+    return add(x=value.__int__(), y=0)
+
+
+@graph
+def invalid_property_receiver(value: str) -> int:
+    """Reject integer properties on a non-integer wire."""
+    return add(x=value.real, y=0)
+
+
+@graph
+def invalid_class_member() -> int:
+    """Require an instance for an instance-only method."""
+    return add(x=int.bit_length(), y=0)
+
+
+@graph
+def invalid_from_bytes_argument(value: str) -> int:
+    """Do not let the class method dispatch through arbitrary byte protocols."""
+    return add(x=int.from_bytes(value), y=0)
+
+
+@graph
+def invalid_member_arguments(value: int) -> int:
+    """Reject extra arguments before running the graph."""
+    return add(x=value.bit_count(1), y=0)
+
+
+@graph
+def invalid_member_argument_type(value: int, length: str) -> int:
+    """Reject a member argument that has the wrong declared type."""
+    _encoded = value.to_bytes(length)
+    return value
+
+
+@graph
+def plain_output(value: int) -> int:
+    """Reject a graph output that would require a new provenance node."""
+    return value + 1
+
+
+@graph
+def invalid_operand(value: str) -> int:
+    """Reject unsupported operands during lowering, not after dispatch."""
+    return add(x=value + 1, y=2)
+
+
+# rejected at lowering: formatting has no expression operation yet.
 @graph
 def fstring_argument(value: int) -> int:
-    """Format a string inline; every value needs a producing task."""
+    """Format a string in a graph expression."""
     return add(x=value, y=f'{value}')
 
 
 # rejected at lowering: literals must be finite JSON.
 @graph
 def nonfinite_literal(value: int) -> int:
-    """Inline call literals must be finite; compute non-finite values in tasks instead."""
+    """Numeric literals in graph expressions must be finite; compute non-finite values in tasks instead."""
     return add(x=1e999, y=value)

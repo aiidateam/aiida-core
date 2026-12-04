@@ -195,8 +195,8 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
         ),
         pytest.param(branches.computed_choice, {'value': 2}, {'result': 3}, id='computed-true'),
         pytest.param(branches.computed_choice, {'value': -2}, {'result': 0}, id='computed-false'),
-        pytest.param(branches.inline_condition, {'value': 2}, {'result': 3}, id='inline-true'),
-        pytest.param(branches.inline_condition, {'value': -2}, {'result': 0}, id='inline-false'),
+        pytest.param(branches.direct_condition, {'value': 2}, {'result': 3}, id='direct-true'),
+        pytest.param(branches.direct_condition, {'value': -2}, {'result': 0}, id='direct-false'),
         pytest.param(loops.countdown, {'value': 3, 'condition': True}, {'result': 0}, id='loop'),
         pytest.param(loops.countdown_call, {'value': 3}, {'result': 0}, id='loop-call'),
         pytest.param(loops.countdown_call, {'value': -2}, {'result': -2}, id='loop-call-zero'),
@@ -688,11 +688,11 @@ def test_loop_max_iterations_validated(cap: t.Any, match: str) -> None:
     from aiida.engine.processes.graphs.ir import LoopControl
 
     spec = loops.countdown.build()
-    loop = spec.tasks[0]
+    loop = spec.steps[0]
     assert isinstance(loop, LoopControl)
-    patched = [dataclasses.replace(loop, max_iterations=cap) if task is loop else task for task in spec.tasks]
+    patched = [dataclasses.replace(loop, max_iterations=cap) if task is loop else task for task in spec.steps]
     with pytest.raises(GraphTypeCheckError, match=match):
-        dataclasses.replace(spec, tasks=tuple(patched))
+        dataclasses.replace(spec, steps=tuple(patched))
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -704,9 +704,9 @@ def test_loop_raises_after_max_iterations(monkeypatch: pytest.MonkeyPatch) -> No
     from aiida.engine.processes.graphs.ir import LoopControl
 
     spec = loops.countdown.build()
-    loop = spec.tasks[0]
+    loop = spec.steps[0]
     assert isinstance(loop, LoopControl)
-    capped = dataclasses.replace(spec, tasks=(dataclasses.replace(loop, max_iterations=2),))
+    capped = dataclasses.replace(spec, steps=(dataclasses.replace(loop, max_iterations=2),))
     state = GraphRun(capped, given={'value': 3, 'condition': True})
     assert [start.instance for start in state.step().starts] == ['loop_1_iteration_0']
 
@@ -1082,10 +1082,10 @@ def test_output_declarations_rejected(declaration: t.Any, match: str) -> None:
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_typevar_inputs_expanded() -> None:
     """A constrained type variable declares the union of its constraints."""
-    from aiida.engine.processes.graphs.shapes import shape_for_annotation
+    from aiida.engine.processes.graphs.port_declarations import declaration_for_annotation
 
-    shape = shape_for_annotation(t.TypeVar('T', int, float))
-    assert getattr(shape, 'types', None) == (int, float)
+    declaration = declaration_for_annotation(t.TypeVar('T', int, float))
+    assert getattr(declaration, 'types', None) == (int, float)
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -1102,10 +1102,10 @@ def test_typevar_output_expanded() -> None:
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_nested_typevar_rejected() -> None:
     """A type variable inside a generic annotation is rejected."""
-    from aiida.engine.processes.graphs.shapes import shape_for_annotation
+    from aiida.engine.processes.graphs.port_declarations import declaration_for_annotation
 
     with pytest.raises(GraphTypeCheckError, match='not nested generics'):
-        shape_for_annotation(list[t.TypeVar('T')])
+        declaration_for_annotation(list[t.TypeVar('T')])
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -1239,7 +1239,7 @@ def test_standard_metadata_options_pass_through() -> None:
 def test_calcjob_handle_registers_static_leaf_outputs() -> None:
     """`CalcJob` registration exposes non-metadata inputs only, with static leaf outputs."""
     spec = calcjobs.add_calc.spec()
-    assert 'metadata' not in [name for name, _ in calcjobs.add_calc._task_spec.input_shape.fields]
+    assert 'metadata' not in [name for name, _ in calcjobs.add_calc._task_spec.input_declaration.fields]
     assert not spec.outputs.dynamic
     assert set(spec.outputs) == {'sum', 'remote_folder', 'remote_stash', 'retrieved'}
 
@@ -1272,7 +1272,7 @@ def test_workchain_task_chains_values() -> None:
 def test_workchain_handle_registers_static_leaf_outputs() -> None:
     """`WorkChain` registration exposes non-metadata inputs only, with static leaf outputs."""
     spec = workchains.add_chain.spec()
-    assert 'metadata' not in {name for name, _ in workchains.add_chain._task_spec.input_shape.fields}
+    assert 'metadata' not in {name for name, _ in workchains.add_chain._task_spec.input_declaration.fields}
     assert not spec.outputs.dynamic
     assert set(spec.outputs) == {'result'}
 
@@ -1338,13 +1338,13 @@ def test_merge_task_metadata_rejects_non_mapping() -> None:
     """A non-mapping metadata entry produces an error naming the call site."""
     from aiida.engine.processes.graphs.tasks import _merge_task_metadata
 
-    task = calcjobs.add_single.build().tasks[0]
+    task = calcjobs.add_single.build().steps[0]
     with pytest.raises(GraphValidationError, match='must be a mapping'):
         _merge_task_metadata(task, {'add_calc': ['options']}, {'x': 1})
 
 
 @pytest.mark.requires_broker
-def test_new_template_shapes_run_on_daemon(submit_and_await) -> None:
+def test_generic_loop_template_runs_on_daemon(submit_and_await) -> None:
     """Solved generics with a loop arm survive template serialization."""
     spec = call_programs.daemon_proving.build()
     node = submit_and_await(GraphProcess, graph=Dict(dict=spec.to_dict()), graph_inputs={'x': 2, 'flag': True})
@@ -1371,7 +1371,7 @@ def test_graph_with_unimportable_executors_runs_on_daemon(submit_and_await) -> N
 
     spec = call_programs.chain.build()
     spec = dataclasses.replace(
-        spec, tasks=tuple(payload_task(task) for task in spec.tasks if isinstance(task, ProcessTask))
+        spec, steps=tuple(payload_task(task) for task in spec.steps if isinstance(task, ProcessTask))
     )
     node = submit_and_await(GraphProcess, graph=Dict(dict=spec.to_dict()), graph_inputs={'x': 2, 'y': 3}, timeout=120)
     assert node.is_finished_ok

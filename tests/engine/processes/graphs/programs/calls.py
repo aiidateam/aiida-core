@@ -184,7 +184,7 @@ def missing_task_input(x: int) -> int:
 # rejected at lowering: collections enter as declared inputs.
 @graph
 def list_argument(value: int) -> int:
-    """Pass a collection inline; collections enter as declared inputs."""
+    """Try passing a collection to a scalar input."""
     return add(x=[1, 2], y=value)
 
 

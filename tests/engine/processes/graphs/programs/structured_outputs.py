@@ -8,6 +8,9 @@
 ###########################################################################
 """Programs returning and wiring structured task outputs."""
 
+from dataclasses import field
+
+from aiida import orm
 from aiida.engine import PortModel
 from aiida.engine.processes.graphs.lowering import graph, task
 from tests.engine.processes.graphs.programs.tasks import add, arithmetic_pair
@@ -82,6 +85,23 @@ def scaled_mapping() -> Scaled:
     """Return a mapping that leaves the optional field out."""
     # Untyped callers can return a plain mapping; the runtime stores it by the declared fields.
     return {'ratio': 0.5}  # type: ignore[return-value]
+
+
+def _unused_output_default() -> orm.Int:
+    msg = 'an output default must not run when the field is supplied explicitly'
+    raise AssertionError(msg)
+
+
+class DefaultedOutput(PortModel):
+    """An optional output whose default must not run during registration."""
+
+    value: orm.Int = field(default_factory=_unused_output_default)
+
+
+@task
+def explicit_output() -> DefaultedOutput:
+    """Supply the optional output explicitly."""
+    return DefaultedOutput(value=orm.Int(9))
 
 
 class Nullable(PortModel):

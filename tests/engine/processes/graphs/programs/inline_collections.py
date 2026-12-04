@@ -150,3 +150,13 @@ def graph_collection(values: list[int]) -> int:
     """Index the result of a declared graph producing a collection."""
     source = subgraph_collection(values=values)
     return add(x=source[0], y=1)
+
+
+@graph
+def select_in_branch(flag: bool, values: orm.DataList[orm.Int], result: orm.Int) -> orm.Int:
+    """Select the actual member, rather than forwarding the index node."""
+    if flag:
+        chosen = values[result]
+    else:
+        chosen = result
+    return chosen

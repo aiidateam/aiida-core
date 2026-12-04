@@ -15,7 +15,7 @@ import pytest
 from aiida import orm
 from aiida.common.exceptions import GraphLanguageError, GraphRuntimeError, GraphTypeCheckError
 from aiida.engine import _checkpoint_pickle, run_get_node
-from aiida.engine.processes.graphs.ir import GraphIR
+from aiida.engine.processes.graphs.ir import BranchControl, ExprStep, GraphIR
 from aiida.engine.processes.graphs.lowering import GraphHandle
 from aiida.engine.processes.graphs.run import GraphRun
 from aiida.engine.processes.persistence import CheckpointPayload
@@ -63,6 +63,19 @@ def test_collection_types_at_build(declaration: GraphHandle, message: str) -> No
     """Reject unsound indexing and unsupported builtin calls at their source."""
     with pytest.raises(GraphLanguageError, match=message):
         declaration.build()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_branch_selection_preserves_producer() -> None:
+    template = inline_collections.select_in_branch.build()
+    [branch] = template.steps
+    assert isinstance(branch, BranchControl)
+    [selection] = branch.body.steps
+    assert isinstance(selection, ExprStep)
+    # Stop at the region's output binding: an owned member cannot be returned by a process.
+    run = GraphRun(branch.body, given={'values': orm.DataList([orm.Int(9)]), 'result': orm.Int(0)})
+    assert run.step().starts == []
+    assert run.outputs()['chosen'].value == 9
 
 
 def test_display_cannot_wire_to_scalar() -> None:

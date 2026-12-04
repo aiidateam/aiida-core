@@ -820,7 +820,7 @@ def _lower_arm(state: _LoweringState, statements: list[ast.stmt]) -> _Arm:
         if isinstance(field.shape, PortNamespaceDeclaration):
             return _namespace_arm(child, name=name, value=field, alias=True)
         child.names[name] = _Reference(None, port=name, shape=field.shape)
-        body = _lower_region_body(child, {name: _Reference(None, port=field.port, shape=field.shape)})
+        body = _lower_region_body(child, {name: field})
         return _Arm(name, child=child, body=body, alias=True)
     elif isinstance(statement, ast.While):
         _lower_loop(child, statement=statement)

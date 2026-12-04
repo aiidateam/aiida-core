@@ -18,9 +18,11 @@ import typing as t
 from collections.abc import Callable, Mapping
 
 from aiida.common.exceptions import GraphRuntimeError, GraphTypeCheckError
+from aiida.engine.processes.graphs.expressions import ValueExpr
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
     Endpoint,
+    ExprStep,
     GraphCall,
     GraphIR,
     GraphStep,
@@ -28,6 +30,7 @@ from aiida.engine.processes.graphs.ir import (
     OutputTree,
     TaskCall,
 )
+from aiida.engine.processes.graphs.python_operations import operation_spec
 from aiida.engine.processes.ports import InputPort, PortNamespace
 from aiida.orm import CalculationNode
 
@@ -82,6 +85,61 @@ def output_mutability(tree: OutputTree, resolve: Callable[[Endpoint], BindingMut
     if isinstance(tree, Endpoint):
         return resolve(tree)
     return {name: output_mutability(child, resolve) for name, child in tree.items()}
+
+
+def expression_mutability(expression: ValueExpr, inputs: BindingMutability) -> BindingMutability:
+    """Return the write permission of an evaluated expression leaf."""
+    from typing_extensions import assert_never
+
+    from aiida.engine.processes.graphs.expressions import (
+        Application,
+        BinaryOperation,
+        BooleanOperation,
+        Comparison,
+        ComparisonChain,
+        Comprehension,
+        Conditional,
+        FormatValue,
+        Literal,
+        MemberAccess,
+        MemberCall,
+        NotOperation,
+        Reference,
+        UnaryOperation,
+    )
+
+    if isinstance(expression, Reference):
+        return select_mutability(inputs, expression.path)
+    if isinstance(expression, Comprehension):
+        # A result can contain aliases to members or captured nodes.
+        return False
+    if isinstance(expression, MemberCall) and expression.aliases_receiver and expression.receiver is not None:
+        return expression_mutability(expression.receiver, inputs)
+    if isinstance(expression, Application):
+        aliases = operation_spec(expression.name).aliases
+        if aliases == 'receiver':
+            return expression_mutability(expression.operands[0], inputs)
+        if aliases == 'all':
+            return all(expression_mutability(item, inputs) is True for item in expression.operands)
+        return True
+    if isinstance(
+        expression,
+        (
+            BinaryOperation,
+            BooleanOperation,
+            Comparison,
+            ComparisonChain,
+            Conditional,
+            FormatValue,
+            Literal,
+            MemberAccess,
+            MemberCall,
+            NotOperation,
+            UnaryOperation,
+        ),
+    ):
+        return True
+    assert_never(expression)
 
 
 def check_write_permissions(
@@ -161,6 +219,8 @@ class _StaticBindings:
                 check_write_permissions(ports, inputs, step.name)
         if isinstance(step, TaskCall):
             return process_output_mutability(step)
+        if isinstance(step, ExprStep):
+            return {'result': expression_mutability(step.expression, inputs)}
         if isinstance(step, GraphCall):
             return _StaticBindings(step.body, declared_input_mutability(step.body.build_input_namespace())).outputs()
         if isinstance(step, BranchControl):

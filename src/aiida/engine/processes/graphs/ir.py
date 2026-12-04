@@ -26,8 +26,14 @@ from aiida.common.exceptions import GraphTypeCheckError
 from aiida.common.lang import override
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.exit_code import ExitCode
+from aiida.engine.processes.graphs.expressions import (
+    Literal,
+    ValueExpr,
+    dump_expression,
+    infer_expression,
+    load_expression,
+)
 from aiida.engine.processes.graphs.inputs import TaskProcessSpec, _declaration_from_port, _port_for_declaration
-from aiida.engine.processes.graphs.literals import Literal, dump_literal, load_literal
 from aiida.engine.processes.graphs.port_declarations import (
     LeafPortDeclaration,
     LeafType,
@@ -40,6 +46,7 @@ from aiida.engine.processes.graphs.port_declarations import (
     join_declarations,
     load_declaration,
     required_declaration,
+    value_type_at,
     value_type_of,
 )
 from aiida.engine.processes.ports import InputPort, OutputPort, PortNamespace, _infer_node_types
@@ -50,6 +57,7 @@ __all__ = (
     'BranchControl',
     'Dependency',
     'Endpoint',
+    'ExprStep',
     'GraphCall',
     'GraphIR',
     'GraphStep',
@@ -66,7 +74,7 @@ __all__ = (
 _GRAPH_IR_VERSION: t.Final = '0.1'
 _TASK_IR_VERSION: t.Final = '0.1'
 _CONDITION_PORT: t.Final = 'condition'
-_StepKind: t.TypeAlias = t.Literal['process', 'graph', 'branch', 'loop']
+_StepKind: t.TypeAlias = t.Literal['process', 'graph', 'branch', 'loop', 'expression']
 
 
 def _require_version(version: object, supported: str, what: str) -> str:
@@ -219,6 +227,8 @@ def input_declarations_at(step: GraphStep, path: str) -> tuple[PortDeclaration, 
 
 def output_binding_at(step: GraphStep, path: str) -> PortDeclaration | ValueType | None:
     """Read a result's declaration, or just its type if it has no port."""
+    if isinstance(step, ExprStep):
+        return value_type_at(step.output_type, path)
     assert isinstance(step, (ProcessCall, BranchControl, LoopControl))
     return declaration_at(step.output_declaration, path)
 
@@ -611,6 +621,16 @@ class GraphStep(abc.ABC):
             kind = data.get('kind')
             if kind == 'process':
                 return TaskCall(spec=TaskIR.from_dict(data['spec']), **common)
+            if kind == 'expression':
+                input_declaration = load_declaration(data['input_type'])
+                if not isinstance(input_declaration, PortNamespaceDeclaration):
+                    msg = 'an expression step takes a namespace of inputs.'
+                    raise GraphTypeCheckError(msg)
+                return ExprStep(
+                    expression=load_expression(data['expression']),
+                    input_type=value_type_of(input_declaration),
+                    **common,
+                )
             body = GraphIR.from_dict(data['body']) if kind in ('graph', 'branch', 'loop') else None
             if kind == 'graph':
                 if body is None:
@@ -626,8 +646,11 @@ class GraphStep(abc.ABC):
                 condition = (
                     Endpoint.from_dict(predicate)
                     if isinstance(predicate, Mapping) and 'task' in predicate
-                    else load_literal(predicate)
+                    else load_expression(predicate)
                 )
+                if not isinstance(condition, (Endpoint, Literal)):
+                    msg = 'a branch predicate must be an endpoint or a literal.'
+                    raise GraphTypeCheckError(msg)
                 return BranchControl(
                     body=body,
                     otherwise=GraphIR.from_dict(data['otherwise']),
@@ -774,7 +797,7 @@ class BranchControl(GraphStep):
             'body': self.body.to_dict(),
             'predicate': self.predicate.to_dict()
             if isinstance(self.predicate, Endpoint)
-            else dump_literal(self.predicate),
+            else dump_expression(self.predicate),
             'condition_test': self.condition_test,
             'condition_member': list(self.condition_member) if self.condition_member is not None else None,
             'otherwise': self.otherwise.to_dict(),
@@ -824,6 +847,39 @@ class LoopControl(GraphStep):
             'initial_state': dump_declaration(self.initial_state),
             'condition_port': self.condition_port,
             'max_iterations': self.max_iterations,
+        }
+
+
+@dataclass(frozen=True, kw_only=True)
+class ExprStep(GraphStep):
+    """An expression the scheduler evaluates without launching a child process."""
+
+    KIND: t.ClassVar[_StepKind] = 'expression'
+    expression: ValueExpr
+    input_type: NamespaceType = field(default_factory=NamespaceType)
+
+    def __post_init__(self) -> None:
+        """Reject invalid expressions before adding the step to a graph."""
+        _ = self._result_type
+
+    @cached_property
+    def _result_type(self) -> LeafType:
+        """Infer the type of the result from the expression and its inputs."""
+        return infer_expression(self.expression, self.input_type)
+
+    @property
+    @override
+    def output_type(self) -> NamespaceType:
+        """Return the native type of the ``result`` slot."""
+        return NamespaceType(fields=(('result', self._result_type),))
+
+    @override
+    def to_dict(self) -> dict[str, t.Any]:
+        """Return the step with its serializable expression and contracts."""
+        return {
+            **super().to_dict(),
+            'expression': dump_expression(self.expression),
+            'input_type': dump_declaration(required_declaration(self.input_type)),
         }
 
 
@@ -973,7 +1029,7 @@ class GraphIR:
             msg = f'graph output `{path}` must reference a declared leaf.'
             raise GraphTypeCheckError(msg)
         types = origin.types
-        if isinstance(step, LoopControl) and (
+        if isinstance(step, (ExprStep, LoopControl)) and (
             not types or not all(issubclass(kind, Data) or kind is type(None) for kind in types)
         ):
             msg = f'graph output `{path}` cannot return a plain Python value; return a stored node from a task.'

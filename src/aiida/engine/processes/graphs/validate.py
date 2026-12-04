@@ -18,6 +18,7 @@ from aiida.engine.processes.graphs.inputs import _drops_none_value
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
     Endpoint,
+    ExprStep,
     LoopControl,
     OutputTree,
     ProcessCall,
@@ -38,6 +39,7 @@ from aiida.engine.processes.graphs.port_declarations import (
     input_guarantees_value,
     required_declaration,
     stored_declaration,
+    value_type_at,
 )
 from aiida.engine.processes.ports import PortNamespace, _infer_node_types
 from aiida.orm.nodes.data.bool import Bool
@@ -93,6 +95,11 @@ def _validate_graph_input(graph: GraphIR, boundary: PortNamespace, edge: Depende
     if origin is None:
         msg = f'input `{name}` refers to unknown graph input.'
         raise GraphTypeCheckError(msg)
+    if isinstance(step, ExprStep):
+        source = declaration_at(graph.input_declaration, name, use_input_defaults=True)
+        assert source is not None
+        _check_value_types(source, _expression_input(step, path), f'graph input `{name}`', allow_orm_conversion=True)
+        return
     ports = _input_ports_at(step, path)
     declarations = input_declarations_at(step, path)
     if not ports and not declarations:
@@ -125,6 +132,13 @@ def _validate_edge(graph: GraphIR, edge: Dependency) -> None:
     _validate_binding_edge(source, target, edge.source_port, edge.target_port)
 
 
+def _expression_input(step: ExprStep, path: str) -> ValueType:
+    if not path or (value_type := value_type_at(step.input_type, path)) is None:
+        msg = f'dependency refers to unknown input `{step.name}.{path}`.'
+        raise GraphTypeCheckError(msg)
+    return value_type
+
+
 def _validate_binding_edge(source: GraphStep, target: GraphStep, source_path: str, target_path: str) -> None:
     """Check both boundary declarations and native value types."""
     origin = output_binding_at(source, source_path)
@@ -132,12 +146,18 @@ def _validate_binding_edge(source: GraphStep, target: GraphStep, source_path: st
         msg = f'dependency refers to unknown output `{source.name}.{source_path}`.'
         raise GraphTypeCheckError(msg)
     context = f'dependency `{source.name}` to `{target.name}`'
+    if isinstance(source, ExprStep) or isinstance(target, ExprStep):
+        context = f'dependency `{source.name}.{source_path}` to `{target.name}.{target_path}`'
     if isinstance(target, ProcessCall) and any(
         isinstance(port, PortNamespace) and port.dynamic for port in _input_ports_at(target, target_path)
     ):
         # A dynamic namespace accepts undeclared fields; the engine validates those inputs at launch.
         return
-    declarations = input_declarations_at(target, target_path)
+    declarations: tuple[PortDeclaration | ValueType, ...]
+    if isinstance(target, ExprStep):
+        declarations = (_expression_input(target, target_path),)
+    else:
+        declarations = input_declarations_at(target, target_path)
     if not declarations:
         msg = f'dependency refers to unknown input `{target.name}.{target_path}`.'
         raise GraphTypeCheckError(msg)
@@ -146,7 +166,7 @@ def _validate_binding_edge(source: GraphStep, target: GraphStep, source_path: st
             origin,
             declaration,
             context,
-            allow_orm_conversion=True,
+            allow_orm_conversion=not isinstance(source, ExprStep) or not isinstance(target, ExprStep),
         )
 
 
@@ -220,7 +240,7 @@ def _validate_output_tree(graph: GraphIR, tree: OutputTree, target: PortDeclarat
     else:
         step = graph.step(tree.step)
         origin = output_binding_at(step, tree.port)
-        allow_orm_conversion = True
+        allow_orm_conversion = not isinstance(step, ExprStep)
     assert isinstance(origin, (LeafPortDeclaration, LeafType))
     _check_value_types(origin, target, context, allow_orm_conversion=allow_orm_conversion)
 
@@ -393,6 +413,9 @@ def _validate_predicate(graph: GraphIR, boundary: PortNamespace, step: BranchCon
     if not isinstance(origin, (LeafPortDeclaration, LeafType)):
         msg = f'branch `{step.name}` predicate refers to unknown output `{source.name}.{predicate.port}`.'
         raise GraphTypeCheckError(msg)
+    if step.condition_test == 'truthy' and isinstance(source, ExprStep):
+        context = f'dependency `{source.name}.{predicate.port}` to branch `{step.name}` predicate'
+        _check_value_types(origin, LeafType(types=(bool,)), context, allow_orm_conversion=False)
 
 
 def _type_names(kinds: tuple[type, ...]) -> str:

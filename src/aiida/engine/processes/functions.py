@@ -24,7 +24,7 @@ import docstring_parser
 
 from aiida.common.lang import override
 from aiida.engine.processes.generic.ports import UNSPECIFIED
-from aiida.engine.processes.port_model import _Field, _is_structured, _port_help, _without_marks
+from aiida.engine.processes.port_model import _Field, _is_structured, _port_help, _unwrap_annotated
 from aiida.engine.processes.ports import (
     InputPort,
     PortNamespace,
@@ -676,8 +676,8 @@ class FunctionProcess(FunctionProcessBase):
                 port.default = indirect_default
             return
 
-        if _is_structured(_without_marks(annotation)):
-            container = _without_marks(annotation)
+        if _is_structured(_unwrap_annotated(annotation)):
+            container = _unwrap_annotated(annotation)
             defaults = _mapping_of(default)
             _declare_namespace(
                 spec,

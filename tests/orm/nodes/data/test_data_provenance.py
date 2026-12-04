@@ -98,6 +98,8 @@ def test_infer_data_node_types():
     assert _infer_node_types(Data) == (Data,)
     assert _infer_node_types(Int) == (Int,)
     assert _infer_node_types(DataContainer) == (DataContainer,)
+    assert _infer_node_types(DataList[Int]) == (DataList,)
+    assert _infer_node_types(DataDict[Int] | Int) == (DataDict, Int)
 
 
 def test_links_accept_containers():

@@ -24,7 +24,6 @@ from aiida.engine.processes.graphs.port_declarations import (
 )
 from aiida.engine.processes.port_model import _namespace_value
 from aiida.engine.processes.ports import InputPort, OutputPort, PortNamespace
-from aiida.orm.nodes.data.container import DataDict, DataList
 from aiida.orm.nodes.data.data import Data
 from aiida.orm.nodes.data.dict import Dict
 from aiida.orm.nodes.data.list import List
@@ -93,10 +92,10 @@ def _collection_member_error(value: object, element: PortDeclaration, path: str)
     elif isinstance(value, Dict):
         value = value.get_dict()
     members: t.Iterable[tuple[object, object]]
-    mapping = isinstance(value, (dict, DataDict))
-    if isinstance(value, (dict, DataDict)):
+    mapping = isinstance(value, dict)
+    if isinstance(value, dict):
         members = value.items()
-    elif isinstance(value, (list, DataList)):
+    elif isinstance(value, list):
         members = enumerate(value)
     else:
         # The port checks the outer type, including whether None is legal.

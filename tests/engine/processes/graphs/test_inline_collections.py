@@ -15,7 +15,7 @@ import pytest
 from aiida import orm
 from aiida.common.exceptions import GraphLanguageError, GraphRuntimeError, GraphTypeCheckError, GraphValidationError
 from aiida.engine import _checkpoint_pickle, run_get_node
-from aiida.engine.processes.graphs.ir import BranchControl, ExprStep, GraphIR
+from aiida.engine.processes.graphs.ir import GraphIR
 from aiida.engine.processes.graphs.lowering import GraphHandle
 from aiida.engine.processes.graphs.run import GraphRun
 from aiida.engine.processes.persistence import CheckpointPayload
@@ -66,15 +66,15 @@ def test_collection_types_at_build(declaration: GraphHandle, message: str) -> No
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-def test_node_collection_input_validates_nested_members() -> None:
-    valid = orm.DataList([orm.DataDict({'x': orm.Int(9)})])
-    outputs, node = run_get_node(inline_collections.node_members, values=valid)
+def test_collection_input_validates_nested_members() -> None:
+    valid = orm.List([{'x': 9}]).store()
+    outputs, node = run_get_node(inline_collections.nested_members, values=orm.load_node(valid.pk))
     assert node.is_finished_ok
+    assert node.inputs.graph_inputs['values'].uuid == valid.uuid
     assert outputs['result'].value == 9
 
-    invalid = orm.DataList([orm.DataDict({'x': orm.Str('bad')})])
-    with pytest.raises(GraphValidationError, match=r"values\[0\]\['x'\].*expected Int.*got Str"):
-        run_get_node(inline_collections.node_members, values=invalid)
+    with pytest.raises(GraphValidationError, match=r"values\[0\]\['x'\].*expected int.*got str"):
+        run_get_node(inline_collections.nested_members, values=[{'x': 'bad'}])
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -82,13 +82,6 @@ def test_node_collection_input_validates_nested_members() -> None:
 def test_native_collection_input_validates_members(value: object, kind: str) -> None:
     with pytest.raises(GraphValidationError, match=rf'values\[0\]: expected int, got {kind}'):
         run_get_node(inline_collections.reverse, values=[value])
-
-
-@pytest.mark.usefixtures('aiida_profile_clean')
-def test_node_collection_output_is_indexable() -> None:
-    outputs, node = run_get_node(inline_collections.node_output, value=orm.Int(9))
-    assert node.is_finished_ok
-    assert outputs['result'].value == 9
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -115,16 +108,10 @@ def test_control_flow_rejects_incompatible_contracts(declaration: GraphHandle, m
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-def test_branch_selection_preserves_producer() -> None:
-    template = inline_collections.select_in_branch.build()
-    [branch] = template.steps
-    assert isinstance(branch, BranchControl)
-    [selection] = branch.body.steps
-    assert isinstance(selection, ExprStep)
-    # Stop at the region's output binding: an owned member cannot be returned by a process.
-    run = GraphRun(branch.body, given={'values': orm.DataList([orm.Int(9)]), 'result': orm.Int(0)})
-    assert run.step().starts == []
-    assert run.outputs()['chosen'].value == 9
+def test_branch_selection_returns_collection_member() -> None:
+    outputs, node = run_get_node(inline_collections.select_in_branch, flag=True, values=[9], result=0)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 9
 
 
 def test_display_cannot_wire_to_scalar() -> None:

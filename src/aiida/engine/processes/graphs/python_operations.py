@@ -20,7 +20,6 @@ from aiida.common.exceptions import GraphRuntimeError, GraphTypeCheckError
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.graphs.port_declarations import LeafType, ValueType
 from aiida.orm.nodes.data.bool import Bool
-from aiida.orm.nodes.data.container import DataDict, DataList
 from aiida.orm.nodes.data.dict import Dict
 from aiida.orm.nodes.data.enum import EnumData
 from aiida.orm.nodes.data.float import Float
@@ -28,8 +27,8 @@ from aiida.orm.nodes.data.int import Int
 from aiida.orm.nodes.data.list import List
 from aiida.orm.nodes.data.str import Str
 
-_LISTS = (list, List, DataList)
-_DICTS = (dict, Dict, DataDict)
+_LISTS = (list, List)
+_DICTS = (dict, Dict)
 _INTS = (int, Int)
 _TEXT = (str, Str)
 _NUMBERS = (int, Int, float, Float)
@@ -140,7 +139,7 @@ def _native(value: object) -> object:
     return value
 
 
-def _collection(value: object) -> list[object] | dict[str, object] | DataList | DataDict | str:
+def _collection(value: object) -> list[object] | dict[str, object] | str:
     if type(value) is List:
         return value.get_list()
     if type(value) is Dict:
@@ -150,8 +149,8 @@ def _collection(value: object) -> list[object] | dict[str, object] | DataList | 
             msg = 'dictionaries require plain string keys.'
             raise GraphRuntimeError(msg)
         return value
-    if type(value) in (list, DataList, DataDict, str):
-        return t.cast('list[object] | DataList | DataDict | str', value)
+    if type(value) in (list, str):
+        return t.cast('list[object] | str', value)
     if type(value) is Str:
         return value.value
     msg = 'collection operation received an unsupported value.'
@@ -180,7 +179,7 @@ def _length(args: tuple[object, ...]) -> int:
 
 def _sum(args: tuple[object, ...]) -> int | float:
     collection = _collection(args[0])
-    if not isinstance(collection, (list, DataList)):
+    if not isinstance(collection, list):
         msg = '`sum()` expected a list.'
         raise GraphRuntimeError(msg)
     total: int | float = 0
@@ -206,9 +205,9 @@ def _encode(args: tuple[object, ...]) -> bytes:
 
 def _index(args: tuple[object, ...]) -> object:
     collection = _collection(args[0])
-    if isinstance(collection, (list, DataList)):
+    if isinstance(collection, list):
         return collection[_int(args[1])]
-    if isinstance(collection, (dict, DataDict)):
+    if isinstance(collection, dict):
         return collection[_text(args[1])]
     msg = 'indexing expected a list or dict.'
     raise GraphRuntimeError(msg)
@@ -217,8 +216,6 @@ def _index(args: tuple[object, ...]) -> object:
 def _slice(args: tuple[object, ...]) -> object:
     collection = _collection(args[0])
     index = slice(*(None if bound is None else _int(bound) for bound in args[1:]))
-    if isinstance(collection, DataList):
-        return [collection[i] for i in range(*index.indices(len(collection)))]
     if isinstance(collection, (str, list)):
         return collection[index]
     msg = 'slicing expected a list or string.'
@@ -259,7 +256,7 @@ def _items_type(values: tuple[ValueType, ...]) -> LeafType:
 
 def _items(values: tuple[object, ...]) -> MappingItems:
     mapping = _collection(values[0])
-    if isinstance(mapping, (dict, DataDict)):
+    if isinstance(mapping, dict):
         _check_iteration_size(len(mapping))
         return MappingItems(tuple(mapping.items()))
     msg = '`dict.items()` requires a dict.'
@@ -294,7 +291,7 @@ def _check_iteration_size(size: int) -> None:
 
 
 def iteration_rows(value: object) -> t.Iterator[tuple[object, ...]]:
-    """Yield only built-in collection members or the declared owned equivalent."""
+    """Yield only members of supported Python collections."""
     if type(value) is MappingItems:
         _check_iteration_size(len(value.entries))
         yield from value.entries
@@ -400,7 +397,7 @@ def _membership(values: tuple[object, ...]) -> bool:
     if type(container) is range:
         return _int(value) in container
     collection = _collection(container)
-    if isinstance(collection, (str, dict, DataDict)):
+    if isinstance(collection, (str, dict)):
         return _text(value) in collection
     needle = _membership_scalar(value)
     for item in collection:

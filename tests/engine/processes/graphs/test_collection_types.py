@@ -8,15 +8,17 @@
 ###########################################################################
 """Collection typing foundation: one recursive element contract on leaves.
 
-Covers ``list[T]``, ``dict[str, T]`` and parameterized node collections
-(``DataList[T]``/``DataDict[T]``). Untyped containers, non-``str`` dict keys
-and top-level unions carry no element contract.
+Covers ``list[T]`` and ``dict[str, T]``. Untyped containers, non-``str`` dict
+keys and top-level unions carry no element contract.
 """
 
 from __future__ import annotations
 
 import typing as t
 
+import pytest
+
+from aiida.common.exceptions import GraphTypeCheckError
 from aiida.engine.processes.graphs.port_declarations import (
     LeafPortDeclaration,
     LeafType,
@@ -52,16 +54,10 @@ def test_nested_list_records_recursive_element() -> None:
     assert declaration.element == LeafPortDeclaration(types=(list,), element=LeafPortDeclaration(types=(int,)))
 
 
-def test_node_collections_record_element() -> None:
-    list_declaration = declaration_for_annotation(DataList[Int])
-    assert isinstance(list_declaration, LeafPortDeclaration)
-    assert list_declaration.types == (DataList,)
-    assert list_declaration.element == LeafPortDeclaration(types=(Int,))
-
-    dict_declaration = declaration_for_annotation(DataDict[Int])
-    assert isinstance(dict_declaration, LeafPortDeclaration)
-    assert dict_declaration.types == (DataDict,)
-    assert dict_declaration.element == LeafPortDeclaration(types=(Int,))
+@pytest.mark.parametrize('annotation', [DataList[Int], DataDict[Int]])
+def test_graph_collections_require_native_annotations(annotation: object) -> None:
+    with pytest.raises(GraphTypeCheckError, match='Declare graph collections with'):
+        declaration_for_annotation(annotation)
 
 
 def test_untyped_containers_carry_no_element() -> None:

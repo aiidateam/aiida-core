@@ -22,6 +22,7 @@ from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.generic.ports import UNSPECIFIED
 from aiida.engine.processes.port_model import _fields_of, _namespace_value, _port_field, _without_marks
 from aiida.engine.processes.ports import _infer_runtime_types
+from aiida.orm.nodes.data.container import DataDict, DataList
 
 if t.TYPE_CHECKING:
     from aiida.engine.processes.graphs.lowering import GraphHandle
@@ -301,34 +302,13 @@ def _forwarded_declaration(
 
 def _element_declaration(annotation: t.Any, *, include_defaults: bool) -> PortDeclaration | None:
     """Return the member contract of a `list[T]` or `dict[str, T]` declaration, if any."""
-    from aiida.orm.nodes.data.container import DataDict as _DataDict
-    from aiida.orm.nodes.data.container import DataList as _DataList
-
     bare = _without_marks(annotation)
     origin = t.get_origin(bare)
     arguments = t.get_args(bare)
-    if origin in (list, _DataList, _DataDict) and len(arguments) == 1:
+    if origin is list and len(arguments) == 1:
         return declaration_for_annotation(arguments[0], include_defaults=include_defaults)
-    if origin in (dict, _DataDict) and len(arguments) == 2 and arguments[0] is str:
+    if origin is dict and len(arguments) == 2 and arguments[0] is str:
         return declaration_for_annotation(arguments[1], include_defaults=include_defaults)
-    return None
-
-
-def _container_types(annotation: t.Any) -> tuple[type, ...] | None:
-    """Return the container kind for typed collections, including `DataList`/`DataDict`."""
-    from aiida.orm.nodes.data.container import DataDict as _DataDict
-    from aiida.orm.nodes.data.container import DataList as _DataList
-
-    bare = _without_marks(annotation)
-    origin = t.get_origin(bare)
-    if origin is list:
-        return (list,)
-    if origin is dict:
-        return (dict,)
-    if origin is _DataList:
-        return (_DataList,)
-    if origin is _DataDict:
-        return (_DataDict,)
     return None
 
 
@@ -364,7 +344,10 @@ def declaration_for_annotation(
     annotation = _expanded_annotation(annotation)
     fields = _fields_of(annotation)
     if fields is None:
-        inferred = _infer_runtime_types(annotation) or _container_types(annotation)
+        if t.get_origin(annotation) in (DataList, DataDict):
+            msg = 'Declare graph collections with `list[T]` or `dict[str, T]`, not parameterized ORM containers.'
+            raise GraphTypeCheckError(msg)
+        inferred = _infer_runtime_types(annotation)
         return LeafPortDeclaration(
             types=inferred or None,
             element=_element_declaration(annotation, include_defaults=include_defaults),

@@ -153,21 +153,9 @@ def graph_collection(values: list[int]) -> int:
 
 
 @graph
-def node_members(values: orm.DataList[orm.DataDict[orm.Int]]) -> orm.Int:
-    """Read a nested node collection supplied at launch."""
-    return add(x=values[0]['x'].value, y=0)
-
-
-@task
-def node_collection(value: orm.Int) -> orm.DataList[orm.Int]:
-    """Declare a parameterized node collection output."""
-    return orm.DataList([orm.Int(value.value)])
-
-
-@graph
-def node_output(value: orm.Int) -> orm.Int:
-    """Index the parameterized output of a task."""
-    return add(x=node_collection(value=value)[0].value, y=0)
+def nested_members(values: list[dict[str, int]]) -> int:
+    """Read a nested collection supplied at launch."""
+    return add(x=values[0]['x'], y=0)
 
 
 @task
@@ -225,10 +213,10 @@ def mismatched_loop_members(flag: bool, values: list[int]) -> int:
 
 
 @graph
-def select_in_branch(flag: bool, values: orm.DataList[orm.Int], result: orm.Int) -> orm.Int:
-    """Select the actual member, rather than forwarding the index node."""
+def select_in_branch(flag: bool, values: list[int], result: int) -> int:
+    """Select the actual member, rather than forwarding its index."""
     if flag:
-        chosen = values[result]
+        chosen = add(x=values[result], y=0)
     else:
-        chosen = result
+        chosen = add(x=result, y=0)
     return chosen

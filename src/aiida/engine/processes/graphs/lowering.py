@@ -567,7 +567,7 @@ def _lower_outputs(
     """Lower the return statement to named endpoints and their type hints."""
     hints = state.definition.hints
     references = _lower_return(state, expression=result)
-    returned = declaration_for_annotation(hints.get('return'))
+    returned = declaration_for_annotation(hints.get('return'), include_defaults=False)
     outputs: dict[str, OutputTree] = {name: _endpoint_tree(reference) for name, reference in references.items()}
     if len(outputs) == 1 and not isinstance(result, ast.Dict):
         outputs = {'result': next(iter(outputs.values()))}

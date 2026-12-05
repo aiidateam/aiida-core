@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import typing as t
 from collections.abc import Mapping
+from dataclasses import replace
 from functools import partial
 
 from aiida.common.exceptions import GraphValidationError, MissingGraphInput, MissingRequiredInputsError
@@ -24,6 +25,7 @@ from aiida.engine.processes.graphs.port_declarations import (
 )
 from aiida.engine.processes.port_model import _namespace_value
 from aiida.engine.processes.ports import InputPort, OutputPort, PortNamespace
+from aiida.engine.processes.process_spec import GraphProcessSpec
 from aiida.orm.nodes.data.data import Data
 from aiida.orm.nodes.data.dict import Dict
 from aiida.orm.nodes.data.list import List
@@ -68,20 +70,36 @@ def _place(inputs: dict[str, t.Any], path: str, value: t.Any) -> None:
     target[name] = value
 
 
-def _declaration_from_port(port: InputPort | OutputPort | PortNamespace) -> PortDeclaration:
-    """Capture only the graph-relevant static contract of a process port."""
-    options: dict[str, t.Any] = {'required': port.required, 'help': port.help}
+def _declaration_from_port(
+    port: InputPort | OutputPort | PortNamespace, declared: PortDeclaration | None = None
+) -> PortDeclaration:
+    """Combine annotation details with effective settings, such as call-site type narrowing."""
     if not isinstance(port, PortNamespace):
-        kinds = port.valid_type
-        types = (kinds,) if isinstance(kinds, type) else kinds
-        return LeafPortDeclaration(types=types, mutable=isinstance(port, InputPort) and port.mutable, **options)
+        return _leaf_port_declaration(
+            port, declared if isinstance(declared, LeafPortDeclaration) else LeafPortDeclaration()
+        )
+    declarations = dict(declared.fields) if isinstance(declared, PortNamespaceDeclaration) else {}
     return PortNamespaceDeclaration(
         fields=tuple(
-            (name, _declaration_from_port(child))
+            (name, _declaration_from_port(child, declarations.get(name)))
             for name, child in port.items()
             if not getattr(child, 'is_metadata', False)
         ),
-        **options,
+        required=port.required,
+        help=port.help,
+    )
+
+
+def _leaf_port_declaration(port: Port, declared: LeafPortDeclaration = LeafPortDeclaration()) -> LeafPortDeclaration:
+    """Reflect the effective port settings, including any call-site type narrowing."""
+    kinds = port.valid_type
+    return replace(
+        declared,
+        types=(kinds,) if isinstance(kinds, type) else kinds,
+        required=port.required,
+        help=port.help,
+        default=UNSPECIFIED,
+        mutable=isinstance(port, InputPort) and port.mutable,
     )
 
 
@@ -130,8 +148,52 @@ def _member_error(value: object, declaration: PortDeclaration, path: str) -> str
 
 
 def _validate_collection_port(value: object, port: Port, *, element: PortDeclaration) -> str | None:
-    """Apply a collection member contract after the port checks the outer type."""
+    """Check members after the port validates the outer value type."""
     return _collection_member_error(value, element, port.name)
+
+
+def _bind_port_validation(port: Port, declaration: PortDeclaration) -> None:
+    """Install validation on the ordinary ports that receive the actual values."""
+    if isinstance(port, PortNamespace):
+        assert isinstance(declaration, PortNamespaceDeclaration)
+        for name, child in declaration.fields:
+            _bind_port_validation(port[name], child)
+    elif isinstance(declaration, LeafPortDeclaration) and declaration.element is not None:
+        port.validator = partial(_validate_collection_port, element=declaration.element)
+
+
+class TaskProcessSpec(GraphProcessSpec):
+    """Keep annotation contracts alongside the ordinary process ports."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._input_contracts: dict[str, PortDeclaration] = {}
+        self._output_contracts: dict[str, PortDeclaration] = {}
+
+    def bind_input(self, name: str, declaration: PortDeclaration) -> None:
+        """Record the input contract and configure its port validation."""
+        _bind_port_validation(self.inputs[name], declaration)
+        self._input_contracts[name] = declaration
+
+    def bind_output(self, declaration: PortDeclaration, *, name: str | None = None) -> None:
+        """Record a named output or a namespace of structured outputs."""
+        if name is not None:
+            _bind_port_validation(self.outputs[name], declaration)
+            self._output_contracts[name] = declaration
+        else:
+            assert isinstance(declaration, PortNamespaceDeclaration)
+            _bind_port_validation(self.outputs, declaration)
+            self._output_contracts.update(declaration.fields)
+
+    @property
+    def input_contract(self) -> PortNamespaceDeclaration:
+        """Return the annotated contract independently of runtime validators."""
+        return PortNamespaceDeclaration(fields=tuple(self._input_contracts.items()))
+
+    @property
+    def output_contract(self) -> PortNamespaceDeclaration:
+        """Return the annotated contract independently of runtime validators."""
+        return PortNamespaceDeclaration(fields=tuple(self._output_contracts.items()))
 
 
 def _port_for_declaration(name: str, declaration: PortDeclaration) -> InputPort | PortNamespace:
@@ -144,9 +206,8 @@ def _port_for_declaration(name: str, declaration: PortDeclaration) -> InputPort 
         else:
             options['default'] = value
     if isinstance(declaration, LeafPortDeclaration):
-        if declaration.element is not None:
-            options['validator'] = partial(_validate_collection_port, element=declaration.element)
         port = InputPort(name, valid_type=declaration.types, mutable=declaration.mutable, **options)
+        _bind_port_validation(port, declaration)
         # The constructor normalizes `valid_type`; restore the declared types.
         port.valid_type = declaration.types
         if not declaration.required and port.valid_type is not None and type(None) not in port.valid_type:

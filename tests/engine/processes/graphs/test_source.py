@@ -12,11 +12,12 @@ import importlib
 import json
 import re
 import typing as t
-from dataclasses import replace
+from dataclasses import field, replace
 
 import pytest
 
 from aiida.common.exceptions import GraphError, GraphLanguageError, GraphTypeCheckError, MissingRequiredInputsError
+from aiida.engine import PortModel, task
 from aiida.engine.processes.graphs.inputs import _prepare_graph_inputs
 from aiida.engine.processes.graphs.ir import Dependency, Endpoint, GraphIR, LoopControl, Source, TaskIR
 from aiida.engine.processes.graphs.lowering import GraphHandle
@@ -102,6 +103,52 @@ def test_factory_defaults_are_independent_per_launch() -> None:
     first['settings']['values'].append(1)
     assert second == {'settings': {'values': []}}
     assert _prepared(GraphIR.from_dict(spec.to_dict()), {'settings': {}}) == second
+
+
+_default_calls: list[int] = []
+
+
+def _counted_default() -> list[int]:
+    value = len(_default_calls) + 1
+    _default_calls.append(value)
+    return [value]
+
+
+class _DefaultSettings(PortModel):
+    values: list[int] = field(default_factory=_counted_default)
+
+
+def read_settings(settings: _DefaultSettings, values: list[int] = _counted_default) -> int:  # type: ignore[assignment]
+    return len(settings.values) + len(values)
+
+
+def _needs_argument(value: int) -> int:
+    return value
+
+
+def invalid_task_default(value: int = _needs_argument) -> int:  # type: ignore[assignment]
+    return value
+
+
+def test_task_default_factories_snapshot_at_declaration() -> None:
+    start = len(_default_calls)
+    spec = task(read_settings).spec()
+    assert len(_default_calls) == start + 2
+
+    first = spec.inputs.pre_process({'settings': {}})
+    second = spec.inputs.pre_process({'settings': {}})
+    assert first['settings']['values'] == second['settings']['values'] == [start + 1]
+    assert first['values'] == second['values'] == [start + 2]
+    first['settings']['values'].append(-1)
+    first['values'].append(-1)
+    assert second['settings']['values'] == [start + 1]
+    assert second['values'] == [start + 2]
+    assert len(_default_calls) == start + 2
+
+
+def test_task_rejects_default_factory_requiring_arguments() -> None:
+    with pytest.raises(GraphTypeCheckError, match='default factory failed'):
+        task(invalid_task_default)
 
 
 def test_graph_declarations_can_be_reloaded() -> None:

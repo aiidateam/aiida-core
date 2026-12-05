@@ -36,6 +36,7 @@ __all__ = (
     'PortNamespaceDeclaration',
     'declaration_for_annotation',
     'dump_declaration',
+    'json_serialize_port_default',
     'load_declaration',
     'namespace_declaration_for',
 )
@@ -356,13 +357,7 @@ def declaration_for_annotation(
     if not include_defaults:
         default = UNSPECIFIED
     if default is not UNSPECIFIED:
-        if callable(default):
-            try:
-                default = default()
-            except Exception as exception:
-                msg = 'a default factory failed; declare a plain value or a working factory instead.'
-                raise GraphTypeCheckError(msg) from exception
-        default = json_default(default)
+        default = json_serialize_port_default(default)
     contract = _port_field(annotation)
     resolved_help = help or contract.help
     marker = _forward_marker(annotation)
@@ -444,6 +439,17 @@ def namespace_declaration_for(
             for name in names
         )
     )
+
+
+def json_serialize_port_default(default: object) -> object:
+    """Evaluate a zero-argument default factory while declaring the input and copy the result."""
+    if callable(default):
+        try:
+            default = default()
+        except Exception as exception:
+            msg = 'a default factory failed; declare a plain value or a working factory instead.'
+            raise GraphTypeCheckError(msg) from exception
+    return json_default(default)
 
 
 def json_default(value: object) -> object:

@@ -26,16 +26,16 @@ from aiida.engine.processes.calcjobs import CalcJob
 from aiida.engine.processes.exit_code import ExitCode, ExitCodeEnum
 from aiida.engine.processes.functions import FunctionProcessBase, P, ProcessFunctionType, process_function
 from aiida.engine.processes.generic.ports import UNSPECIFIED, Port
-from aiida.engine.processes.graphs.inputs import _validate_collection_port
+from aiida.engine.processes.graphs.inputs import TaskProcessSpec
 from aiida.engine.processes.graphs.ir import TaskIR, TypevarPositions
 from aiida.engine.processes.graphs.port_declarations import (
     LeafPortDeclaration,
-    PortDeclaration,
     PortNamespaceDeclaration,
     _expanded_annotation,
     _forward_marker,
     _is_type_var,
     declaration_for_annotation,
+    json_serialize_port_default,
 )
 from aiida.engine.processes.graphs.results import Err, Ok, Result, _error_contract, _error_types, _result_contract
 from aiida.engine.processes.port_model import (
@@ -47,7 +47,7 @@ from aiida.engine.processes.port_model import (
 )
 from aiida.engine.processes.ports import InputPort, PortNamespace, _infer_node_types
 from aiida.engine.processes.process import Process
-from aiida.engine.processes.process_spec import GraphProcessSpec, ProcessSpec
+from aiida.engine.processes.process_spec import ProcessSpec
 from aiida.engine.processes.workchains.workchain import WorkChain
 from aiida.engine.utils import is_process_function
 from aiida.orm import CalcJobNode, Data, EnumData, TaskNode, WorkChainNode, to_aiida_type
@@ -169,7 +169,7 @@ class TaskProcess(FunctionProcessBase):
     _allow_persistence = True
     """Task children checkpoint on daemon workers; the generated class travels as bytes."""
 
-    _spec_class: type[GraphProcessSpec] = GraphProcessSpec
+    _spec_class: type[TaskProcessSpec] = TaskProcessSpec
     # A PortModel return declares named outputs.
     _named_outputs: t.ClassVar[bool] = False
 
@@ -182,7 +182,7 @@ class TaskProcess(FunctionProcessBase):
         annotations: dict[str, t.Any],
         param_help_string: dict[str, str | None],
     ) -> None:
-        if not isinstance(spec, GraphProcessSpec):
+        if not isinstance(spec, TaskProcessSpec):
             msg = f'task inputs need a graph spec, not `{type(spec).__name__}`.'
             raise TypeError(msg)
         field = _field_from_annotation(
@@ -191,11 +191,15 @@ class TaskProcess(FunctionProcessBase):
             parameter.default if parameter.default is not parameter.empty else UNSPECIFIED,
             param_help_string.get(parameter.name),
         )
-        spec.input_from_field(parameter.name, replace(field, annotation=_expanded_annotation(field.annotation)))
+        annotation = _expanded_annotation(field.annotation)
+        spec.input_from_field(
+            parameter.name, replace(field, annotation=annotation), prepare_default=_snapshot_task_default
+        )
 
     @classmethod
     @override
     def _declare_outputs(cls, spec: ProcessSpec, annotations: dict[str, t.Any]) -> None:
+        assert isinstance(spec, TaskProcessSpec)
         return_annotation = annotations.get('return')
         annotation, codes = _result_contract(return_annotation)
         for label, code in codes.items():
@@ -210,16 +214,19 @@ class TaskProcess(FunctionProcessBase):
                 spec.outputs_from(t.cast(type, success), prefix='value.')
                 spec.outputs['value'].required = False
             else:
-                spec.output('value', valid_type=_infer_node_types(annotation) or (Data,), required=False)
-            _declare_output_member_validators(spec, annotation, 'value')
+                kinds = _infer_node_types(annotation)
+                spec.output('value', valid_type=kinds or (Data,), required=False)
+            spec.bind_output(declaration_for_annotation(annotation, include_defaults=False), name='value')
             spec.output('error', valid_type=EnumData, required=False)
             spec.outputs.dynamic = False
             cls._named_outputs = False
             return
         _declare_output_ports(return_annotation, spec)
-        _declare_output_member_validators(spec, return_annotation, '')
-        spec.outputs.dynamic = False
         cls._named_outputs = _is_structured(return_annotation)
+        if spec.outputs:
+            name = None if cls._named_outputs else Process.SINGLE_OUTPUT_LINKNAME
+            spec.bind_output(declaration_for_annotation(return_annotation, include_defaults=False), name=name)
+        spec.outputs.dynamic = False
 
     @override
     def _function_arguments(self) -> tuple[list[t.Any], dict[str, t.Any]]:
@@ -381,7 +388,6 @@ class FunctionTaskHandle(t.Generic[P, R]):
         typevar_inputs: TypevarPositions | None = None,
         typevar_output: t.Any | None = None,
         exit_codes: Mapping[str, ExitCode] | None = None,
-        output_elements: tuple[tuple[str, PortDeclaration], ...] = (),
     ) -> None:
         self._function: ProcessFunctionType[P, R, TaskNode] = function
         self._task_spec: TaskIR = TaskIR.from_process(
@@ -389,7 +395,6 @@ class FunctionTaskHandle(t.Generic[P, R]):
             typevar_inputs=typevar_inputs,
             typevar_output=typevar_output,
             exit_codes=exit_codes,
-            output_elements=output_elements,
         )
         # Copy name and docstring, not the function state: the handle owns its task spec.
         functools.update_wrapper(self, function, updated=())
@@ -646,25 +651,9 @@ def _check_task_contract(
         raise GraphTypeCheckError(msg)
 
 
-def _output_elements(annotation: object, name: str) -> tuple[tuple[str, PortDeclaration], ...]:
-    """Extract member contracts at task declaration time, not when a bound value is read."""
-    declaration = declaration_for_annotation(annotation, include_defaults=False)
-
-    def walk(node: PortDeclaration, path: str) -> t.Iterator[tuple[str, PortDeclaration]]:
-        if isinstance(node, LeafPortDeclaration):
-            if node.element is not None:
-                yield path or Process.SINGLE_OUTPUT_LINKNAME, node.element
-        else:
-            for key, field in node.fields:
-                yield from walk(field, f'{path}.{key}' if path else key)
-
-    return tuple(walk(declaration, name))
-
-
-def _declare_output_member_validators(spec: ProcessSpec, annotation: object, name: str) -> None:
-    """Reject invalid task output members before exposing them to dependent steps."""
-    for path, element in _output_elements(annotation, name):
-        spec.outputs.get_port(path).validator = functools.partial(_validate_collection_port, element=element)
+def _snapshot_task_default(default: object) -> object:
+    """Freeze factories but leave ordinary process input defaults unchanged."""
+    return json_serialize_port_default(default) if callable(default) else default
 
 
 def _build_task(
@@ -690,12 +679,10 @@ def _build_task(
     decorated = process_function(node_class=TaskNode, base_class=TaskProcess)(function)
     typevar_inputs, typevar_output = _typevar_positions(function)
     returned = t.get_type_hints(function, include_extras=True).get('return')
-    success, exit_codes = _result_contract(returned)
-    elements = _output_elements(success, 'value' if t.get_origin(returned) is Result else '')
+    _, exit_codes = _result_contract(returned)
     return FunctionTaskHandle(
         decorated,
         typevar_inputs=typevar_inputs,
         typevar_output=typevar_output,
         exit_codes=exit_codes,
-        output_elements=elements,
     )

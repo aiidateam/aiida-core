@@ -110,6 +110,7 @@ def _declare_namespace(
     required: bool = True,
     help: str | None = None,
     validator: Callable[[t.Any, t.Any], str | None] | None = None,
+    prepare_default: Callable[[object], object] | None = None,
 ) -> None:
     """Declare a model tree with the leaf types appropriate to its process."""
     fields = _fields_of(container)
@@ -117,7 +118,10 @@ def _declare_namespace(
         msg = f'`{getattr(container, "__name__", container)}` is not a structured type. Use a `PortModel`.'
         raise TypeError(msg)
     spec.input_namespace(name, required=required, help=help, validator=validator)
-    for field in _with_defaults(fields, defaults):
+    for declared in _with_defaults(fields, defaults):
+        field = declared
+        if prepare_default is not None and declared.default is not UNSPECIFIED:
+            field = dataclasses.replace(declared, default=prepare_default(declared.default))
         path = f'{name}{spec.namespace_separator}{field.name}'
         if _fields_of(field.annotation) is not None:
             nested = _namespace_defaults(field.default)
@@ -129,6 +133,7 @@ def _declare_namespace(
                 defaults=nested,
                 required=field.required,
                 help=field.help,
+                prepare_default=prepare_default,
             )
         else:
             spec.input(path, **leaf_options(field))
@@ -319,12 +324,17 @@ class ProcessSpec(spec.ProcessSpec):
 class GraphProcessSpec(ProcessSpec):
     """Process specification for graph and task processes with runtime-typed inputs."""
 
-    def input_from_field(self, name: str, field: _Field) -> None:
+    def input_from_field(
+        self, name: str, field: _Field, *, prepare_default: Callable[[object], object] | None = None
+    ) -> None:
         """Declare a runtime-typed input port or structured namespace from a field.
 
         :param name: the input port or namespace name, dotted for nested fields.
         :param field: the extracted annotation, default and help for the input.
+        :param prepare_default: optional normalization to apply to each effective input default.
         """
+        if prepare_default is not None and field.default is not UNSPECIFIED:
+            field = dataclasses.replace(field, default=prepare_default(field.default))
         valid_type = _infer_runtime_types(field.annotation) or (Data,)
 
         if self.has_input(name):
@@ -349,12 +359,15 @@ class GraphProcessSpec(ProcessSpec):
 
         if _fields_of(field.annotation) is not None:
             defaults = _namespace_defaults(field.default)
-            self.input_namespace_from(
+            _declare_namespace(
+                self,
                 name,
                 field.annotation,
+                leaf_options=_as_a_port,
                 defaults=defaults,
                 required=field.required,
                 help=field.help,
+                prepare_default=prepare_default,
             )
             return
         _reject_optional_structured(field.annotation, name=name)

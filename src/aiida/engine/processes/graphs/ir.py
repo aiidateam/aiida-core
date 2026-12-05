@@ -17,7 +17,7 @@ import sys
 import typing as t
 from collections.abc import Collection, Iterator, Mapping
 from copy import copy, deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from enum import Enum, auto
 from functools import cached_property
 
@@ -26,7 +26,7 @@ from aiida.common.exceptions import GraphTypeCheckError
 from aiida.common.lang import override
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.exit_code import ExitCode
-from aiida.engine.processes.graphs.inputs import _declaration_from_port, _port_for_declaration
+from aiida.engine.processes.graphs.inputs import TaskProcessSpec, _declaration_from_port, _port_for_declaration
 from aiida.engine.processes.graphs.literals import Literal, dump_literal, load_literal
 from aiida.engine.processes.graphs.port_declarations import (
     LeafPortDeclaration,
@@ -290,7 +290,6 @@ class TaskIR:
     typevar_output: t.Any = field(default=None, compare=False)
     exit_codes: dict[str, ExitCode] = field(default_factory=dict)
     error_enums: tuple[str, ...] = field(default_factory=tuple)
-    output_elements: tuple[tuple[str, PortDeclaration], ...] = ()
     version: str = _TASK_IR_VERSION
 
     def __post_init__(self) -> None:
@@ -309,7 +308,6 @@ class TaskIR:
         typevar_output: t.Any | None = None,
         exit_codes: Mapping[str, ExitCode] | None = None,
         error_enums: tuple[str, ...] | None = None,
-        output_elements: tuple[tuple[str, PortDeclaration], ...] = (),
     ) -> TaskIR:
         """Reference a decorated task function, a `CalcJob` subclass, or a `WorkChain` subclass.
 
@@ -352,7 +350,6 @@ class TaskIR:
             typevar_output=typevar_output,
             exit_codes=dict(exit_codes or {}),
             error_enums=tuple(error_enums or ()),
-            output_elements=output_elements,
         )
 
     @cached_property
@@ -393,30 +390,20 @@ class TaskIR:
     @property
     def input_declaration(self) -> PortNamespaceDeclaration:
         """Return the fixed input declaration."""
-        declaration = _declaration_from_port(self.inputs)
+        spec = self.process_class.spec()
+        contract = spec.input_contract if isinstance(spec, TaskProcessSpec) else None
+        declaration = _declaration_from_port(self.inputs, contract)
         assert isinstance(declaration, PortNamespaceDeclaration)
         return declaration
 
     @property
     def output_declaration(self) -> PortNamespaceDeclaration:
         """Describe static output ports including declared collection members."""
-        declaration = _declaration_from_port(self.outputs)
+        spec = self.process_class.spec()
+        contract = spec.output_contract if isinstance(spec, TaskProcessSpec) else None
+        declaration = _declaration_from_port(self.outputs, contract)
         assert isinstance(declaration, PortNamespaceDeclaration)
-        if not self.output_elements:
-            return declaration
-        elements = dict(self.output_elements)
-
-        def attach(node: PortDeclaration, path: str) -> PortDeclaration:
-            if isinstance(node, LeafPortDeclaration):
-                return replace(node, element=elements.get(path))
-            return replace(
-                node,
-                fields=tuple((key, attach(child, f'{path}.{key}' if path else key)) for key, child in node.fields),
-            )
-
-        result = attach(declaration, '')
-        assert isinstance(result, PortNamespaceDeclaration)
-        return result
+        return declaration
 
     @property
     def result_declaration(self) -> PortDeclaration:
@@ -435,10 +422,6 @@ class TaskIR:
             data['exit_codes'] = {label: code._asdict() for label, code in self.exit_codes.items()}
         if self.error_enums:
             data['error_enums'] = list(self.error_enums)
-        if self.output_elements:
-            data['output_elements'] = {
-                path: dump_declaration(declaration) for path, declaration in self.output_elements
-            }
         return {**data, 'version': self.version}
 
     @classmethod
@@ -451,9 +434,6 @@ class TaskIR:
             declared_outputs=_load_declared(data.get('declared_outputs')),
             exit_codes={label: ExitCode(**code) for label, code in data.get('exit_codes', {}).items()},
             error_enums=tuple(data.get('error_enums', ())),
-            output_elements=tuple(
-                (path, load_declaration(declaration)) for path, declaration in data.get('output_elements', {}).items()
-            ),
             version=_require_version(data.get('version'), _TASK_IR_VERSION, 'task'),
         )
 

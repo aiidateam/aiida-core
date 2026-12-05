@@ -20,7 +20,7 @@ from aiida.common.lang import override
 from aiida.common.processes import ProcessState
 from aiida.engine.processes.exit_code import ExitCode
 from aiida.engine.processes.graphs.inputs import _at, _prepare_graph_inputs
-from aiida.engine.processes.graphs.ir import GraphIR, Source, TaskCall, _input_ports_at
+from aiida.engine.processes.graphs.ir import Dependency, GraphIR, Source, TaskCall, _input_ports_at
 from aiida.engine.processes.graphs.run import GraphRun, _Start
 from aiida.engine.processes.graphs.tasks import _merge_task_metadata, _needs_metadata
 from aiida.engine.processes.ports import PortNamespace
@@ -46,7 +46,7 @@ def _serialize_graph_inputs(graph: GraphIR, given: Mapping[str, t.Any]) -> dict[
     if error is not None:
         raise GraphValidationError(error)
     for edge in graph.dependencies:
-        if edge.source is not Source.GRAPH_INPUT:
+        if not isinstance(edge, Dependency) or edge.source is not Source.GRAPH_INPUT:
             continue
         name, path = edge.source_port, edge.target_port
         try:

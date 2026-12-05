@@ -21,6 +21,7 @@ from aiida.engine.processes.graphs.ir import (
     Endpoint,
     ExprStep,
     LoopControl,
+    OrderDependency,
     OutputTree,
     ProcessCall,
     Source,
@@ -61,7 +62,10 @@ def validate_graph(graph: GraphIR) -> None:
         raise GraphTypeCheckError(msg)
     boundary = graph.build_input_namespace()
     for edge in graph.dependencies:
-        if edge.source is Source.GRAPH_INPUT:
+        if isinstance(edge, OrderDependency):
+            _step_at(graph, edge.source, 'ordering dependency')
+            _step_at(graph, edge.target, 'ordering dependency')
+        elif edge.source is Source.GRAPH_INPUT:
             _validate_graph_input(graph, boundary, edge)
         else:
             _validate_edge(graph, edge)

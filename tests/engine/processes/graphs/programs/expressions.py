@@ -141,6 +141,36 @@ def nonfinite_literal(value: int) -> int:
 
 
 @graph
+def ordered_operand(value: int, divisor: int) -> int:
+    return add(x=(value // divisor) + add(x=value, y=1), y=0)
+
+
+@graph
+def ordered_argument(value: int, divisor: int) -> int:
+    return add(x=value // divisor, y=add(x=value, y=1))
+
+
+@graph
+def two_dispatch_boundaries(value: int, divisor: int) -> int:
+    return add(x=((value // divisor) + add(x=value, y=1)) * add(x=value, y=2), y=0)
+
+
+@graph
+def waiting_operand(value: int, divisor: int) -> int:
+    return add(x=(add(x=value, y=0) // divisor) + add(x=value, y=1), y=0)
+
+
+@graph
+def ordered_conditional(value: int, divisor: int, flag: bool) -> int:
+    return add(x=(value // divisor if flag else 0) + add(x=value, y=1), y=0)
+
+
+@graph
+def independent_nested_calls(value: int) -> int:
+    return add(x=add(x=value, y=1) + add(x=value, y=2), y=0)
+
+
+@graph
 def expression_result_attribute(value: int) -> int:
     return add(x=(value + 1).result, y=0)
 

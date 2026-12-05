@@ -16,6 +16,7 @@ from aiida.engine.processes.graphs.ir import (
     GraphCall,
     GraphIR,
     LoopControl,
+    OrderDependency,
     OutputTree,
     Source,
 )
@@ -114,7 +115,7 @@ def _render_body(
             _edge(
                 _node_id(*prefix, f'step_{edge.source}'),
                 _node_id(*prefix, f'step_{edge.target}'),
-                f'{edge.source_port} -> {edge.target_port}',
+                'after' if isinstance(edge, OrderDependency) else f'{edge.source_port} -> {edge.target_port}',
             )
         )
     if not prefix:

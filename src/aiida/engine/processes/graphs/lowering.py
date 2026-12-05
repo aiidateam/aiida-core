@@ -61,6 +61,7 @@ from aiida.engine.processes.graphs.expressions import (
     infer_arithmetic_type,
     infer_comparison_type,
     infer_conditional_type,
+    infer_member_result,
     infer_not_type,
     infer_unary_type,
     member_receiver_type,
@@ -75,6 +76,7 @@ from aiida.engine.processes.graphs.ir import (
     GraphIR,
     GraphStep,
     LoopControl,
+    OrderDependency,
     OutputTree,
     Source,
     StepId,
@@ -275,21 +277,40 @@ _CapturedValue: t.TypeAlias = 'Scalar | dict[str, _CapturedValue]'
 _ReferenceTree: t.TypeAlias = '_Reference | dict[str, _ReferenceTree]'
 
 
-@dataclass(frozen=True)
-class _Operand:
-    """A slice of the final evaluator expression and its inferred type."""
+_ResolveOperand: t.TypeAlias = Callable[['_Operand'], ValueExpr]
 
-    expression: ValueExpr
+
+@dataclass
+class _Operand:
+    """Build an inline operand unless a dispatch boundary gives it its own step."""
+
+    source: Literal | Reference | Callable[[_ResolveOperand], ValueExpr]
     value_type: ValueType
+    result: _Reference | None = field(default=None, init=False)
+
+
+@dataclass
+class _EvaluationOrder:
+    """Track eager expression completion within one source statement."""
+
+    previous: StepId | None = None
+
+    def before(self, target: StepId, *, dependencies: list[Dependency | OrderDependency]) -> None:
+        """Require the previous expression to succeed unless a value wire already does so."""
+        if self.previous is not None and not any(
+            edge.source == self.previous and edge.target == target for edge in dependencies
+        ):
+            dependencies.append(OrderDependency(source=self.previous, target=target))
 
 
 @dataclass
 class _ExpressionInputs:
-    """Collect the dependencies and input types of a single evaluator step."""
+    """Compose an evaluator tree, materializing earlier subtrees only at dispatch boundaries."""
 
     identity: tuple[StepId, str] | None = None
-    captures: dict[tuple[StepId | None, str], str] = field(default_factory=dict)
-    types: dict[str, ValueType] = field(default_factory=dict)
+    names: dict[tuple[StepId | None, str], str] = field(default_factory=dict)
+    captures: dict[str, _Reference] = field(default_factory=dict)
+    pending: list[list[_Operand]] = field(default_factory=lambda: [[]])
 
     def reserve(self, state: _LoweringState) -> tuple[StepId, str]:
         """Reserve the evaluator's identity before lowering its operands."""
@@ -307,13 +328,49 @@ class _ExpressionInputs:
             msg = 'an expression operand may be absent; use a value guaranteed to be present.'
             raise GraphTypeCheckError(msg)
         key = (value.step, value.port)
-        if key not in self.captures:
-            name = f'operand_{len(self.types)}'
-            self.captures[key] = name
-            self.types[name] = value.value_type
-            step_id, _ = self.reserve(state)
-            _wire(state, step_id, name, value, {})
-        return _Operand(Reference(path=self.captures[key]), value.value_type)
+        if key not in self.names:
+            self.reserve(state)
+            name = f'operand_{len(self.captures)}'
+            self.names[key] = name
+            self.captures[name] = value
+        return _Operand(Reference(path=self.names[key]), value.value_type)
+
+    def before_dispatch(self, state: _LoweringState) -> None:
+        """Evaluate the completed eager operands before a later process call can launch."""
+        for frame in self.pending:
+            for operand in frame:
+                operand.result = self.emit(state, operand, identity=state.allocate_expression())
+            frame.clear()
+
+    def emit(self, state: _LoweringState, operand: _Operand, *, identity: tuple[StepId, str]) -> _Reference:
+        """Build one evaluator step, capturing only the references it actually reads."""
+        step_id, label = identity
+        used: set[str] = set()
+
+        def resolve(value: _Operand) -> ValueExpr:
+            if value.result is not None:
+                value = self.read(state, value.result)
+            source = value.source
+            if callable(source):
+                return source(resolve)
+            if isinstance(source, Reference):
+                used.add(source.path)
+            return source
+
+        evaluation = resolve(operand)
+        fields = []
+        for name, value in self.captures.items():
+            if name in used:
+                fields.append((name, value.value_type))
+                _wire(state, step_id, name, value, {})
+        assert state.order is not None
+        state.order.before(step_id, dependencies=state.dependencies)
+        step = ExprStep(id=step_id, name=label, expression=evaluation, input_type=NamespaceType(fields=tuple(fields)))
+        state.steps.append(step)
+        state.order.previous = step_id
+        result_type = step.output_type.select('result')
+        assert isinstance(result_type, LeafType)
+        return _Reference(step_id, port='result', contract=result_type)
 
 
 @dataclass
@@ -323,13 +380,14 @@ class _LoweringState:
     definition: _SourceDefinition
     stack: tuple[str, ...]
     steps: list[GraphStep] = field(default_factory=list)
-    dependencies: list[Dependency] = field(default_factory=list)
+    dependencies: list[Dependency | OrderDependency] = field(default_factory=list)
     input_declarations: dict[str, PortDeclaration] = field(default_factory=dict)
     _names: dict[str, _Reference] = field(default_factory=dict)
     _step_ids: Iterator[int] = field(default_factory=count)
     _expression_labels: Iterator[int] = field(default_factory=lambda: count(1))
     used_call_labels: set[str] = field(default_factory=set)
     call_label_counts: dict[str, int] = field(default_factory=dict)
+    order: _EvaluationOrder | None = None
     locals: Mapping[str, _Operand] = field(default_factory=dict)
     deferred: ast.expr | None = None
     enclosing: _LoweringState | None = None
@@ -707,7 +765,7 @@ def _fields(reference: _Reference) -> dict[str, _Reference]:
 def _lower_return(state: _LoweringState, expression: ast.expr) -> dict[str, _ReferenceTree]:
     """Return a leaf reference, a namespace reference, or a nested mapping of those."""
     if isinstance(expression, ast.Dict):
-        lowered = _lower_return_value(state, expression)
+        lowered = _lower_return_value(replace(state, order=_EvaluationOrder()), expression)
         assert isinstance(lowered, dict)
         return lowered
     reference = _lower_value(state, expression, allow_call=True)
@@ -869,7 +927,8 @@ def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
     if (none_test := _match_none_test(test)) is not None:
         test, condition_test = none_test
     elif (matched := _match_member_test(state, test)) is not None:
-        test, condition_test, condition_member = matched
+        test, operation, condition_member = matched
+        condition_test = 'is_member' if operation is ComparisonOperator.IS else 'is_not_member'
     first = _lower_arm(state, statements=statement.body)
     if statement.orelse:
         second = _lower_arm(state, statements=statement.orelse)
@@ -941,7 +1000,7 @@ def _match_none_test(test: ast.expr) -> tuple[ast.expr, t.Literal['is_none', 'is
 
 def _match_member_test(
     state: _LoweringState, test: ast.expr
-) -> tuple[ast.expr, t.Literal['is_member', 'is_not_member'], tuple[str, str]] | None:
+) -> tuple[ast.expr, t.Literal[ComparisonOperator.IS, ComparisonOperator.IS_NOT], tuple[str, str]] | None:
     """Recognize an enum identity test, or reject an unknown member.
 
     The first side resolving to an enum member identifies the test; the other side
@@ -955,8 +1014,7 @@ def _match_member_test(
     for wire, other in ((left, right), (right, left)):
         member = _resolve_enum_member(state, other)
         if member is not None and not isinstance(wire, ast.Constant):
-            kind: t.Literal['is_member', 'is_not_member'] = 'is_member' if is_test else 'is_not_member'
-            return wire, kind, member
+            return wire, ComparisonOperator.IS if is_test else ComparisonOperator.IS_NOT, member
     _reject_unknown_member(state, left, right)
     return None
 
@@ -1361,6 +1419,8 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
     step_id = state.allocate_step()
     label = _claim_call_label(state, name)
     values, given = _lower_call_inputs(state, step_id=step_id, name=name, inputs=inputs, keywords=keywords)
+    assert state.order is not None
+    state.order.before(step_id, dependencies=state.dependencies)
     if missing := _missing_required_inputs(inputs, values):
         msg = (
             'required inputs must be wired before the graph is stored; '
@@ -1630,13 +1690,15 @@ def _lower_python_operator(
             left = _lower_operand(state, inputs, source.left)
             right = _lower_operand(state, inputs, source.right)
             return _Operand(
-                BinaryOperation(operation=operation, left=left.expression, right=right.expression),
+                lambda resolve: BinaryOperation(operation=operation, left=resolve(left), right=resolve(right)),
                 infer_arithmetic_type(operation, left.value_type, right.value_type),
             )
         if isinstance(source, ast.UnaryOp):
             if isinstance(source.op, ast.Not):
                 operand = _lower_operand(state, inputs, source.operand)
-                return _Operand(NotOperation(operand=operand.expression), infer_not_type(operand.value_type))
+                return _Operand(
+                    lambda resolve: NotOperation(operand=resolve(operand)), infer_not_type(operand.value_type)
+                )
             unary_operators: dict[type[ast.unaryop], UnaryOperator] = {
                 ast.UAdd: UnaryOperator.POS,
                 ast.USub: UnaryOperator.NEG,
@@ -1645,7 +1707,8 @@ def _lower_python_operator(
                 _reject(state, node=source, reason=_unsupported_reason(source))
             operand = _lower_operand(state, inputs, source.operand)
             return _Operand(
-                UnaryOperation(operation=unary, operand=operand.expression), infer_unary_type(unary, operand.value_type)
+                lambda resolve: UnaryOperation(operation=unary, operand=resolve(operand)),
+                infer_unary_type(unary, operand.value_type),
             )
         if len(source.ops) > 1:
             return _lower_chained_comparison(state, inputs, source)
@@ -1654,7 +1717,7 @@ def _lower_python_operator(
             right = _lower_operand(state, inputs, source.comparators[0])
             check = _application('membership', (left, right))
             if isinstance(source.ops[0], ast.NotIn):
-                return _Operand(NotOperation(operand=check.expression), check.value_type)
+                return _Operand(lambda resolve: NotOperation(operand=resolve(check)), check.value_type)
             return check
         if isinstance(source.ops[0], (ast.Is, ast.IsNot)):
             if (member := _lower_enum_test(state, inputs, source)) is not None:
@@ -1664,7 +1727,7 @@ def _lower_python_operator(
         left = _lower_operand(state, inputs, source.left)
         right = _lower_operand(state, inputs, source.comparators[0])
         return _Operand(
-            Comparison(operation=comparison, left=left.expression, right=right.expression),
+            lambda resolve: Comparison(operation=comparison, left=resolve(left), right=resolve(right)),
             infer_comparison_type(comparison, left.value_type, right.value_type),
         )
     except GraphTypeCheckError as exception:
@@ -1680,7 +1743,11 @@ def _lower_enum_test(state: _LoweringState, inputs: _ExpressionInputs, source: a
     test = _application(
         'enum_test', (value, _Operand(Literal(value=identifier), text), _Operand(Literal(value=member), text))
     )
-    return test if operation == 'is_member' else _Operand(NotOperation(operand=test.expression), test.value_type)
+    return (
+        test
+        if operation is ComparisonOperator.IS
+        else _Operand(lambda resolve: NotOperation(operand=resolve(test)), test.value_type)
+    )
 
 
 def _lower_chained_comparison(state: _LoweringState, inputs: _ExpressionInputs, source: ast.Compare) -> _Operand:
@@ -1701,7 +1768,7 @@ def _lower_chained_comparison(state: _LoweringState, inputs: _ExpressionInputs, 
     for index, comparison in enumerate(operations):
         infer_comparison_type(comparison, operands[index].value_type, operands[index + 1].value_type)
     return _Operand(
-        ComparisonChain(operations=tuple(operations), operands=tuple(operand.expression for operand in operands)),
+        lambda resolve: ComparisonChain(operations=tuple(operations), operands=tuple(map(resolve, operands))),
         LeafType(types=(bool,)),
     )
 
@@ -1720,10 +1787,14 @@ def _lower_boolop(state: _LoweringState, inputs: _ExpressionInputs, source: ast.
             infer_not_type(operand.value_type)
     except GraphTypeCheckError as exception:
         _reject(state, node=source, reason=str(exception))
-    combined = operands[0].expression
-    for following in operands[1:]:
-        combined = BooleanOperation(operation=operation, left=combined, right=following.expression)
-    return _Operand(combined, LeafType(types=(bool,)))
+
+    def build(resolve: _ResolveOperand) -> ValueExpr:
+        combined = resolve(operands[0])
+        for following in operands[1:]:
+            combined = BooleanOperation(operation=operation, left=combined, right=resolve(following))
+        return combined
+
+    return _Operand(build, LeafType(types=(bool,)))
 
 
 def _lower_ifexp(state: _LoweringState, inputs: _ExpressionInputs, source: ast.IfExp) -> _Operand:
@@ -1737,13 +1808,14 @@ def _lower_ifexp(state: _LoweringState, inputs: _ExpressionInputs, source: ast.I
     except GraphTypeCheckError as exception:
         _reject(state, node=source, reason=str(exception))
     return _Operand(
-        Conditional(condition=condition.expression, body=body.expression, orelse=orelse.expression), value_type
+        lambda resolve: Conditional(condition=resolve(condition), body=resolve(body), orelse=resolve(orelse)),
+        value_type,
     )
 
 
 def _application(name: str, operands: tuple[_Operand, ...]) -> _Operand:
     return _Operand(
-        Application(name=name, operands=tuple(item.expression for item in operands)),
+        lambda resolve: Application(name=name, operands=tuple(map(resolve, operands))),
         operation_spec(name).infer(tuple(item.value_type for item in operands)),
     )
 
@@ -1788,6 +1860,8 @@ def _lower_call_expression(state: _LoweringState, inputs: _ExpressionInputs, sou
             or (state.has_name(split[0]) and not inspect.ismodule(state.definition.function.__globals__.get(split[0])))
         ):
             return _lower_member_call(state, inputs, source, source.func)
+    if state.deferred is None:
+        inputs.before_dispatch(state)
     return _lower_process_call(state, source)
 
 
@@ -1818,22 +1892,26 @@ def _lower_member_call(
         bound = bind_member_arguments(receiver_type, member, source.args, keywords, has_receiver=receiver is not None)
         arguments = {name: _lower_operand(state, inputs, node) for name, node in bound.items()}
         check_member_argument_types(receiver_type, member, {name: item.value_type for name, item in arguments.items()})
-        expression = MemberCall(
-            receiver_type=receiver_type,
-            member=member,
-            receiver=None if receiver is None else receiver.expression,
-            arguments={name: item.expression for name, item in arguments.items()},
-        )
-        result_type = expression.infer_result(None if receiver is None else receiver.value_type)
+        result_type = infer_member_result(receiver_type, member, None if receiver is None else receiver.value_type)
     except GraphTypeCheckError as exception:
         _reject(state, node=source, reason=str(exception))
-    return _Operand(expression, result_type)
+    return _Operand(
+        lambda resolve: MemberCall(
+            receiver_type=receiver_type,
+            member=member,
+            receiver=None if receiver is None else resolve(receiver),
+            arguments={name: resolve(item) for name, item in arguments.items()},
+        ),
+        result_type,
+    )
 
 
 def _lower_value(
     state: _LoweringState, expression: ast.expr, *, allow_call: bool = False, place_literal: bool = False
 ) -> _Value:
     """Place any steps needed by the AST expression, or return an existing value."""
+    if state.order is None:
+        state = replace(state, order=_EvaluationOrder())
     inputs = _ExpressionInputs()
     value = _lower_expression(state, inputs, expression, allow_call=allow_call)
     if isinstance(value, _Reference):
@@ -1841,17 +1919,7 @@ def _lower_value(
     if isinstance(value, Literal) and not place_literal and not isinstance(value.value, bytes):
         return value
     operand = inputs.read(state, value)
-    step_id, label = inputs.reserve(state)
-    step = ExprStep(
-        id=step_id,
-        name=label,
-        expression=operand.expression,
-        input_type=NamespaceType(fields=tuple(inputs.types.items())),
-    )
-    state.steps.append(step)
-    result_type = step.output_type.select('result')
-    assert isinstance(result_type, LeafType)
-    return _Reference(step_id, port='result', contract=result_type)
+    return inputs.emit(state, operand, identity=inputs.reserve(state))
 
 
 def _lower_fstring(state: _LoweringState, inputs: _ExpressionInputs, source: ast.JoinedStr) -> Literal | _Operand:
@@ -1861,37 +1929,54 @@ def _lower_fstring(state: _LoweringState, inputs: _ExpressionInputs, source: ast
     if len(source.values) == 1 and isinstance(first, ast.Constant) and isinstance(first.value, str):
         return Literal(value=first.value)
     inputs.reserve(state)
-    parts: list[ValueExpr] = []
-    for item_node in source.values:
-        if isinstance(item_node, ast.Constant) and isinstance(item_node.value, str):
-            parts.append(Literal(value=item_node.value))
-            continue
-        assert isinstance(item_node, ast.FormattedValue)
-        if item_node.conversion != -1:
-            _reject(state, node=item_node, reason='f-string formatting does not support conversion flags')
-        spec = ''
-        if item_node.format_spec is not None:
-            assert isinstance(item_node.format_spec, ast.JoinedStr)
-            for item in item_node.format_spec.values:
-                if not isinstance(item, ast.Constant) or not isinstance(item.value, str):
-                    _reject(state, node=item_node, reason='f-string formatting needs a literal format spec')
-                spec += item.value
-        try:
-            operand = _lower_operand(state, inputs, item_node.value)
-            check_format_type(spec, operand.value_type)
-        except GraphTypeCheckError as exception:
-            _reject(state, node=item_node, reason=str(exception))
-        parts.append(FormatValue(operand=operand.expression, spec=spec))
-    result = parts[0]
-    for part in parts[1:]:
-        result = BinaryOperation(operation=BinaryOperator.ADD, left=result, right=part)
-    return _Operand(result, LeafType(types=(str,)))
+    parts = [_lower_operand(state, inputs, item) for item in source.values]
+
+    def build(resolve: _ResolveOperand) -> ValueExpr:
+        result = resolve(parts[0])
+        for part in parts[1:]:
+            result = BinaryOperation(operation=BinaryOperator.ADD, left=result, right=resolve(part))
+        return result
+
+    return _Operand(build, LeafType(types=(str,)))
+
+
+def _lower_format_value(state: _LoweringState, inputs: _ExpressionInputs, source: ast.FormattedValue) -> _Operand:
+    if source.conversion != -1:
+        _reject(state, node=source, reason='f-string formatting does not support conversion flags')
+    spec = ''
+    if source.format_spec is not None:
+        assert isinstance(source.format_spec, ast.JoinedStr)
+        for item in source.format_spec.values:
+            if not isinstance(item, ast.Constant) or not isinstance(item.value, str):
+                _reject(state, node=source, reason='f-string formatting needs a literal format spec')
+            spec += item.value
+    try:
+        operand = _lower_operand(state, inputs, source.value)
+        check_format_type(spec, operand.value_type)
+    except GraphTypeCheckError as exception:
+        _reject(state, node=source, reason=str(exception))
+    return _Operand(lambda resolve: FormatValue(operand=resolve(operand), spec=spec), LeafType(types=(str,)))
 
 
 def _lower_expression(
     state: _LoweringState, inputs: _ExpressionInputs, expression: ast.expr, *, allow_call: bool = False
 ) -> Literal | _Reference | _Operand:
-    """Resolve an AST node to a literal, a graph endpoint, or an evaluator operand."""
+    """Track completed eager subtrees until a parent absorbs them or a call splits them."""
+    if state.deferred is not None:
+        return _lower_expression_node(state, inputs, expression, allow_call=allow_call)
+    inputs.pending.append([])
+    try:
+        value = _lower_expression_node(state, inputs, expression, allow_call=allow_call)
+    finally:
+        inputs.pending.pop()
+    if isinstance(value, _Operand) and callable(value.source):
+        inputs.pending[-1].append(value)
+    return value
+
+
+def _lower_expression_node(
+    state: _LoweringState, inputs: _ExpressionInputs, expression: ast.expr, *, allow_call: bool
+) -> Literal | _Reference | _Operand:
     if allow_call and isinstance(expression, ast.Call):
         return _lower_call_expression(state, inputs, expression)
     if isinstance(expression, (ast.BinOp, ast.Compare)):
@@ -1902,6 +1987,8 @@ def _lower_expression(
         return _lower_ifexp(state, inputs, expression)
     if isinstance(expression, ast.JoinedStr):
         return _lower_fstring(state, inputs, expression)
+    if isinstance(expression, ast.FormattedValue):
+        return _lower_format_value(state, inputs, expression)
     if isinstance(expression, ast.UnaryOp):
         try:
             folded: object = ast.literal_eval(expression)
@@ -2013,12 +2100,12 @@ def _lower_comprehension(
     except GraphTypeCheckError as exception:
         _reject(state, node=source, reason=str(exception))
     return _Operand(
-        Comprehension(
-            source=iterable.expression,
+        lambda resolve: Comprehension(
+            source=resolve(iterable),
             slots=slots,
-            filters=tuple(predicate.expression for predicate in filters),
-            key=None if key is None else key.expression,
-            value=value.expression,
+            filters=tuple(map(resolve, filters)),
+            key=None if key is None else resolve(key),
+            value=resolve(value),
         ),
         value_type,
     )
@@ -2093,8 +2180,9 @@ def _select_field(
                     if member_receiver_type(receiver.value_type) is not MemberReceiverType.INT:
                         msg = 'integer properties in graph expressions require an int receiver.'
                         raise GraphTypeCheckError(msg)
-                    member = MemberAccess(member=attr, receiver=receiver.expression)
-                    return _Operand(member, member.value_type)
+                    return _Operand(
+                        lambda resolve: MemberAccess(member=attr, receiver=resolve(receiver)), LeafType(types=(int,))
+                    )
             except GraphTypeCheckError as exception:
                 _reject(state, node=node, reason=str(exception))
         if isinstance(value, Literal):

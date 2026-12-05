@@ -15,10 +15,12 @@ import pytest
 
 from aiida import orm
 from aiida.common.exceptions import GraphLanguageError, GraphRuntimeError, GraphTypeCheckError, GraphValidationError
-from aiida.engine import Forward, _checkpoint_pickle, graph, run_get_node, task
+from aiida.engine import Forward, PortField, _checkpoint_pickle, graph, run_get_node, task
+from aiida.engine.processes.generic.ports import Port
 from aiida.engine.processes.graphs.expressions import MemberCall
-from aiida.engine.processes.graphs.ir import ExprStep, GraphIR
+from aiida.engine.processes.graphs.ir import BranchControl, ExprStep, GraphIR, TaskIR
 from aiida.engine.processes.graphs.lowering import GraphHandle
+from aiida.engine.processes.graphs.port_declarations import declaration_for_annotation
 from aiida.engine.processes.graphs.run import GraphRun
 from aiida.engine.processes.persistence import CheckpointPayload
 from tests.engine.processes.graphs.programs import calls, collection_expressions, parameters
@@ -96,6 +98,43 @@ def test_collection_input_validates_nested_members() -> None:
 def test_native_collection_input_validates_members(value: object, kind: str) -> None:
     with pytest.raises(GraphValidationError, match=rf'values\[0\]: expected int, got {kind}'):
         run_get_node(collection_expressions.reverse, values=[value])
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_graph_input_validator_survives_round_trip_without_leaking_into_branch() -> None:
+    from aiida.engine.processes.graphs.process import GraphProcess
+
+    graph_ir = GraphIR.from_dict(json.loads(json.dumps(parameters.validated_graph_input.build().to_dict())))
+    branch = next(step for step in graph_ir.steps if isinstance(step, BranchControl))
+    assert branch.body.input_declaration.select('values').validator is None
+    with pytest.raises(GraphValidationError, match='sum must be nonnegative'):
+        run_get_node(
+            GraphProcess, **GraphProcess._launch_inputs(graph_ir, {'values': [-1], 'other': [0], 'flag': True})
+        )
+
+    inputs = GraphProcess._launch_inputs(graph_ir, {'values': [1], 'other': [-2], 'flag': False})
+    outputs, node = run_get_node(GraphProcess, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value == -2
+
+
+def test_task_input_validator_composes_with_member_validation() -> None:
+    spec = TaskIR.from_process(parameters.sum_nonnegative)
+    restored = TaskIR.from_dict(json.loads(json.dumps(spec.to_dict())))
+    port = restored.inputs['values']
+    assert port.validate([1]) is None
+    invalid_members = port.validate(['bad'])
+    assert invalid_members is not None and 'expected int, got str' in invalid_members.message
+    invalid_value = port.validate([-1])
+    assert invalid_value is not None and 'sum must be nonnegative' in invalid_value.message
+
+
+def test_graph_port_validator_must_be_importable() -> None:
+    def local_validator(value: object, port: Port) -> str | None:
+        return None
+
+    with pytest.raises(GraphTypeCheckError, match='must be an importable module-level function'):
+        declaration_for_annotation(t.Annotated[int, PortField(validator=local_validator)])
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')

@@ -15,11 +15,14 @@ multiple non-null types carry no element contract.
 from __future__ import annotations
 
 import typing as t
+from copy import copy
 
 import pytest
 
 from aiida.common.exceptions import GraphTypeCheckError
+from aiida.engine import task
 from aiida.engine.processes.generic.ports import UNSPECIFIED
+from aiida.engine.processes.graphs.inputs import TaskProcessSpec, _declaration_from_port
 from aiida.engine.processes.graphs.port_declarations import (
     LeafPortDeclaration,
     LeafType,
@@ -31,8 +34,9 @@ from aiida.engine.processes.graphs.port_declarations import (
     value_type_of,
 )
 from aiida.engine.processes.ports import _infer_node_types
-from aiida.orm import Int, Str
+from aiida.orm import Int, List, Str
 from aiida.orm.nodes.data.container import DataDict, DataList
+from tests.engine.processes.graphs.programs import tasks
 from tests.engine.processes.graphs.programs.structured_outputs import DefaultedOutput
 
 
@@ -143,6 +147,26 @@ def test_collection_member_defaults_are_not_evaluated() -> None:
     assert isinstance(declaration, LeafPortDeclaration)
     assert isinstance(declaration.element, PortNamespaceDeclaration)
     assert declaration.element.select('value').default is UNSPECIFIED
+
+
+@task
+def produce_integers(values: list[int]) -> list[int]:
+    return values
+
+
+def test_task_port_declarations_do_not_depend_on_validators() -> None:
+    scalar = tasks.add.spec().outputs['result']
+    spec = produce_integers.spec()
+    assert isinstance(spec, TaskProcessSpec)
+    collection = copy(spec.outputs['result'])
+    assert scalar.validator is None
+    assert collection.validator is not None
+
+    collection.validator = None
+    assert _declaration_from_port(scalar) == LeafPortDeclaration(types=(Int,))
+    assert _declaration_from_port(collection, spec.output_contract.select('result')) == LeafPortDeclaration(
+        types=(List,), element=LeafPortDeclaration(types=(int,))
+    )
 
 
 def test_node_type_inference_preserves_annotated_union_alternative() -> None:

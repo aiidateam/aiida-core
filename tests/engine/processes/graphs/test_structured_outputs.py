@@ -13,9 +13,10 @@ import typing as t
 import pytest
 
 from aiida.common.exceptions import GraphValidationError
-from aiida.engine import graph
+from aiida.engine import Ok, PortModel, Result, graph, task
 from aiida.engine.launch import run_get_node
 from tests.engine.processes.graphs.programs import structured_outputs
+from tests.engine.processes.graphs.programs.results import DivisionErrors
 from tests.engine.processes.graphs.programs.structured_outputs import DefaultedOutput
 
 
@@ -101,6 +102,35 @@ def test_whole_outputs_wire_and_select(declaration: t.Any, inputs: dict[str, int
     outputs, node = run_get_node(declaration, **inputs)
     assert node.is_finished_ok
     assert outputs['result'].value == expected
+
+
+class Rows(PortModel):
+    rows: list[int]
+
+
+class Payload(PortModel):
+    payload: Rows
+
+
+@task
+def nested_rows(value: list) -> Payload:
+    return Payload(payload=Rows(rows=value))
+
+
+@task
+def result_rows(value: list) -> Result[Rows, DivisionErrors]:
+    return Ok(Rows(rows=value))
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(('handle', 'port'), [(nested_rows, 'payload'), (result_rows, 'value')])
+def test_nested_collection_is_validated_at_its_leaf(handle, port: str) -> None:
+    outputs, node = handle.run_get_node(value=[1])
+    assert node.is_finished_ok
+    assert set(outputs) == {port}
+    assert outputs[port]['rows'].get_list() == [1]
+    with pytest.raises(ValueError, match=r'rows\[0\]: expected int, got str'):
+        handle.run_get_node(value=['bad'])
 
 
 @graph

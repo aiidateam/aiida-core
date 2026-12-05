@@ -32,6 +32,7 @@ from aiida.engine.processes.graphs.ir import (
     GraphIR,
     ProcessTask,
     Source,
+    StepId,
 )
 from aiida.engine.processes.graphs.lowering import GraphHandle
 from aiida.engine.processes.graphs.port_declarations import (
@@ -49,6 +50,9 @@ from tests.engine.processes.graphs.programs import expressions, tasks
 from tests.engine.processes.graphs.programs.mutability import expand
 
 pytestmark = pytest.mark.presto
+
+_PRODUCER_ID = StepId(0)
+_CONSUMER_ID = StepId(1)
 
 
 def test_sum_matches_python() -> None:
@@ -72,8 +76,8 @@ def test_nested_call_becomes_an_expression_dependency() -> None:
             right=Reference(path='operand_0'),
         ),
     )
-    assert Dependency(Source.GRAPH_INPUT, producer.name, 'value', 'x') in template.dependencies
-    assert Dependency(producer.name, evaluation.name, 'result', 'operand_0') in template.dependencies
+    assert Dependency(Source.GRAPH_INPUT, producer.id, 'value', 'x') in template.dependencies
+    assert Dependency(producer.id, evaluation.id, 'result', 'operand_0') in template.dependencies
 
 
 def test_expression_captures_a_repeated_input_once() -> None:
@@ -82,9 +86,9 @@ def test_expression_captures_a_repeated_input_once() -> None:
     producer, evaluation, _ = template.steps
     assert isinstance(producer, ProcessTask)
     assert isinstance(evaluation, ExprStep)
-    assert [dependency for dependency in template.dependencies if dependency.target == evaluation.name] == [
-        Dependency(Source.GRAPH_INPUT, evaluation.name, 'value', 'operand_0'),
-        Dependency(producer.name, evaluation.name, 'result', 'operand_1'),
+    assert [dependency for dependency in template.dependencies if dependency.target == evaluation.id] == [
+        Dependency(Source.GRAPH_INPUT, evaluation.id, 'value', 'operand_0'),
+        Dependency(producer.id, evaluation.id, 'result', 'operand_1'),
     ]
     assert isinstance(evaluation.expression, BinaryOperation)
     assert evaluation.expression.left == Reference(path='operand_0')
@@ -135,7 +139,7 @@ def test_lower_and_evaluate_builtin_members() -> None:
     assert outer.receiver.receiver.left == Reference(path='operand_0')
     producer = template.steps[0]
     assert isinstance(producer, ProcessTask)
-    assert Dependency(producer.name, evaluation[0].name, 'result', 'operand_0') in template.dependencies
+    assert Dependency(producer.id, evaluation[0].id, 'result', 'operand_0') in template.dependencies
     assert GraphIR.from_dict(json.loads(json.dumps(template.to_dict()))) == template
 
     outputs, node = run_get_node(expressions.member_expression, value=5)
@@ -158,7 +162,7 @@ def test_member_argument_binding(value: int) -> None:
     }
     state = GraphRun(GraphIR.from_dict(template.to_dict()), given={'value': value})
     assert not state.step().starts
-    assert state.passed[evaluation.name]['result'] == value.to_bytes(2, 'little', signed=True)
+    assert state.passed[evaluation.id]['result'] == value.to_bytes(2, 'little', signed=True)
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -182,7 +186,7 @@ def test_integer_ratio_retains_tuple_in_checkpoint() -> None:
     payload = CheckpointPayload({'run': state.to_dict()})
     saved = _checkpoint_pickle.loads_unsafe(_checkpoint_pickle.dumps(payload))['run']
     restored = GraphRun.from_dict(template, state.given, saved)
-    assert restored.passed == {'expression': {'result': (-5, 1)}}
+    assert restored.passed == {template.step('expression').id: {'result': (-5, 1)}}
 
 
 def test_is_integer_follows_python_version() -> None:
@@ -194,7 +198,7 @@ def test_is_integer_follows_python_version() -> None:
     template = GraphIR.from_dict(expressions.integer_is_integer.build().to_dict())
     state = GraphRun(template, given={'value': 5})
     assert not state.step().starts
-    assert state.passed['expression']['result'] is True
+    assert state.passed[template.step('expression').id]['result'] is True
 
 
 def test_member_reports_value_dependent_failure() -> None:
@@ -254,6 +258,7 @@ def test_member_load_rejects_mistyped_argument() -> None:
 def test_evaluation_checks_finite_results() -> None:
     """A finite input can still overflow during expression evaluation."""
     step = ExprStep(
+        id=_PRODUCER_ID,
         name='product',
         expression=BinaryOperation(
             operation=BinaryOperator.MULTIPLY, left=Literal(value=1e300), right=Literal(value=1e300)
@@ -275,17 +280,18 @@ def _alias_graph() -> GraphIR:
     return GraphIR(
         steps=(
             ExprStep(
+                id=_PRODUCER_ID,
                 name='alias',
                 expression=Reference(path='value'),
                 input_type=NamespaceType(fields=(('value', LeafType(types=(int,))),)),
             ),
-            ProcessTask(name='doubled', spec=tasks.add._task_spec, inputs={'y': 2}),
+            ProcessTask(id=_CONSUMER_ID, name='doubled', spec=tasks.add._task_spec, inputs={'y': 2}),
         ),
         dependencies=(
-            Dependency(Source.GRAPH_INPUT, 'alias', 'x', 'value'),
-            Dependency(source='alias', target='doubled', source_port='result', target_port='x'),
+            Dependency(Source.GRAPH_INPUT, _PRODUCER_ID, 'x', 'value'),
+            Dependency(source=_PRODUCER_ID, target=_CONSUMER_ID, source_port='result', target_port='x'),
         ),
-        outputs={'result': Endpoint(step='doubled', port='result')},
+        outputs={'result': Endpoint(step=_CONSUMER_ID, port='result')},
         input_declaration=PortNamespaceDeclaration(fields=(('x', LeafPortDeclaration(types=(int,))),)),
         identifier='test:expression-alias',
     )
@@ -295,11 +301,11 @@ def _literal_graph() -> GraphIR:
     """Build a graph feeding a literal expression into a task."""
     return GraphIR(
         steps=(
-            ExprStep(name='five', expression=Literal(value=5)),
-            ProcessTask(name='doubled', spec=tasks.add._task_spec, inputs={'y': 2}),
+            ExprStep(id=_PRODUCER_ID, name='five', expression=Literal(value=5)),
+            ProcessTask(id=_CONSUMER_ID, name='doubled', spec=tasks.add._task_spec, inputs={'y': 2}),
         ),
-        dependencies=(Dependency(source='five', target='doubled', source_port='result', target_port='x'),),
-        outputs={'result': Endpoint(step='doubled', port='result')},
+        dependencies=(Dependency(source=_PRODUCER_ID, target=_CONSUMER_ID, source_port='result', target_port='x'),),
+        outputs={'result': Endpoint(step=_CONSUMER_ID, port='result')},
         input_declaration=PortNamespaceDeclaration(fields=()),
         identifier='test:expression-literal',
     )
@@ -325,7 +331,7 @@ def test_invalid_literal(value: object) -> None:
 def test_expression_rejects_unknown_input() -> None:
     """A typo in an expression's input path fails before scheduling."""
     with pytest.raises(GraphTypeCheckError, match='does not name a declared input'):
-        ExprStep(name='alias', expression=Reference(path='missing'))
+        ExprStep(id=_PRODUCER_ID, name='alias', expression=Reference(path='missing'))
 
 
 @pytest.mark.parametrize('value', ['five', b'five'])
@@ -334,10 +340,10 @@ def test_expression_result_type_checks_wiring(value: str | bytes) -> None:
     with pytest.raises(GraphTypeCheckError, match='incompatible types'):
         GraphIR(
             steps=(
-                ExprStep(name='text', expression=Literal(value=value)),
-                ProcessTask(name='doubled', spec=tasks.add._task_spec, inputs={'y': 2}),
+                ExprStep(id=_PRODUCER_ID, name='text', expression=Literal(value=value)),
+                ProcessTask(id=_CONSUMER_ID, name='doubled', spec=tasks.add._task_spec, inputs={'y': 2}),
             ),
-            dependencies=(Dependency(source='text', target='doubled', source_port='result', target_port='x'),),
+            dependencies=(Dependency(source=_PRODUCER_ID, target=_CONSUMER_ID, source_port='result', target_port='x'),),
             outputs={},
             input_declaration=PortNamespaceDeclaration(),
         )
@@ -347,14 +353,15 @@ def _native_chain(target_type: type) -> GraphIR:
     """Wire a bytes literal into a second expression step through a native input."""
     return GraphIR(
         steps=(
-            ExprStep(name='literal', expression=Literal(value=b'abc')),
+            ExprStep(id=_PRODUCER_ID, name='literal', expression=Literal(value=b'abc')),
             ExprStep(
+                id=_CONSUMER_ID,
                 name='copy',
                 expression=Reference(path='value'),
                 input_type=NamespaceType(fields=(('value', LeafType(types=(target_type,))),)),
             ),
         ),
-        dependencies=(Dependency(source='literal', target='copy', source_port='result', target_port='value'),),
+        dependencies=(Dependency(source=_PRODUCER_ID, target=_CONSUMER_ID, source_port='result', target_port='value'),),
         outputs={},
         input_declaration=PortNamespaceDeclaration(),
     )
@@ -370,7 +377,7 @@ def test_native_expression_wiring_and_checkpoint() -> None:
     payload = CheckpointPayload({'run': state.to_dict()})
     saved = _checkpoint_pickle.loads_unsafe(_checkpoint_pickle.dumps(payload))['run']
     restored = GraphRun.from_dict(rebuilt, state.given, saved)
-    assert restored.passed == {'literal': {'result': b'abc'}, 'copy': {'result': b'abc'}}
+    assert restored.passed == {_PRODUCER_ID: {'result': b'abc'}, _CONSUMER_ID: {'result': b'abc'}}
     assert not restored.step().starts
 
 
@@ -385,8 +392,8 @@ def test_plain_expression_cannot_be_graph_output(value: int | bytes) -> None:
     """A graph can return an existing node but cannot create one from an expression result."""
     with pytest.raises(GraphTypeCheckError, match='cannot return a plain Python value'):
         GraphIR(
-            steps=(ExprStep(name='five', expression=Literal(value=value)),),
-            outputs={'result': Endpoint(step='five', port='result')},
+            steps=(ExprStep(id=_PRODUCER_ID, name='five', expression=Literal(value=value)),),
+            outputs={'result': Endpoint(step=_PRODUCER_ID, port='result')},
             input_declaration=PortNamespaceDeclaration(),
         )
 
@@ -395,18 +402,21 @@ def test_expression_distinguishes_none_from_absence() -> None:
     """A nullable type admits explicit None, not an absent input."""
     nullable = LeafType(types=(type(None),))
     alias = ExprStep(
-        name='alias', expression=Reference(path='value'), input_type=NamespaceType(fields=(('value', nullable),))
+        id=_PRODUCER_ID,
+        name='alias',
+        expression=Reference(path='value'),
+        input_type=NamespaceType(fields=(('value', nullable),)),
     )
     template = GraphIR(
         steps=(alias,),
-        dependencies=(Dependency(Source.GRAPH_INPUT, 'alias', 'value', 'value'),),
+        dependencies=(Dependency(Source.GRAPH_INPUT, _PRODUCER_ID, 'value', 'value'),),
         outputs={},
         input_declaration=PortNamespaceDeclaration(fields=(('value', LeafPortDeclaration(types=(type(None),))),)),
     )
     assert alias.output_type.select('result') == nullable
     state = GraphRun(template, given={'value': None})
     assert not state.step().starts
-    assert state.passed == {'alias': {'result': None}}
+    assert state.passed == {_PRODUCER_ID: {'result': None}}
     with pytest.raises(GraphRuntimeError, match='expression input `value` was not supplied'):
         GraphRun(template, given={}).step()
 
@@ -428,6 +438,7 @@ def test_omittable_input_cannot_feed_an_expression() -> None:
 def test_field_default_does_not_fill_omitted_namespace() -> None:
     """An absent parent namespace does not make its defaulted field available to an expression."""
     alias = ExprStep(
+        id=_PRODUCER_ID,
         name='alias',
         expression=Reference(path='value'),
         input_type=NamespaceType(fields=(('value', LeafType(types=(int,))),)),
@@ -438,7 +449,7 @@ def test_field_default_does_not_fill_omitted_namespace() -> None:
     with pytest.raises(GraphTypeCheckError, match='may supply no value to an expression input'):
         GraphIR(
             steps=(alias,),
-            dependencies=(Dependency(Source.GRAPH_INPUT, 'alias', 'settings.value', 'value'),),
+            dependencies=(Dependency(Source.GRAPH_INPUT, _PRODUCER_ID, 'settings.value', 'value'),),
             outputs={},
             input_declaration=PortNamespaceDeclaration(fields=(('settings', settings),)),
         )
@@ -449,7 +460,7 @@ def test_expression_evaluation_wiring() -> None:
     template = _alias_graph()
     state = GraphRun(template, given={'x': 2})
     step = state.step()
-    assert state.passed == {'alias': {'result': 2}}
+    assert state.passed == {_PRODUCER_ID: {'result': 2}}
     assert [start.instance for start in step.starts] == ['doubled']
     assert step.starts[0].inputs == {'y': 2, 'x': 2}
 
@@ -459,9 +470,9 @@ def test_expression_checkpoint_restoration_without_reexecution() -> None:
     template = _literal_graph()
     state = GraphRun(template, given={})
     state.step()
-    assert state.passed == {'five': {'result': 5}}
+    assert state.passed == {_PRODUCER_ID: {'result': 5}}
     restored = GraphRun.from_dict(template, state.given, state.to_dict())
-    assert restored.passed == {'five': {'result': 5}}
+    assert restored.passed == {_PRODUCER_ID: {'result': 5}}
     assert restored.instances == state.instances
     assert restored.step().starts == []
 
@@ -483,9 +494,13 @@ def test_expression_can_return_existing_node() -> None:
     """A node alias can cross the graph boundary without creating a new node."""
     declaration = PortNamespaceDeclaration(fields=(('value', LeafPortDeclaration(types=(orm.Int,))),))
     template = GraphIR(
-        steps=(ExprStep(name='alias', expression=Reference(path='value'), input_type=value_type_of(declaration)),),
-        dependencies=(Dependency(Source.GRAPH_INPUT, 'alias', 'value', 'value'),),
-        outputs={'result': Endpoint(step='alias', port='result')},
+        steps=(
+            ExprStep(
+                id=_PRODUCER_ID, name='alias', expression=Reference(path='value'), input_type=value_type_of(declaration)
+            ),
+        ),
+        dependencies=(Dependency(Source.GRAPH_INPUT, _PRODUCER_ID, 'value', 'value'),),
+        outputs={'result': Endpoint(step=_PRODUCER_ID, port='result')},
         input_declaration=declaration,
         identifier='test:expression-node-alias',
     )
@@ -502,19 +517,40 @@ def test_expression_alias_preserves_readonly() -> None:
         GraphIR(
             steps=(
                 ExprStep(
+                    id=_PRODUCER_ID,
                     name='alias',
                     expression=Reference(path='structure'),
                     input_type=NamespaceType(fields=(('structure', LeafType(types=(orm.StructureData,))),)),
                 ),
-                ProcessTask(name='do', spec=expand._task_spec),
+                ProcessTask(id=_CONSUMER_ID, name='do', spec=expand._task_spec),
             ),
             dependencies=(
-                Dependency(Source.GRAPH_INPUT, 'alias', 'structure', 'structure'),
-                Dependency(source='alias', target='do', source_port='result', target_port='structure'),
+                Dependency(Source.GRAPH_INPUT, _PRODUCER_ID, 'structure', 'structure'),
+                Dependency(source=_PRODUCER_ID, target=_CONSUMER_ID, source_port='result', target_port='structure'),
             ),
-            outputs={'result': Endpoint(step='do', port='result')},
+            outputs={'result': Endpoint(step=_CONSUMER_ID, port='result')},
             input_declaration=PortNamespaceDeclaration(
                 fields=(('structure', LeafPortDeclaration(types=(orm.StructureData,))),)
             ),
             identifier='test:expression-readonly',
         )
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_step_identity_does_not_depend_on_its_label() -> None:
+    template = expressions.expression_name_collision.build()
+    previous, task, evaluation, consumer = template.steps
+    assert isinstance(evaluation, ExprStep)
+    assert isinstance(task, ProcessTask)
+    assert task.name == evaluation.name == 'expression_2'
+    assert task.id != evaluation.id
+    with pytest.raises(KeyError, match='multiple steps labeled'):
+        template.step('expression_2')
+
+    restored = GraphIR.from_dict(json.loads(json.dumps(template.to_dict())))
+    assert restored.predecessors(evaluation.id) == {previous.id, task.id}
+    assert restored.predecessors(consumer.id) == {evaluation.id}
+    outputs, node = run_get_node(GraphProcess, **GraphProcess._launch_inputs(restored, {'value': 2}))
+    assert node.is_finished_ok
+    assert outputs['result'].value == 5
+    assert len(node.called) == 2

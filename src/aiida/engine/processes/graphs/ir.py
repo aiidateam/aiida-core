@@ -66,6 +66,7 @@ __all__ = (
     'ProcessCall',
     'ProcessTask',
     'Source',
+    'StepId',
     'SubgraphTask',
     'TaskCall',
     'TaskIR',
@@ -517,6 +518,17 @@ def _load_declared(data: Mapping[str, t.Any] | None) -> PortNamespaceDeclaration
     return declaration
 
 
+StepId = t.NewType('StepId', int)
+"""A step's identity within its graph body, independent of its label."""
+
+
+def _decode_step_id(value: object) -> StepId:
+    if type(value) is not int or value < 0:
+        msg = f'a graph step ID must be a non-negative integer, got {value!r}.'
+        raise GraphTypeCheckError(msg)
+    return StepId(value)
+
+
 class Source(Enum):
     """A dependency source that is not a step in the graph."""
 
@@ -528,17 +540,22 @@ class Endpoint:
     """A step output, or a graph input passed through unchanged."""
 
     port: str
-    step: str | None = None  # None denotes a graph input.
+    step: StepId | None = None  # None denotes a graph input.
 
-    def to_dict(self) -> dict[str, str | None]:
-        """Return the endpoint as a step name and port pair."""
+    def __post_init__(self) -> None:
+        if self.step is not None:
+            _decode_step_id(self.step)
+
+    def to_dict(self) -> dict[str, str | StepId | None]:
+        """Return the endpoint as a step ID and port pair."""
         return {'task': self.step, 'port': self.port}
 
     @classmethod
     def from_dict(cls, data: Mapping[str, t.Any]) -> Endpoint:
         """Rebuild an endpoint from its serialized form."""
         try:
-            return cls(step=data['task'], port=data['port'])
+            step = data['task']
+            return cls(step=None if step is None else _decode_step_id(step), port=data['port'])
         except KeyError as exception:
             msg = f'malformed endpoint declaration; missing key {exception}.'
             raise GraphTypeCheckError(msg) from exception
@@ -548,12 +565,15 @@ class Endpoint:
 class Dependency:
     """A value dependency from a graph input or step output to a step input port."""
 
-    source: str | Source
-    target: str
+    source: StepId | Source
+    target: StepId
     source_port: str
     target_port: str
 
     def __post_init__(self) -> None:
+        if self.source is not Source.GRAPH_INPUT:
+            _decode_step_id(self.source)
+        _decode_step_id(self.target)
         # Deserialized data can violate the constructor's annotations.
         if not isinstance(self.source_port, str) or not isinstance(self.target_port, str):  # type: ignore[redundant-expr]
             msg = 'a dependency must name both ports as strings.'  # type: ignore[unreachable]
@@ -562,8 +582,8 @@ class Dependency:
             msg = 'a graph-input dependency must name an input port as its source.'
             raise GraphTypeCheckError(msg)
 
-    def to_dict(self) -> dict[str, str | None]:
-        """Return the dependency as step and port names."""
+    def to_dict(self) -> dict[str, str | StepId | None]:
+        """Return the dependency as step IDs and port names."""
         return {
             'source': None if self.source is Source.GRAPH_INPUT else self.source,
             'target': self.target,
@@ -576,8 +596,8 @@ class Dependency:
         """Rebuild a dependency from its serialized form."""
         try:
             return cls(
-                source=Source.GRAPH_INPUT if data['source'] is None else data['source'],
-                target=data['target'],
+                source=Source.GRAPH_INPUT if data['source'] is None else _decode_step_id(data['source']),
+                target=_decode_step_id(data['target']),
                 source_port=data['source_port'],
                 target_port=data['target_port'],
             )
@@ -591,6 +611,7 @@ class GraphStep(abc.ABC):
     """A named operation in a graph, with optional directly supplied inputs."""
 
     KIND: t.ClassVar[_StepKind]
+    id: StepId
     name: str
     inputs: dict[str, t.Any] = field(default_factory=dict)
 
@@ -611,13 +632,13 @@ class GraphStep(abc.ABC):
 
     def to_dict(self) -> dict[str, t.Any]:
         """Return the step without its kind-specific declaration."""
-        return {'name': self.name, 'kind': self.kind, 'inputs': deepcopy(self.inputs)}
+        return {'id': self.id, 'name': self.name, 'kind': self.kind, 'inputs': deepcopy(self.inputs)}
 
     @classmethod
     def from_dict(cls, data: Mapping[str, t.Any]) -> GraphStep:
         """Rebuild the step matching the stored kind."""
         try:
-            common = {'name': data['name'], 'inputs': data.get('inputs', {})}
+            common = {'id': _decode_step_id(data['id']), 'name': data['name'], 'inputs': data.get('inputs', {})}
             kind = data.get('kind')
             if kind == 'process':
                 return TaskCall(spec=TaskIR.from_dict(data['spec']), **common)
@@ -952,12 +973,14 @@ class GraphIR:
         # Imported here: validation reads this module's port helpers at runtime.
         from aiida.engine.processes.graphs.validate import validate_graph
 
+        for step in self.steps:
+            _decode_step_id(step.id)
         # Keep boundary bindings first, as in the stored representation and input assembly.
         boundary = sorted(
             (edge for edge in self.dependencies if edge.source is Source.GRAPH_INPUT),
             key=lambda edge: edge.source_port,
         )
-        internal = (edge for edge in self.dependencies if isinstance(edge.source, str))
+        internal = (edge for edge in self.dependencies if edge.source is not Source.GRAPH_INPUT)
         object.__setattr__(self, 'dependencies', (*boundary, *internal))
         validate_graph(self)
 
@@ -971,12 +994,21 @@ class GraphIR:
         """Return the step names in declaration order."""
         return tuple(step.name for step in self.steps)
 
-    def step(self, name: str) -> GraphStep:
-        """Return the step with one name, or raise `KeyError`."""
-        for step in self.steps:
-            if step.name == name:
-                return step
-        msg = f'no step named `{name}` in this graph.'
+    @cached_property
+    def _steps_by_id(self) -> dict[StepId, GraphStep]:
+        return {step.id: step for step in self.steps}
+
+    def step(self, reference: StepId | str) -> GraphStep:
+        """Look up a step by ID or by an unambiguous label."""
+        if not isinstance(reference, str):
+            return self._steps_by_id[reference]
+        matches = [step for step in self.steps if step.name == reference]
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            msg = f'multiple steps labeled `{reference}`; use a step ID.'
+        else:
+            msg = f'no step labeled `{reference}` in this graph.'
         raise KeyError(msg)
 
     def build_input_namespace(self) -> PortNamespace:
@@ -1046,16 +1078,20 @@ class GraphIR:
             element = required_declaration(element)
         return LeafPortDeclaration(types=types or (Data,), required=required, element=element)
 
-    def incoming(self, name: str, *, inputs: Collection[str] | None = None) -> Iterator[Dependency]:
+    def incoming(self, step_id: StepId, *, inputs: Collection[str] | None = None) -> Iterator[Dependency]:
         """Iterate over incoming bindings, optionally selecting top-level input names."""
         for edge in self.dependencies:
-            if edge.target == name and (inputs is None or edge.target_port.partition('.')[0] in inputs):
+            if edge.target == step_id and (inputs is None or edge.target_port.partition('.')[0] in inputs):
                 yield edge
 
-    def predecessors(self, name: str) -> set[str]:
+    def predecessors(self, step_id: StepId) -> set[StepId]:
         """Return all possible source steps, including a branch's predicate producer."""
-        steps = {edge.source for edge in self.incoming(name) if isinstance(edge.source, str)}
-        step = self.step(name)
+        steps = {
+            edge.source
+            for edge in self.dependencies
+            if edge.target == step_id and edge.source is not Source.GRAPH_INPUT
+        }
+        step = self.step(step_id)
         if isinstance(step, BranchControl) and isinstance(step.predicate, Endpoint) and step.predicate.step is not None:
             steps.add(step.predicate.step)
         return steps
@@ -1063,7 +1099,7 @@ class GraphIR:
     def to_dict(self) -> dict[str, t.Any]:
         """Return the graph template without live classes."""
         # The persisted format calls steps 'tasks' and keeps graph-input connections separate.
-        inputs: dict[str, list[list[str]]] = {name: [] for name in self.input_names}
+        inputs: dict[str, list[list[StepId | str]]] = {name: [] for name in self.input_names}
         dependencies = []
         for edge in self.dependencies:
             if edge.source is Source.GRAPH_INPUT:
@@ -1087,7 +1123,7 @@ class GraphIR:
     @classmethod
     def from_dict(cls, data: Mapping[str, t.Any]) -> GraphIR:
         """Rebuild a graph template from its serialized form."""
-        version = _require_version(data.get('version'), _GRAPH_IR_VERSION, 'graph')
+        _require_version(data.get('version'), _GRAPH_IR_VERSION, 'graph')
         try:
             boundary = load_declaration(data['input_namespace'])
             steps = tuple(GraphStep.from_dict(step) for step in data['tasks'])
@@ -1111,7 +1147,7 @@ class GraphIR:
             steps=steps,
             dependencies=(
                 *(
-                    Dependency(Source.GRAPH_INPUT, target, name, port)
+                    Dependency(Source.GRAPH_INPUT, _decode_step_id(target), name, port)
                     for name, targets in inputs.items()
                     for target, port in targets
                 ),
@@ -1119,7 +1155,6 @@ class GraphIR:
             ),
             outputs={name: _load_output_tree(source) for name, source in data.get('outputs', {}).items()},
             identifier=data.get('identifier'),
-            version=version,
             output_typehints={
                 name: tuple(type(None) if kind is None else get_object_loader().load_object(kind) for kind in kinds)
                 for name, kinds in data.get('output_typehints', {}).items()

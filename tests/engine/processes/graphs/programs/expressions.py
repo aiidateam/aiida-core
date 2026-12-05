@@ -8,7 +8,7 @@
 ###########################################################################
 """Expressions declarations shared by the graph behavior suites."""
 
-from aiida.engine.processes.graphs.lowering import graph
+from aiida.engine.processes.graphs.lowering import graph, task
 from tests.engine.processes.graphs.programs.tasks import add, generic_add
 
 
@@ -143,3 +143,14 @@ def nonfinite_literal(value: int) -> int:
 @graph
 def expression_result_attribute(value: int) -> int:
     return add(x=(value + 1).result, y=0)
+
+
+@task
+def expression_2(value: int) -> int:
+    return value
+
+
+@graph
+def expression_name_collision(value: int) -> int:
+    previous = value + 1
+    return add(x=previous + expression_2(value=value), y=0)

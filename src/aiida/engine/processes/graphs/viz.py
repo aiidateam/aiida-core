@@ -10,7 +10,15 @@
 
 import re
 
-from aiida.engine.processes.graphs.ir import BranchControl, Endpoint, GraphCall, GraphIR, LoopControl, OutputTree
+from aiida.engine.processes.graphs.ir import (
+    BranchControl,
+    Endpoint,
+    GraphCall,
+    GraphIR,
+    LoopControl,
+    OutputTree,
+    Source,
+)
 
 __all__ = ('to_mermaid',)
 
@@ -44,7 +52,7 @@ def to_mermaid(spec: GraphIR) -> str:
     :return: the flowchart source, pasteable into issues, reviews, and docs.
     """
     lines = ['flowchart TD']
-    _render_body(spec, (), lines, set())
+    _render_body(spec, (), (), lines, set())
     return '\n'.join(lines) + '\n'
 
 
@@ -55,19 +63,23 @@ def _emit_node(node: str, name: str, lines: list[str], seen: set[str]) -> None:
         seen.add(node)
 
 
-def _render_body(spec: GraphIR, prefix: tuple[str, ...], lines: list[str], seen: set[str]) -> None:
+def _render_body(
+    spec: GraphIR, prefix: tuple[str, ...], labels: tuple[str, ...], lines: list[str], seen: set[str]
+) -> None:
     """Draw one template level: inputs, steps, dependencies, and nested bodies."""
     for name in spec.input_names:
         _emit_node(_node_id(*prefix, 'in', name), name, lines, seen)
     for edge in spec.dependencies:
-        if not isinstance(edge.source, str):
+        if edge.source is Source.GRAPH_INPUT:
             source, target = edge.source_port, edge.target_port
             node = _node_id(*prefix, 'in', source)
             _emit_node(node, source, lines, seen)
-            lines.append(_edge(node, _node_id(*prefix, edge.target), target))
+            lines.append(_edge(node, _node_id(*prefix, f'step_{edge.target}'), target))
     for step in spec.steps:
-        ident = _node_id(*prefix, step.name)
-        name_label = _label('/'.join((*prefix, step.name)))
+        step_prefix = (*prefix, f'step_{step.id}')
+        step_labels = (*labels, step.name)
+        ident = _node_id(*step_prefix)
+        name_label = _label('/'.join(step_labels))
         lines.append(f'    {ident}["{name_label}"]')
         if isinstance(step, BranchControl):
             if isinstance(predicate := step.predicate, Endpoint):
@@ -76,32 +88,32 @@ def _render_body(spec: GraphIR, prefix: tuple[str, ...], lines: list[str], seen:
                     _emit_node(source, predicate.port, lines, seen)
                     label = 'condition'
                 else:
-                    source = _node_id(*prefix, predicate.step)
+                    source = _node_id(*prefix, f'step_{predicate.step}')
                     label = f'{predicate.port} -> condition'
                 lines.append(_edge(source, ident, label))
             regions = (
-                (step.body, (*prefix, step.name)),
-                (step.otherwise, (*prefix, step.name, 'otherwise')),
+                (step.body, step_prefix, step_labels),
+                (step.otherwise, (*step_prefix, 'otherwise'), (*step_labels, 'otherwise')),
             )
-            for region, region_prefix in regions:
+            for region, region_prefix, region_labels in regions:
                 for name in region.input_names:
                     region_node = _node_id(*region_prefix, 'in', name)
                     _emit_node(region_node, name, lines, seen)
                     lines.append(f'    {ident} --> {region_node}')
-                _render_body(region, region_prefix, lines, seen)
+                _render_body(region, region_prefix, region_labels, lines, seen)
         elif isinstance(step, (GraphCall, LoopControl)):
             for name in step.body.input_names:
-                region_node = _node_id(*prefix, step.name, 'in', name)
+                region_node = _node_id(*step_prefix, 'in', name)
                 _emit_node(region_node, name, lines, seen)
                 lines.append(f'    {ident} --> {region_node}')
-            _render_body(step.body, (*prefix, step.name), lines, seen)
+            _render_body(step.body, step_prefix, step_labels, lines, seen)
     for edge in spec.dependencies:
-        if not isinstance(edge.source, str):
+        if edge.source is Source.GRAPH_INPUT:
             continue
         lines.append(
             _edge(
-                _node_id(*prefix, edge.source),
-                _node_id(*prefix, edge.target),
+                _node_id(*prefix, f'step_{edge.source}'),
+                _node_id(*prefix, f'step_{edge.target}'),
                 f'{edge.source_port} -> {edge.target_port}',
             )
         )
@@ -121,4 +133,4 @@ def _render_output(tree: OutputTree, path: tuple[str, ...], lines: list[str]) ->
     if tree.step is None:
         lines.append(_edge(_node_id('in', tree.port.split('.')[0]), output, tree.port))
     else:
-        lines.append(_edge(_node_id(tree.step), output, tree.port))
+        lines.append(_edge(_node_id(f'step_{tree.step}'), output, tree.port))

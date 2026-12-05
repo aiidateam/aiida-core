@@ -254,13 +254,13 @@ def test_operator_survives_checkpoint_without_reevaluation() -> None:
     template = GraphIR.from_dict(operator_expressions.add_wire.build().to_dict())
     state = GraphRun(template, given={'value': 4})
     first = state.step()
-    assert state.passed == {'expression': {'result': 5}}
+    assert state.passed == {template.step('expression').id: {'result': 5}}
     assert [start.instance for start in first.starts] == ['add']
     assert first.starts[0].inputs == {'x': 5, 'y': 2}
     payload = CheckpointPayload({'run': state.to_dict()})
     saved = _checkpoint_pickle.loads_unsafe(_checkpoint_pickle.dumps(payload))['run']
     restored = GraphRun.from_dict(template, state.given, saved)
-    assert restored.passed == {'expression': {'result': 5}}
+    assert restored.passed == state.passed
     assert restored.instances == state.instances
     assert restored.step().starts == []
 

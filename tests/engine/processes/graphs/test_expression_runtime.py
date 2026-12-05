@@ -30,6 +30,7 @@ from aiida.engine.processes.graphs.ir import (
     Endpoint,
     ExprStep,
     GraphIR,
+    OrderDependency,
     ProcessTask,
     Source,
     StepId,
@@ -534,6 +535,72 @@ def test_expression_alias_preserves_readonly() -> None:
             ),
             identifier='test:expression-readonly',
         )
+
+
+@pytest.mark.parametrize('factory', [expressions.ordered_operand, expressions.ordered_argument])
+def test_eager_expression_precedes_nested_task(factory: GraphHandle) -> None:
+    template = GraphIR.from_dict(json.loads(json.dumps(factory.build().to_dict())))
+    [order] = [edge for edge in template.dependencies if isinstance(edge, OrderDependency)]
+    assert isinstance(template.step(order.source), ExprStep)
+    assert isinstance(template.step(order.target), ProcessTask)
+    assert all(edge.source != order.source for edge in template.incoming(order.target))
+
+    failed = GraphRun(template, given={'value': 6, 'divisor': 0})
+    with pytest.raises(GraphRuntimeError, match='divide by zero'):
+        failed.step()
+    assert order.target not in failed.instances
+
+    run = GraphRun(template, given={'value': 6, 'divisor': 2})
+    [start] = run.step().starts
+    assert start.step.id == order.target
+    assert run.passed[order.source] == {'result': 3}
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize('factory', [expressions.ordered_operand, expressions.ordered_argument])
+def test_ordered_expression_runs_without_a_child_process(factory: GraphHandle) -> None:
+    outputs, node = run_get_node(factory, value=6, divisor=2)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 10
+    assert len(node.called) == 2
+
+
+def test_emitted_operands_are_reused_across_dispatch_boundaries() -> None:
+    """Each later expression reads the earlier result instead of recomputing its subtree."""
+    template = GraphIR.from_dict(expressions.two_dispatch_boundaries.build().to_dict())
+    quotient, first, subtotal, second, product, _ = template.steps
+
+    for step, left, right in ((subtotal, quotient, first), (product, subtotal, second)):
+        assert isinstance(step, ExprStep)
+        assert isinstance(step.expression, BinaryOperation)
+        assert isinstance(step.expression.left, Reference)
+        assert isinstance(step.expression.right, Reference)
+        assert {edge.source for edge in template.incoming(step.id)} == {left.id, right.id}
+
+    assert {edge for edge in template.dependencies if isinstance(edge, OrderDependency)} == {
+        OrderDependency(source=quotient.id, target=first.id),
+        OrderDependency(source=subtotal.id, target=second.id),
+    }
+
+
+def test_waiting_expression_blocks_later_nested_task() -> None:
+    template = expressions.waiting_operand.build()
+    run = GraphRun(template, given={'value': 6, 'divisor': 2})
+    [start] = run.step().starts
+    assert start.inputs == {'x': 6, 'y': 0}
+
+
+def test_splitting_at_a_task_call_preserves_deferred_operand() -> None:
+    template = expressions.ordered_conditional.build()
+    run = GraphRun(template, given={'value': 6, 'divisor': 0, 'flag': False})
+    [start] = run.step().starts
+    assert start.inputs == {'x': 6, 'y': 1}
+
+
+def test_independent_nested_tasks_can_start_together() -> None:
+    template = expressions.independent_nested_calls.build()
+    run = GraphRun(template, given={'value': 6})
+    assert [start.inputs for start in run.step().starts] == [{'x': 6, 'y': 1}, {'x': 6, 'y': 2}]
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')

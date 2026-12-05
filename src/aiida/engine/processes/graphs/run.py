@@ -487,6 +487,8 @@ class GraphRun:
 
     def _try_begin_branch(self, graph_step: BranchControl, done: Set[StepId], step: _Step) -> bool:
         """Wait for the predicate, then for inputs of the chosen arm only."""
+        if not self.graph.ordering_predecessors(graph_step.id) <= done:
+            return False
         predicate = graph_step.predicate
         if isinstance(predicate, Endpoint):
             if predicate.step is not None and predicate.step not in done:

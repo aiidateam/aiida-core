@@ -246,18 +246,6 @@ class MemberCall:
         """Return whether the result can contain aliases to the receiver's members."""
         return _member_spec(self.receiver_type, self.member).aliases_receiver
 
-    def infer_result(self, receiver: ValueType | None) -> LeafType:
-        """Infer the result using the receiver's element type when needed."""
-        result_type = _member_spec(self.receiver_type, self.member).result_type
-        if isinstance(result_type, type):
-            return LeafType(types=(result_type,))
-        if isinstance(result_type, LeafType):
-            return result_type
-        if receiver is None:
-            msg = f'member `{self.receiver_type.value}.{self.member}` requires a receiver.'
-            raise GraphTypeCheckError(msg)
-        return result_type(receiver)
-
 
 @dataclass(frozen=True, kw_only=True)
 class MemberAccess:
@@ -511,6 +499,19 @@ def _member_spec(receiver_type: MemberReceiverType, member: str) -> _MemberSpec:
         msg = f'member `{name}` requires Python {major}.{minor} or later.'
         raise GraphTypeCheckError(msg)
     return spec
+
+
+def infer_member_result(receiver_type: MemberReceiverType, member: str, receiver: ValueType | None) -> LeafType:
+    """Infer a member call's result before constructing the expression."""
+    result_type = _member_spec(receiver_type, member).result_type
+    if isinstance(result_type, type):
+        return LeafType(types=(result_type,))
+    if isinstance(result_type, LeafType):
+        return result_type
+    if receiver is None:
+        msg = f'member `{receiver_type.value}.{member}` requires a receiver.'
+        raise GraphTypeCheckError(msg)
+    return result_type(receiver)
 
 
 def bind_member_arguments(
@@ -863,7 +864,7 @@ def infer_expression(expression: ValueExpr, scope: NamespaceType) -> LeafType:
         _check_stored_member_arguments(expression)
         arguments = {name: infer_expression(argument, scope) for name, argument in expression.arguments.items()}
         check_member_argument_types(expression.receiver_type, expression.member, arguments)
-        return expression.infer_result(receiver)
+        return infer_member_result(expression.receiver_type, expression.member, receiver)
     if isinstance(expression, Comprehension):
         item = iteration_item_type(infer_expression(expression.source, scope))
         members = item if isinstance(item, tuple) else (item,)

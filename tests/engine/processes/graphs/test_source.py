@@ -24,6 +24,7 @@ from aiida.engine.processes.graphs.ir import (
     Endpoint,
     GraphIR,
     LoopControl,
+    OrderDependency,
     Source,
     StepId,
     TaskIR,
@@ -554,6 +555,10 @@ def test_cyclic_and_invalid_dependencies() -> None:
     first, second = (step.id for step in spec.steps)
     with pytest.raises(GraphTypeCheckError, match='contain a cycle between'):
         replace(spec, dependencies=(*spec.dependencies, Dependency(second, first, 'result', 'x')))
+    with pytest.raises(GraphTypeCheckError, match='contain a cycle between'):
+        replace(spec, dependencies=(*spec.dependencies, OrderDependency(source=second, target=first)))
+    with pytest.raises(GraphTypeCheckError, match='ordering dependency refers to unknown step'):
+        replace(spec, dependencies=(*spec.dependencies, OrderDependency(source=first, target=StepId(999))))
     with pytest.raises(GraphTypeCheckError, match='must name both ports as strings'):
         Dependency(first, second, source_port='result', target_port=None)  # type: ignore[arg-type]
     with pytest.raises(GraphTypeCheckError, match='graph-input dependency must name an input port'):

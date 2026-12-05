@@ -62,6 +62,7 @@ __all__ = (
     'GraphIR',
     'GraphStep',
     'LoopControl',
+    'OrderDependency',
     'OutputTree',
     'ProcessCall',
     'ProcessTask',
@@ -607,6 +608,35 @@ class Dependency:
 
 
 @dataclass(frozen=True, kw_only=True)
+class OrderDependency:
+    """Require one step to finish before another begins, without passing a value."""
+
+    source: StepId
+    target: StepId
+
+    def __post_init__(self) -> None:
+        _decode_step_id(self.source)
+        _decode_step_id(self.target)
+
+    def to_dict(self) -> dict[str, str | StepId]:
+        """Serialize this edge without ports."""
+        return {'kind': 'order', 'source': self.source, 'target': self.target}
+
+
+def _load_dependency(data: Mapping[str, t.Any]) -> Dependency | OrderDependency:
+    if 'kind' not in data:
+        return Dependency.from_dict(data)
+    if data['kind'] != 'order':
+        msg = f'unknown dependency kind `{data["kind"]}`.'
+        raise GraphTypeCheckError(msg)
+    try:
+        return OrderDependency(source=_decode_step_id(data['source']), target=_decode_step_id(data['target']))
+    except KeyError as exception:
+        msg = f'malformed ordering dependency; missing key {exception}.'
+        raise GraphTypeCheckError(msg) from exception
+
+
+@dataclass(frozen=True, kw_only=True)
 class GraphStep(abc.ABC):
     """A named operation in a graph, with optional directly supplied inputs."""
 
@@ -963,7 +993,7 @@ class GraphIR:
 
     steps: tuple[GraphStep, ...]
     input_declaration: PortNamespaceDeclaration
-    dependencies: tuple[Dependency, ...] = ()
+    dependencies: tuple[Dependency | OrderDependency, ...] = ()
     outputs: dict[str, OutputTree] = field(default_factory=dict)
     identifier: str | None = None
     version: str = _GRAPH_IR_VERSION
@@ -977,7 +1007,7 @@ class GraphIR:
             _decode_step_id(step.id)
         # Keep boundary bindings first, as in the stored representation and input assembly.
         boundary = sorted(
-            (edge for edge in self.dependencies if edge.source is Source.GRAPH_INPUT),
+            (edge for edge in self.dependencies if isinstance(edge, Dependency) and edge.source is Source.GRAPH_INPUT),
             key=lambda edge: edge.source_port,
         )
         internal = (edge for edge in self.dependencies if edge.source is not Source.GRAPH_INPUT)
@@ -1079,10 +1109,17 @@ class GraphIR:
         return LeafPortDeclaration(types=types or (Data,), required=required, element=element)
 
     def incoming(self, step_id: StepId, *, inputs: Collection[str] | None = None) -> Iterator[Dependency]:
-        """Iterate over incoming bindings, optionally selecting top-level input names."""
+        """Iterate over incoming value bindings, optionally filtering by top-level input name."""
         for edge in self.dependencies:
-            if edge.target == step_id and (inputs is None or edge.target_port.partition('.')[0] in inputs):
-                yield edge
+            if isinstance(edge, Dependency) and edge.target == step_id:
+                if inputs is None or edge.target_port.partition('.')[0] in inputs:
+                    yield edge
+
+    def ordering_predecessors(self, step_id: StepId) -> set[StepId]:
+        """Return the steps that must finish without supplying an input binding."""
+        return {
+            edge.source for edge in self.dependencies if isinstance(edge, OrderDependency) and edge.target == step_id
+        }
 
     def predecessors(self, step_id: StepId) -> set[StepId]:
         """Return all possible source steps, including a branch's predicate producer."""
@@ -1102,7 +1139,7 @@ class GraphIR:
         inputs: dict[str, list[list[StepId | str]]] = {name: [] for name in self.input_names}
         dependencies = []
         for edge in self.dependencies:
-            if edge.source is Source.GRAPH_INPUT:
+            if isinstance(edge, Dependency) and edge.source is Source.GRAPH_INPUT:
                 inputs.setdefault(edge.source_port, []).append([edge.target, edge.target_port])
             else:
                 dependencies.append(edge.to_dict())
@@ -1151,7 +1188,7 @@ class GraphIR:
                     for name, targets in inputs.items()
                     for target, port in targets
                 ),
-                *(Dependency.from_dict(edge) for edge in data.get('dependencies', ())),
+                *(_load_dependency(edge) for edge in data.get('dependencies', ())),
             ),
             outputs={name: _load_output_tree(source) for name, source in data.get('outputs', {}).items()},
             identifier=data.get('identifier'),

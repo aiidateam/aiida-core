@@ -532,9 +532,9 @@ def bind_member_arguments(
     except TypeError as exception:
         msg = f'invalid arguments for member `{member}`: {exception}.'
         raise GraphTypeCheckError(msg) from exception
-    if prefix:
-        del bound.arguments[next(iter(signature.parameters))]
-    return t.cast('dict[str, _T]', bound.arguments)
+    # Signature.bind returns parameter order, not the order Python evaluates arguments.
+    names = tuple(signature.parameters)[len(prefix) : len(prefix) + len(args)]
+    return {name: bound.arguments[name] for name in (*names, *kwargs)}
 
 
 def check_member_argument_types(
@@ -949,7 +949,7 @@ def dump_expression(expression: ValueExpr) -> dict[str, object]:
             'receiver_type': expression.receiver_type.value,
             'member': expression.member,
             'receiver': None if expression.receiver is None else dump_expression(expression.receiver),
-            'arguments': {name: dump_expression(value) for name, value in expression.arguments.items()},
+            'arguments': [[name, dump_expression(value)] for name, value in expression.arguments.items()],
         }
     if isinstance(expression, Comprehension):
         return {
@@ -1049,8 +1049,9 @@ def load_expression(data: object) -> ValueExpr:
             name, arguments = data.get('member'), data.get('arguments')
             if (
                 isinstance(name, str)
-                and isinstance(arguments, Mapping)
-                and all(isinstance(key, str) for key in arguments)
+                and isinstance(arguments, list)
+                and all(isinstance(item, list) and len(item) == 2 and isinstance(item[0], str) for item in arguments)
+                and len({item[0] for item in arguments}) == len(arguments)
             ):
                 _member_spec(receiver_type, name)
                 receiver = data['receiver']
@@ -1058,7 +1059,7 @@ def load_expression(data: object) -> ValueExpr:
                     receiver_type=receiver_type,
                     member=name,
                     receiver=None if receiver is None else load_expression(receiver),
-                    arguments={key: load_expression(value) for key, value in arguments.items()},
+                    arguments={key: load_expression(value) for key, value in arguments},
                 )
         if (
             data.get('kind') == 'comprehension'

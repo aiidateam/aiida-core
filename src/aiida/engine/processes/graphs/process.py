@@ -20,7 +20,7 @@ from aiida.common.lang import override
 from aiida.common.processes import ProcessState
 from aiida.engine.processes.exit_code import ExitCode
 from aiida.engine.processes.graphs.inputs import _at, _prepare_graph_inputs
-from aiida.engine.processes.graphs.ir import GraphIR, ProcessTask, _input_ports_at
+from aiida.engine.processes.graphs.ir import GraphIR, TaskCall, _input_ports_at
 from aiida.engine.processes.graphs.run import GraphRun, _GraphRunState, _Start
 from aiida.engine.processes.graphs.tasks import _merge_task_metadata, _needs_metadata
 from aiida.engine.processes.ports import PortNamespace
@@ -33,7 +33,7 @@ __all__ = ('GraphProcess',)
 
 
 def _serialize_graph_inputs(graph: GraphIR, given: Mapping[str, t.Any]) -> dict[str, t.Any]:
-    """Prepare launch inputs and validate them against the graph boundary and every consumer."""
+    """Validate the graph's launch inputs and inputs routed directly to process calls."""
     namespace = graph.build_input_namespace()
     prepared = _prepare_graph_inputs(namespace, given, graph.identifier)
     serialized = namespace.serialize(prepared)
@@ -51,8 +51,15 @@ def _serialize_graph_inputs(graph: GraphIR, given: Mapping[str, t.Any]) -> dict[
         except KeyError:
             continue
         for task, path in targets:
-            for port in _input_ports_at(graph.task(task), path):
-                error = port.validate(port.prepare(value).runtime)
+            for port in _input_ports_at(graph.step(task), path):
+                prepared_value = port.prepare(value).runtime
+                if isinstance(port, PortNamespace):
+                    if prepared_value is not None and not isinstance(prepared_value, Mapping):
+                        msg = f'process input `{task}.{path}` expects a namespace.'
+                        raise GraphValidationError(msg)
+                    error = port.validate(prepared_value)
+                else:
+                    error = port.validate(prepared_value)
                 if error is not None:
                     raise GraphValidationError(error)
     return serialized
@@ -194,14 +201,14 @@ class GraphProcess(Process):
             process_class = GraphProcess
             inputs = self._launch_inputs(start.body, start.inputs, task_metadata=self._stored_task_metadata() or None)
             inputs[self._GRAPH] = self._stored_body(start.body, inputs[self._GRAPH])
-        elif isinstance(start.task, ProcessTask):
-            process_class, inputs = start.task.spec.process_class, start.inputs
+        elif isinstance(start.step, TaskCall):
+            process_class, inputs = start.step.spec.process_class, start.inputs
         else:
-            msg = f'unsupported task `{start.task.name}`.'
+            msg = f'unsupported task `{start.step.name}`.'
             raise GraphTypeCheckError(msg)
-        if _needs_metadata(start.task):
+        if _needs_metadata(start.step):
             stored = self._stored_task_metadata()
-            inputs = _merge_task_metadata(start.task, stored, inputs)
+            inputs = _merge_task_metadata(start.step, stored, inputs)
         metadata = {**inputs.get('metadata', {}), 'call_link_label': start.instance}
         if start.mutability is not None:
             inputs[self._BINDING_MUTABILITY_INPUT] = start.mutability
@@ -240,10 +247,10 @@ class GraphProcess(Process):
                 continue
             self._watched_pks.add(pk)
             self.runner.call_on_process_finish(
-                pk, functools.partial(self.call_soon, self._on_task_finished, instance, pk)
+                pk, functools.partial(self.call_soon, self._on_step_finished, instance, pk)
             )
 
-    def _on_task_finished(self, instance: str, pk: int) -> None:
+    def _on_step_finished(self, instance: str, pk: int) -> None:
         """Record one finished task instance and resume a waiting graph."""
         self._run_state.completed(instance, pk)
         if self.state == ProcessState.WAITING:

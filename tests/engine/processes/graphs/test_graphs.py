@@ -327,7 +327,7 @@ def test_orm_typed_inputs_arrive_as_nodes() -> None:
 def test_on_wait_registers_each_pending_task_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Repeated wake-ups register one finish callback per pending task."""
     process = GraphProcess(inputs=call_programs.chain.get_launch_inputs(x=Int(2), y=3))
-    name = call_programs.chain.build().task_names[0]
+    name = call_programs.chain.build().step_names[0]
     process._run_state.started(name, 123)
     calls: list[int] = []
     monkeypatch.setattr(process.runner, 'call_on_process_finish', lambda pk, _callback: calls.append(pk))
@@ -344,7 +344,7 @@ def test_load_waiting_checkpoint_rearms_child_callbacks(runner, monkeypatch: pyt
     calls: list[int] = []
     monkeypatch.setattr(type(runner), 'call_on_process_finish', lambda self, pk, _cb: calls.append(pk))
     process = GraphProcess(inputs=call_programs.chain.get_launch_inputs(x=Int(2), y=3))
-    name = call_programs.chain.build().task_names[0]
+    name = call_programs.chain.build().step_names[0]
     process._run_state.started(name, 123)
     bundle = CheckpointPayload.from_object(process)
     process.close()
@@ -614,6 +614,17 @@ def test_loop_pair_sum_runs(rounds: int) -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'rounds', [pytest.param(0, id='never'), pytest.param(1, id='once'), pytest.param(2, id='twice')]
+)
+def test_loop_into_dynamic_input_runs(rounds: int) -> None:
+    """A loop-carried namespace feeds an optional dynamic process input."""
+    outputs, node = run_get_node(workchains.loop_into_dynamic_input, text=Dict({'text': 'hello'}), rounds=rounds)
+    assert node.is_finished_ok
+    assert outputs['result'].value == {'text': 'hello'}
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
 @pytest.mark.parametrize('flag', [pytest.param(True, id='true'), pytest.param(False, id='false')])
 def test_call_namespace_arms_run(flag: bool) -> None:
     """A field selected after namespace graph calls on both arms reads the branch root."""
@@ -688,11 +699,11 @@ def test_loop_max_iterations_validated(cap: t.Any, match: str) -> None:
     from aiida.engine.processes.graphs.ir import LoopControl
 
     spec = loops.countdown.build()
-    loop = spec.tasks[0]
+    loop = spec.steps[0]
     assert isinstance(loop, LoopControl)
-    patched = [dataclasses.replace(loop, max_iterations=cap) if task is loop else task for task in spec.tasks]
+    patched = [dataclasses.replace(loop, max_iterations=cap) if task is loop else task for task in spec.steps]
     with pytest.raises(GraphTypeCheckError, match=match):
-        dataclasses.replace(spec, tasks=tuple(patched))
+        dataclasses.replace(spec, steps=tuple(patched))
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -704,9 +715,9 @@ def test_loop_raises_after_max_iterations(monkeypatch: pytest.MonkeyPatch) -> No
     from aiida.engine.processes.graphs.ir import LoopControl
 
     spec = loops.countdown.build()
-    loop = spec.tasks[0]
+    loop = spec.steps[0]
     assert isinstance(loop, LoopControl)
-    capped = dataclasses.replace(spec, tasks=(dataclasses.replace(loop, max_iterations=2),))
+    capped = dataclasses.replace(spec, steps=(dataclasses.replace(loop, max_iterations=2),))
     state = GraphRun(capped, given={'value': 3, 'condition': True})
     assert [start.instance for start in state.step().starts] == ['loop_1_iteration_0']
 
@@ -1081,9 +1092,9 @@ def test_output_declarations_rejected(declaration: t.Any, match: str) -> None:
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_typevar_inputs_expanded() -> None:
     """A constrained type variable declares the union of its constraints."""
-    from aiida.engine.processes.graphs.shapes import shape_for_annotation
+    from aiida.engine.processes.graphs.port_declarations import declaration_for_annotation
 
-    shape = shape_for_annotation(t.TypeVar('T', int, float))
+    shape = declaration_for_annotation(t.TypeVar('T', int, float))
     assert getattr(shape, 'types', None) == (int, float)
 
 
@@ -1101,10 +1112,10 @@ def test_typevar_output_expanded() -> None:
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_nested_typevar_rejected() -> None:
     """A type variable inside a generic annotation is rejected."""
-    from aiida.engine.processes.graphs.shapes import shape_for_annotation
+    from aiida.engine.processes.graphs.port_declarations import declaration_for_annotation
 
     with pytest.raises(GraphTypeCheckError, match='not nested generics'):
-        shape_for_annotation(list[t.TypeVar('T')])
+        declaration_for_annotation(list[t.TypeVar('T')])
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -1238,7 +1249,7 @@ def test_standard_metadata_options_pass_through() -> None:
 def test_calcjob_handle_registers_static_leaf_outputs() -> None:
     """`CalcJob` registration exposes non-metadata inputs only, with static leaf outputs."""
     spec = calcjobs.add_calc.spec()
-    assert 'metadata' not in [name for name, _ in calcjobs.add_calc._task_spec.input_shape.fields]
+    assert 'metadata' not in [name for name, _ in calcjobs.add_calc._task_spec.input_declaration.fields]
     assert not spec.outputs.dynamic
     assert set(spec.outputs) == {'sum', 'remote_folder', 'remote_stash', 'retrieved'}
 
@@ -1271,7 +1282,7 @@ def test_workchain_task_chains_values() -> None:
 def test_workchain_handle_registers_static_leaf_outputs() -> None:
     """`WorkChain` registration exposes non-metadata inputs only, with static leaf outputs."""
     spec = workchains.add_chain.spec()
-    assert 'metadata' not in {name for name, _ in workchains.add_chain._task_spec.input_shape.fields}
+    assert 'metadata' not in {name for name, _ in workchains.add_chain._task_spec.input_declaration.fields}
     assert not spec.outputs.dynamic
     assert set(spec.outputs) == {'result'}
 
@@ -1337,7 +1348,7 @@ def test_merge_task_metadata_rejects_non_mapping() -> None:
     """A non-mapping metadata entry produces an error naming the call site."""
     from aiida.engine.processes.graphs.tasks import _merge_task_metadata
 
-    task = calcjobs.add_single.build().tasks[0]
+    task = calcjobs.add_single.build().steps[0]
     with pytest.raises(GraphValidationError, match='must be a mapping'):
         _merge_task_metadata(task, {'add_calc': ['options']}, {'x': 1})
 
@@ -1370,7 +1381,7 @@ def test_graph_with_unimportable_executors_runs_on_daemon(submit_and_await) -> N
 
     spec = call_programs.chain.build()
     spec = dataclasses.replace(
-        spec, tasks=tuple(payload_task(task) for task in spec.tasks if isinstance(task, ProcessTask))
+        spec, steps=tuple(payload_task(task) for task in spec.steps if isinstance(task, ProcessTask))
     )
     node = submit_and_await(GraphProcess, graph=Dict(dict=spec.to_dict()), graph_inputs={'x': 2, 'y': 3}, timeout=120)
     assert node.is_finished_ok
@@ -1494,7 +1505,7 @@ def test_shelljob_task_declarations_round_trip() -> None:
     from aiida.calculations.shell import ShellJob
 
     rebuilt = _roundtrip(shelljobs.copy_and_count)
-    task = rebuilt.task('cat')
+    task = rebuilt.step('cat')
     assert sorted(task.spec.outputs) == ['remote_folder', 'remote_stash', 'retrieved', 'stdout']
     assert list(task.spec.inputs['nodes']) == ['text']
     assert ShellJob.spec().outputs.dynamic
@@ -1562,7 +1573,7 @@ def test_declared_optional_input_runs(
     shell_code, text_file, declaration: GraphHandle, linked: bool, launch: dict[str, t.Any]
 ) -> None:
     """An unwired optional input stays out of the launch; a wired one arrives."""
-    metadata = {name: {'options': {}} for name in declaration.build().task_names}
+    metadata = {name: {'options': {}} for name in declaration.build().step_names}
     outputs, node = run_get_node(
         declaration,
         text=text_file,

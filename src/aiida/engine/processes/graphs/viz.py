@@ -10,7 +10,7 @@
 
 import re
 
-from aiida.engine.processes.graphs.ir import BodyTask, BranchControl, GraphIR, OutputTree
+from aiida.engine.processes.graphs.ir import BranchControl, GraphCall, GraphIR, LoopControl, OutputTree
 
 __all__ = ('to_mermaid',)
 
@@ -62,7 +62,7 @@ def _render_body(spec: GraphIR, prefix: tuple[str, ...], lines: list[str], seen:
         _emit_node(node, name, lines, seen)
         for route in targets:
             lines.append(_edge(node, _node_id(*prefix, route.task), route.port))
-    for task in spec.tasks:
+    for task in spec.steps:
         ident = _node_id(*prefix, task.name)
         name_label = _label('/'.join((*prefix, task.name)))
         lines.append(f'    {ident}["{name_label}"]')
@@ -77,7 +77,7 @@ def _render_body(spec: GraphIR, prefix: tuple[str, ...], lines: list[str], seen:
                     _emit_node(region_node, name, lines, seen)
                     lines.append(f'    {ident} --> {region_node}')
                 _render_body(region, region_prefix, lines, seen)
-        elif isinstance(task, BodyTask):
+        elif isinstance(task, (GraphCall, LoopControl)):
             for name in task.body.inputs:
                 region_node = _node_id(*prefix, task.name, 'in', name)
                 _emit_node(region_node, name, lines, seen)
@@ -104,7 +104,7 @@ def _render_output(tree: OutputTree, path: tuple[str, ...], lines: list[str]) ->
         return
     output = _node_id('out', *path)
     lines.append(f'    {output}[/{_label(".".join(path))}/]')
-    if tree.task is None:
+    if tree.step is None:
         lines.append(_edge(_node_id('in', tree.port.split('.')[0]), output, tree.port))
     else:
-        lines.append(_edge(_node_id(tree.task), output, tree.port))
+        lines.append(_edge(_node_id(tree.step), output, tree.port))

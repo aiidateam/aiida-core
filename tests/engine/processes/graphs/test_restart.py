@@ -64,7 +64,7 @@ def test_absent_arm_resets_between_iterations() -> None:
 def test_discarded_arm_stays_out_of_loop_state() -> None:
     """A `_` element discards its arm, so the loop carries only the named value arm."""
     spec = restart.discarded_arm.build()
-    loop = next(entry for entry in spec.tasks if isinstance(entry, LoopControl))
+    loop = next(entry for entry in spec.steps if isinstance(entry, LoopControl))
     assert sorted(loop.body.outputs) == ['attempt', 'retry', 'value']
     outputs, node = run_get_node(restart.discarded_arm)
     assert node.is_finished_ok

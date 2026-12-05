@@ -104,7 +104,7 @@ def test_plain_annotation_has_no_contract() -> None:
 
 def test_calcjob_task_declares_error_mapping() -> None:
     """A `CalcJob` task maps exit statuses onto declared failures without touching its spec."""
-    placed = shelljobs.recover_failing.build().task('fail')
+    placed = shelljobs.recover_failing.build().step('fail')
     assert isinstance(placed, ProcessTask)
     assert placed.spec.exit_codes == {'COMMAND_FAILED': shelljobs.ShellErrors.COMMAND_FAILED.value}
     assert placed.spec.error_enums == (get_object_loader().identify_object(shelljobs.ShellErrors),)
@@ -116,7 +116,7 @@ def test_calcjob_task_declares_error_mapping() -> None:
 
 def test_calcjob_task_ir_round_trips_error_mapping() -> None:
     """The exit codes and enum identifiers survive an IR round trip."""
-    placed = shelljobs.recover_failing.build().task('fail')
+    placed = shelljobs.recover_failing.build().step('fail')
     assert isinstance(placed, ProcessTask)
     data = placed.spec.to_dict()
     assert set(data['exit_codes']) == {'COMMAND_FAILED'}
@@ -128,7 +128,7 @@ def test_calcjob_task_ir_round_trips_error_mapping() -> None:
 
 def test_legacy_task_ir_without_error_mapping() -> None:
     """Task declarations stored before error enums default to no mapping."""
-    placed = shelljobs.copy_and_count.build().task('cat')
+    placed = shelljobs.copy_and_count.build().step('cat')
     assert isinstance(placed, ProcessTask)
     data = placed.spec.to_dict()
     assert 'exit_codes' not in data
@@ -335,12 +335,12 @@ def test_legacy_exit_code_preserved() -> None:
 def test_contract_in_ir(declaration: t.Any, handle: t.Any, labels: set[str]) -> None:
     """The declared exit codes and the presence test survive an IR round trip."""
     spec = declaration.build()
-    placed = next(entry for entry in spec.tasks if isinstance(entry, ProcessTask))
+    placed = next(entry for entry in spec.steps if isinstance(entry, ProcessTask))
     assert isinstance(placed, ProcessTask)
     assert isinstance(placed.spec, TaskIR)
     assert set(placed.spec.exit_codes) == labels
     assert placed.spec.exit_codes == {label: handle.spec().exit_codes[label] for label in labels}
-    branch = next(entry for entry in spec.tasks if isinstance(entry, BranchControl))
+    branch = next(entry for entry in spec.steps if isinstance(entry, BranchControl))
     assert isinstance(branch, BranchControl)
     assert branch.condition_test in ('is_none', 'is_not_none')
     assert branch.condition_member is None
@@ -359,7 +359,7 @@ def test_matched_condition_in_ir(declaration: t.Any, test: str) -> None:
     spec = declaration.build()
 
     def branches(template: t.Any) -> t.Iterator[BranchControl]:
-        for entry in template.tasks:
+        for entry in template.steps:
             if isinstance(entry, BranchControl):
                 yield entry
                 yield from branches(entry.body)
@@ -390,7 +390,7 @@ def test_matched_condition_rejected(declaration: t.Any, match: str) -> None:
 
 def test_legacy_task_ir_without_exit_codes() -> None:
     """Task declarations stored before exit codes default to no declared failures."""
-    divide = results.ratio_signed.build().task('divide_signed')
+    divide = results.ratio_signed.build().step('divide_signed')
     assert isinstance(divide, ProcessTask)
     data = divide.spec.to_dict()
     data.pop('exit_codes')

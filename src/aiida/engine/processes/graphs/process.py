@@ -20,8 +20,8 @@ from aiida.common.lang import override
 from aiida.common.processes import ProcessState
 from aiida.engine.processes.exit_code import ExitCode
 from aiida.engine.processes.graphs.inputs import _at, _prepare_graph_inputs
-from aiida.engine.processes.graphs.ir import GraphIR, TaskCall, _input_ports_at
-from aiida.engine.processes.graphs.run import GraphRun, _GraphRunState, _Start
+from aiida.engine.processes.graphs.ir import GraphIR, Source, TaskCall, _input_ports_at
+from aiida.engine.processes.graphs.run import GraphRun, _Start
 from aiida.engine.processes.graphs.tasks import _merge_task_metadata, _needs_metadata
 from aiida.engine.processes.ports import PortNamespace
 from aiida.engine.processes.process import Process
@@ -46,18 +46,19 @@ def _serialize_graph_inputs(graph: GraphIR, given: Mapping[str, t.Any]) -> dict[
     if error is not None:
         raise GraphValidationError(error)
     for edge in graph.dependencies:
-        if isinstance(edge.source, str):
+        if edge.source is not Source.GRAPH_INPUT:
             continue
         name, path = edge.source_port, edge.target_port
         try:
             value = _at(serialized, name)
         except KeyError:
             continue
-        for port in _input_ports_at(graph.step(edge.target), path):
+        step = graph.step(edge.target)
+        for port in _input_ports_at(step, path):
             prepared_value = port.prepare(value).runtime
             if isinstance(port, PortNamespace):
                 if prepared_value is not None and not isinstance(prepared_value, Mapping):
-                    msg = f'process input `{edge.target}.{path}` expects a namespace.'
+                    msg = f'process input `{step.name}.{path}` expects a namespace.'
                     raise GraphValidationError(msg)
                 error = port.validate(prepared_value)
             else:
@@ -92,7 +93,6 @@ class GraphProcess(Process):
 
     def __init__(self, *args: t.Any, **kwargs: t.Any) -> None:
         self._run: GraphRun | None = None
-        self._saved: _GraphRunState = {}
         self._watched_pks: set[int] = set()
         self._body_nodes: dict[int, Dict] = {}
         super().__init__(*args, **kwargs)
@@ -105,12 +105,7 @@ class GraphProcess(Process):
         self._parsed_inputs = AttributesFrozendict(
             {**self.inputs, self._GRAPH_INPUTS: graph.build_input_namespace().prepare(stored).runtime}
         )
-        self._run = GraphRun.from_dict(
-            graph=graph,
-            given=stored,
-            data=self._saved,
-            inherited_mutability=self.inputs.get(self._BINDING_MUTABILITY_INPUT),
-        )
+        self._run = GraphRun.start(graph, stored, inherited_mutability=self.inputs.get(self._BINDING_MUTABILITY_INPUT))
         return super()._create_and_setup_db_record()
 
     @classmethod
@@ -133,15 +128,8 @@ class GraphProcess(Process):
 
     @property
     def _run_state(self) -> GraphRun:
-        """Return the scheduling progress, rebuilt from the checkpoint when needed."""
-        if self._run is None:
-            graph = GraphIR.from_dict(self.inputs[self._GRAPH].get_dict())
-            self._run = GraphRun.from_dict(
-                graph=graph,
-                given=_serialize_graph_inputs(graph, dict(self._input_sources.get(self._GRAPH_INPUTS, {}))),
-                data=self._saved,
-                inherited_mutability=self.inputs.get(self._BINDING_MUTABILITY_INPUT),
-            )
+        """Return the scheduling progress initialized at launch or restored from a checkpoint."""
+        assert self._run is not None
         return self._run
 
     @property
@@ -162,14 +150,18 @@ class GraphProcess(Process):
     def load_instance_state(self, saved_state: MutableMapping[str, t.Any], load_context: t.Any) -> None:
         """Restore the scheduling progress and the graph input sources."""
         super().load_instance_state(saved_state, load_context)
-        self._run = None
         self._watched_pks = set()
         self._body_nodes = {}
-        self._saved = t.cast(_GraphRunState, dict(saved_state.get('run', {})))
-        if 'graph_input_sources' in saved_state:
-            self._input_sources = AttributesFrozendict(
-                {**self._input_sources, self._GRAPH_INPUTS: self._decode_input_args(saved_state['graph_input_sources'])}
-            )
+        self._input_sources = AttributesFrozendict(
+            {**self._input_sources, self._GRAPH_INPUTS: self._decode_input_args(saved_state['graph_input_sources'])}
+        )
+        graph = GraphIR.from_dict(self.inputs[self._GRAPH].get_dict())
+        self._run = GraphRun.from_dict(
+            graph=graph,
+            given=_serialize_graph_inputs(graph, dict(self._input_sources[self._GRAPH_INPUTS])),
+            data=saved_state['run'],
+            inherited_mutability=self.inputs.get(self._BINDING_MUTABILITY_INPUT),
+        )
         self._parsed_inputs = AttributesFrozendict(
             {
                 **self.inputs,
@@ -261,13 +253,14 @@ class GraphProcess(Process):
     def _finish(self) -> ExitCode | None:
         """Return the step failure exit code, or expose the graph outputs."""
         state = self._run_state
-        if state.failed:
-            failed = state.failed[0]
+        if failures := state.failed:
+            failed = failures[0]
+            label = state.graph.step(failed).name
             if missing := state.missing_outputs(failed):
-                self.report(f'step `{failed}` finished without its declared outputs {missing}')
+                self.report(f'step `{label}` finished without its declared outputs {missing}')
             for message in state.mistyped_outputs(failed):
-                self.report(f'step `{failed}` {message}')
-            return self.exit_codes.ERROR_TASK_FAILED.format(task=failed)
+                self.report(f'step `{label}` {message}')
+            return self.exit_codes.ERROR_TASK_FAILED.format(task=label)
         self.node.base.attributes.set(GraphNode.OUTPUT_MUTABILITY_KEY, state.output_mutability())
         for name, value in state.outputs().items():
             self.out(name, value)

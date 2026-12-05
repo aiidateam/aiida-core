@@ -41,6 +41,8 @@ from aiida.engine.processes.graphs.ir import (
     LoopControl,
     OutputTree,
     ProcessCall,
+    Source,
+    StepId,
     TaskCall,
     _input_ports_at,
     _require_version,
@@ -221,10 +223,10 @@ class GraphRun:
     graph: GraphIR
     given: dict[str, t.Any] = field(default_factory=dict)
     mutability: dict[str, BindingMutability] = field(default_factory=dict)
-    instances: dict[str, list[str]] = field(default_factory=dict)
+    instances: dict[StepId, list[str]] = field(default_factory=dict)
     dispatched: dict[str, int] = field(default_factory=dict)
     done: dict[str, int] = field(default_factory=dict)
-    passed: dict[str, dict[str, t.Any]] = field(default_factory=dict)
+    passed: dict[StepId, dict[str, t.Any]] = field(default_factory=dict)
     _ok: dict[int, bool] = field(default_factory=dict, repr=False, compare=False)
 
     @property
@@ -233,7 +235,7 @@ class GraphRun:
         return {instance: pk for instance, pk in self.dispatched.items() if instance not in self.done}
 
     @property
-    def finished(self) -> set[str]:
+    def finished(self) -> set[StepId]:
         """Return the steps whose instances all completed or passed state through."""
         return {
             name
@@ -248,7 +250,7 @@ class GraphRun:
         return self._ok[pk]
 
     @property
-    def succeeded(self) -> set[str]:
+    def succeeded(self) -> set[StepId]:
         """Return the finished steps whose outputs all completed successfully.
 
         A declared `Result` failure counts as completed: the error arm carries the
@@ -265,7 +267,7 @@ class GraphRun:
             )
         }
 
-    def _has_result(self, name: str, pk: int) -> bool:
+    def _has_result(self, name: StepId, pk: int) -> bool:
         """Return whether a finished step completed, counting declared failures as completed.
 
         Function tasks store the declared member on an `error` output. Process
@@ -288,7 +290,7 @@ class GraphRun:
         value: ExitCode = error.get_member().value
         return value in task.spec.exit_codes.values() and value.status == node.exit_status
 
-    def _is_mapped_failure(self, name: str) -> bool:
+    def _is_mapped_failure(self, name: StepId) -> bool:
         """Return whether the latest instance of a finished task failed with a declared error mapping.
 
         The success arms of such a failure are absent by design, like the missing
@@ -298,7 +300,7 @@ class GraphRun:
         assert node.pk is not None
         return node.is_failed and self._has_result(name, node.pk)
 
-    def missing_outputs(self, name: str) -> list[str]:
+    def missing_outputs(self, name: StepId) -> list[str]:
         """Return the declared outputs the latest instance of a finished task did not produce.
 
         A mapped failure carries its outcome on the `error` arm; its absent
@@ -311,7 +313,7 @@ class GraphRun:
             return []
         return _missing_declared_outputs(task.spec.declared_outputs, self._produced_by(name))
 
-    def mistyped_outputs(self, name: str) -> list[str]:
+    def mistyped_outputs(self, name: StepId) -> list[str]:
         """Return a message per declared output the latest instance of a finished task produced with another type."""
         task = self.graph.step(name)
         if not isinstance(task, TaskCall) or not task.spec.declared_outputs.fields:
@@ -319,16 +321,16 @@ class GraphRun:
         return _mistyped_declared_outputs(task.spec.declared_outputs, self._produced_by(name))
 
     @property
-    def failed(self) -> list[str]:
+    def failed(self) -> list[StepId]:
         """Return the finished steps with at least one unsuccessful output, in graph order."""
-        finished, succeeded = self.finished, self.succeeded
-        return [name for name in self.graph.step_names if name in finished and name not in succeeded]
+        failed = self.finished - self.succeeded
+        return [step.id for step in self.graph.steps if step.id in failed]
 
     def step(self) -> _Step:
         """Advance scheduling: continue loops, then dispatch every ready step."""
         step = _Step()
         for graph_step in self.graph.steps:
-            if isinstance(graph_step, LoopControl) and graph_step.name in self.instances:
+            if isinstance(graph_step, LoopControl) and graph_step.id in self.instances:
                 self._continue_loop(graph_step, step)
         succeeded = self.succeeded
         # Each productive pass starts at least one previously undispatched step.
@@ -336,7 +338,7 @@ class GraphRun:
             done = succeeded | self.passed.keys()
             advanced = False
             for graph_step in self.graph.steps:
-                if graph_step.name not in self.instances and self._try_begin(graph_step, done, step):
+                if graph_step.id not in self.instances and self._try_begin(graph_step, done, step):
                     advanced = True
             if not advanced:
                 break
@@ -363,7 +365,7 @@ class GraphRun:
             ),
         )
 
-    def _step_output_mutability(self, name: str) -> BindingMutability:
+    def _step_output_mutability(self, name: StepId) -> BindingMutability:
         step = self.graph.step(name)
         if isinstance(step, TaskCall):
             return process_output_mutability(step)
@@ -400,11 +402,27 @@ class GraphRun:
         """Return the checkpointable scheduling progress, without the graph or inputs."""
         return {
             'version': _STATE_VERSION,
-            'instances': {name: list(runs) for name, runs in self.instances.items()},
+            'instances': {str(step_id): list(runs) for step_id, runs in self.instances.items()},
             'dispatched': dict(self.dispatched),
             'done': dict(self.done),
-            'passed': {name: dict(outputs) for name, outputs in self.passed.items()},
+            'passed': {str(step_id): dict(outputs) for step_id, outputs in self.passed.items()},
         }
+
+    @classmethod
+    def start(
+        cls,
+        graph: GraphIR,
+        given: dict[str, t.Any],
+        *,
+        inherited_mutability: dict[str, BindingMutability] | None = None,
+    ) -> GraphRun:
+        """Initialize scheduling progress without a checkpoint."""
+        mutability = (
+            declared_input_mutability(graph.build_input_namespace())
+            if graph.identifier is not None
+            else inherited_mutability or {}
+        )
+        return cls(graph=graph, given=given, mutability=mutability)
 
     @classmethod
     def from_dict(
@@ -416,27 +434,28 @@ class GraphRun:
         inherited_mutability: dict[str, BindingMutability] | None = None,
     ) -> GraphRun:
         """Rebuild the scheduling progress from a checkpoint."""
-        _require_version(data.get('version', _STATE_VERSION), _STATE_VERSION, 'graph run')
-        return cls(
-            graph=graph,
-            given=given,
-            mutability=(
-                declared_input_mutability(graph.build_input_namespace())
-                if graph.identifier is not None
-                else inherited_mutability or {}
-            ),
-            instances={name: list(runs) for name, runs in data.get('instances', {}).items()},
-            dispatched=dict(data.get('dispatched', {})),
-            done=dict(data.get('done', {})),
-            passed={name: dict(outputs) for name, outputs in data.get('passed', {}).items()},
-        )
+        _require_version(data.get('version'), _STATE_VERSION, 'graph run')
 
-    def _try_begin(self, graph_step: GraphStep, done: Set[str], step: _Step) -> bool:
+        def step_id(key: str) -> StepId:
+            try:
+                return graph.step(StepId(int(key))).id
+            except (KeyError, ValueError) as exception:
+                msg = f'graph run checkpoint refers to unknown step `{key}`.'
+                raise GraphRuntimeError(msg) from exception
+
+        run = cls.start(graph, given, inherited_mutability=inherited_mutability)
+        run.instances = {step_id(key): list(runs) for key, runs in data.get('instances', {}).items()}
+        run.dispatched = dict(data.get('dispatched', {}))
+        run.done = dict(data.get('done', {}))
+        run.passed = {step_id(key): dict(outputs) for key, outputs in data.get('passed', {}).items()}
+        return run
+
+    def _try_begin(self, graph_step: GraphStep, done: Set[StepId], step: _Step) -> bool:
         """Advance one step if the upstream values it needs are ready."""
         if isinstance(graph_step, BranchControl):
             return self._try_begin_branch(graph_step, done, step)
-        name = graph_step.name
-        if not self.graph.predecessors(name) <= done:
+        step_id = graph_step.id
+        if not self.graph.predecessors(step_id) <= done:
             return False
         inputs, mutability = self._bindings_for(graph_step)
         if isinstance(graph_step, LoopControl):
@@ -446,9 +465,11 @@ class GraphRun:
         else:
             assert isinstance(graph_step, ProcessCall)
             for ports in graph_step.input_ports():
-                check_write_permissions(ports, mutability, name, values=inputs)
-            self.instances[name] = [name]
-            step.begin(name, graph_step, inputs, graph_step.body if isinstance(graph_step, GraphCall) else None)
+                check_write_permissions(ports, mutability, graph_step.name, values=inputs)
+            self.instances[step_id] = [graph_step.name]
+            step.begin(
+                graph_step.name, graph_step, inputs, graph_step.body if isinstance(graph_step, GraphCall) else None
+            )
         return True
 
     def _evaluate_expression(self, step: ExprStep, inputs: dict[str, t.Any]) -> None:
@@ -461,10 +482,10 @@ class GraphRun:
             expected = ', '.join(kind.__name__ for kind in types)
             msg = f'expression step `{step.name}` expected {expected}, got {type(value).__name__}.'
             raise GraphRuntimeError(msg)
-        self.instances[step.name] = [step.name]
-        self.passed[step.name] = {'result': value}
+        self.instances[step.id] = []
+        self.passed[step.id] = {'result': value}
 
-    def _try_begin_branch(self, graph_step: BranchControl, done: Set[str], step: _Step) -> bool:
+    def _try_begin_branch(self, graph_step: BranchControl, done: Set[StepId], step: _Step) -> bool:
         """Wait for the predicate, then for inputs of the chosen arm only."""
         predicate = graph_step.predicate
         if isinstance(predicate, Endpoint):
@@ -485,12 +506,12 @@ class GraphRun:
         taken = graph_step.body if selected else graph_step.otherwise
         ports = taken.input_names
         if any(
-            isinstance(edge.source, str) and edge.source not in done
-            for edge in self.graph.incoming(graph_step.name, inputs=ports)
+            edge.source is not Source.GRAPH_INPUT and edge.source not in done
+            for edge in self.graph.incoming(graph_step.id, inputs=ports)
         ):
             return False
         inputs, mutability = self._bindings_for(graph_step, ports=ports)
-        self.instances[graph_step.name] = [graph_step.name]
+        self.instances[graph_step.id] = [graph_step.name]
         step.begin(graph_step.name, graph_step, inputs, taken, mutability=mutability)
         return True
 
@@ -504,17 +525,17 @@ class GraphRun:
         if not _holds(inputs[graph_step.condition_port]):
             self._pass_initial_state(graph_step, inputs)
             return
-        self.instances[graph_step.name] = []
+        self.instances[graph_step.id] = []
         self._begin_iteration(graph_step, inputs, mutability, step)
 
     def _pass_initial_state(self, graph_step: LoopControl, inputs: dict[str, t.Any]) -> None:
         """Complete a never-entered loop with its initial state, like Python would."""
-        self.instances[graph_step.name] = [graph_step.name]
-        self.passed[graph_step.name] = {name: inputs[name] for name in graph_step.body.outputs if name in inputs}
+        self.instances[graph_step.id] = []
+        self.passed[graph_step.id] = {name: inputs[name] for name in graph_step.body.outputs if name in inputs}
 
     def _continue_loop(self, graph_step: LoopControl, step: _Step) -> None:
         """Dispatch the next iteration once the previous one finished successfully."""
-        runs = self.instances[graph_step.name]
+        runs = self.instances[graph_step.id]
         if not runs or any(instance not in self.done for instance in runs):
             return
         if not self._is_finished_ok(self.done[runs[-1]]):
@@ -546,8 +567,8 @@ class GraphRun:
         self, graph_step: LoopControl, inputs: dict[str, t.Any], mutability: dict[str, BindingMutability], step: _Step
     ) -> None:
         """Dispatch one numbered loop iteration over the loop body."""
-        instance = f'{graph_step.name}_iteration_{len(self.instances[graph_step.name])}'
-        self.instances[graph_step.name].append(instance)
+        instance = f'{graph_step.name}_iteration_{len(self.instances[graph_step.id])}'
+        self.instances[graph_step.id].append(instance)
         step.begin(
             instance,
             graph_step,
@@ -567,9 +588,9 @@ class GraphRun:
 
         inputs = {name: copy(value) for name, value in graph_step.inputs.items() if ports is None or name in ports}
         mutability: dict[str, BindingMutability] = {}
-        for edge in self.graph.incoming(graph_step.name, inputs=ports):
+        for edge in self.graph.incoming(graph_step.id, inputs=ports):
             source, target = edge.source_port, edge.target_port
-            if isinstance(edge.source, str):
+            if edge.source is not Source.GRAPH_INPUT:
                 default = UNSPECIFIED if isinstance(graph_step, ExprStep) else None
                 if edge.source in self.passed:
                     value = _at_or_default(self.passed[edge.source], source, default=default)
@@ -590,7 +611,7 @@ class GraphRun:
             set_binding_mutability(mutability, target, select_mutability(origin, source))
         return inputs, mutability
 
-    def _produced_value(self, name: str, path: str, *, default: object = None) -> t.Any:
+    def _produced_value(self, name: StepId, path: str, *, default: object = None) -> t.Any:
         """Return the value one step produced at a path, or the fallback for an omitted output.
 
         An empty path names the whole declared outputs namespace, resolved to
@@ -609,6 +630,6 @@ class GraphRun:
             values['error'] = _error_member(step, node)
         return _at_or_default(values, path, default=default)
 
-    def _produced_by(self, name: str) -> Node:
+    def _produced_by(self, name: StepId) -> Node:
         """Return the node produced by the latest instance of one step."""
         return load_node(self.done[self.instances[name][-1]])

@@ -21,9 +21,9 @@ import functools
 import inspect
 import textwrap
 import typing as t
-from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
+from itertools import count
 from types import UnionType
 
 from aiida.common.exceptions import GraphError, GraphLanguageError, GraphTypeCheckError, GraphValidationError
@@ -77,6 +77,7 @@ from aiida.engine.processes.graphs.ir import (
     LoopControl,
     OutputTree,
     Source,
+    StepId,
     TaskCall,
     TaskIR,
 )
@@ -253,7 +254,7 @@ class _SourceDefinition:
 class _Reference:
     """A reference to a graph input or an output of a producing step."""
 
-    step: str | None  # None denotes a graph input.
+    step: StepId | None  # None denotes a graph input.
     port: str
     contract: PortDeclaration | LeafType
 
@@ -286,15 +287,15 @@ class _Operand:
 class _ExpressionInputs:
     """Collect the dependencies and input types of a single evaluator step."""
 
-    instance: str | None = None
-    captures: dict[tuple[str | None, str], str] = field(default_factory=dict)
+    identity: tuple[StepId, str] | None = None
+    captures: dict[tuple[StepId | None, str], str] = field(default_factory=dict)
     types: dict[str, ValueType] = field(default_factory=dict)
 
-    def step_name(self, state: _LoweringState) -> str:
-        """Reserve the step name before creating its dependencies."""
-        if self.instance is None:
-            self.instance = _claim_name(state, 'expression')
-        return self.instance
+    def reserve(self, state: _LoweringState) -> tuple[StepId, str]:
+        """Reserve the evaluator's identity before lowering its operands."""
+        if self.identity is None:
+            self.identity = state.allocate_expression()
+        return self.identity
 
     def read(self, state: _LoweringState, value: Literal | _Reference | _Operand) -> _Operand:
         """Read an evaluator value, adding a dependency if it comes from outside the step."""
@@ -310,7 +311,8 @@ class _ExpressionInputs:
             name = f'operand_{len(self.types)}'
             self.captures[key] = name
             self.types[name] = value.value_type
-            _wire(state, self.step_name(state), name, value, {})
+            step_id, _ = self.reserve(state)
+            _wire(state, step_id, name, value, {})
         return _Operand(Reference(path=self.captures[key]), value.value_type)
 
 
@@ -324,10 +326,22 @@ class _LoweringState:
     dependencies: list[Dependency] = field(default_factory=list)
     input_declarations: dict[str, PortDeclaration] = field(default_factory=dict)
     _names: dict[str, _Reference] = field(default_factory=dict)
-    used: Counter[str] = field(default_factory=Counter)
+    _step_ids: Iterator[int] = field(default_factory=count)
+    _expression_labels: Iterator[int] = field(default_factory=lambda: count(1))
+    used_call_labels: set[str] = field(default_factory=set)
+    call_label_counts: dict[str, int] = field(default_factory=dict)
     locals: Mapping[str, _Operand] = field(default_factory=dict)
     deferred: ast.expr | None = None
     enclosing: _LoweringState | None = None
+
+    def allocate_step(self) -> StepId:
+        """Return the next ID for this graph body, including across copied lowering contexts."""
+        return StepId(next(self._step_ids))
+
+    def allocate_expression(self) -> tuple[StepId, str]:
+        """Allocate an ID and a descriptive label that is not used for call links."""
+        index = next(self._expression_labels)
+        return self.allocate_step(), 'expression' if index == 1 else f'expression_{index}'
 
     def bind(self, name: str, reference: _Reference) -> None:
         """Assign a name in the current scope without changing any enclosing scope."""
@@ -869,11 +883,13 @@ def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
         child = _LoweringState(state.definition, stack=state.stack, enclosing=state)
         second = _expose_arm(child, name=first.name)
     _check_arms_agree(state, statement=statement, first=first, second=second)
-    instance = _claim_name(state, f'branch_{len(state.steps) + 1}')
+    step_id = state.allocate_step()
+    label = _claim_call_label(state, f'branch_{len(state.steps) + 1}')
     condition = _lower_value(state, test)
-    _wire_captures(state, instance=instance, bodies=(first.body, second.body))
+    _wire_captures(state, step_id=step_id, bodies=(first.body, second.body))
     branch = BranchControl(
-        name=instance,
+        id=step_id,
+        name=label,
         predicate=Endpoint(step=condition.step, port=condition.port)
         if isinstance(condition, _Reference)
         else condition,
@@ -886,7 +902,7 @@ def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
     # Namespace arms expose their fields at the branch root.
     port = '' if isinstance(first.contract, PortNamespaceDeclaration) else first.name
     contract = branch.output_declaration.select(port) if port else branch.output_declaration
-    state.bind(first.name, _Reference(instance, port=port, contract=contract))
+    state.bind(first.name, _Reference(step_id, port=port, contract=contract))
     return first.name
 
 
@@ -1090,17 +1106,19 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
         _reject(state, node=statement, reason=msg)
     # Validate feedback against the same contract used to lower the body.
     body_spec = _lower_loop_body(state, body, header=header)
-    instance = _claim_name(state, f'loop_{len(state.steps) + 1}')
-    _wire_captures(state, instance=instance, bodies=(body_spec,))
+    step_id = state.allocate_step()
+    label = _claim_call_label(state, f'loop_{len(state.steps) + 1}')
+    _wire_captures(state, step_id=step_id, bodies=(body_spec,))
     loop = LoopControl(
-        name=instance,
+        id=step_id,
+        name=label,
         body=body_spec,
         condition_port=condition,
         initial_state=PortNamespaceDeclaration(fields=tuple(initial)),
     )
     state.steps.append(loop)
     for name, declaration in loop.output_declaration.fields:
-        state.bind(name, _Reference(instance, port=name, contract=declaration))
+        state.bind(name, _Reference(step_id, port=name, contract=declaration))
 
 
 def _lower_loop_body(state: _LoweringState, body: list[ast.stmt], *, header: Mapping[str, PortDeclaration]) -> GraphIR:
@@ -1125,12 +1143,12 @@ def _lower_loop_body(state: _LoweringState, body: list[ast.stmt], *, header: Map
     return _lower_region_body(child, outputs={name: child.resolve(name) for name in header})
 
 
-def _wire_captures(state: _LoweringState, *, instance: str, bodies: tuple[GraphIR, ...]) -> None:
+def _wire_captures(state: _LoweringState, *, step_id: StepId, bodies: tuple[GraphIR, ...]) -> None:
     """Connect each captured name to its enclosing value once across all bodies."""
     for name in dict.fromkeys(name for body in bodies for name in body.input_names):
         value = state.resolve(name)
         source = Source.GRAPH_INPUT if value.step is None else value.step
-        state.dependencies.append(Dependency(source, target=instance, source_port=value.port, target_port=name))
+        state.dependencies.append(Dependency(source, target=step_id, source_port=value.port, target_port=name))
 
 
 def _bind_call_condition(state: _LoweringState, test: ast.Call) -> ast.Name:
@@ -1269,17 +1287,16 @@ def _resolve_dotted(state: _LoweringState, expression: ast.Call) -> tuple[t.Any,
     return target, dotted
 
 
-def _claim_name(state: _LoweringState, name: str) -> str:
-    """Return a step name unused in this graph body."""
-    state.used[name] += 1
-    count = state.used[name]
-    taken: set[str] = {step.name for step in state.steps}
-    instance = name if count == 1 else f'{name}_{count}'
-    while instance in taken:
-        count += 1
-        instance = f'{name}_{count}'
-    state.used[name] = count
-    return instance
+def _claim_call_label(state: _LoweringState, name: str) -> str:
+    """Reserve an unused provenance call-link label, independently of step identity."""
+    index = state.call_label_counts.get(name, 0) + 1
+    label = name if index == 1 else f'{name}_{index}'
+    while label in state.used_call_labels:
+        index += 1
+        label = f'{name}_{index}'
+    state.call_label_counts[name] = index
+    state.used_call_labels.add(label)
+    return label
 
 
 def _wired_type(argument: _CallInput) -> type | None:
@@ -1341,8 +1358,9 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
     if isinstance(handle, CalcJobTaskHandle):
         assert all(field != 'metadata' for field, _ in inputs.fields), 'CalcJob metadata is not a graph input'
     keywords = _bind_positional(state, expression=source, name=name, inputs=inputs)
-    instance = _claim_name(state, name)
-    values, given = _lower_call_inputs(state, instance=instance, name=name, inputs=inputs, keywords=keywords)
+    step_id = state.allocate_step()
+    label = _claim_call_label(state, name)
+    values, given = _lower_call_inputs(state, step_id=step_id, name=name, inputs=inputs, keywords=keywords)
     if missing := _missing_required_inputs(inputs, values):
         msg = (
             'required inputs must be wired before the graph is stored; '
@@ -1353,10 +1371,10 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
         assert isinstance(target, TaskIR)
         target = _solved_spec(handle, values, spec=target, result_port=target.result_port)
     if isinstance(target, GraphIR):
-        state.steps.append(GraphCall(name=instance, inputs=given, body=target))
+        state.steps.append(GraphCall(id=step_id, name=label, inputs=given, body=target))
     else:
-        state.steps.append(TaskCall(name=instance, inputs=given, spec=target))
-    return _Reference(instance, port=target.result_port, contract=target.result_declaration)
+        state.steps.append(TaskCall(id=step_id, name=label, inputs=given, spec=target))
+    return _Reference(step_id, port=target.result_port, contract=target.result_declaration)
 
 
 def _bind_positional(
@@ -1448,7 +1466,7 @@ def _spread_keywords(
 
 
 def _lower_call_inputs(
-    state: _LoweringState, *, instance: str, name: str, inputs: PortNamespaceDeclaration, keywords: list[ast.keyword]
+    state: _LoweringState, *, step_id: StepId, name: str, inputs: PortNamespaceDeclaration, keywords: list[ast.keyword]
 ) -> tuple[dict[str, _CallInput], dict[str, _CapturedValue]]:
     """Lower arguments in source order into literal inputs and dependencies."""
     seen: set[str] = set()
@@ -1474,7 +1492,7 @@ def _lower_call_inputs(
             if isinstance(argument, dict):
                 _place(given, path, copy.deepcopy(argument))
             elif argument is not None:
-                _wire(state, instance, path, argument, given)
+                _wire(state, step_id, path, argument, given)
     return values, given
 
 
@@ -1496,7 +1514,7 @@ def _missing_required_inputs(
 
 def _wire(
     state: _LoweringState,
-    instance: str,
+    step_id: StepId,
     port: str,
     value: _Value,
     given: dict[str, _CapturedValue],
@@ -1506,7 +1524,7 @@ def _wire(
         _place(given, port, value.value)
     else:
         source = Source.GRAPH_INPUT if value.step is None else value.step
-        state.dependencies.append(Dependency(source, target=instance, source_port=value.port, target_port=port))
+        state.dependencies.append(Dependency(source, target=step_id, source_port=value.port, target_port=port))
 
 
 def _lower_input(
@@ -1587,7 +1605,7 @@ def _lower_python_operator(
     state: _LoweringState, inputs: _ExpressionInputs, source: ast.BinOp | ast.UnaryOp | ast.Compare
 ) -> _Operand:
     """Lower binary, unary, comparison, and chained comparison syntax."""
-    inputs.step_name(state)
+    inputs.reserve(state)
     try:
         if isinstance(source, ast.BinOp):
             binary_operators: dict[type[ast.operator], BinaryOperator] = {
@@ -1690,7 +1708,7 @@ def _lower_chained_comparison(state: _LoweringState, inputs: _ExpressionInputs, 
 
 def _lower_boolop(state: _LoweringState, inputs: _ExpressionInputs, source: ast.BoolOp) -> _Operand:
     """Lower `and`/`or` left-associatively, keeping every deferred side pure."""
-    inputs.step_name(state)
+    inputs.reserve(state)
     operation = BooleanOperator.AND if isinstance(source.op, ast.And) else BooleanOperator.OR
     deferred = replace(state, deferred=state.deferred or source)
     try:
@@ -1710,7 +1728,7 @@ def _lower_boolop(state: _LoweringState, inputs: _ExpressionInputs, source: ast.
 
 def _lower_ifexp(state: _LoweringState, inputs: _ExpressionInputs, source: ast.IfExp) -> _Operand:
     """Lower a ternary, allowing process calls in the condition but not the branches."""
-    inputs.step_name(state)
+    inputs.reserve(state)
     try:
         condition = _lower_operand(state, inputs, source.test)
         body = _lower_operand(replace(state, deferred=state.deferred or source.body), inputs, source.body)
@@ -1749,7 +1767,7 @@ def _lower_call_expression(state: _LoweringState, inputs: _ExpressionInputs, sou
             _reject(
                 state, node=source, reason='builtin calls in graph expressions require explicit positional arguments'
             )
-        inputs.step_name(state)
+        inputs.reserve(state)
         try:
             return _application(operation, tuple(_lower_operand(state, inputs, item) for item in source.args))
         except GraphTypeCheckError as exception:
@@ -1781,7 +1799,7 @@ def _lower_member_call(
     *,
     on_int_type: bool = False,
 ) -> _Operand:
-    inputs.step_name(state)
+    inputs.reserve(state)
     try:
         receiver = None if on_int_type else _lower_operand(state, inputs, target.value)
     except GraphTypeCheckError as exception:
@@ -1823,14 +1841,17 @@ def _lower_value(
     if isinstance(value, Literal) and not place_literal and not isinstance(value.value, bytes):
         return value
     operand = inputs.read(state, value)
-    instance = inputs.step_name(state)
+    step_id, label = inputs.reserve(state)
     step = ExprStep(
-        name=instance, expression=operand.expression, input_type=NamespaceType(fields=tuple(inputs.types.items()))
+        id=step_id,
+        name=label,
+        expression=operand.expression,
+        input_type=NamespaceType(fields=tuple(inputs.types.items())),
     )
     state.steps.append(step)
     result_type = step.output_type.select('result')
     assert isinstance(result_type, LeafType)
-    return _Reference(instance, port='result', contract=result_type)
+    return _Reference(step_id, port='result', contract=result_type)
 
 
 def _lower_fstring(state: _LoweringState, inputs: _ExpressionInputs, source: ast.JoinedStr) -> Literal | _Operand:
@@ -1839,7 +1860,7 @@ def _lower_fstring(state: _LoweringState, inputs: _ExpressionInputs, source: ast
     first = source.values[0]
     if len(source.values) == 1 and isinstance(first, ast.Constant) and isinstance(first.value, str):
         return Literal(value=first.value)
-    inputs.step_name(state)
+    inputs.reserve(state)
     parts: list[ValueExpr] = []
     for item_node in source.values:
         if isinstance(item_node, ast.Constant) and isinstance(item_node.value, str):
@@ -1962,7 +1983,7 @@ def _comprehension_bindings(state: _LoweringState, target: ast.expr, item: Itera
 def _lower_comprehension(
     state: _LoweringState, inputs: _ExpressionInputs, source: ast.ListComp | ast.DictComp
 ) -> _Operand:
-    inputs.step_name(state)
+    inputs.reserve(state)
     if len(source.generators) != 1 or source.generators[0].is_async:
         _reject(state, node=source, reason='comprehensions support one synchronous iteration source')
     generator = source.generators[0]
@@ -2006,7 +2027,7 @@ def _lower_comprehension(
 def _lower_display(
     state: _LoweringState, inputs: _ExpressionInputs, source: ast.List | ast.Dict, *, allow_call: bool
 ) -> _Operand:
-    inputs.step_name(state)
+    inputs.reserve(state)
     if isinstance(source, ast.List):
         name = 'list_display'
         nodes = source.elts
@@ -2029,7 +2050,7 @@ def _lower_subscript(
     selector = source.slice
     field = isinstance(selector, ast.Constant) and isinstance(selector.value, str)
     if not field:
-        inputs.step_name(state)
+        inputs.reserve(state)
     value = _lower_expression(state, inputs, source.value, allow_call=allow_call)
     if isinstance(selector, ast.Constant) and isinstance(selector.value, str):
         kind = LeafType(types=(type(value.value),)) if isinstance(value, Literal) else value.value_type

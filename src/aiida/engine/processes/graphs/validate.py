@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import typing as t
+from collections import Counter
 
 from aiida.common.exceptions import GraphTypeCheckError
 from aiida.engine.processes.graphs.bindings import validate_binding_mutability
@@ -46,14 +47,17 @@ from aiida.orm.nodes.data.bool import Bool
 from aiida.orm.nodes.data.data import Data
 
 if t.TYPE_CHECKING:
-    from aiida.engine.processes.graphs.ir import Dependency, GraphIR, GraphStep
+    from aiida.engine.processes.graphs.ir import Dependency, GraphIR, GraphStep, StepId
 
 
 def validate_graph(graph: GraphIR) -> None:
     """Check names, inputs, dependencies, regions, outputs, and acyclicity."""
-    if len(set(graph.step_names)) != len(graph.step_names):
-        duplicates = sorted({name for name in graph.step_names if graph.step_names.count(name) > 1})
-        msg = f'step names must be unique; duplicated: {", ".join(duplicates)}.'
+    if len({step.id for step in graph.steps}) != len(graph.steps):
+        msg = 'graph step IDs must be unique within a graph body.'
+        raise GraphTypeCheckError(msg)
+    call_labels = Counter(step.name for step in graph.steps if not isinstance(step, ExprStep))
+    if duplicates := sorted(name for name, count in call_labels.items() if count > 1):
+        msg = f'provenance call-link labels must be unique; duplicated: {", ".join(duplicates)}.'
         raise GraphTypeCheckError(msg)
     boundary = graph.build_input_namespace()
     for edge in graph.dependencies:
@@ -78,7 +82,7 @@ def validate_graph(graph: GraphIR) -> None:
     validate_binding_mutability(graph, boundary)
 
 
-def _step_at(graph: GraphIR, name: str, context: str) -> GraphStep:
+def _step_at(graph: GraphIR, name: StepId, context: str) -> GraphStep:
     """Return the named step, raising a diagnostic for dangling references."""
     try:
         return graph.step(name)
@@ -103,7 +107,7 @@ def _validate_graph_input(graph: GraphIR, boundary: PortNamespace, edge: Depende
     ports = _input_ports_at(step, path)
     declarations = input_declarations_at(step, path)
     if not ports and not declarations:
-        msg = f'input `{name}` refers to unknown input `{edge.target}.{path}`.'
+        msg = f'input `{name}` refers to unknown input `{step.name}.{path}`.'
         raise GraphTypeCheckError(msg)
     for target in ports:
         _check_types(origin, target, f'graph input `{name}`')
@@ -115,17 +119,17 @@ def _validate_graph_input(graph: GraphIR, boundary: PortNamespace, edge: Depende
 
 def _validate_edge(graph: GraphIR, edge: Dependency) -> None:
     """Check that one dependency connects a known output to compatible inputs."""
-    assert isinstance(edge.source, str)
+    assert edge.source is not Source.GRAPH_INPUT
     source = _step_at(graph, edge.source, 'dependency')
     target = _step_at(graph, edge.target, 'dependency')
     if isinstance(source, ProcessCall) and isinstance(target, ProcessCall):
         origin = _port_at(source.output_ports(), edge.source_port)
         if origin is None:
-            msg = f'dependency refers to unknown output `{edge.source}.{edge.source_port}`.'
+            msg = f'dependency refers to unknown output `{source.name}.{edge.source_port}`.'
             raise GraphTypeCheckError(msg)
         ports = _input_ports_at(target, edge.target_port)
         if not ports:
-            msg = f'dependency refers to unknown input `{edge.target}.{edge.target_port}`.'
+            msg = f'dependency refers to unknown input `{target.name}.{edge.target_port}`.'
             raise GraphTypeCheckError(msg)
         for port in ports:
             _check_types(origin, port, f'dependency `{source.name}` to `{target.name}`')
@@ -191,7 +195,7 @@ def _validate_loop(graph: GraphIR, step: LoopControl) -> None:
         f'loop `{step.name}` condition',
         allow_orm_conversion=False,
     )
-    incoming = {edge.target_port: edge for edge in graph.incoming(step.name)}
+    incoming = {edge.target_port: edge for edge in graph.incoming(step.id)}
     feedback = step.body.output_declaration
     for name, _ in step.output_declaration.fields:
         edge = incoming.get(name)
@@ -247,7 +251,7 @@ def _validate_output_tree(graph: GraphIR, tree: OutputTree, target: PortDeclarat
 
 def _validate_acyclic(graph: GraphIR) -> None:
     """Check that the dependencies order every step."""
-    remaining = {name: graph.predecessors(name) for name in graph.step_names}
+    remaining = {step.id: graph.predecessors(step.id) for step in graph.steps}
     while remaining:
         free = [name for name, waiting in remaining.items() if not waiting & remaining.keys()]
         if not free:

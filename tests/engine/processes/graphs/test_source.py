@@ -19,7 +19,15 @@ import pytest
 from aiida.common.exceptions import GraphError, GraphLanguageError, GraphTypeCheckError, MissingRequiredInputsError
 from aiida.engine import PortModel, task
 from aiida.engine.processes.graphs.inputs import _prepare_graph_inputs
-from aiida.engine.processes.graphs.ir import Dependency, Endpoint, GraphIR, LoopControl, Source, TaskIR
+from aiida.engine.processes.graphs.ir import (
+    Dependency,
+    Endpoint,
+    GraphIR,
+    LoopControl,
+    Source,
+    StepId,
+    TaskIR,
+)
 from aiida.engine.processes.graphs.lowering import GraphHandle
 from aiida.engine.processes.graphs.port_declarations import load_declaration
 from tests.engine.processes.graphs.programs import (
@@ -49,17 +57,18 @@ def test_build_does_not_invoke_graph_or_task_bodies(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(tasks.add.process_class, '_func', staticmethod(fail))
     spec = calls.chain.build()
     assert spec.step_names == ('add', 'add_2')
+    first, second = (step.id for step in spec.steps)
     assert spec.dependencies == (
-        Dependency(Source.GRAPH_INPUT, 'add', 'x', 'x'),
-        Dependency(Source.GRAPH_INPUT, 'add', 'y', 'y'),
-        Dependency(Source.GRAPH_INPUT, 'add_2', 'y', 'y'),
-        Dependency('add', 'add_2', 'result', 'x'),
+        Dependency(Source.GRAPH_INPUT, first, 'x', 'x'),
+        Dependency(Source.GRAPH_INPUT, first, 'y', 'y'),
+        Dependency(Source.GRAPH_INPUT, second, 'y', 'y'),
+        Dependency(first, second, 'result', 'x'),
     )
-    assert spec.predecessors('add') == set()
-    assert spec.predecessors('add_2') == {'add'}
+    assert spec.predecessors(first) == set()
+    assert spec.predecessors(second) == {first}
     stored = spec.to_dict()
-    assert stored['inputs'] == {'x': [['add', 'x']], 'y': [['add', 'y'], ['add_2', 'y']]}
-    assert stored['dependencies'] == [Dependency('add', 'add_2', 'result', 'x').to_dict()]
+    assert stored['inputs'] == {'x': [[first, 'x']], 'y': [[first, 'y'], [second, 'y']]}
+    assert stored['dependencies'] == [Dependency(first, second, 'result', 'x').to_dict()]
     assert GraphIR.from_dict(stored) == spec
 
 
@@ -322,7 +331,7 @@ def test_branches_expose_region_bindings(declaration: GraphHandle, producer_port
     assert branch.input_declarations == (branch.body.input_declaration, branch.otherwise.input_declaration)
     assert branch.output_declaration == branch.body.output_declaration == branch.otherwise.output_declaration
     for arm, port in zip(branch.branches, producer_ports, strict=True):
-        assert arm.outputs == {'selected_branch': Endpoint(step=arm.steps[0].name, port=port)}
+        assert arm.outputs == {'selected_branch': Endpoint(step=arm.steps[0].id, port=port)}
     assert GraphIR.from_dict(spec.to_dict()).to_dict() == spec.to_dict()
 
 
@@ -482,11 +491,14 @@ def test_malformed_forward_ref_rejected() -> None:
         GraphHandle(tasks.unhinted)
 
 
-def test_spec_version_and_unknown_task_kind_rejection() -> None:
-    data = calls.chain.build().to_dict()
-    data['version'] = '99'
+@pytest.mark.parametrize('version', ['0.2', '0.3', '0.4', '99'])
+def test_graph_template_rejects_other_versions(version: str) -> None:
+    data = {**calls.chain.build().to_dict(), 'version': version}
     with pytest.raises(GraphTypeCheckError, match='cannot read a graph declaration'):
         GraphIR.from_dict(data)
+
+
+def test_task_version_and_unknown_kind_rejection() -> None:
     task_data = tasks.add._task_spec.to_dict()
     task_data['version'] = '99'
     with pytest.raises(GraphTypeCheckError, match='cannot read a task declaration'):
@@ -499,6 +511,17 @@ def test_spec_version_and_unknown_task_kind_rejection() -> None:
         load_declaration({'kind': 'many', 'required': True})
 
 
+def test_step_ids_survive_template_reordering() -> None:
+    spec = calls.chain.build()
+    stored = spec.to_dict()
+    stored['tasks'].reverse()
+    restored = GraphIR.from_dict(stored)
+    first, second = (step.id for step in spec.steps)
+    assert restored.predecessors(second) == {first}
+    assert restored.outputs == spec.outputs
+    assert restored.step(first) == spec.step(first)
+
+
 def test_malformed_declarations_name_the_missing_key() -> None:
     """Corrupted templates fail as `GraphTypeCheckError`, not `KeyError` or `TypeError`."""
     with pytest.raises(GraphTypeCheckError, match='malformed port declaration'):
@@ -506,9 +529,9 @@ def test_malformed_declarations_name_the_missing_key() -> None:
     with pytest.raises(GraphTypeCheckError, match='malformed port declaration'):
         load_declaration({'kind': 'namespace', 'required': True})
     with pytest.raises(GraphTypeCheckError, match='malformed dependency declaration'):
-        Dependency.from_dict({'source': 'add'})
+        Dependency.from_dict({'source': 0})
     with pytest.raises(GraphTypeCheckError, match='malformed endpoint declaration'):
-        Endpoint.from_dict({'task': 'add'})
+        Endpoint.from_dict({'task': 0})
     data = calls.chain.build().to_dict()
     del data['tasks']
     with pytest.raises(GraphTypeCheckError, match='malformed graph declaration'):
@@ -528,20 +551,26 @@ def test_failing_default_factory_rejected() -> None:
 
 def test_cyclic_and_invalid_dependencies() -> None:
     spec = calls.chain.build()
+    first, second = (step.id for step in spec.steps)
     with pytest.raises(GraphTypeCheckError, match='contain a cycle between'):
-        replace(spec, dependencies=(*spec.dependencies, Dependency('add_2', 'add', 'result', 'x')))
+        replace(spec, dependencies=(*spec.dependencies, Dependency(second, first, 'result', 'x')))
     with pytest.raises(GraphTypeCheckError, match='must name both ports as strings'):
-        Dependency('add', 'add_2', source_port='result', target_port=None)  # type: ignore[arg-type]
+        Dependency(first, second, source_port='result', target_port=None)  # type: ignore[arg-type]
     with pytest.raises(GraphTypeCheckError, match='graph-input dependency must name an input port'):
-        Dependency(Source.GRAPH_INPUT, 'add', source_port='', target_port='x')
+        Dependency(Source.GRAPH_INPUT, first, source_port='', target_port='x')
 
 
-def test_duplicate_step_names_name_the_duplicates() -> None:
-    """Duplicate step names fail naming every duplicated name."""
+def test_duplicate_step_ids_fail_validation() -> None:
     spec = calls.chain.build()
-    duplicated = spec.steps[0].name
-    with pytest.raises(GraphTypeCheckError, match=f'duplicated: {duplicated}'):
+    with pytest.raises(GraphTypeCheckError, match='step IDs must be unique'):
         replace(spec, steps=(*spec.steps, spec.steps[0]))
+
+
+def test_duplicate_provenance_labels_fail_validation() -> None:
+    spec = calls.chain.build()
+    first, second = spec.steps
+    with pytest.raises(GraphTypeCheckError, match=f'duplicated: {first.name}'):
+        replace(spec, steps=(first, replace(second, name=first.name)))
 
 
 def test_boundary_mismatch_names_expected_and_received() -> None:
@@ -560,7 +589,7 @@ def test_boundary_mismatch_names_expected_and_received() -> None:
         pytest.param(
             lambda spec: replace(
                 spec,
-                dependencies=(*spec.dependencies, Dependency(Source.GRAPH_INPUT, 'missing', 'x', 'x')),
+                dependencies=(*spec.dependencies, Dependency(Source.GRAPH_INPUT, StepId(999), 'x', 'x')),
             ),
             'unknown step',
             id='input',
@@ -568,20 +597,20 @@ def test_boundary_mismatch_names_expected_and_received() -> None:
         pytest.param(
             lambda spec: replace(
                 spec,
-                dependencies=(*spec.dependencies, Dependency(Source.GRAPH_INPUT, 'add', 'missing', 'x')),
+                dependencies=(*spec.dependencies, Dependency(Source.GRAPH_INPUT, spec.steps[0].id, 'missing', 'x')),
             ),
             'unknown graph input',
             id='input-source',
         ),
         pytest.param(
             lambda spec: replace(
-                spec, dependencies=(*spec.dependencies, Dependency('missing', spec.step_names[0], 'result', 'x'))
+                spec, dependencies=(*spec.dependencies, Dependency(StepId(999), spec.steps[0].id, 'result', 'x'))
             ),
             'unknown step',
             id='dependency',
         ),
         pytest.param(
-            lambda spec: replace(spec, outputs={'result': Endpoint(port='result', step='missing')}),
+            lambda spec: replace(spec, outputs={'result': Endpoint(port='result', step=StepId(999))}),
             'unknown step',
             id='output-task',
         ),

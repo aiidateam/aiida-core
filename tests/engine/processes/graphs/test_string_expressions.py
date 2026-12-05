@@ -112,8 +112,8 @@ def test_check_label_round_trip_keeps_producer_dependency() -> None:
     """The saved IR keeps the `read_label` producer behind the expression step."""
     template = string_expressions.check_label.build()
     assert {'read_label', 'is_ready'} <= set(template.step_names)
-    assert any(edge.source == 'read_label' for edge in template.dependencies)
-    assert any(edge.target == 'is_ready' for edge in template.dependencies)
+    assert any(edge.source == template.step('read_label').id for edge in template.dependencies)
+    assert any(edge.target == template.step('is_ready').id for edge in template.dependencies)
     assert GraphIR.from_dict(json.loads(json.dumps(template.to_dict()))).to_dict() == template.to_dict()
 
 
@@ -181,16 +181,17 @@ def test_string_expression_survives_checkpoint_without_reevaluation(
     template = GraphIR.from_dict(declaration.build().to_dict())
     state = GraphRun(template, given=given)
     first = state.step()
-    assert state.passed == {'expression': {'result': expected}}
+    expected_passed = {template.step('expression').id: {'result': expected}}
+    assert state.passed == expected_passed
     assert [start.instance for start in first.starts] == [consumer]
     assert first.starts[0].inputs == inputs
     payload = CheckpointPayload({'run': state.to_dict()})
     saved = _checkpoint_pickle.loads_unsafe(_checkpoint_pickle.dumps(payload))['run']
     restored = GraphRun.from_dict(template, state.given, saved)
-    assert restored.passed == {'expression': {'result': expected}}
+    assert restored.passed == expected_passed
     assert restored.instances == state.instances
     assert restored.step().starts == []
-    assert restored.passed == {'expression': {'result': expected}}
+    assert restored.passed == expected_passed
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -212,5 +213,5 @@ def test_checkpoint_keeps_completed_string_producer() -> None:
     saved = _checkpoint_pickle.loads_unsafe(_checkpoint_pickle.dumps(payload))['run']
     restored = GraphRun.from_dict(template, {}, saved)
     assert restored.done == {'read_label': node.pk}
-    assert restored.passed == {'expression': {'result': 'ready'}}
+    assert restored.passed == {template.step('expression').id: {'result': 'ready'}}
     assert restored.step().starts == []

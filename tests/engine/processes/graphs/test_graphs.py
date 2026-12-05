@@ -757,7 +757,7 @@ def test_failed_loop_iteration_dispatches_no_next_iteration(monkeypatch: pytest.
     monkeypatch.setattr(run_module, 'load_node', lambda _pk: _Failed())
     state.completed('loop_1_iteration_0', 111)
     assert state.step().starts == []
-    assert state.failed == ['loop_1']
+    assert state.failed == [state.graph.step('loop_1').id]
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -936,15 +936,16 @@ def test_checkpointed_scheduler_does_not_repeat_completed_tasks() -> None:
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_run_state_versions_its_checkpoints() -> None:
-    """Scheduler checkpoints carry a version; unknown ones fail loudly, old ones load."""
+    """Scheduler checkpoints require the current version."""
     from aiida.engine.processes.graphs.run import _STATE_VERSION
 
     state = GraphRun(call_programs.chain.build(), given={'x': Int(2), 'y': Int(3)})
     assert state.to_dict().get('version') == _STATE_VERSION
     saved = state.to_dict()
-    GraphRun.from_dict(state.graph, state.given, {key: value for key, value in saved.items() if key != 'version'})
-    with pytest.raises(GraphTypeCheckError, match='cannot read a graph run declaration'):
-        GraphRun.from_dict(state.graph, state.given, {**saved, 'version': '0.0'})
+    without_version = {key: value for key, value in saved.items() if key != 'version'}
+    for invalid in (without_version, {**saved, 'version': '0.0'}):
+        with pytest.raises(GraphTypeCheckError, match='cannot read a graph run declaration'):
+            GraphRun.from_dict(state.graph, state.given, invalid)
 
 
 def test_task_node_archive_round_trip(aiida_profile_clean, tmp_path) -> None:

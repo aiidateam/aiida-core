@@ -172,7 +172,7 @@ def test_collection_checkpoint() -> None:
     payload = CheckpointPayload({'run': run.to_dict()})
     saved = _checkpoint_pickle.loads_unsafe(_checkpoint_pickle.dumps(payload))['run']
     restored = GraphRun.from_dict(template, given, saved)
-    assert restored.passed['expression']['result'] == [3, 2, 1]
+    assert restored.passed[template.step('expression').id]['result'] == [3, 2, 1]
     assert restored.step().starts == []
 
 
@@ -192,7 +192,7 @@ def test_comprehension_result_survives_checkpoint() -> None:
     payload = CheckpointPayload({'run': run.to_dict()})
     saved = _checkpoint_pickle.loads_unsafe(_checkpoint_pickle.dumps(payload))['run']
     restored = GraphRun.from_dict(template, given, saved)
-    assert restored.passed['expression']['result'] == [6, 9]
+    assert restored.passed[template.step('expression').id]['result'] == [6, 9]
     assert restored.step().starts == []
 
 

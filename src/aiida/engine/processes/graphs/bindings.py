@@ -28,6 +28,8 @@ from aiida.engine.processes.graphs.ir import (
     GraphStep,
     LoopControl,
     OutputTree,
+    Source,
+    StepId,
     TaskCall,
 )
 from aiida.engine.processes.graphs.python_operations import operation_spec
@@ -68,15 +70,13 @@ def set_binding_mutability(inputs: dict[str, BindingMutability], path: str, muta
 
 
 def wired_input_mutability(
-    graph: GraphIR, step: GraphStep, given: BindingMutability, output: Callable[[str], BindingMutability]
+    graph: GraphIR, step: GraphStep, given: BindingMutability, output: Callable[[StepId], BindingMutability]
 ) -> dict[str, BindingMutability]:
     """Follow graph dependencies alongside the corresponding values."""
     inputs: dict[str, BindingMutability] = {}
-    for edge in graph.dependencies:
-        if edge.target == step.name:
-            source, target = edge.source_port, edge.target_port
-            origin = output(edge.source) if isinstance(edge.source, str) else given
-            set_binding_mutability(inputs, target, select_mutability(origin, source))
+    for edge in graph.incoming(step.id):
+        origin = given if edge.source is Source.GRAPH_INPUT else output(edge.source)
+        set_binding_mutability(inputs, edge.target_port, select_mutability(origin, edge.source_port))
     return inputs
 
 
@@ -191,12 +191,12 @@ class _StaticBindings:
     def __init__(self, graph: GraphIR, given: BindingMutability) -> None:
         self.graph = graph
         self.given = given
-        self.results: dict[str, BindingMutability] = {}
+        self.results: dict[StepId, BindingMutability] = {}
 
     def outputs(self) -> BindingMutability:
         """Check all graph steps, even those not used in the return."""
         for step in self.graph.steps:
-            self.step_output_mutability(step.name)
+            self.step_output_mutability(step.id)
         return output_mutability(
             self.graph.outputs,
             lambda end: select_mutability(
@@ -204,7 +204,7 @@ class _StaticBindings:
             ),
         )
 
-    def step_output_mutability(self, name: str) -> BindingMutability:
+    def step_output_mutability(self, name: StepId) -> BindingMutability:
         """Return the write permissions for a step's outputs."""
         if name not in self.results:
             step = self.graph.step(name)

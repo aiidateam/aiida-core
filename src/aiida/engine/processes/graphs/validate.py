@@ -14,7 +14,7 @@ import typing as t
 
 from aiida.common.exceptions import GraphTypeCheckError
 from aiida.engine.processes.graphs.bindings import validate_binding_mutability
-from aiida.engine.processes.graphs.inputs import _declaration_from_port, _drops_none_value
+from aiida.engine.processes.graphs.inputs import _drops_none_value
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
     Endpoint,
@@ -101,9 +101,9 @@ def _validate_graph_input(graph: GraphIR, boundary: PortNamespace, edge: Depende
     for target in ports:
         _check_types(origin, target, f'graph input `{name}`')
     for declaration in declarations:
-        _check_value_types(
-            _declaration_from_port(origin), declaration, f'graph input `{name}`', allow_orm_conversion=True
-        )
+        source = declaration_at(graph.input_declaration, name, use_input_defaults=True)
+        assert source is not None
+        _check_value_types(source, declaration, f'graph input `{name}`', allow_orm_conversion=True)
 
 
 def _validate_edge(graph: GraphIR, edge: Dependency) -> None:
@@ -122,7 +122,6 @@ def _validate_edge(graph: GraphIR, edge: Dependency) -> None:
             raise GraphTypeCheckError(msg)
         for port in ports:
             _check_types(origin, port, f'dependency `{source.name}` to `{target.name}`')
-        return
     _validate_binding_edge(source, target, edge.source_port, edge.target_port)
 
 
@@ -133,15 +132,12 @@ def _validate_binding_edge(source: GraphStep, target: GraphStep, source_path: st
         msg = f'dependency refers to unknown output `{source.name}.{source_path}`.'
         raise GraphTypeCheckError(msg)
     context = f'dependency `{source.name}` to `{target.name}`'
-    if isinstance(target, ProcessCall):
-        ports = _input_ports_at(target, target_path)
-        # A dynamic namespace accepts undeclared fields; the engine validates those inputs
-        # at launch, so a static declaration check has nothing to add on this edge.
-        if any(isinstance(port, PortNamespace) and port.dynamic for port in ports):
-            return
-        declarations = tuple(_declaration_from_port(port) for port in ports)
-    else:
-        declarations = input_declarations_at(target, target_path)
+    if isinstance(target, ProcessCall) and any(
+        isinstance(port, PortNamespace) and port.dynamic for port in _input_ports_at(target, target_path)
+    ):
+        # A dynamic namespace accepts undeclared fields; the engine validates those inputs at launch.
+        return
+    declarations = input_declarations_at(target, target_path)
     if not declarations:
         msg = f'dependency refers to unknown input `{target.name}.{target_path}`.'
         raise GraphTypeCheckError(msg)
@@ -294,17 +290,18 @@ def _check_value_types(
             msg = f'{context} has unexpected fields {sorted(children)}.'
             raise GraphTypeCheckError(msg)
         return
-    if require_static_port_type_compatibility and target.element is not None:
-        if source.element is None:
+    if target.element is not None:
+        if source.element is not None:
+            _check_value_types(
+                source.element,
+                target.element,
+                f'{context} members',
+                allow_orm_conversion=False,
+                require_static_port_type_compatibility=True,
+            )
+        elif require_static_port_type_compatibility:
             msg = f'{context} has incompatible collection member contracts.'
             raise GraphTypeCheckError(msg)
-        _check_value_types(
-            source.element,
-            target.element,
-            f'{context} members',
-            allow_orm_conversion=False,
-            require_static_port_type_compatibility=True,
-        )
     if target.types is None:
         return
     if source.types is None:

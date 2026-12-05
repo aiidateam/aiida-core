@@ -195,6 +195,7 @@ class TaskProcess(FunctionProcessBase):
         spec.input_from_field(
             parameter.name, replace(field, annotation=annotation), prepare_default=_snapshot_task_default
         )
+        spec.bind_input(parameter.name, declaration_for_annotation(annotation, include_defaults=False))
 
     @classmethod
     @override

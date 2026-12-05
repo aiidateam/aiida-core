@@ -20,7 +20,7 @@ from copy import copy
 import pytest
 
 from aiida.common.exceptions import GraphTypeCheckError
-from aiida.engine import task
+from aiida.engine import Forward, GraphHandle, graph, run_get_node, task
 from aiida.engine.processes.generic.ports import UNSPECIFIED
 from aiida.engine.processes.graphs.inputs import TaskProcessSpec, _declaration_from_port
 from aiida.engine.processes.graphs.port_declarations import (
@@ -167,6 +167,50 @@ def test_task_port_declarations_do_not_depend_on_validators() -> None:
     assert _declaration_from_port(collection, spec.output_contract.select('result')) == LeafPortDeclaration(
         types=(List,), element=LeafPortDeclaration(types=(int,))
     )
+
+
+@task
+def produce_strings(values: list[str]) -> list[str]:
+    return values
+
+
+@task
+def sum_integers(values: list[int]) -> int:
+    return sum(values)
+
+
+@graph
+def compatible_collection_edge(values: list[int]) -> int:
+    return sum_integers(values=produce_integers(values=values))
+
+
+@graph
+def incompatible_collection_edge(values: list[str]) -> int:
+    return sum_integers(values=produce_strings(values=values))
+
+
+@graph
+def forwarded_collection_edge(bundle: t.Annotated[t.Any, Forward(sum_integers)]) -> int:
+    return sum_integers(**bundle)
+
+
+def test_task_collection_edge_rejects_incompatible_members() -> None:
+    with pytest.raises(GraphTypeCheckError, match=r'members.*`str` cannot feed `int`'):
+        incompatible_collection_edge.build()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    ('declaration', 'inputs'),
+    [
+        pytest.param(compatible_collection_edge, {'values': [1, 2]}, id='task-to-task'),
+        pytest.param(forwarded_collection_edge, {'bundle': {'values': [1, 2]}}, id='forward'),
+    ],
+)
+def test_collection_edges_preserve_values(declaration: GraphHandle, inputs: dict[str, object]) -> None:
+    outputs, node = run_get_node(declaration, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 3
 
 
 def test_node_type_inference_preserves_annotated_union_alternative() -> None:

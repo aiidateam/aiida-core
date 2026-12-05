@@ -8,9 +8,11 @@
 ###########################################################################
 """Parameters declarations shared by the graph behavior suites."""
 
+import typing as t
 from dataclasses import field
 
-from aiida.engine import PortModel
+from aiida.engine import PortField, PortModel
+from aiida.engine.processes.generic.ports import Port
 from aiida.engine.processes.graphs.lowering import graph, task
 from tests.engine.processes.graphs.programs.tasks import add
 
@@ -34,6 +36,30 @@ def sum_optional(values: list[int] | None) -> int:
 @graph
 def optional_collection(values: list[int] | None) -> int:
     return sum_optional(values=values)
+
+
+def nonnegative_sum(value: object, port: Port) -> str | None:
+    """Reject a collection whose sum is negative."""
+    if isinstance(value, list) and sum(value) < 0:
+        return f'{port.name}: sum must be nonnegative'
+    return None
+
+
+NonnegativeValues = t.Annotated[list[int], PortField(validator=nonnegative_sum)]
+
+
+@task
+def sum_nonnegative(values: NonnegativeValues) -> int:
+    return sum(values)
+
+
+@graph
+def validated_graph_input(values: NonnegativeValues, other: list[int], flag: bool) -> int:
+    if flag:
+        selected = values
+    else:
+        selected = other
+    return sum_optional(values=selected)
 
 
 class FactorySettings(PortModel):

@@ -231,6 +231,12 @@ Function task input default factories run once when the task's process specifica
 Both take no arguments and must return finite JSON-compatible values.
 Each launch receives its own copy of the default.
 
+Use ``Annotated[T, PortField(validator=check)]`` to add a runtime check to a graph or function task input.
+The validator must be an importable module-level function that accepts ``(value, port)`` and returns ``None`` for a valid value or an error message otherwise.
+It runs after the port's type and collection member checks, so it should not repeat those checks.
+Keep validators free of side effects: an input may be validated before dispatch and again by the receiving process.
+The graph stores a reference to the function, not executable code or the result of running it.
+
 .. _topics:workflows:graphs:spreading:
 
 Spreading and forwarding

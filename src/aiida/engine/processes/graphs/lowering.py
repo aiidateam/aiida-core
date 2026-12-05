@@ -99,6 +99,7 @@ from aiida.engine.processes.graphs.port_declarations import (
     required_declaration,
     stored_declaration,
     value_type_of,
+    without_port_validators,
 )
 from aiida.engine.processes.graphs.process import GraphProcess
 from aiida.engine.processes.graphs.python_operations import (
@@ -646,7 +647,8 @@ def _declare_graph_inputs(state: _LoweringState, function: ast.FunctionDef) -> P
         state.definition.hints, tuple(arg.arg for arg in parameters), defaults=defaults
     )
     for arg in parameters:
-        declaration = boundary.select(arg.arg)
+        # Captured bindings keep their types, not the graph input's validation behavior.
+        declaration = without_port_validators(boundary.select(arg.arg))
         state.input_declarations[arg.arg] = declaration
         state.bind(arg.arg, _Reference(None, port=arg.arg, contract=declaration))
     return boundary

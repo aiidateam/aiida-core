@@ -251,7 +251,9 @@ def test_expression_has_no_result_attribute() -> None:
 def test_member_load_rejects_mistyped_argument() -> None:
     """Stored expressions must also satisfy the registered argument types."""
     template = expressions.encode_integer.build().to_dict()
-    template['tasks'][0]['expression']['arguments']['signed'] = {'kind': 'literal', 'value': 1}
+    arguments = template['tasks'][0]['expression']['arguments']
+    signed = next(item for item in arguments if item[0] == 'signed')
+    signed[1] = {'kind': 'literal', 'value': 1}
     with pytest.raises(GraphTypeCheckError, match=r'argument `signed` requires non-nullable `bool`'):
         GraphIR.from_dict(template)
 
@@ -621,3 +623,13 @@ def test_step_identity_does_not_depend_on_its_label() -> None:
     assert node.is_finished_ok
     assert outputs['result'].value == 5
     assert len(node.called) == 2
+
+
+def test_member_keyword_order_survives_serialization() -> None:
+    template = expressions.reversed_keywords.build()
+    loaded = GraphIR.from_dict(json.loads(json.dumps(template.to_dict(), sort_keys=True)))
+    expression = loaded.steps[0].expression
+    assert isinstance(expression, MemberCall)
+    assert list(expression.arguments) == ['signed', 'byteorder', 'length']
+    with pytest.raises(GraphRuntimeError, match='divide by zero'):
+        GraphRun(loaded, given={'value': 1, 'zero': 0, 'values': [9]}).step()

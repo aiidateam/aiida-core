@@ -184,3 +184,9 @@ def expression_2(value: int) -> int:
 def expression_name_collision(value: int) -> int:
     previous = value + 1
     return add(x=previous + expression_2(value=value), y=0)
+
+
+@graph
+def reversed_keywords(value: int, zero: int, values: list[int]) -> int:
+    encoded = value.to_bytes(signed=value // zero == 0, byteorder='little', length=values[9])
+    return add(x=int.from_bytes(encoded), y=0)

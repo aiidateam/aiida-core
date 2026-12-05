@@ -13,8 +13,10 @@ import typing as t
 import pytest
 
 from aiida.common.exceptions import GraphValidationError
+from aiida.engine import graph
 from aiida.engine.launch import run_get_node
 from tests.engine.processes.graphs.programs import structured_outputs
+from tests.engine.processes.graphs.programs.structured_outputs import DefaultedOutput
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -99,3 +101,12 @@ def test_whole_outputs_wire_and_select(declaration: t.Any, inputs: dict[str, int
     outputs, node = run_get_node(declaration, **inputs)
     assert node.is_finished_ok
     assert outputs['result'].value == expected
+
+
+@graph
+def pass_value(value: int) -> DefaultedOutput:
+    return {'value': value}
+
+
+def test_graph_return_annotation_does_not_evaluate_factory() -> None:
+    assert pass_value.build().outputs.keys() == {'value'}

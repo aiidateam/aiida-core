@@ -324,21 +324,20 @@ Outputs
 Task outputs are fixed by the return annotation:
 
 * A single-value annotation, such as ``-> int`` or ``-> list[int]``, declares one output named ``result``.
-* A ``TypedDict`` annotation with all keys required declares one output per key.
-* A ``PortModel`` annotation declares a nested output namespace, stored field by field.
+* A ``PortModel`` annotation declares one named output per field, with namespaces for nested models.
 * ``-> None`` declares no outputs, for tasks run for their side effects.
 
 .. code:: python
 
-    from typing import TypedDict
+    from aiida.engine import PortModel
 
-    class Pair(TypedDict):
+    class Pair(PortModel):
         sum: int
         product: int
 
     @task
     def arithmetic(x: int, y: int) -> Pair:
-        return {'sum': x + y, 'product': x * y}
+        return Pair(sum=x + y, product=x * y)
 
     @graph
     def statistics(x: int, y: int):

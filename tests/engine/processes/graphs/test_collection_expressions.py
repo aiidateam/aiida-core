@@ -16,7 +16,8 @@ import pytest
 from aiida import orm
 from aiida.common.exceptions import GraphLanguageError, GraphRuntimeError, GraphTypeCheckError, GraphValidationError
 from aiida.engine import Forward, _checkpoint_pickle, graph, run_get_node, task
-from aiida.engine.processes.graphs.ir import GraphIR
+from aiida.engine.processes.graphs.expressions import MemberCall
+from aiida.engine.processes.graphs.ir import ExprStep, GraphIR
 from aiida.engine.processes.graphs.lowering import GraphHandle
 from aiida.engine.processes.graphs.run import GraphRun
 from aiida.engine.processes.persistence import CheckpointPayload
@@ -32,6 +33,10 @@ pytestmark = pytest.mark.presto
         (collection_expressions.aggregate, {'values': [1, 2, 3], 'mapping': {'x': -4}, 'text': 'abcde'}, 12),
         (collection_expressions.displays, {'value': 2}, 7),
         (collection_expressions.encoded, {'text': 'A', 'encoding': 'ascii'}, 65),
+        (collection_expressions.mapped, {'values': [-1, 2, 3], 'factor': 3}, 17),
+        (collection_expressions.rebuilt, {'mapping': {'X': 2, 'Y': 9}}, 5),
+        (collection_expressions.ranged, {'size': 4}, 14),
+        pytest.param(collection_expressions.ranged, {'size': 100_001}, 333_338_333_350_000, id='large-range'),
         (collection_expressions.member_test, {'values': [1, 2], 'value': 2}, True),
     ],
 )
@@ -52,6 +57,7 @@ def test_collection_expressions(declaration: GraphHandle, given: dict[str, objec
         (collection_expressions.untyped, 'known element type'),
         (collection_expressions.wrong_index, 'integer index'),
         (collection_expressions.bad_builtin, 'requires a non-nullable integer'),
+        (collection_expressions.non_boolean_filter, 'require non-nullable bool'),
         (collection_expressions.wrong_member, 'compatible scalar member'),
         (collection_expressions.shadowed_len, 'both a wire and a declaration'),
         (collection_expressions.mapping_keys, r'member `dict\.keys` is not supported'),
@@ -62,6 +68,15 @@ def test_collection_types_at_build(declaration: GraphHandle, message: str) -> No
     """Reject unsound indexing and unsupported builtin calls at their source."""
     with pytest.raises(GraphLanguageError, match=message):
         declaration.build()
+
+
+def test_dict_items_lowers_to_member_call() -> None:
+    """Mapping iteration uses the same call representation as scalar methods."""
+    template = collection_expressions.rebuilt.build()
+    saved = GraphIR.from_dict(json.loads(json.dumps(template.to_dict())))
+    calls = [step.expression for step in saved.steps if isinstance(step, ExprStep)]
+    assert isinstance(calls[0], MemberCall)
+    assert calls[0].member == 'items'
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -161,6 +176,26 @@ def test_collection_checkpoint() -> None:
     assert restored.step().starts == []
 
 
+def test_comprehension_shadowing_in_region() -> None:
+    """The list variable is lexical, not an assignment to the enclosing wire."""
+    template = collection_expressions.scoped.build()
+    assert GraphIR.from_dict(json.loads(json.dumps(template.to_dict()))) == template
+
+
+def test_comprehension_result_survives_checkpoint() -> None:
+    """The mapped list stays native and can be reused after resumption."""
+    template = collection_expressions.mapped.build()
+    given = {'values': [-1, 2, 3], 'factor': 3}
+    run = GraphRun(template, given=given)
+    [pending] = run.step().starts
+    assert pending.inputs == {'x': 15, 'y': 2}
+    payload = CheckpointPayload({'run': run.to_dict()})
+    saved = _checkpoint_pickle.loads_unsafe(_checkpoint_pickle.dumps(payload))['run']
+    restored = GraphRun.from_dict(template, given, saved)
+    assert restored.passed['expression']['result'] == [6, 9]
+    assert restored.step().starts == []
+
+
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_registered_scalar_projection() -> None:
     """A literal binding and scalar node projection both feed the consumer."""
@@ -236,3 +271,48 @@ def test_computed_dict_can_bind_directly_to_leaf() -> None:
     outputs, node = run_get_node(direct, value=3)
     assert node.is_finished_ok
     assert outputs['result'].value == 4
+
+
+@graph
+def unpack_scalar() -> int:
+    return total(values=[item for (item,) in range(2)])
+
+
+@graph
+def bind_mapping_item(mapping: dict[str, int]) -> int:
+    return total(values=[item[1] for item in mapping.items()])
+
+
+@graph
+def unpack_nested_item(mapping: dict[str, list[int]]) -> int:
+    return total(values=[value for _key, (value,) in mapping.items()])
+
+
+@graph
+def unpack_starred_item(mapping: dict[str, int]) -> int:
+    return total(values=[values[0] for _key, *values in mapping.items()])
+
+
+@pytest.mark.parametrize(
+    ('declaration', 'message'),
+    [
+        (unpack_scalar, 'requires a single plain name'),
+        (bind_mapping_item, 'unpack each mapping item into two plain names'),
+        (unpack_nested_item, 'unpacking supports only plain names'),
+        (unpack_starred_item, 'unpacking supports only plain names'),
+    ],
+)
+def test_comprehension_rejects_unsupported_assignment_target(declaration: GraphHandle, message: str) -> None:
+    with pytest.raises(GraphLanguageError, match=message):
+        declaration.build()
+
+
+@graph
+def unpack_list_target(mapping: dict[str, int]) -> int:
+    return total(values=[value for [_key, value] in mapping.items()])
+
+
+def test_mapping_items_accept_flat_list_target() -> None:
+    template = GraphIR.from_dict(json.loads(json.dumps(unpack_list_target.build().to_dict())))
+    [start] = GraphRun(template, given={'mapping': {'a': 1, 'b': 2}}).step().starts
+    assert start.inputs == {'values': [1, 2]}

@@ -275,14 +275,17 @@ def _range(values: tuple[object, ...]) -> range:
     return range(*map(_int, values))
 
 
-def iteration_types(value: ValueType) -> tuple[LeafType, ...]:
-    """Determine the lexical bindings for one member of a typed iteration source."""
+IterationItemType: t.TypeAlias = LeafType | tuple[LeafType, LeafType]
+
+
+def iteration_item_type(value: ValueType) -> IterationItemType:
+    """Distinguish a single item to bind directly from a pair to unpack."""
     if _accepts(value, _DICTS):
         _element(value, _DICTS)
-        return (LeafType(types=(str,)),)
+        return LeafType(types=(str,))
     if _accepts(value, (MappingItems,)):
         return (LeafType(types=(str,)), _element(value, (MappingItems,)))
-    return (_element(value, _LISTS + (range,)),)
+    return _element(value, _LISTS + (range,))
 
 
 def iteration_rows(value: object) -> t.Iterator[tuple[object, ...]]:

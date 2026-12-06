@@ -72,6 +72,21 @@ def shadowed_len(values: list[int], len: int) -> int:
 
 
 @graph
+def mapped(values: list[int], factor: int) -> int:
+    """Type the local element and a captured value using the same binder."""
+    scaled = [value * factor for value in values if value > 0]
+    return add(x=sum(scaled), y=len(scaled))
+
+
+@graph
+def rebuilt(mapping: dict[str, int]) -> int:
+    """Rebuild a dict via the registered items snapshot."""
+    items = mapping.items()
+    scaled = {key.lower(): value * 2 for key, value in items if key.startswith('X')}
+    return add(x=scaled['x'], y=len(scaled))
+
+
+@graph
 def mapping_keys(mapping: dict[str, int]) -> int:
     """Try using an unsupported dict method."""
     return add(x=len(mapping.keys()), y=0)
@@ -81,6 +96,28 @@ def mapping_keys(mapping: dict[str, int]) -> int:
 def mapping_values(mapping: dict[str, int]) -> int:
     """Try using an unsupported dict method."""
     return add(x=sum(mapping.values()), y=0)
+
+
+@graph
+def scoped(values: list[int], value: int, flag: bool) -> int:
+    """Check that a comprehension target does not shadow the region capture."""
+    if flag:
+        result = add(x=sum([value for value in values if value > 0]), y=value)
+    else:
+        result = add(x=0, y=0)
+    return result
+
+
+@graph
+def ranged(size: int) -> int:
+    """Map a pure range without workflow loops or child dispatch."""
+    return add(x=sum([item * item for item in range(size)]), y=0)
+
+
+@graph
+def non_boolean_filter(values: list[int]) -> int:
+    """Require a bool result from a comprehension filter."""
+    return add(x=sum([item for item in values if item]), y=0)
 
 
 @graph

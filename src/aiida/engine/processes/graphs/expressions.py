@@ -328,6 +328,13 @@ def _int_from_bytes(
     return int.from_bytes(bytes, byteorder, signed=signed)
 
 
+def _str_encode(value: str, /, encoding: str = 'utf-8', errors: str = 'strict') -> object:
+    if errors != 'strict':
+        msg = '`str.encode()` only supports strict error handling in graph expressions.'
+        raise GraphRuntimeError(msg)
+    return execute_operation('bytes', (value, encoding))
+
+
 _INT_MEMBERS = {
     'as_integer_ratio': _MemberSpec(implementation=int.as_integer_ratio, result_type=tuple),
     'bit_count': _MemberSpec(implementation=int.bit_count, result_type=int),
@@ -353,9 +360,116 @@ _INT_MEMBERS = {
         implementation=operator.methodcaller('is_integer'), result_type=bool, minimum_python=(3, 12)
     ),
 }
+_NULLABLE_INT = LeafType(types=(int, type(None)))
+_NULLABLE_STR = LeafType(types=(str, type(None)))
+_STR_TYPE = LeafType(types=(str,))
+_STR_LIST = LeafType(types=(list,), element=_STR_TYPE)
+_STR_TUPLE = LeafType(types=(tuple,), element=_STR_TYPE)
+_STR_OR_TUPLE = LeafType(types=(str, tuple), element=_STR_TYPE)
 
+
+def _positional_string_member(
+    implementation: Callable[..., object],
+    result_type: type | LeafType,
+    parameters: Mapping[str, type | LeafType],
+    *,
+    defaults: Mapping[str, object],
+) -> _MemberSpec:
+    """Supply signatures for positional-only string methods, including uninspectable builtins."""
+    positional = inspect.Parameter.POSITIONAL_ONLY
+    return _MemberSpec(
+        implementation=implementation,
+        result_type=result_type,
+        parameter_types=parameters,
+        explicit_signature=inspect.Signature(
+            [inspect.Parameter('self', positional)]
+            + [
+                inspect.Parameter(name, positional, default=defaults.get(name, inspect.Parameter.empty))
+                for name in parameters
+            ]
+        ),
+    )
+
+
+_STR_MEMBERS: dict[str, _MemberSpec] = {
+    **{
+        name: _MemberSpec(implementation=getattr(str, name), result_type=str)
+        for name in ('capitalize', 'casefold', 'lower', 'swapcase', 'title', 'upper')
+    },
+    **{
+        name: _MemberSpec(implementation=getattr(str, name), result_type=bool)
+        for name in (
+            'isalnum',
+            'isalpha',
+            'isascii',
+            'isdecimal',
+            'isdigit',
+            'isidentifier',
+            'islower',
+            'isnumeric',
+            'isprintable',
+            'isspace',
+            'istitle',
+            'isupper',
+        )
+    },
+    **{
+        name: _positional_string_member(
+            getattr(str, name),
+            result,
+            {first: kind, 'start': _NULLABLE_INT, 'end': _NULLABLE_INT},
+            defaults={'start': None, 'end': None},
+        )
+        for name, result, first, kind in (
+            ('count', int, 'sub', str),
+            ('find', int, 'sub', str),
+            ('index', int, 'sub', str),
+            ('rfind', int, 'sub', str),
+            ('rindex', int, 'sub', str),
+            ('startswith', bool, 'prefix', _STR_OR_TUPLE),
+            ('endswith', bool, 'suffix', _STR_OR_TUPLE),
+        )
+    },
+    **{
+        name: _MemberSpec(
+            implementation=getattr(str, name), result_type=str, parameter_types={'width': int, 'fillchar': str}
+        )
+        for name in ('center', 'ljust', 'rjust')
+    },
+    **{
+        name: _MemberSpec(implementation=getattr(str, name), result_type=str, parameter_types={'chars': _NULLABLE_STR})
+        for name in ('lstrip', 'rstrip', 'strip')
+    },
+    **{
+        name: _MemberSpec(
+            implementation=getattr(str, name),
+            result_type=_STR_LIST,
+            parameter_types={'sep': _NULLABLE_STR, 'maxsplit': int},
+        )
+        for name in ('split', 'rsplit')
+    },
+    'encode': _MemberSpec(
+        implementation=_str_encode, result_type=bytes, parameter_types={'encoding': str, 'errors': str}
+    ),
+    'expandtabs': _MemberSpec(implementation=str.expandtabs, result_type=str, parameter_types={'tabsize': int}),
+    'join': _MemberSpec(
+        implementation=str.join,
+        result_type=str,
+        parameter_types={'iterable': LeafType(types=(str, list, tuple, dict), element=_STR_TYPE)},
+    ),
+    'partition': _MemberSpec(implementation=str.partition, result_type=_STR_TUPLE, parameter_types={'sep': str}),
+    'removeprefix': _MemberSpec(implementation=str.removeprefix, result_type=str, parameter_types={'prefix': str}),
+    'removesuffix': _MemberSpec(implementation=str.removesuffix, result_type=str, parameter_types={'suffix': str}),
+    'replace': _MemberSpec(
+        implementation=str.replace, result_type=str, parameter_types={'old': str, 'new': str, 'count': int}
+    ),
+    'rpartition': _MemberSpec(implementation=str.rpartition, result_type=_STR_TUPLE, parameter_types={'sep': str}),
+    'splitlines': _MemberSpec(implementation=str.splitlines, result_type=_STR_LIST, parameter_types={'keepends': bool}),
+    'zfill': _MemberSpec(implementation=str.zfill, result_type=str, parameter_types={'width': int}),
+}
 _MEMBERS: dict[tuple[MemberReceiverType, str], _MemberSpec] = {
     **{(MemberReceiverType.INT, name): spec for name, spec in _INT_MEMBERS.items()},
+    **{(MemberReceiverType.STR, name): spec for name, spec in _STR_MEMBERS.items()},
     (MemberReceiverType.DICT, 'items'): _MemberSpec(
         implementation=snapshot_mapping_items, result_type=mapping_items_type, aliases_receiver=True
     ),

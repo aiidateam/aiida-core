@@ -243,7 +243,7 @@ class TaskProcess(FunctionProcessBase):
         annotation = t.get_type_hints(self._func, include_extras=True).get('return')
         _, codes = _result_contract(annotation)
         if t.get_origin(annotation) is not Result:
-            if isinstance(result, Result):
+            if isinstance(result, (ExitCode, Result)):
                 msg = 'task exit codes must be declared in a Result return annotation.'
                 raise GraphValidationError(msg)
             return super()._prepare_result(result)

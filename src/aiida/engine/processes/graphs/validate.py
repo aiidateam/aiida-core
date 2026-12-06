@@ -14,7 +14,6 @@ import typing as t
 from collections import Counter
 
 from aiida.common.exceptions import GraphTypeCheckError
-from aiida.engine.processes.graphs.bindings import validate_binding_mutability
 from aiida.engine.processes.graphs.inputs import _drops_none_value
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
@@ -83,7 +82,6 @@ def validate_graph(graph: GraphIR) -> None:
             _validate_loop(graph, step)
     _validate_outputs(graph)
     _validate_acyclic(graph)
-    validate_binding_mutability(graph, boundary)
 
 
 def _step_at(graph: GraphIR, name: StepId, context: str) -> GraphStep:

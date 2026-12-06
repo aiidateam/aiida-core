@@ -25,12 +25,6 @@ A value dependency can also come from a graph input, such as ``original`` supply
 Literal inputs are stored directly on the step and do not need a dependency.
 An **ordering dependency** has no ports: it requires one step to finish before another starts, without passing a value.
 
-For writable inputs, the destination port declares ``PortField(mutable=True)``, but the graph checks permission on the binding that supplies it.
-For example, a caller can pass the same node to two graph inputs even if only one is declared writable.
-The two bindings still have different permissions even though they resolve to the same UUID.
-If a branch selects between them, the scheduler checks the selected binding before dispatching the task.
-The task receives an unstored copy, and its provenance input link still points to the original node.
-
 Lowering graph source
 ---------------------
 

@@ -48,7 +48,6 @@ from aiida.engine.processes.graphs.python_operations import execute_operation
 from aiida.engine.processes.graphs.run import GraphRun
 from aiida.engine.processes.persistence import CheckpointPayload
 from tests.engine.processes.graphs.programs import expressions, tasks
-from tests.engine.processes.graphs.programs.mutability import expand
 
 pytestmark = pytest.mark.presto
 
@@ -512,31 +511,6 @@ def test_expression_can_return_existing_node() -> None:
     assert node.is_finished_ok
     assert outputs['result'].uuid == value.uuid
     assert not node.called
-
-
-def test_expression_alias_preserves_readonly() -> None:
-    """An alias carries its source permission, so it cannot feed a writable input."""
-    with pytest.raises(GraphTypeCheckError, match='read-only binding to mutable input'):
-        GraphIR(
-            steps=(
-                ExprStep(
-                    id=_PRODUCER_ID,
-                    name='alias',
-                    expression=Reference(path='structure'),
-                    input_type=NamespaceType(fields=(('structure', LeafType(types=(orm.StructureData,))),)),
-                ),
-                ProcessTask(id=_CONSUMER_ID, name='do', spec=expand._task_spec),
-            ),
-            dependencies=(
-                Dependency(Source.GRAPH_INPUT, _PRODUCER_ID, 'structure', 'structure'),
-                Dependency(source=_PRODUCER_ID, target=_CONSUMER_ID, source_port='result', target_port='structure'),
-            ),
-            outputs={'result': Endpoint(step=_CONSUMER_ID, port='result')},
-            input_declaration=PortNamespaceDeclaration(
-                fields=(('structure', LeafPortDeclaration(types=(orm.StructureData,))),)
-            ),
-            identifier='test:expression-readonly',
-        )
 
 
 @pytest.mark.parametrize('factory', [expressions.ordered_operand, expressions.ordered_argument])

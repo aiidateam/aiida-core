@@ -241,11 +241,6 @@ class MemberCall:
     receiver: ValueExpr | None
     arguments: Mapping[str, ValueExpr] = field(default_factory=dict)
 
-    @property
-    def aliases_receiver(self) -> bool:
-        """Return whether the result can contain aliases to the receiver's members."""
-        return _member_spec(self.receiver_type, self.member).aliases_receiver
-
 
 @dataclass(frozen=True, kw_only=True)
 class MemberAccess:
@@ -289,7 +284,6 @@ class _MemberSpec:
     result_type: type | LeafType | Callable[[ValueType], LeafType]
     parameter_types: Mapping[str, type | LeafType] = field(default_factory=dict)
     on_type: bool = False
-    aliases_receiver: bool = False
     explicit_signature: inspect.Signature | None = None
     minimum_python: tuple[int, int] | None = None
 
@@ -459,7 +453,7 @@ _MEMBERS: dict[tuple[MemberReceiverType, str], _MemberSpec] = {
     **{(MemberReceiverType.INT, name): spec for name, spec in _INT_MEMBERS.items()},
     **{(MemberReceiverType.STR, name): spec for name, spec in _STR_MEMBERS.items()},
     (MemberReceiverType.DICT, 'items'): _MemberSpec(
-        implementation=snapshot_mapping_items, result_type=mapping_items_type, aliases_receiver=True
+        implementation=snapshot_mapping_items, result_type=mapping_items_type
     ),
 }
 _NATIVE_TYPES = {

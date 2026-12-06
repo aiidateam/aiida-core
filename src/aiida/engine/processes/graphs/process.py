@@ -76,7 +76,6 @@ class GraphProcess(Process):
     _GRAPH = 'graph'
     _GRAPH_INPUTS = 'graph_inputs'
     _TASK_METADATA = 'task_metadata'
-    _BINDING_MUTABILITY_INPUT = 'binding_permissions'
 
     @classmethod
     def define(cls, spec: ProcessSpec) -> None:  # type: ignore[override]
@@ -87,7 +86,6 @@ class GraphProcess(Process):
         spec.input_namespace(cls._GRAPH_INPUTS, dynamic=True, required=False)
         # `CalcJob` metadata keyed by call site name, separate from graph inputs.
         spec.input(cls._TASK_METADATA, valid_type=Dict, required=False, is_metadata=False)
-        spec.input(cls._BINDING_MUTABILITY_INPUT, valid_type=dict, non_db=True, required=False)
         spec.outputs.dynamic = True
         spec.exit_code(400, 'ERROR_TASK_FAILED', message='The step `{task}` did not finish successfully.')
 
@@ -105,7 +103,7 @@ class GraphProcess(Process):
         self._parsed_inputs = AttributesFrozendict(
             {**self.inputs, self._GRAPH_INPUTS: graph.build_input_namespace().prepare(stored).runtime}
         )
-        self._run = GraphRun.start(graph, stored, inherited_mutability=self.inputs.get(self._BINDING_MUTABILITY_INPUT))
+        self._run = GraphRun(graph=graph, given=stored)
         return super()._create_and_setup_db_record()
 
     @classmethod
@@ -160,7 +158,6 @@ class GraphProcess(Process):
             graph=graph,
             given=_serialize_graph_inputs(graph, dict(self._input_sources[self._GRAPH_INPUTS])),
             data=saved_state['run'],
-            inherited_mutability=self.inputs.get(self._BINDING_MUTABILITY_INPUT),
         )
         self._parsed_inputs = AttributesFrozendict(
             {
@@ -204,8 +201,6 @@ class GraphProcess(Process):
             stored = self._stored_task_metadata()
             inputs = _merge_task_metadata(start.step, stored, inputs)
         metadata = {**inputs.get('metadata', {}), 'call_link_label': start.instance}
-        if start.mutability is not None:
-            inputs[self._BINDING_MUTABILITY_INPUT] = start.mutability
         node = self.submit(process_class, **{**inputs, 'metadata': metadata})
         assert node.pk is not None
         self._run_state.started(start.instance, node.pk)
@@ -261,7 +256,6 @@ class GraphProcess(Process):
             for message in state.mistyped_outputs(failed):
                 self.report(f'step `{label}` {message}')
             return self.exit_codes.ERROR_TASK_FAILED.format(task=label)
-        self.node.base.attributes.set(GraphNode.OUTPUT_MUTABILITY_KEY, state.output_mutability())
         for name, value in state.outputs().items():
             self.out(name, value)
         return None

@@ -82,7 +82,6 @@ class LeafPortDeclaration(_PortDeclarationFields):
 
     types: tuple[type, ...] | None = None
     element: PortDeclaration | None = None
-    mutable: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -347,7 +346,6 @@ def declaration_for_annotation(
     required: bool = True,
     default: object = UNSPECIFIED,
     help: str | None = None,
-    mutable: bool = False,
     include_defaults: bool = True,
 ) -> PortDeclaration:
     """Capture a Python declaration without constructing engine input or output ports.
@@ -400,7 +398,6 @@ def declaration_for_annotation(
             required=required,
             default=default,
             help=resolved_help,
-            mutable=mutable or contract.mutable,
         )
     return PortNamespaceDeclaration(
         fields=tuple(
@@ -411,7 +408,6 @@ def declaration_for_annotation(
                     required=field.required,
                     default=field.default,
                     help=field.help,
-                    mutable=field.mutable,
                     include_defaults=include_defaults,
                 ),
             )
@@ -481,8 +477,6 @@ def dump_declaration(declaration: PortDeclaration, *, defaults: bool = True) -> 
                 None if kind is type(None) else get_object_loader().identify_object(kind) for kind in declaration.types
             ],
         )
-        if declaration.mutable:
-            result['mutable'] = True
         if declaration.element is not None:
             result['element'] = dump_declaration(declaration.element, defaults=defaults)
     elif isinstance(declaration, PortNamespaceDeclaration):
@@ -506,13 +500,8 @@ def load_declaration(data: Mapping[str, t.Any]) -> PortDeclaration:
     default = json_default(data['default']) if 'default' in data else UNSPECIFIED
     if data['kind'] == 'leaf':
         types = data.get('types')
-        mutable = data.get('mutable', False)
-        if not isinstance(mutable, bool):
-            msg = 'port declarations require a boolean mutable flag.'
-            raise GraphTypeCheckError(msg)
         element_data = data.get('element')
         return LeafPortDeclaration(
-            mutable=mutable,
             types=None
             if types is None
             else tuple(type(None) if kind is None else get_object_loader().load_object(kind) for kind in types),

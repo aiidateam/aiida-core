@@ -65,6 +65,12 @@ class ProcessNodeCaching(NodeCaching):
         if not (super().is_valid_cache and self._node.is_finished and self._node.is_sealed):
             return False
 
+        from aiida.orm.nodes.process.calculation.task import TaskNode
+
+        if isinstance(self._node, TaskNode) and self._node.base.links.get_outgoing(link_type=LinkType.RETURN).all():
+            # Matching input hashes do not guarantee the same returned node identities.
+            return False
+
         if self._has_container_inputs():
             # Archive merges can change membership without updating the process's recorded hash.
             stored_hash = self.get_hash()

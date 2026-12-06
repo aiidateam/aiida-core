@@ -22,7 +22,7 @@ from aiida.orm.utils.managers import NodeLinksManager
 
 _Entity: t.TypeAlias = orm.Node | orm.Group | orm.Computer
 _EntityKind: t.TypeAlias = t.Literal['node', 'group', 'computer']
-_Reference: t.TypeAlias = tuple[_EntityKind, str] | tuple[t.Literal['links'], str, str, bool]
+_Reference: t.TypeAlias = tuple[_EntityKind, str] | tuple[t.Literal['links'], str, str | tuple[str, ...], bool]
 
 
 class _Pickler(cloudpickle.CloudPickler):
@@ -32,7 +32,9 @@ class _Pickler(cloudpickle.CloudPickler):
         if isinstance(obj, NodeLinksManager):
             entity = obj._node
             if entity.is_stored:
-                return 'links', entity.uuid, obj._link_type.value, bool(obj._incoming)
+                types = obj._link_type
+                links = tuple(kind.value for kind in types) if isinstance(types, tuple) else types.value
+                return 'links', entity.uuid, links, bool(obj._incoming)
         elif isinstance(obj, (orm.Node, orm.Group, orm.Computer)):
             entity = obj
             if entity.is_stored:
@@ -67,11 +69,15 @@ class _Unpickler(pickle.Unpickler):
     @override
     def persistent_load(self, pid: object) -> _Entity | NodeLinksManager:
         match pid:
-            case ('links', str(uuid), str(link_type), bool(incoming)):
+            case ('links', str(uuid), (str() | tuple()) as link_type, bool(incoming)):
                 node: _Entity = self._load_entity('node', uuid)
                 assert isinstance(node, orm.Node)
                 try:
-                    link = LinkType(link_type)
+                    link = (
+                        tuple(LinkType(kind) for kind in link_type)
+                        if isinstance(link_type, tuple)
+                        else LinkType(link_type)
+                    )
                 except ValueError:
                     msg = f'Invalid checkpoint link type: {link_type!r}'
                     raise pickle.UnpicklingError(msg) from None

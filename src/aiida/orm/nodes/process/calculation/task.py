@@ -28,13 +28,13 @@ class TaskNodeLinks(ProcessNodeLinks):
 
     @override
     def validate_outgoing(self, target: 'Node', link_type: LinkType, link_label: str) -> None:
-        """Reject claiming creation of an already stored output."""
+        """A task may create a new node or return a stored node."""
         super().validate_outgoing(target, link_type, link_label)
         if link_type is LinkType.CREATE and target.is_stored:
-            msg = (
-                'a task cannot create an already stored node; '
-                'return a new node or mark the input mutable to edit a copy.'
-            )
+            msg = 'Task CREATE links require an unstored target node.'
+            raise ValueError(msg)
+        if link_type is LinkType.RETURN and not target.is_stored:
+            msg = 'Task RETURN links require a stored target node.'
             raise ValueError(msg)
 
 
@@ -48,3 +48,9 @@ class TaskNode(FunctionCalculationMixin, CalculationNode):
     def inputs(self) -> NodeLinksManager:
         """Return the task's input ports, excluding implicit container member dependencies."""
         return NodeLinksManager(node=self, link_type=LinkType.INPUT, incoming=True)
+
+    @property
+    @override
+    def outputs(self) -> NodeLinksManager:
+        """Return the task's created and returned output ports."""
+        return NodeLinksManager(node=self, link_type=(LinkType.CREATE, LinkType.RETURN), incoming=False)

@@ -29,6 +29,7 @@ import pytest
 from aiida import orm
 from aiida.common import _callables as callables
 from aiida.common import loaders
+from aiida.common.links import LinkType
 from aiida.common.processes import ProcessState
 from aiida.engine import Process, WorkChain, run
 from aiida.engine.persistence import AiidaCheckpointPersister
@@ -513,21 +514,27 @@ def test_checkpoint_restores_group_and_computer_references(
         restored.close()
 
 
-def test_link_manager_with_truthy_incoming_round_trips(make_process: Callable[..., Process]):
-    """A `NodeLinksManager` with truthy non-`bool` incoming persists as `bool` and reloads."""
-    from aiida.common.links import LinkType
+@pytest.mark.parametrize(
+    ('link_type', 'incoming'),
+    [(LinkType.INPUT_CALC, 1), ((LinkType.CREATE, LinkType.RETURN), False)],
+)
+def test_checkpoint_link_manager_round_trip(
+    make_process: Callable[..., Process], link_type: LinkType | tuple[LinkType, ...], incoming: bool | int
+) -> None:
+    """Restore single or mixed link types and normalize the direction to a boolean."""
     from aiida.engine import _checkpoint_pickle
     from aiida.engine.processes.persistence import CheckpointPayload
     from aiida.orm.utils.managers import NodeLinksManager
 
     make_process()
     node = orm.Int(3).store()
-    manager = NodeLinksManager(node=node, link_type=LinkType.INPUT_CALC, incoming=1)
+    manager = NodeLinksManager(node=node, link_type=link_type, incoming=incoming)
     payload = CheckpointPayload({'manager': manager})
     restored = _checkpoint_pickle.loads_unsafe(_checkpoint_pickle.dumps(payload))['manager']
 
     assert isinstance(restored, NodeLinksManager)
-    assert restored._incoming is True
+    assert restored._link_type == link_type
+    assert restored._incoming is bool(incoming)
 
 
 @pytest.mark.parametrize(

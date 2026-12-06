@@ -328,6 +328,71 @@ def test_orm_typed_inputs_arrive_as_nodes() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize('has_creator', [False, True], ids=['stored-directly', 'created-by-task'])
+def test_task_can_return_a_loaded_node(has_creator: bool) -> None:
+    """Returning a node found by UUID preserves its identity and creator."""
+    if has_creator:
+        original, creator = run_get_node(tasks.append_to_copy, values=orm.List([1]), value=2)
+    else:
+        original, creator = orm.List([1]).store(), None
+
+    result, task = run_get_node(tasks.load_list, uuid=original.uuid)
+
+    assert task.is_finished_ok
+    assert result.uuid == original.uuid
+    assert result.creator == creator
+    link = task.base.links.get_outgoing(link_type=LinkType.RETURN).one()
+    assert (link.link_label, link.node.uuid) == ('result', original.uuid)
+    assert task.base.links.get_outgoing(link_type=LinkType.CREATE).all() == []
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_task_returns_a_node_it_explicitly_stored() -> None:
+    """Storing a new node in the task body does not assign the task as its creator."""
+    result, task = run_get_node(tasks.store_list)
+
+    assert task.is_finished_ok
+    assert result.creator is None
+    link = task.base.links.get_outgoing(link_type=LinkType.RETURN).one()
+    assert (link.link_label, link.node.uuid) == ('result', result.uuid)
+    assert task.base.links.get_outgoing(link_type=LinkType.CREATE).all() == []
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_task_return_links_are_not_cached() -> None:
+    from aiida.manage.caching import enable_caching
+
+    first, second = orm.List([1]).store(), orm.List([1]).store()
+    with enable_caching(identifier='*'):
+        run_get_node(tasks.return_list, values=first)
+        result, node = run_get_node(tasks.return_list, values=second)
+
+    assert not node.base.caching.is_created_from_cache
+    assert result.uuid == second.uuid
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_task_can_publish_an_explicitly_edited_copy() -> None:
+    original = orm.List([1])
+    outputs, graph = run_get_node(tasks.append_to_returned_list, values=original)
+    calls = graph.base.links.get_outgoing(link_type=LinkType.CALL).nested()
+    passthrough, editor = calls['return_list'], calls['append_to_copy']
+
+    assert passthrough.inputs.values.uuid == passthrough.outputs.result.uuid == original.uuid
+    link = passthrough.base.links.get_outgoing(link_type=LinkType.RETURN).one()
+    assert (link.link_label, link.node.uuid) == ('result', original.uuid)
+    assert passthrough.base.links.get_outgoing(link_type=LinkType.CREATE).all() == []
+    assert original.creator is None
+
+    result = outputs['result']
+    assert editor.inputs.values.uuid == original.uuid
+    assert original.get_list() == [1]
+    assert result.uuid != original.uuid
+    assert result.get_list() == [1, 2]
+    assert result.creator.uuid == editor.uuid
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
 def test_on_wait_registers_each_pending_task_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Repeated wake-ups register one finish callback per pending task."""
     process = GraphProcess(inputs=call_programs.chain.get_launch_inputs(x=Int(2), y=3))
@@ -949,16 +1014,21 @@ def test_run_state_versions_its_checkpoints() -> None:
 
 
 def test_task_node_archive_round_trip(aiida_profile_clean, tmp_path) -> None:
-    """New task runs are queryable and retain their type and creator links in an archive."""
+    """Task nodes retain their type and both kinds of output links in an archive."""
     from aiida.tools.archive import create_archive, import_archive
 
     result, node = run_get_node(tasks.add, x=2, y=3)
-    assert orm.QueryBuilder().append(orm.TaskNode).all(flat=True) == [node]
+    returned, passthrough = run_get_node(tasks.return_list, values=orm.List([1]))
+    assert {task.uuid for task in orm.QueryBuilder().append(orm.TaskNode).all(flat=True)} == {
+        node.uuid,
+        passthrough.uuid,
+    }
     assert orm.QueryBuilder().append(orm.CalcFunctionNode).count() == 0
 
     task_uuid, result_uuid = node.uuid, result.uuid
+    passthrough_uuid, returned_uuid = passthrough.uuid, returned.uuid
     path = tmp_path / 'task.aiida'
-    create_archive([node], filename=path)
+    create_archive([node, passthrough], filename=path)
     aiida_profile_clean.reset_storage()
     import_archive(path)
 
@@ -966,6 +1036,11 @@ def test_task_node_archive_round_trip(aiida_profile_clean, tmp_path) -> None:
     assert isinstance(restored, orm.TaskNode)
     assert restored.outputs.result.uuid == result_uuid
     assert restored.outputs.result.creator.uuid == task_uuid
+
+    restored = orm.load_node(passthrough_uuid)
+    assert isinstance(restored, orm.TaskNode)
+    assert restored.outputs.result.uuid == restored.inputs.values.uuid == returned_uuid
+    assert restored.base.links.get_outgoing(link_type=LinkType.RETURN).one().node.uuid == returned_uuid
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')

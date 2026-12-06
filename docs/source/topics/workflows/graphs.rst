@@ -299,6 +299,14 @@ Task outputs are fixed by the return annotation:
 * A ``PortModel`` annotation declares one named output per field, with namespaces for nested models.
 * ``-> None`` declares no outputs, for tasks run for their side effects.
 
+Returning a stored ORM node records a ``RETURN`` link without copying it or changing its creator.
+The node does not have to be a declared input: a task can, for example, load it with ``orm.load_node()``.
+A ``RETURN`` link records the output, not an input dependency; pass a node as a task input if it should be recorded as a dependency.
+To record a ``CREATE`` link for a new node, return it without calling ``store()`` and let the engine store it.
+If the task calls ``store()`` on a new node before returning it, the engine records only a ``RETURN`` link and does not record the task as its creator.
+To edit a stored input and publish the result as a new node, call ``clone()`` before editing.
+Task runs with ``RETURN`` outputs are not reused from the cache.
+
 .. code:: python
 
     from aiida.engine import PortModel

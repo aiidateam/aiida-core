@@ -845,7 +845,9 @@ class Process(ProcessBase):
                 msg = f'processes cannot return an owned container member ({output!r}); {hint}'
                 raise exceptions.InvalidOperation(msg)
 
-            if isinstance(self.node, orm.CalculationNode):
+            if isinstance(self.node, orm.TaskNode) and output.is_stored:
+                output.base.links.add_incoming(self.node, LinkType.RETURN, link_label)
+            elif isinstance(self.node, orm.CalculationNode):
                 if isinstance(output, orm.DataContainer) and output.is_stored:
                     msg = 'calculations must return a new container; clone a stored container before returning it'
                     raise exceptions.ValidationError(msg)

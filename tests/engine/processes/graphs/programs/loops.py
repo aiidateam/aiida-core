@@ -166,6 +166,25 @@ def loop_nullable_namespace(first: Settings, second: Settings, rounds: int) -> i
     return first.count
 
 
+@graph
+def native_initial_state(value: int, condition: bool) -> int:
+    """A skipped loop must not expose its plain Python initial value as a stored node."""
+    state = value + 1
+    while condition:
+        state = decrement(value=state)
+        condition = is_positive(value=state)
+    return state
+
+
+@graph
+def consume_native_initial_state(value: int, condition: bool) -> int:
+    state = value + 1
+    while condition:
+        state = decrement(value=state)
+        condition = is_positive(value=state)
+    return add(x=state, y=2)
+
+
 @task
 def increment_union(value: str | int) -> int:
     return int(value) + 1

@@ -1628,6 +1628,25 @@ def test_branch_joins_different_types(flag: bool, expected: int | str) -> None:
     assert outputs['result'].value == expected
 
 
+@pytest.mark.parametrize('declaration', [branches.optional_second, branches.optional_first])
+def test_branch_with_optional_arm_cannot_feed_expression(declaration: GraphHandle) -> None:
+    with pytest.raises(GraphLanguageError, match='operand may be absent'):
+        declaration.build()
+
+
+def test_skipped_loop_cannot_return_native_value_as_node() -> None:
+    with pytest.raises(GraphTypeCheckError, match=r'graph output `result` cannot return a plain Python value'):
+        loops.native_initial_state.build()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(('condition', 'expected'), [(False, 5), (True, 2)])
+def test_consumer_accepts_python_and_orm_loop_values(condition: bool, expected: int) -> None:
+    outputs, node = run_get_node(loops.consume_native_initial_state, value=2, condition=condition)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+
+
 def test_loop_rejects_feedback_outside_initial_contract() -> None:
     with pytest.raises(GraphTypeCheckError, match=r'loop `loop_1` state `value` has incompatible types'):
         loops.undeclared_loop_alternative.build()

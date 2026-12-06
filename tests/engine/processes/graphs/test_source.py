@@ -257,8 +257,7 @@ def test_defaulted_none_falls_back_to_default() -> None:
         pytest.param(calls.namespaced_unknown, 'unknown name', id='namespaced-unknown'),
         pytest.param(calls.namespaced_shadowed, 'both a wire and a declaration', id='namespaced-shadowed'),
         pytest.param(branches.namespaced_shadowed, 'both a wire and a declaration', id='namespaced-shadowed-branch'),
-        pytest.param(expressions.arithmetic_expression, 'put this calculation in a task', id='expression'),
-        pytest.param(expressions.fstring_argument, 'put this calculation in a task', id='fstring'),
+        pytest.param(expressions.invalid_operand, 'requires non-nullable int or float', id='expression-type'),
         pytest.param(
             expressions.nonfinite_literal,
             'numeric literals in graph expressions must be finite',

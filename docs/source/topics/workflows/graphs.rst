@@ -299,7 +299,7 @@ Task outputs are fixed by the return annotation:
 * A ``PortModel`` annotation declares one named output per field, with namespaces for nested models.
 * ``-> None`` declares no outputs, for tasks run for their side effects.
 
-Returning a stored ORM node records a ``RETURN`` link without copying it or changing its creator.
+Returning a stored ORM node records a ``RETURN`` link without copying it or changing its creator or ownership.
 The node does not have to be a declared input: a task can, for example, load it with ``orm.load_node()``.
 A ``RETURN`` link records the output, not an input dependency; pass a node as a task input if it should be recorded as a dependency.
 To record a ``CREATE`` link for a new node, return it without calling ``store()`` and let the engine store it.

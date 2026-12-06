@@ -13,7 +13,7 @@ import typing as t
 from aiida.engine import calcfunction
 from aiida.engine.processes.graphs.lowering import graph, task
 from aiida.engine.processes.port_model import PortModel
-from aiida.orm import load_node
+from aiida.orm import DataList, load_node
 from aiida.orm.nodes.data.int import Int
 from aiida.orm.nodes.data.list import List
 from tests.engine.processes.graphs.programs.port_models import Configuration, FlatSettings, PointSettings
@@ -139,9 +139,16 @@ def append_to_copy(values: List, value: int) -> List:
     return result
 
 
+@task
+def return_first_list(values: DataList) -> List:
+    member = values[0]
+    assert isinstance(member, List)
+    return member
+
+
 @graph
-def append_to_returned_list(values: List) -> List:
-    returned = return_list(values=values)
+def append_to_returned_list(values: DataList) -> List:
+    returned = return_first_list(values=values)
     return append_to_copy(values=returned, value=2)
 
 

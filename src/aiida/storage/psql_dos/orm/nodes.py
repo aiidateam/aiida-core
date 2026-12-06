@@ -227,7 +227,11 @@ class SqlaNode(entities.SqlaModelEntity[models.DbNode], ExtrasMixin, BackendNode
             )
         if (target_id := self.pk) is not None:
             ownership_contract.assert_no_provenance_link_to_owned(
-                session, self.MODEL_CLASS, endpoint_id=target_id, role='target'
+                session,
+                self.MODEL_CLASS,
+                endpoint_id=target_id,
+                role='target',
+                task_return_sources=(source_id,) if source_id is not None and link_type is LinkType.RETURN else (),
             )
 
     def _insert_link(self, source_id: int | None, link_type: LinkType, link_label: str) -> None:

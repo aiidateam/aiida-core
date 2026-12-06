@@ -192,7 +192,7 @@ class MemberReceiverType(str, Enum):
     DICT = 'dict'
 
 
-INT_PROPERTIES: t.Final[frozenset[str]] = frozenset()
+INT_PROPERTIES: t.Final = frozenset({'denominator', 'imag', 'numerator', 'real'})
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -315,7 +315,47 @@ class _MemberSpec:
         return inspect.signature(self.implementation)
 
 
+def _int_to_bytes(
+    value: int, /, length: int = 1, byteorder: t.Literal['little', 'big'] = 'big', *, signed: bool = False
+) -> bytes:
+    # Python 3.10 requires length and byteorder; graph expressions use the same defaults on every version.
+    return value.to_bytes(length, byteorder, signed=signed)
+
+
+def _int_from_bytes(
+    bytes: bytes | list[int] | range, byteorder: t.Literal['little', 'big'] = 'big', *, signed: bool = False
+) -> int:
+    return int.from_bytes(bytes, byteorder, signed=signed)
+
+
+_INT_MEMBERS = {
+    'as_integer_ratio': _MemberSpec(implementation=int.as_integer_ratio, result_type=tuple),
+    'bit_count': _MemberSpec(implementation=int.bit_count, result_type=int),
+    'bit_length': _MemberSpec(implementation=int.bit_length, result_type=int),
+    'conjugate': _MemberSpec(implementation=int.conjugate, result_type=int),
+    'from_bytes': _MemberSpec(
+        implementation=_int_from_bytes,
+        result_type=int,
+        parameter_types={
+            'bytes': LeafType(types=(bytes, list, range), element=LeafType(types=(int,))),
+            'byteorder': str,
+            'signed': bool,
+        },
+        on_type=True,
+    ),
+    'to_bytes': _MemberSpec(
+        implementation=_int_to_bytes,
+        result_type=bytes,
+        parameter_types={'length': int, 'byteorder': str, 'signed': bool},
+    ),
+    # Resolve the method only after the version check, on a validated native int.
+    'is_integer': _MemberSpec(
+        implementation=operator.methodcaller('is_integer'), result_type=bool, minimum_python=(3, 12)
+    ),
+}
+
 _MEMBERS: dict[tuple[MemberReceiverType, str], _MemberSpec] = {
+    **{(MemberReceiverType.INT, name): spec for name, spec in _INT_MEMBERS.items()},
     (MemberReceiverType.DICT, 'items'): _MemberSpec(
         implementation=snapshot_mapping_items, result_type=mapping_items_type, aliases_receiver=True
     ),

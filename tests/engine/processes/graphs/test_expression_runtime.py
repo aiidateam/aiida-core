@@ -20,6 +20,8 @@ from aiida.engine.processes.graphs.expressions import (
     BinaryOperation,
     BinaryOperator,
     Literal,
+    MemberCall,
+    MemberReceiverType,
     Reference,
     load_expression,
 )
@@ -111,6 +113,119 @@ def test_lower_and_evaluate_nested_expressions(
     assert len(node.called) == processes
 
 
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_lower_and_evaluate_builtin_members() -> None:
+    """A method chain needs no additional task even when its receiver depends on a task."""
+    template = expressions.member_expression.build()
+    evaluation = [step for step in template.steps if isinstance(step, ExprStep)]
+    assert len(evaluation) == 2
+    outer = evaluation[0].expression
+    assert isinstance(outer, MemberCall)
+    assert outer.receiver_type is MemberReceiverType.INT
+    assert outer.member == 'bit_length'
+    assert isinstance(outer.receiver, MemberCall)
+    assert outer.receiver.member == 'bit_count'
+    assert isinstance(outer.receiver.receiver, BinaryOperation)
+    assert outer.receiver.receiver.left == Reference(path='operand_0')
+    producer = template.steps[0]
+    assert isinstance(producer, ProcessTask)
+    assert Dependency(producer.name, evaluation[0].name, 'result', 'operand_0') in template.dependencies
+    assert GraphIR.from_dict(json.loads(json.dumps(template.to_dict()))) == template
+
+    outputs, node = run_get_node(expressions.member_expression, value=5)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 4
+    assert len(node.called) == 2
+
+
+@pytest.mark.parametrize('value', [258, -2])
+def test_member_argument_binding(value: int) -> None:
+    """Positional and keyword syntax bind to the same parameter mapping used by the runner."""
+    template = expressions.encode_integer.build()
+    evaluation = template.steps[0]
+    assert isinstance(evaluation, ExprStep)
+    assert isinstance(evaluation.expression, MemberCall)
+    assert evaluation.expression.arguments == {
+        'length': Literal(value=2),
+        'byteorder': Literal(value='little'),
+        'signed': Literal(value=True),
+    }
+    state = GraphRun(GraphIR.from_dict(template.to_dict()), given={'value': value})
+    assert not state.step().starts
+    assert state.passed[evaluation.name]['result'] == value.to_bytes(2, 'little', signed=True)
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    ('declaration', 'expected'), [(expressions.integer_properties, 12), (expressions.integer_from_bytes, 7)]
+)
+def test_lower_and_evaluate_extended_integer_members(declaration: GraphHandle, expected: int) -> None:
+    """Round-trip property reads and class calls, then wire their values into a task."""
+    template = declaration.build()
+    assert GraphIR.from_dict(json.loads(json.dumps(template.to_dict()))) == template
+    outputs, node = run_get_node(declaration, value=orm.Int(5))
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+
+
+def test_integer_ratio_retains_tuple_in_checkpoint() -> None:
+    """A tuple can live in the runner without becoming a stored node."""
+    template = GraphIR.from_dict(expressions.integer_ratio.build().to_dict())
+    state = GraphRun(template, given={'value': -5})
+    assert not state.step().starts
+    payload = CheckpointPayload({'run': state.to_dict()})
+    saved = _checkpoint_pickle.loads_unsafe(_checkpoint_pickle.dumps(payload))['run']
+    restored = GraphRun.from_dict(template, state.given, saved)
+    assert restored.passed == {'expression': {'result': (-5, 1)}}
+
+
+def test_is_integer_follows_python_version() -> None:
+    """Reject is_integer before Python 3.12 instead of inventing an older signature."""
+    if not hasattr(int, 'is_integer'):
+        with pytest.raises(GraphLanguageError, match=r'int\.is_integer.*requires Python 3\.12'):
+            expressions.integer_is_integer.build()
+        return
+    template = GraphIR.from_dict(expressions.integer_is_integer.build().to_dict())
+    state = GraphRun(template, given={'value': 5})
+    assert not state.step().starts
+    assert state.passed['expression']['result'] is True
+
+
+def test_member_reports_value_dependent_failure() -> None:
+    """A value too large for the requested byte length fails in the evaluator."""
+    template = expressions.encode_integer.build()
+    with pytest.raises(GraphRuntimeError, match=r'member `int.to_bytes` failed'):
+        GraphRun(template, given={'value': 65536}).step()
+
+
+@pytest.mark.parametrize(
+    ('declaration', 'message'),
+    [
+        (expressions.unsupported_member, '__int__.*is not supported'),
+        (expressions.invalid_member_arguments, 'invalid arguments for member'),
+        (expressions.invalid_member_argument_type, r'`int.to_bytes` argument `length` requires non-nullable `int`'),
+        (expressions.invalid_property_receiver, 'integer properties in graph expressions require an int receiver'),
+        (expressions.invalid_class_member, 'requires an integer instance'),
+        (
+            expressions.invalid_from_bytes_argument,
+            r'`int.from_bytes` argument `bytes` requires `bytes` or `list\[int\]` or `range`',
+        ),
+    ],
+)
+def test_invalid_member_calls_fail_during_build(declaration: GraphHandle, message: str) -> None:
+    """The compiler only accepts registered members with valid argument bindings."""
+    with pytest.raises(GraphLanguageError, match=message):
+        declaration.build()
+
+
+def test_member_load_rejects_unregistered_name() -> None:
+    """Stored expressions cannot call methods outside the registry."""
+    template = expressions.encode_integer.build().to_dict()
+    template['tasks'][0]['expression']['member'] = '__getattribute__'
+    with pytest.raises(GraphTypeCheckError, match='is not supported'):
+        GraphIR.from_dict(template)
+
+
 def test_property_load_rejects_unregistered_name() -> None:
     """Stored property reads cannot access attributes outside the allowlist."""
     with pytest.raises(GraphTypeCheckError, match='unsupported integer property'):
@@ -120,6 +235,14 @@ def test_property_load_rejects_unregistered_name() -> None:
 def test_expression_has_no_result_attribute() -> None:
     with pytest.raises(GraphLanguageError, match='has no fields to select'):
         expressions.expression_result_attribute.build()
+
+
+def test_member_load_rejects_mistyped_argument() -> None:
+    """Stored expressions must also satisfy the registered argument types."""
+    template = expressions.encode_integer.build().to_dict()
+    template['tasks'][0]['expression']['arguments']['signed'] = {'kind': 'literal', 'value': 1}
+    with pytest.raises(GraphTypeCheckError, match=r'argument `signed` requires non-nullable `bool`'):
+        GraphIR.from_dict(template)
 
 
 def test_evaluation_checks_finite_results() -> None:

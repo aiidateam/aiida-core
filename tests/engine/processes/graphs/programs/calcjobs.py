@@ -11,6 +11,7 @@
 from aiida.calculations.arithmetic.add import ArithmeticAddCalculation
 from aiida.engine.processes.graphs.lowering import graph, task
 from aiida.orm import Code
+from tests.engine.processes.graphs.programs.tasks import add
 
 add_calc = task(ArithmeticAddCalculation)
 
@@ -41,3 +42,12 @@ def add_twice(x: int, y: int, code: Code) -> int | float:
     first = add_calc(x=x, y=y, code=code)
     second = add_calc(x=first.sum, y=y, code=code)
     return second.sum
+
+
+@graph
+def mixed_fanout(x: int, code: Code) -> dict[str, int | float]:
+    """Make two CalcJobs and a function task ready independently."""
+    first = add_calc(x=x, y=1, code=code)
+    second = add_calc(x=x, y=2, code=code)
+    local = add(x=x, y=3)
+    return {'first': first.sum, 'second': second.sum, 'local': local}

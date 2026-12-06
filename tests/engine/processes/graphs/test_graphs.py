@@ -30,7 +30,7 @@ from aiida.engine.launch import run_get_node
 from aiida.engine.processes.graphs.ir import GraphIR
 from aiida.engine.processes.graphs.lowering import GraphHandle
 from aiida.engine.processes.graphs.process import GraphProcess
-from aiida.engine.processes.graphs.run import GraphRun
+from aiida.engine.processes.graphs.run import ConcurrencyConfig, GraphRun
 from aiida.engine.processes.graphs.tasks import FunctionTaskHandle
 from aiida.orm.nodes.data.bool import Bool
 from aiida.orm.nodes.data.dict import Dict
@@ -739,7 +739,9 @@ def test_downstream_task_consumes_zero_iteration_loop_output() -> None:
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_downstream_task_consumes_loop_output() -> None:
     """A task consuming a finished loop's output reads the last iteration's state."""
-    outputs, node = run_get_node(loops.countdown_then_add, value=3, condition=True)
+    outputs, node = run_get_node(
+        loops.countdown_then_add, value=3, condition=True, concurrency_config={'max_processes': 1}
+    )
     assert node.is_finished_ok
     assert outputs['result'].value == 1
 
@@ -999,6 +1001,45 @@ def test_checkpointed_scheduler_does_not_repeat_completed_tasks() -> None:
     state.completed('add', completed.pk)
     restored = GraphRun.from_dict(state.graph, state.given, state.to_dict())
     assert [start.instance for start in restored.step().starts] == ['add_2']
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_concurrency_slots_survive_checkpoint() -> None:
+    from aiida.engine.processes.persistence import CheckpointPayload
+
+    process = GraphProcess(inputs=call_programs.diamond.get_launch_inputs(x=2, concurrency_config={'max_processes': 1}))
+    [first] = process._run_state.step().starts
+    assert first.instance == 'add'
+    _, child = tasks.add.run_get_node(x=2, y=1)
+    assert child.pk is not None
+    process._run_state.started(first.instance, child.pk)
+    checkpoint = CheckpointPayload.from_object(process)
+    process.close()
+
+    restored = checkpoint.decode()
+    try:
+        state = restored._run_state
+        assert state.step().starts == []
+        state.completed(first.instance, child.pk)
+        assert [start.instance for start in state.step().starts] == ['add_2']
+    finally:
+        restored.close()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    ('config', 'match'),
+    [
+        ([], 'must be a mapping'),
+        ({'max_jobs': 2}, 'unknown .*max_jobs'),
+        ({'max_processes': 0}, 'max_processes.*positive integer'),
+        ({'max_calcjobs': True}, 'max_calcjobs.*positive integer'),
+        ({'max_calcjobs': 1.5}, 'max_calcjobs.*positive integer'),
+    ],
+)
+def test_invalid_concurrency_config(config: object, match: str) -> None:
+    with pytest.raises(GraphValidationError, match=match):
+        call_programs.diamond.get_launch_inputs(x=2, concurrency_config=config)
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -1270,9 +1311,32 @@ def test_calcjob_task_runs_straight_line_graph(aiida_code_installed) -> None:
 def test_nested_calcjob_graph_forwards_task_metadata(aiida_code_installed) -> None:
     """Metadata keyed by call site reaches `CalcJob` tasks in nested graphs."""
     code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')
-    outputs, node = run_get_node(calcjobs.add_nested, x=2, y=3, code=code, task_metadata={'add_calc': {'options': {}}})
+    outputs, node = run_get_node(
+        calcjobs.add_nested,
+        x=2,
+        y=3,
+        code=code,
+        task_metadata={'add_calc': {'options': {}}},
+        concurrency_config={'max_processes': 1, 'max_calcjobs': 1},
+    )
     assert node.is_finished_ok
     assert outputs['result'].value == 5
+    (child,) = node.called
+    assert child.inputs.concurrency_config.uuid == node.inputs.concurrency_config.uuid
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    ('process_limit', 'expected'), [(1, ['add_calc']), (2, ['add_calc', 'add']), (None, ['add_calc', 'add'])]
+)
+def test_calcjob_concurrency_leaves_capacity_for_other_tasks(aiida_code_installed, process_limit, expected) -> None:
+    code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')
+    state = GraphRun(
+        calcjobs.mixed_fanout.build(),
+        given={'x': Int(2), 'code': code},
+        concurrency=ConcurrencyConfig(max_processes=process_limit, max_calcjobs=1),
+    )
+    assert [start.instance for start in state.step().starts] == expected
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')

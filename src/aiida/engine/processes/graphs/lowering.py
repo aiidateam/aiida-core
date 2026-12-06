@@ -189,9 +189,10 @@ class GraphHandle(t.Generic[P, R]):
 
         Binds the function signature by name first, so every parameter arrives as a keyword.
         `task_metadata` holds `CalcJob` options for each call site. Standard `metadata` passes through.
+        `concurrency_config` limits the direct children of each graph run.
         """
-        # `task_metadata` carries `CalcJob` options for each call site, not graph inputs.
         task_metadata = inputs.pop('task_metadata', None)
+        concurrency_config = inputs.pop('concurrency_config', None)
         metadata = inputs.pop('metadata', None)
         if isinstance(metadata, Mapping) and any(
             key != 'options' and isinstance(value, Mapping) and 'options' in value for key, value in metadata.items()
@@ -211,7 +212,9 @@ class GraphHandle(t.Generic[P, R]):
             for parameter in inspect.signature(self.function).parameters.values()
         ]
         bound = inspect.Signature(parameters).bind_partial(**inputs)
-        launch_inputs = GraphProcess._launch_inputs(self.build(), dict(bound.arguments), task_metadata=task_metadata)
+        launch_inputs = GraphProcess._launch_inputs(
+            self.build(), dict(bound.arguments), task_metadata=task_metadata, concurrency_config=concurrency_config
+        )
         if metadata is not None:
             launch_inputs['metadata'] = metadata
         return launch_inputs

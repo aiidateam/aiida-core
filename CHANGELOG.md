@@ -9,6 +9,8 @@ See [Data containers](https://aiida-core.readthedocs.io/en/stable/topics/data_co
 
 ### Breaking changes
 
+`concurrency_config` is now a reserved graph launch keyword for child process concurrency limits. Rename any graph function parameter previously named `concurrency_config`.
+
 #### Function-backed tasks have a dedicated node type
 
 New function-backed `@task` runs are recorded as `aiida.orm.TaskNode` instead of `aiida.orm.CalcFunctionNode`.

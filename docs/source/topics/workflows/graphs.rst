@@ -160,6 +160,22 @@ Standard ``metadata`` such as ``label`` applies to the graph process itself.
 Static optional inputs, such as a restart folder, need no declaration.
 Omit the argument or pass ``None`` to leave the input out of the launch, or pass a node to supply it.
 
+Limiting child process concurrency
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Pass ``concurrency_config`` at launch to limit how many direct child processes a graph has outstanding at once:
+
+.. code:: python
+
+    run_get_node(my_graph, concurrency_config={'max_processes': 8, 'max_calcjobs': 2})
+
+``max_processes`` counts all direct children, including child graphs and calculation jobs.
+``max_calcjobs`` counts direct ``CalcJob`` children within that total.
+Each limit is a positive integer; omit it to leave that category unlimited.
+Submitted children occupy slots until they terminate, including while queued, and ready steps wait for slots instead of failing.
+Nested graphs inherit the settings but apply them to their own direct children independently.
+These limits do not cap the total across a workflow tree or across multiple graphs, and they do not limit the rate of database operations.
+
 .. _topics:workflows:graphs:dynamic_namespaces:
 
 Dynamic namespaces

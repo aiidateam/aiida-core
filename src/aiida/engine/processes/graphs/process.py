@@ -21,8 +21,8 @@ from aiida.common.processes import ProcessState
 from aiida.engine.processes.exit_code import ExitCode
 from aiida.engine.processes.graphs.inputs import _at, _prepare_graph_inputs
 from aiida.engine.processes.graphs.ir import Dependency, GraphIR, Source, TaskCall, _input_ports_at
-from aiida.engine.processes.graphs.run import GraphRun, _Start
-from aiida.engine.processes.graphs.tasks import _merge_task_metadata, _needs_metadata
+from aiida.engine.processes.graphs.run import ConcurrencyConfig, GraphRun, _Start
+from aiida.engine.processes.graphs.tasks import _merge_task_metadata, is_calcjob_call
 from aiida.engine.processes.ports import PortNamespace
 from aiida.engine.processes.process import Process
 from aiida.engine.processes.process_spec import GraphProcessSpec, ProcessSpec
@@ -77,6 +77,7 @@ class GraphProcess(Process):
     _GRAPH_INPUTS = 'graph_inputs'
     _TASK_METADATA = 'task_metadata'
     _BINDING_MUTABILITY_INPUT = 'binding_permissions'
+    _CONCURRENCY_CONFIG = 'concurrency_config'
 
     @classmethod
     def define(cls, spec: ProcessSpec) -> None:  # type: ignore[override]
@@ -88,6 +89,7 @@ class GraphProcess(Process):
         # `CalcJob` metadata keyed by call site name, separate from graph inputs.
         spec.input(cls._TASK_METADATA, valid_type=Dict, required=False, is_metadata=False)
         spec.input(cls._BINDING_MUTABILITY_INPUT, valid_type=dict, non_db=True, required=False)
+        spec.input(cls._CONCURRENCY_CONFIG, valid_type=Dict, required=False)
         spec.outputs.dynamic = True
         spec.exit_code(400, 'ERROR_TASK_FAILED', message='The step `{task}` did not finish successfully.')
 
@@ -105,20 +107,40 @@ class GraphProcess(Process):
         self._parsed_inputs = AttributesFrozendict(
             {**self.inputs, self._GRAPH_INPUTS: graph.build_input_namespace().prepare(stored).runtime}
         )
-        self._run = GraphRun.start(graph, stored, inherited_mutability=self.inputs.get(self._BINDING_MUTABILITY_INPUT))
+        self._run = GraphRun.start(
+            graph,
+            stored,
+            inherited_mutability=self.inputs.get(self._BINDING_MUTABILITY_INPUT),
+            concurrency=self._concurrency_config(),
+        )
         return super()._create_and_setup_db_record()
 
     @classmethod
     def _launch_inputs(
-        cls, body: GraphIR, inputs: dict[str, t.Any], task_metadata: Mapping[str, Mapping[str, t.Any]] | None = None
+        cls,
+        body: GraphIR,
+        inputs: dict[str, t.Any],
+        *,
+        task_metadata: Mapping[str, Mapping[str, t.Any]] | None = None,
+        concurrency_config: object = None,
     ) -> dict[str, t.Any]:
-        """Fill graph arguments and stash `CalcJob` metadata by call site."""
+        """Prepare graph arguments and independent launch settings."""
         prepared = _prepare_graph_inputs(body.build_input_namespace(), inputs, body.identifier)
-        return {
+        launch_inputs = {
             cls._GRAPH: Dict(dict=body.to_dict()),
             cls._GRAPH_INPUTS: prepared,
             **({cls._TASK_METADATA: Dict(dict=dict(task_metadata))} if task_metadata else {}),
         }
+        if concurrency_config is not None:
+            ConcurrencyConfig.from_mapping(concurrency_config)
+            assert isinstance(concurrency_config, Mapping)
+            launch_inputs[cls._CONCURRENCY_CONFIG] = Dict(dict=dict(concurrency_config))
+        return launch_inputs
+
+    def _concurrency_config(self) -> ConcurrencyConfig:
+        """Read the graph's launch limits, independently of its checkpointed progress."""
+        stored = self.inputs.get(self._CONCURRENCY_CONFIG)
+        return ConcurrencyConfig.from_mapping(stored.get_dict()) if stored is not None else ConcurrencyConfig()
 
     @property
     @override
@@ -161,6 +183,7 @@ class GraphProcess(Process):
             given=_serialize_graph_inputs(graph, dict(self._input_sources[self._GRAPH_INPUTS])),
             data=saved_state['run'],
             inherited_mutability=self.inputs.get(self._BINDING_MUTABILITY_INPUT),
+            concurrency=self._concurrency_config(),
         )
         self._parsed_inputs = AttributesFrozendict(
             {
@@ -195,12 +218,14 @@ class GraphProcess(Process):
             process_class = GraphProcess
             inputs = self._launch_inputs(start.body, start.inputs, task_metadata=self._stored_task_metadata() or None)
             inputs[self._GRAPH] = self._stored_body(start.body, inputs[self._GRAPH])
+            if self._CONCURRENCY_CONFIG in self.inputs:
+                inputs[self._CONCURRENCY_CONFIG] = self.inputs[self._CONCURRENCY_CONFIG]
         elif isinstance(start.step, TaskCall):
             process_class, inputs = start.step.spec.process_class, start.inputs
         else:
             msg = f'unsupported step `{start.step.name}`.'
             raise GraphTypeCheckError(msg)
-        if _needs_metadata(start.step):
+        if is_calcjob_call(start.step):
             stored = self._stored_task_metadata()
             inputs = _merge_task_metadata(start.step, stored, inputs)
         metadata = {**inputs.get('metadata', {}), 'call_link_label': start.instance}

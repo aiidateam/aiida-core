@@ -187,6 +187,10 @@ A task fixes the names and node types inside such namespaces with ``inputs`` and
 Declarations only add names inside dynamic namespaces; names the class already declares are rejected.
 A task that finishes without one of its declared outputs counts as failed.
 
+To pass a ``CalcJob`` monitor from a graph, declare its name and type when wrapping the calculation, for example ``task(MyCalcJob, inputs={'monitors': {'stuck': orm.Dict}})``.
+Then pass the monitor configuration node with ``monitors={'stuck': monitor_config}`` at the call site.
+The monitor configuration can come from a graph input, but the monitor name must be declared in advance.
+
 .. _topics:workflows:graphs:structured_inputs:
 
 Structured inputs
@@ -590,7 +594,6 @@ These are gaps in the current implementation, expected to be closed with further
 * **Coarse error handling:** an undeclared task failure fails the graph, see `Failures and restarts`_. Declared failures branch and retry in the graph, see :ref:`topics:workflows:graphs:retries`; reusable error handlers and partial reruns are not yet available.
 * **Stored provenance only:** graphs and their tasks always store their nodes; unstored runs and unstored intermediate nodes are not supported.
 * **No dry runs:** graph metadata rejects ``dry_run``.
-* **No monitors yet:** ``CalcJob`` monitor mappings cannot be wired yet, since dictionary syntax only fills fixed namespaces.
 * **Local function tasks:** a function task runs in the interpreter that runs the graph, on a daemon worker when submitted. Running it on a remote computer is not yet supported.
 * **Serial loops:** a ``while`` runs one iteration at a time. Running a task over each item of a collection in parallel requires container data types, which are in development.
 * **No per-iteration outputs:** a graph output holds one node, so a loop cannot return one result per iteration, such as the trajectory of each relaxation step. A task can copy the values into one list node, without links to the original nodes. Container data types, in development, will hold the original nodes in one output.

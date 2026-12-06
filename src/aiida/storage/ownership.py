@@ -20,7 +20,7 @@ acyclicity guarantee must serialize conflicting writes.
 from __future__ import annotations
 
 import typing as t
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from uuid import UUID
@@ -92,6 +92,7 @@ CONTAINER_NODE_TYPES: frozenset[str] = frozenset(
 LIST_NODE_TYPE: str = 'data.core.data_list.DataList.'
 #: Exact ``node_type`` of the keyed container.
 DICT_NODE_TYPE: str = 'data.core.data_dict.DataDict.'
+_TASK_NODE_TYPE = 'process.calculation.task.TaskNode.'
 #: Mapping of container ``node_type`` to its membership kind (``'list'``/``'dict'``).
 CONTAINER_KINDS: dict[str, str] = {LIST_NODE_TYPE: 'list', DICT_NODE_TYPE: 'dict'}
 
@@ -532,12 +533,13 @@ def validate_provenance_link_type(value: object) -> None:
 def validate_link_rows(session, node_model, rows: list[dict]) -> None:
     """Reject non-provenance links and disallowed links involving owned nodes.
 
-    Input links may originate at an owned member. Only creation and return links
-    with reserved member labels may target one.
+    Input links may originate at an owned member. Member creation and return links
+    may target one, as may a named task return.
 
     :raises IntegrityError: on any violation.
     """
     endpoints: set[int] = set()
+    return_sources: dict[int, set[int]] = {}
     input_types = {kind.value for kind in INPUT_LINK_TYPES}
     for row in rows:
         link_type = row.get('type')
@@ -545,10 +547,16 @@ def validate_link_rows(session, node_model, rows: list[dict]) -> None:
         member_link = row.get('label', '').startswith(CONTAINER_MEMBER_LINK_PREFIX)
         if link_type not in input_types:
             endpoints.add(row['input_id'])
-        if not (member_link and link_type in (LinkType.CREATE.value, LinkType.RETURN.value)):
+        if member_link and link_type in (LinkType.CREATE.value, LinkType.RETURN.value):
+            continue
+        if link_type == LinkType.RETURN.value:
+            return_sources.setdefault(row['output_id'], set()).add(row['input_id'])
+        else:
             endpoints.add(row['output_id'])
     for endpoint_id in endpoints:
         assert_no_provenance_link_to_owned(session, node_model, endpoint_id=endpoint_id)
+    for endpoint_id, sources in return_sources.items():
+        assert_no_provenance_link_to_owned(session, node_model, endpoint_id=endpoint_id, task_return_sources=sources)
 
 
 class OwnershipWriteModels(t.NamedTuple):
@@ -740,8 +748,11 @@ def _members_to_merge(session, node_model, membership_model, link_model, owner, 
             elif link_type in input_types and target_id not in owned:
                 member_id = source_id
             member_uuid = member_uuids.get(member_id)
-            if member_uuid is not None and label == _member_link_label(owner.uuid, member_uuid):
-                continue
+            if member_uuid is not None:
+                if label == _member_link_label(owner.uuid, member_uuid):
+                    continue
+                if link_type == LinkType.RETURN.value and _is_task_node(session, node_model, source_id):
+                    continue
             msg = 'Cannot adopt a node with existing provenance links as a container member.'
             raise IntegrityError(msg)
     return pending
@@ -914,18 +925,34 @@ def _store_container_member_links(
         backend.bulk_insert(EntityTypes.LINK, rows)
 
 
-def assert_no_provenance_link_to_owned(session, node_model, *, endpoint_id: int, role: str = 'endpoint') -> None:
+def _is_task_node(session: Session, node_model: t.Any, node_id: int) -> bool:
+    """Identify a task without loading its ORM class."""
+    return session.query(node_model.node_type).filter(node_model.id == node_id).scalar() == _TASK_NODE_TYPE
+
+
+def assert_no_provenance_link_to_owned(
+    session,
+    node_model,
+    *,
+    endpoint_id: int,
+    role: str = 'endpoint',
+    task_return_sources: Collection[int] = (),
+) -> None:
     """Reject an owned node at a link endpoint where ownership is not allowed.
 
     :param session: the active SQLAlchemy session.
     :param endpoint_id: pk of the link endpoint to check.
     :param role: label used in the error message (``'source'``/``'target'``).
-    :raises IntegrityError: if the endpoint node is owned.
+    :param task_return_sources: source IDs of RETURN links targeting the endpoint, to be checked for task type.
+    :raises IntegrityError: if the endpoint is owned and the link is not allowed.
     """
     row = session.query(node_model).filter(node_model.id == endpoint_id).one_or_none()
-    if row is not None and getattr(row, 'owner_id') is not None:
-        msg = (
-            f'Rejected provenance link to owned {role} node {endpoint_id} '
-            f'(owned by {getattr(row, "owner_id")}). Use container member provenance links instead.'
-        )
-        raise IntegrityError(msg)
+    if row is None or row.owner_id is None:
+        return
+    if task_return_sources and all(_is_task_node(session, node_model, source) for source in task_return_sources):
+        return
+    msg = (
+        f'Rejected provenance link to owned {role} node {endpoint_id} '
+        f'(owned by {row.owner_id}). Use container member provenance links instead.'
+    )
+    raise IntegrityError(msg)

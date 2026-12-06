@@ -374,11 +374,13 @@ def test_task_return_links_are_not_cached() -> None:
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_task_can_publish_an_explicitly_edited_copy() -> None:
     original = orm.List([1])
-    outputs, graph = run_get_node(tasks.append_to_returned_list, values=original)
+    container = orm.DataList([original]).store()
+    outputs, graph = run_get_node(tasks.append_to_returned_list, values=container)
     calls = graph.base.links.get_outgoing(link_type=LinkType.CALL).nested()
-    passthrough, editor = calls['return_list'], calls['append_to_copy']
+    passthrough, editor = calls['return_first_list'], calls['append_to_copy']
 
-    assert passthrough.inputs.values.uuid == passthrough.outputs.result.uuid == original.uuid
+    assert passthrough.inputs.values.uuid == container.uuid
+    assert passthrough.outputs.result.uuid == original.uuid
     link = passthrough.base.links.get_outgoing(link_type=LinkType.RETURN).one()
     assert (link.link_label, link.node.uuid) == ('result', original.uuid)
     assert passthrough.base.links.get_outgoing(link_type=LinkType.CREATE).all() == []
@@ -1015,10 +1017,12 @@ def test_run_state_versions_its_checkpoints() -> None:
 
 def test_task_node_archive_round_trip(aiida_profile_clean, tmp_path) -> None:
     """Task nodes retain their type and both kinds of output links in an archive."""
+    from aiida.orm.nodes.data.container import is_owned
     from aiida.tools.archive import create_archive, import_archive
 
     result, node = run_get_node(tasks.add, x=2, y=3)
-    returned, passthrough = run_get_node(tasks.return_list, values=orm.List([1]))
+    container = orm.DataList([orm.List([1])]).store()
+    returned, passthrough = run_get_node(tasks.return_first_list, values=container)
     assert {task.uuid for task in orm.QueryBuilder().append(orm.TaskNode).all(flat=True)} == {
         node.uuid,
         passthrough.uuid,
@@ -1039,7 +1043,8 @@ def test_task_node_archive_round_trip(aiida_profile_clean, tmp_path) -> None:
 
     restored = orm.load_node(passthrough_uuid)
     assert isinstance(restored, orm.TaskNode)
-    assert restored.outputs.result.uuid == restored.inputs.values.uuid == returned_uuid
+    assert restored.outputs.result.uuid == restored.inputs.values[0].uuid == returned_uuid
+    assert is_owned(restored.outputs.result)
     assert restored.base.links.get_outgoing(link_type=LinkType.RETURN).one().node.uuid == returned_uuid
 
 

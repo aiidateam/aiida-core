@@ -42,7 +42,7 @@ For workflows that pass data from step to step, graphs have these advantages ove
 Graph language
 --------------
 
-AiiDA reads the source of a ``@graph`` function and builds an intermediate representation from it: a JSON-serializable graph of tasks, their typed ports, and the dependencies between them.
+AiiDA reads the source of a ``@graph`` function and builds an intermediate representation from it: a JSON-serializable graph of process calls, expressions, and the dependencies between them.
 The engine executes this intermediate representation.
 
 .. important::
@@ -55,19 +55,30 @@ The graph body supports:
 * ``name = task(...)`` assignments, with keyword or positional arguments; positional arguments follow the declared input order. Calling another graph works the same way.
 * Graph inputs and names bound on an earlier line, such as ``product`` in ``add(x=product, y=z)``, as arguments.
 * Literal numbers, strings, booleans, and ``None`` as arguments, such as ``y=1``.
+* Inline expressions in arguments and conditions; see :ref:`reference:graph_python` for supported operators, builtins, methods, and operand types.
 * ``if``, with or without ``elif`` and ``else``, and ``while``, see :ref:`topics:workflows:graphs:control_flow`.
 * One final ``return`` of a name, a field, or a call, or of a ``dict`` of those, possibly nested, with literal string keys.
 * ``.key`` or ``['key']`` to select an output of a multi-output call or a field of a namespace input; ``.result`` on a single-output call is optional.
 * ``a, b = task(...)`` to bind every output of a multi-output call, in declaration order, outside branches; loop bodies rebind unpacked names the same way.
 * Calls through an imported module, such as ``my_module.add(...)``.
-* ``dict`` literals with string keys as arguments: for namespace ports, such as ``nodes={'text': text}``, and for ``dict`` ports when every value is a literal.
+* Dictionary displays with string keys as arguments.
+  Namespace ports require literal keys, such as ``nodes={'text': text}``, while ``dict``-valued ports can take computed entries.
 * ``**bundle`` to spread a namespace-typed name across the ports of a call, see :ref:`topics:workflows:graphs:spreading`.
 * A docstring as the first statement.
 
-Every call is assigned to a name, including calls to tasks without outputs; only ``return`` and the test of an ``if`` or ``while`` take a call directly.
+A call with a result can be used in an assignment, a return, an arithmetic expression, or as an argument to another declared call.
+A call without a result must still be assigned to a name.
 Each name is bound once; only ``if`` arms and ``while`` bodies rebind names bound before them.
-Any other construct raises a ``GraphLanguageError`` naming its source line when the intermediate representation is built.
-For example, an inline comparison in an ``if`` condition:
+
+For example, ``return add(x=1 + add(x=x, y=2) * 3, y=0)`` schedules two task calls and evaluates the arithmetic expression between them.
+The graph runner evaluates the expression without launching a child process or creating a data node.
+An earlier eager Python expression in the same statement must succeed before a later nested task can start, even if the task does not use its result.
+Independent task calls can still run concurrently.
+A Python value produced by an expression can feed a task, but it cannot be returned as a graph output: the graph can only return existing nodes.
+See :ref:`reference:graph_python` for the supported Python expressions and their operand types.
+Unsupported syntax raises a ``GraphLanguageError`` naming its source line when the intermediate representation is built.
+
+A graph can also use a comparison directly as the condition of an ``if``:
 
 .. code:: python
 
@@ -79,36 +90,8 @@ For example, an inline comparison in an ``if`` condition:
             chosen = add(x=x, y=2)
         return chosen
 
-fails with:
-
-.. code:: text
-
-    GraphLanguageError my_module.py:3:8: my_module:choose_by_sign: operators compute a new value, which only a task can create and record; put this check in a task and use its result instead
-        if x > 0:
-           ^
-
-Computations such as ``x > 0`` belong in tasks for three reasons:
-
-* **Provenance:** every data node in AiiDA is created by a calculation that records its inputs (see :ref:`topics:provenance:concepts`). The ``Bool`` result of ``x > 0`` computed inline would have no creator.
-* **Explicit tasks:** every calculation in the provenance graph is a call written in the graph body. Compiling ``x > 0`` into an implicit task would record a calculation absent from the source.
-* **Non-blocking execution:** tasks run as separate processes, on daemon workers when submitted. Inline code would run inside the graph process and could block it, and AiiDA cannot tell in advance how expensive an expression is.
-
-Instead, a task returning the check creates the node, and the ``if`` branches on it:
-
-.. code:: python
-
-    @task
-    def is_positive(x: int) -> bool:
-        return x > 0
-
-    @graph
-    def choose_by_sign(x: int) -> int:
-        positive = is_positive(x=x)
-        if positive:
-            chosen = add(x=x, y=1)
-        else:
-            chosen = add(x=x, y=2)
-        return chosen
+The runner evaluates ``x > 0`` to a Python boolean without launching a task for the comparison.
+Only the selected branch runs its ``add`` task, and the graph returns that task's output node.
 
 Launching
 ---------
@@ -158,7 +141,7 @@ The ``task`` decorator accepts three kinds of objects:
 * **CalcJob**, ``add_calc = task(MyCalcJob)``: places a ``CalcJob`` subclass in the graph.
 * **WorkChain**, ``add_chain = task(MyWorkChain)``: places a ``WorkChain`` subclass in the graph.
 
-Each call site uses a task in the graph, with its own input wiring and a fixed set of outputs.
+Each call site places a task step in the graph with its own input bindings and a fixed set of outputs.
 When the call site executes, it runs the task as a child process of the graph.
 A work chain keeps its own outline and child processes, so it appears in the provenance as a workflow nested under the graph.
 Task and graph names become link labels in the provenance graph, so they must consist of alphanumerics and underscores and must not start or end with an underscore.
@@ -191,9 +174,8 @@ Every ``CalcJob`` call site needs an entry. A missing entry fails the launch wit
 Nested graphs receive the same ``task_metadata``, keyed by their inner call site names, so give call sites with different options distinct names.
 Standard ``metadata`` such as ``label`` applies to the graph process itself.
 
-Static optional inputs, such as a restart folder, need no declaration: wire `None`
-and the input stays out of the launch; wire a node and it arrives. Unwired
-optional inputs were already left out; `None` now means the same.
+Static optional inputs, such as a restart folder, need no declaration.
+Omit the argument or pass ``None`` to leave the input out of the launch, or pass a node to supply it.
 
 .. _topics:workflows:graphs:dynamic_namespaces:
 
@@ -257,7 +239,10 @@ The launch value can be a mapping or a model instance.
 Tasks receive the namespace as an attribute-accessible mapping, so methods defined on the model are unavailable inside the task.
 Graphs pass whole namespaces or single fields on to tasks, either by naming the whole output or by spreading it with ``**``; the original input nodes are kept.
 Missing required inputs are reported together in one ``MissingRequiredInputsError``.
-Default factories run once, when the intermediate representation is built, and must return JSON values; each launch receives its own copy.
+Graph input default factories run once when the graph is built.
+Function task input default factories run once when the task's process specification is built.
+Both take no arguments and must return finite JSON-compatible values.
+Each launch receives its own copy of the default.
 
 .. _topics:workflows:graphs:spreading:
 
@@ -612,22 +597,13 @@ The ``payload`` of each task holds its pickled copy, see :ref:`topics:workflows:
     .. code:: json
 
         {
-          "identifier": "my_module:multiply_add",
           "tasks": [
-            {
-              "name": "multiply",
-              "kind": "process",
-              "spec": {"identifier": "multiply", "executor": {"module": "my_module", "name": "multiply", "payload": "..."}}
-            },
-            {
-              "name": "add",
-              "kind": "process",
-              "spec": {"identifier": "add", "executor": {"module": "my_module", "name": "add", "payload": "..."}}
-            }
+            {"id": 0, "name": "multiply", "kind": "process"},
+            {"id": 1, "name": "add", "kind": "process"}
           ],
-          "dependencies": [{"source": "multiply", "target": "add", "source_port": "result", "target_port": "x"}],
-          "inputs": {"x": [["multiply", "x"]], "y": [["multiply", "y"]], "z": [["add", "y"]]},
-          "outputs": {"result": {"task": "add", "port": "result"}}
+          "dependencies": [{"source": 0, "target": 1, "source_port": "result", "target_port": "x"}],
+          "inputs": {"x": [[0, "x"]], "y": [[0, "y"]], "z": [[1, "y"]]},
+          "outputs": {"result": {"task": 1, "port": "result"}}
         }
 
 :py:func:`~aiida.engine.processes.graphs.viz.to_mermaid` returns Mermaid flowchart source, which any Mermaid renderer draws, such as `mermaid.live <https://mermaid.live>`_.
@@ -638,16 +614,16 @@ The ``payload`` of each task holds its pickled copy, see :ref:`topics:workflows:
 
         flowchart TD
             in__x{{x}}
-            in__x -->|x| multiply
             in__y{{y}}
-            in__y -->|y| multiply
             in__z{{z}}
-            in__z -->|y| add
-            multiply["multiply"]
-            add["add"]
-            multiply -->|result -> x| add
+            in__x -->|x| step_0
+            in__y -->|y| step_0
+            in__z -->|y| step_1
+            step_0["multiply"]
+            step_1["add"]
+            step_0 -->|result -> x| step_1
             out__result[/result/]
-            add -->|result| out__result
+            step_1 -->|result| out__result
 
 Failures and restarts
 ---------------------

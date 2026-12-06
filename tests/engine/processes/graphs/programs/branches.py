@@ -490,3 +490,21 @@ def nested_overwrite_missing_inner_else(value: int, flag: bool, flip: bool) -> i
         if flip:
             total = add(x=value, y=2)
     return total
+
+
+@graph
+def optional_second(flag: bool, value: int) -> int:
+    if flag:
+        chosen = add(x=value, y=0)
+    else:
+        chosen = task_module.maybe_add(x=value, flag=False)
+    return add(x=chosen + 1, y=0)
+
+
+@graph
+def optional_first(flag: bool, value: int) -> int:
+    if flag:
+        chosen = task_module.maybe_add(x=value, flag=False)
+    else:
+        chosen = add(x=value, y=0)
+    return add(x=chosen + 1, y=0)

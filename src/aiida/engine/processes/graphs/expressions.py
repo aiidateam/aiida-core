@@ -251,6 +251,8 @@ class MemberCall:
         result_type = _member_spec(self.receiver_type, self.member).result_type
         if isinstance(result_type, type):
             return LeafType(types=(result_type,))
+        if isinstance(result_type, LeafType):
+            return result_type
         if receiver is None:
             msg = f'member `{self.receiver_type.value}.{self.member}` requires a receiver.'
             raise GraphTypeCheckError(msg)
@@ -296,8 +298,8 @@ ValueExpr: t.TypeAlias = (
 @dataclass(frozen=True, kw_only=True)
 class _MemberSpec:
     implementation: Callable[..., object]
-    result_type: type | Callable[[ValueType], LeafType]
-    parameter_types: Mapping[str, type] = field(default_factory=dict)
+    result_type: type | LeafType | Callable[[ValueType], LeafType]
+    parameter_types: Mapping[str, type | LeafType] = field(default_factory=dict)
     on_type: bool = False
     aliases_receiver: bool = False
     explicit_signature: inspect.Signature | None = None
@@ -326,6 +328,7 @@ _NATIVE_TYPES = {
 }
 _NODE_TYPES = {int: Int, float: Float, str: Str, bool: Bool}
 _SCALAR_TYPES: dict[type, type] = {node: native for native, node in _NODE_TYPES.items()}
+_MEMBER_NATIVE_TYPES: dict[type, type] = {**_SCALAR_TYPES, Dict: dict}
 _T = t.TypeVar('_T')
 
 
@@ -385,17 +388,42 @@ def check_member_argument_types(
     """Check bound argument types against the member's declared parameter types."""
     spec = _member_spec(receiver_type, member)
     for name, value_type in arguments.items():
-        expected = spec.parameter_types[name]
-        if (
-            not isinstance(value_type, LeafType)
-            or not value_type.types
-            or any(kind not in (expected, _NODE_TYPES.get(expected, expected)) for kind in value_type.types)
-        ):
-            msg = (
-                f'member `{receiver_type.value}.{member}` argument `{name}` '
-                f'requires non-nullable `{expected.__name__}`.'
-            )
+        parameter = spec.parameter_types[name]
+        if not _accepts_member_type(value_type, _member_parameter_type(parameter)):
+            if isinstance(parameter, type):
+                requirement = f'non-nullable `{parameter.__name__}`'
+            else:
+                requirement = _describe_member_type(parameter)
+            msg = f'member `{receiver_type.value}.{member}` argument `{name}` requires {requirement}.'
             raise GraphTypeCheckError(msg)
+
+
+def _member_parameter_type(parameter: type | LeafType) -> LeafType:
+    return LeafType(types=(parameter,)) if isinstance(parameter, type) else parameter
+
+
+def _accepts_member_type(value: ValueType, expected: LeafType) -> bool:
+    if not isinstance(value, LeafType) or not value.types or not expected.types:
+        return False
+    for kind in value.types:
+        native = _MEMBER_NATIVE_TYPES.get(kind, kind)
+        if native not in expected.types:
+            return False
+        if native in (list, tuple) and isinstance(expected.element, LeafType):
+            if value.element is None or not _accepts_member_type(value.element, expected.element):
+                return False
+    return True
+
+
+def _describe_member_type(expected: LeafType) -> str:
+    names = []
+    for kind in expected.types or ():
+        name = 'None' if kind is type(None) else kind.__name__
+        if kind in (list, tuple) and isinstance(expected.element, LeafType):
+            element = _describe_member_type(expected.element).replace('`', '')
+            name = f'{name}[{element}]' if kind is list else f'{name}[{element}, ...]'
+        names.append(f'`{name}`')
+    return ' or '.join(names)
 
 
 def _check_stored_member_arguments(expression: MemberCall) -> None:
@@ -411,15 +439,20 @@ def _check_stored_member_arguments(expression: MemberCall) -> None:
         parameters = parameters[1:]
     positional: list[ValueExpr] = []
     keyword: dict[str, ValueExpr] = {}
+    skipped_positional = False
     for parameter in parameters:
-        if parameter.name in expression.arguments:
-            if parameter.kind is inspect.Parameter.POSITIONAL_ONLY:
-                positional.append(expression.arguments[parameter.name])
-            elif parameter.kind is inspect.Parameter.VAR_POSITIONAL:
-                msg = f'invalid arguments for member `{expression.member}`: unexpected arguments.'
+        if parameter.name not in expression.arguments:
+            skipped_positional |= parameter.kind is inspect.Parameter.POSITIONAL_ONLY
+        elif parameter.kind is inspect.Parameter.POSITIONAL_ONLY:
+            if skipped_positional:
+                msg = f'invalid arguments for member `{expression.member}`: missing positional argument.'
                 raise GraphTypeCheckError(msg)
-            else:
-                keyword[parameter.name] = expression.arguments[parameter.name]
+            positional.append(expression.arguments[parameter.name])
+        elif parameter.kind is inspect.Parameter.VAR_POSITIONAL:
+            msg = f'invalid arguments for member `{expression.member}`: unexpected arguments.'
+            raise GraphTypeCheckError(msg)
+        else:
+            keyword[parameter.name] = expression.arguments[parameter.name]
     expected = {parameter.name for parameter in parameters}
     if set(expression.arguments) - expected:
         msg = f'invalid arguments for member `{expression.member}`: unexpected arguments.'
@@ -972,7 +1005,9 @@ def evaluate_expression(expression: ValueExpr, scope: Mapping[str, object]) -> o
             if not spec.on_type:
                 prefix = (receiver,)
         arguments = {
-            name: _member_value(evaluate_expression(value, scope), spec.parameter_types[name])
+            name: _member_argument(
+                evaluate_expression(value, scope), _member_parameter_type(spec.parameter_types[name])
+            )
             for name, value in expression.arguments.items()
         }
         parameters = list(spec.signature.parameters.values())
@@ -989,7 +1024,7 @@ def evaluate_expression(expression: ValueExpr, scope: Mapping[str, object]) -> o
                 keyword[parameter.name] = arguments[parameter.name]
         try:
             return spec.implementation(*prefix, *positional, **keyword)
-        except (OverflowError, ValueError) as exception:
+        except (OverflowError, TypeError, ValueError) as exception:
             msg = f'member `{expression.receiver_type.value}.{expression.member}` failed: {exception}'
             raise GraphRuntimeError(msg) from exception
     if isinstance(expression, Comprehension):
@@ -1045,6 +1080,26 @@ def _strict_bool_value(value: object) -> bool:
         return value
     msg = 'boolean operations require bool values.'
     raise GraphRuntimeError(msg)
+
+
+def _member_argument(value: object, expected: LeafType) -> object:
+    actual = type(value)
+    native = _MEMBER_NATIVE_TYPES.get(actual, actual)
+    if native not in (expected.types or ()):
+        msg = f'member call expected {_describe_member_type(expected)}, got `{actual.__name__}`.'
+        raise GraphRuntimeError(msg)
+    if native is dict:
+        mapping = _member_value(value, dict)
+        if not isinstance(mapping, dict) or any(type(key) is not str for key in mapping):
+            msg = 'member calls require dictionaries with plain string keys.'
+            raise GraphRuntimeError(msg)
+        return mapping
+    if isinstance(expected.element, LeafType):
+        if type(value) is list:
+            return [_member_argument(item, expected.element) for item in value]
+        if type(value) is tuple:
+            return tuple(_member_argument(item, expected.element) for item in value)
+    return _member_value(value, native)
 
 
 def _member_value(value: object, expected: type) -> object:

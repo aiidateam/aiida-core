@@ -3,10 +3,20 @@ version: 2
 build:
   apt_packages:
   - graphviz
+  - libasound2t64
+  - libcups2t64
+  - libgbm1
+  - libgtk-3-0t64
+  - libnss3
+  - libxss1
   - tree
   os: ubuntu-24.04
   tools:
     python: '3.12'
+    nodejs: '22'
+  jobs:
+    post_install:
+    - npm install --global @mermaid-js/mermaid-cli@11.9.0
 
 python:
   install:

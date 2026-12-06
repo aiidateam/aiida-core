@@ -99,6 +99,7 @@ extensions = [
     'sphinx_design',
     'sphinx_copybutton',
     'sphinxext.rediraffe',
+    'sphinxcontrib.mermaid',
     'notfound.extension',
     'polish_download_notebooks',
 ]
@@ -112,6 +113,11 @@ intersphinx_mapping = {
     'python': ('https://docs.python.org/3', None),
     'sqlalchemy': ('https://docs.sqlalchemy.org/en/14/', None),
 }
+
+mermaid_output_format = 'svg'
+if os.environ.get('READTHEDOCS') or os.environ.get('GITHUB_ACTIONS'):
+    # Chromium cannot use its sandbox in the hosted documentation builds.
+    mermaid_params = ['--puppeteerConfigFile', str(Path(__file__).resolve().parents[1] / 'mermaid-puppeteer.json')]
 
 todo_include_todos = False
 ipython_mplbackend = ''

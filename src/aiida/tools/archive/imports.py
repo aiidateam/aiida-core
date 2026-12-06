@@ -941,7 +941,7 @@ def _import_links(
         LinkType.CREATE: (calculation_node_types, data_node_types),
         LinkType.INPUT_CALC: (data_node_types, calculation_node_types),
         LinkType.INPUT_WORK: (data_node_types, workflow_node_types),
-        LinkType.RETURN: (workflow_node_types, data_node_types),
+        LinkType.RETURN: ((workflow_node_types, orm.TaskNode.class_node_type), data_node_types),
     }
     link_type_uniqueness = {
         LinkType.INPUT: ('out_id_label',),

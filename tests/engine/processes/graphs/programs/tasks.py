@@ -13,7 +13,9 @@ import typing as t
 from aiida.engine import calcfunction
 from aiida.engine.processes.graphs.lowering import graph, task
 from aiida.engine.processes.port_model import PortModel
+from aiida.orm import load_node
 from aiida.orm.nodes.data.int import Int
+from aiida.orm.nodes.data.list import List
 from tests.engine.processes.graphs.programs.port_models import Configuration, FlatSettings, PointSettings
 
 
@@ -108,6 +110,39 @@ def read_orm_node(value: Int) -> int:
     """Unwrap an `Int` node to its value."""
     assert isinstance(value, Int)
     return value.value
+
+
+@task
+def return_list(values: List) -> List:
+    return values
+
+
+@task
+def load_list(uuid: str) -> List:
+    node = load_node(uuid)
+    assert isinstance(node, List)
+    return node
+
+
+@task
+def store_list() -> List:
+    """Store a new list before handing it to the engine."""
+    return List([1]).store()
+
+
+@task
+def append_to_copy(values: List, value: int) -> List:
+    """Append to a copy of a stored list."""
+    assert values.is_stored
+    result = values.clone()
+    result.append(value)
+    return result
+
+
+@graph
+def append_to_returned_list(values: List) -> List:
+    returned = return_list(values=values)
+    return append_to_copy(values=returned, value=2)
 
 
 @task

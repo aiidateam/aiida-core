@@ -40,8 +40,10 @@ class NodeLinksManager:
         if not isinstance(node, Node):
             raise TypeError('node must be a valid AiiDA Node')
         self._node = node
-        if not isinstance(link_type, LinkType):
-            raise TypeError('link_type must be a valid LinkType')
+        types = link_type if isinstance(link_type, tuple) else (link_type,)
+        if not types or not all(isinstance(kind, LinkType) for kind in types):
+            msg = 'link_type must be a LinkType or a non-empty tuple of LinkTypes'
+            raise TypeError(msg)
         self._link_type = link_type
         self._incoming = incoming
 
@@ -176,7 +178,9 @@ class NodeLinksManager:
     def __str__(self):
         """Return a string representation of the manager"""
         prefix = 'incoming' if self._incoming else 'outgoing'
-        return f'Manager for {prefix} {self._link_type.value.upper()} links for node pk={self._node.pk}'
+        types = self._link_type if isinstance(self._link_type, tuple) else (self._link_type,)
+        labels = ', '.join(kind.name for kind in types)
+        return f'Manager for {prefix} {labels} links for node pk={self._node.pk}'
 
     def __repr__(self):
         return f'<{self.__class__.__name__}: {self!s}>'

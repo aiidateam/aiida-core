@@ -179,14 +179,15 @@ def test_dataclass():
     assert deserialized == obj
 
 
-def test_serialize_node_links_manager():
-    """Test you can serialize and deserialize a NodeLinksManager"""
+@pytest.mark.parametrize('link_type', [LinkType.CREATE, (LinkType.CREATE, LinkType.RETURN)])
+def test_serialize_node_links_manager(link_type: LinkType | tuple[LinkType, ...]) -> None:
+    """Round-trip managers for either a single link type or mixed task outputs."""
     from aiida.orm.utils.managers import NodeLinksManager
 
     node = orm.Data().store()
-    node_links_manager = NodeLinksManager(node=node, link_type=LinkType.CREATE, incoming=False)
+    node_links_manager = NodeLinksManager(node=node, link_type=link_type, incoming=False)
     deserialized = serialize.deserialize_unsafe(serialize.serialize(node_links_manager))
     assert isinstance(deserialized, NodeLinksManager)
     assert deserialized._node.uuid == node.uuid
-    assert deserialized._link_type == LinkType.CREATE
+    assert deserialized._link_type == link_type
     assert deserialized._incoming is False

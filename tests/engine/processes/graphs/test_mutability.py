@@ -43,12 +43,14 @@ def test_namespace_leaf_contract_with_scalar() -> None:
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_readonly_task_enforces_stored_node_rules() -> None:
-    """Read-only inputs are stored, and cannot be used as fresh outputs."""
+    """Read-only inputs stay immutable but can be returned without creating a node."""
     original = orm.StructureData(cell=programs.UNIT_CELL)
     with pytest.raises(ModificationNotAllowed):
         programs.readonly_setter.run_get_node(structure=original)
-    with pytest.raises(ValueError, match=r'cycle|stored'):
-        programs.readonly_return.run_get_node(structure=original)
+    returned, node = programs.readonly_return.run_get_node(structure=original)
+    assert returned.uuid == original.uuid
+    assert node.base.links.get_outgoing(link_type=LinkType.RETURN).one().node.uuid == original.uuid
+    assert original.creator is None
     assert original.is_stored and original.get_cell_volume() == pytest.approx(1)
     assert orm.QueryBuilder().append(orm.StructureData).count() == 1
 

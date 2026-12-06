@@ -90,9 +90,10 @@ def node_constructor(loader: yaml.Loader, node: yaml.Node) -> orm.Node:
 
 def represent_node_links_manager(dumper: yaml.Dumper, node_links_manager: NodeLinksManager) -> yaml.MappingNode:
     """Represent a link in yaml."""
+    link_type = node_links_manager._link_type
     data = {
         'incoming': node_links_manager._incoming,
-        'link_type': node_links_manager._link_type.value,
+        'link_type': [kind.value for kind in link_type] if isinstance(link_type, tuple) else link_type.value,
         'node': node_links_manager._node.uuid,
     }
     return dumper.represent_mapping(_NODE_LINKS_MANAGER_TAG, data)
@@ -102,8 +103,9 @@ def node_links_manager_constructor(loader: yaml.Loader, node_links_manager: yaml
     """Load a link from the yaml representation."""
     from aiida.common.links import LinkType
 
-    yaml_node_links_manager = loader.construct_mapping(node_links_manager)  # type: ignore[arg-type]
-    link_type = LinkType(yaml_node_links_manager['link_type'])
+    yaml_node_links_manager = loader.construct_mapping(node_links_manager, deep=True)  # type: ignore[arg-type]
+    types = yaml_node_links_manager['link_type']
+    link_type = tuple(LinkType(kind) for kind in types) if isinstance(types, list) else LinkType(types)
     node = orm.load_node(uuid=yaml_node_links_manager['node'])
     incoming = yaml_node_links_manager['incoming']
     return NodeLinksManager(node=node, link_type=link_type, incoming=incoming)

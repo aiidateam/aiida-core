@@ -30,8 +30,8 @@ from aiida.engine.processes.graphs.inputs import _at
 from aiida.engine.processes.graphs.port_declarations import LeafType, NamespaceType, ValueType, value_type_at
 from aiida.engine.processes.graphs.python_operations import (
     execute_operation,
+    iteration_item_type,
     iteration_rows,
-    iteration_types,
     mapping_items_type,
     operation_spec,
     snapshot_mapping_items,
@@ -865,7 +865,8 @@ def infer_expression(expression: ValueExpr, scope: NamespaceType) -> LeafType:
         check_member_argument_types(expression.receiver_type, expression.member, arguments)
         return expression.infer_result(receiver)
     if isinstance(expression, Comprehension):
-        members = iteration_types(infer_expression(expression.source, scope))
+        item = iteration_item_type(infer_expression(expression.source, scope))
+        members = item if isinstance(item, tuple) else (item,)
         if len(members) != len(expression.slots) or set(expression.slots) & dict(scope.fields).keys():
             msg = 'comprehension slots do not match the iteration source.'
             raise GraphTypeCheckError(msg)

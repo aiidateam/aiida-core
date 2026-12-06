@@ -41,3 +41,48 @@ An assignment records the resulting reference under the assigned name so later s
 Dependencies refer to persisted graph-local step IDs, not to the labels used for provenance call links.
 
 The runner consumes only the finished ``GraphIR``, without needing the Python AST.
+
+.. _internal_architecture:graphs:inspecting:
+
+Inspecting the intermediate representation
+------------------------------------------
+
+For the ``multiply_add`` example in :ref:`topics:workflows:graphs`, ``multiply_add.build()`` returns a ``GraphIR`` without running any tasks.
+Use ``GraphIR.to_dict()`` to get its JSON-serializable representation and ``GraphIR.from_dict()`` to reconstruct it from trusted data.
+A function-backed task's executor can include a pickled payload; see :ref:`topics:workflows:graphs:where_to_define`.
+
+.. dropdown:: JSON for ``multiply_add``, abridged
+
+    .. code:: json
+
+        {
+          "tasks": [
+            {"id": 0, "name": "multiply", "kind": "process"},
+            {"id": 1, "name": "add", "kind": "process"}
+          ],
+          "dependencies": [{"source": 0, "target": 1, "source_port": "result", "target_port": "x"}],
+          "inputs": {"x": [[0, "x"]], "y": [[0, "y"]], "z": [[1, "y"]]},
+          "outputs": {"result": {"task": 1, "port": "result"}}
+        }
+
+The ``tasks`` array lists the graph steps, and the dependency from step ``0`` to step ``1`` supplies the ``x`` input of ``add`` with the ``result`` output of ``multiply``.
+The ``inputs`` mapping wires graph inputs into steps, and ``outputs`` exposes step outputs as graph outputs.
+
+:py:func:`~aiida.engine.processes.graphs.viz.to_mermaid` renders the same graph as Mermaid source.
+
+.. dropdown:: Mermaid source for ``multiply_add``
+
+    .. code:: text
+
+        flowchart TD
+            in__x{{x}}
+            in__y{{y}}
+            in__z{{z}}
+            in__x -->|x| step_0
+            in__y -->|y| step_0
+            in__z -->|y| step_1
+            step_0["multiply"]
+            step_1["add"]
+            step_0 -->|result -> x| step_1
+            out__result[/result/]
+            step_1 -->|result| out__result

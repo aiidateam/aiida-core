@@ -24,7 +24,7 @@ from pydantic import BaseModel
 from pydantic_core import PydanticUndefined
 from typing_extensions import Self, dataclass_transform
 
-from aiida.engine.processes.generic.ports import UNSPECIFIED
+from aiida.engine.processes.generic.ports import UNSPECIFIED, VALIDATOR_TYPE
 
 __all__ = (
     'PortField',
@@ -38,10 +38,12 @@ class PortField:
 
     :param help: the help displayed for the generated port or namespace.
     :param mutable: allow a function task to edit a private copy of this data input.
+    :param validator: an importable function that validates an annotated graph or function task port.
     """
 
     help: str | None = None
     mutable: bool = False
+    validator: VALIDATOR_TYPE | None = None
 
 
 @dataclass_transform(frozen_default=True, kw_only_default=True, field_specifiers=(dataclasses.field,))
@@ -106,6 +108,7 @@ class _Field:
     default: t.Any = UNSPECIFIED
     help: str | None = None
     mutable: bool = False
+    validator: VALIDATOR_TYPE | None = None
 
     @property
     def required(self) -> bool:
@@ -251,6 +254,7 @@ def _field_from_annotation(
         default=default,
         help=contract.help or help,
         mutable=contract.mutable,
+        validator=contract.validator,
     )
 
 
@@ -317,7 +321,12 @@ def _port_model_fields(annotation: t.Any) -> tuple[_Field, ...]:
         contract = _port_field(hint)
         fields.append(
             _Field(
-                name=declared.name, annotation=adapted, default=default, help=contract.help, mutable=contract.mutable
+                name=declared.name,
+                annotation=adapted,
+                default=default,
+                help=contract.help,
+                mutable=contract.mutable,
+                validator=contract.validator,
             )
         )
     return tuple(fields)

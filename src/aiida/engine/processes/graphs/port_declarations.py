@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import math
 import operator
 import typing as t
@@ -19,7 +20,7 @@ from dataclasses import dataclass, replace
 
 from aiida.common.exceptions import GraphLanguageError, GraphTypeCheckError
 from aiida.common.loaders import get_object_loader
-from aiida.engine.processes.generic.ports import UNSPECIFIED
+from aiida.engine.processes.generic.ports import UNSPECIFIED, VALIDATOR_TYPE
 from aiida.engine.processes.port_model import _fields_of, _namespace_value, _port_field, _unwrap_annotated
 from aiida.engine.processes.ports import _infer_node_types, _infer_runtime_types, _is_union
 from aiida.orm.nodes.data.container import DataDict, DataList
@@ -74,6 +75,7 @@ class _PortDeclarationFields:
     required: bool = True
     help: str | None = None
     default: object = UNSPECIFIED
+    validator: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -100,6 +102,17 @@ class PortNamespaceDeclaration(_PortDeclarationFields):
 
 
 PortDeclaration: t.TypeAlias = LeafPortDeclaration | PortNamespaceDeclaration
+
+
+def without_port_validators(declaration: PortDeclaration) -> PortDeclaration:
+    """Keep the value contract but leave executable behavior on the original boundary."""
+    if isinstance(declaration, PortNamespaceDeclaration):
+        return replace(
+            declaration,
+            validator=None,
+            fields=tuple((name, without_port_validators(child)) for name, child in declaration.fields),
+        )
+    return replace(declaration, validator=None)
 
 
 def join_declarations(first: PortDeclaration, second: PortDeclaration, *, context: str) -> PortDeclaration:
@@ -349,6 +362,7 @@ def declaration_for_annotation(
     help: str | None = None,
     mutable: bool = False,
     include_defaults: bool = True,
+    validator: VALIDATOR_TYPE | None = None,
 ) -> PortDeclaration:
     """Capture a Python declaration without constructing engine input or output ports.
 
@@ -360,9 +374,11 @@ def declaration_for_annotation(
         default = json_serialize_port_default(default)
     contract = _port_field(annotation)
     resolved_help = help or contract.help
+    check = validator if validator is not None else contract.validator
+    validator_id = _validator_identifier(check) if check is not None else None
     marker = _forward_marker(annotation)
     if marker is not None:
-        return _forwarded_declaration(marker.task, marker.exclude)
+        return replace(_forwarded_declaration(marker.task, marker.exclude), validator=validator_id)
     annotation = _unwrap_annotated(annotation)
     annotation = _expanded_annotation(annotation)
     fields = _fields_of(annotation)
@@ -391,7 +407,11 @@ def declaration_for_annotation(
             else:
                 msg = f'Unsupported graph annotation `{alternative}`; use `list[T]` or `dict[str, T]`.'
                 raise GraphTypeCheckError(msg)
-            elements.append(declaration_for_annotation(member, include_defaults=False))
+            element = declaration_for_annotation(member, include_defaults=False)
+            if element != without_port_validators(element):
+                msg = 'collection members cannot declare port validators; validate the collection port instead.'
+                raise GraphTypeCheckError(msg)
+            elements.append(element)
         inferred = _infer_runtime_types(annotation)
         return LeafPortDeclaration(
             types=inferred or None,
@@ -401,6 +421,7 @@ def declaration_for_annotation(
             default=default,
             help=resolved_help,
             mutable=mutable or contract.mutable,
+            validator=validator_id,
         )
     return PortNamespaceDeclaration(
         fields=tuple(
@@ -413,6 +434,7 @@ def declaration_for_annotation(
                     help=field.help,
                     mutable=field.mutable,
                     include_defaults=include_defaults,
+                    validator=field.validator,
                 ),
             )
             for field in fields
@@ -420,7 +442,23 @@ def declaration_for_annotation(
         required=required,
         default=default,
         help=resolved_help,
+        validator=validator_id,
     )
+
+
+def _validator_identifier(validator: VALIDATOR_TYPE) -> str:
+    """Reference executable behavior by name without serializing the callable."""
+    msg = f'port validator {validator!r} must be an importable module-level function.'
+    if not inspect.isfunction(validator):
+        raise GraphTypeCheckError(msg)
+    loader = get_object_loader()
+    try:
+        identifier = loader.identify_object(validator)
+        if loader.load_object(identifier) is validator:
+            return identifier
+    except ImportError as exception:
+        raise GraphTypeCheckError(msg) from exception
+    raise GraphTypeCheckError(msg)
 
 
 def namespace_declaration_for(
@@ -472,6 +510,8 @@ def dump_declaration(declaration: PortDeclaration, *, defaults: bool = True) -> 
     result: dict[str, t.Any] = {'required': declaration.required, 'help': declaration.help}
     if defaults and declaration.default is not UNSPECIFIED:
         result['default'] = json_default(declaration.default)
+    if declaration.validator is not None:
+        result['validator'] = declaration.validator
     if isinstance(declaration, LeafPortDeclaration):
         result.update(
             kind='leaf',
@@ -504,6 +544,10 @@ def load_declaration(data: Mapping[str, t.Any]) -> PortDeclaration:
         msg = 'port declarations require boolean requiredness and string help.'
         raise GraphTypeCheckError(msg)
     default = json_default(data['default']) if 'default' in data else UNSPECIFIED
+    validator = data.get('validator')
+    if validator is not None and not isinstance(validator, str):
+        msg = 'a port validator must be an importable function reference.'
+        raise GraphTypeCheckError(msg)
     if data['kind'] == 'leaf':
         types = data.get('types')
         mutable = data.get('mutable', False)
@@ -520,6 +564,7 @@ def load_declaration(data: Mapping[str, t.Any]) -> PortDeclaration:
             required=required,
             help=help,
             default=default,
+            validator=validator,
         )
     if data['kind'] == 'namespace':
         if 'extra' in data:
@@ -533,6 +578,7 @@ def load_declaration(data: Mapping[str, t.Any]) -> PortDeclaration:
             required=required,
             help=help,
             default=default,
+            validator=validator,
         )
     msg = f'Unknown graph port declaration `{data["kind"]}`.'
     raise GraphTypeCheckError(msg)

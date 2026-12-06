@@ -195,7 +195,10 @@ class TaskProcess(FunctionProcessBase):
         spec.input_from_field(
             parameter.name, replace(field, annotation=annotation), prepare_default=_snapshot_task_default
         )
-        spec.bind_input(parameter.name, declaration_for_annotation(annotation, include_defaults=False))
+        spec.bind_input(
+            parameter.name,
+            declaration_for_annotation(annotation, include_defaults=False, validator=field.validator),
+        )
 
     @classmethod
     @override
@@ -243,7 +246,7 @@ class TaskProcess(FunctionProcessBase):
         annotation = t.get_type_hints(self._func, include_extras=True).get('return')
         _, codes = _result_contract(annotation)
         if t.get_origin(annotation) is not Result:
-            if isinstance(result, Result):
+            if isinstance(result, (ExitCode, Result)):
                 msg = 'task exit codes must be declared in a Result return annotation.'
                 raise GraphValidationError(msg)
             return super()._prepare_result(result)

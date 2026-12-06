@@ -308,13 +308,6 @@ def test_result_task_misuse_fails_task(declaration: t.Any, inputs: dict[str, t.A
         run_get_node(declaration, **inputs)
 
 
-@pytest.mark.usefixtures('aiida_profile_clean')
-def test_legacy_exit_code_preserved() -> None:
-    """A task without `Result` keeps exiting with a returned `ExitCode`."""
-    _, node = run_get_node(results.legacy_exit, value=1)
-    assert node.exit_status == 500
-
-
 @pytest.mark.parametrize(
     'declaration, handle, labels',
     [

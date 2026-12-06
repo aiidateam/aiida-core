@@ -231,6 +231,12 @@ Function task input default factories run once when the task's process specifica
 Both take no arguments and must return finite JSON-compatible values.
 Each launch receives its own copy of the default.
 
+Use ``Annotated[T, PortField(validator=check)]`` to add a runtime check to a graph or function task input.
+The validator must be an importable module-level function that accepts ``(value, port)`` and returns ``None`` for a valid value or an error message otherwise.
+It runs after the port's type and collection member checks, so it should not repeat those checks.
+Keep validators free of side effects: an input may be validated before dispatch and again by the receiving process.
+The graph stores a reference to the function, not executable code or the result of running it.
+
 .. _topics:workflows:graphs:spreading:
 
 Spreading and forwarding
@@ -405,7 +411,6 @@ A branch nests inside an error arm, so each declared member routes to its own ha
 
 A declared failure sets the child's exit status but counts as completed, so dependents still run; its absent success arms read as ``None`` downstream.
 Undeclared failures, exceptions, and outputs missing from a completed task keep the previous behavior: dependents never start and the graph exits with ``ERROR_TASK_FAILED``.
-A task without ``Result`` keeps its behavior too: returning an ``ExitCode`` exits the child with that status.
 ``Err`` accepts a member or its ``ExitCode`` value, formatted to fill a message template; anything else fails the task itself, as do bare returns from a ``Result`` task.
 
 Error enums need unique positive statuses with string messages; statuses must not clash with the engine exit codes.

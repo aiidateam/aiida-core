@@ -15,8 +15,14 @@ from collections.abc import Mapping
 from dataclasses import replace
 from functools import partial
 
-from aiida.common.exceptions import GraphValidationError, MissingGraphInput, MissingRequiredInputsError
-from aiida.engine.processes.generic.ports import UNSPECIFIED, Port
+from aiida.common.exceptions import (
+    GraphTypeCheckError,
+    GraphValidationError,
+    MissingGraphInput,
+    MissingRequiredInputsError,
+)
+from aiida.common.loaders import get_object_loader
+from aiida.engine.processes.generic.ports import UNSPECIFIED, VALIDATOR_TYPE, Port, call_validator
 from aiida.engine.processes.graphs.port_declarations import (
     LeafPortDeclaration,
     PortDeclaration,
@@ -99,6 +105,7 @@ def _leaf_port_declaration(port: Port, declared: LeafPortDeclaration = LeafPortD
         required=port.required,
         help=port.help,
         default=UNSPECIFIED,
+        validator=None,
         mutable=isinstance(port, InputPort) and port.mutable,
     )
 
@@ -152,14 +159,45 @@ def _validate_collection_port(value: object, port: Port, *, element: PortDeclara
     return _collection_member_error(value, element, port.name)
 
 
+def _validate_port(value: object, port: Port, *, validators: tuple[VALIDATOR_TYPE, ...]) -> str | None:
+    """Run validators in order and report the first rejection."""
+    for validator in validators:
+        if (error := call_validator(validator, value, port)) is not None:
+            return error
+    return None
+
+
+def _configure_port_validation(port: Port, declaration: PortDeclaration) -> None:
+    """Add member and user validation without replacing existing checks."""
+    validators: list[VALIDATOR_TYPE] = []
+    if isinstance(declaration, LeafPortDeclaration) and declaration.element is not None:
+        validators.append(partial(_validate_collection_port, element=declaration.element))
+    if declaration.validator is not None:
+        try:
+            validator = get_object_loader().load_object(declaration.validator)
+        except ImportError as exception:
+            msg = f'cannot load port validator `{declaration.validator}` for `{port.name}`.'
+            raise GraphTypeCheckError(msg) from exception
+        if not callable(validator):
+            msg = f'port validator `{declaration.validator}` for `{port.name}` is not callable.'
+            raise GraphTypeCheckError(msg)
+        validators.append(validator)
+    if validators:
+        if port.validator is not None:
+            validators.insert(0, port.validator)
+        port.validator = partial(_validate_port, validators=tuple(validators))
+
+
 def _bind_port_validation(port: Port, declaration: PortDeclaration) -> None:
     """Install validation on the ordinary ports that receive the actual values."""
     if isinstance(port, PortNamespace):
         assert isinstance(declaration, PortNamespaceDeclaration)
         for name, child in declaration.fields:
             _bind_port_validation(port[name], child)
-    elif isinstance(declaration, LeafPortDeclaration) and declaration.element is not None:
-        port.validator = partial(_validate_collection_port, element=declaration.element)
+    elif isinstance(declaration, PortNamespaceDeclaration):
+        msg = f'port `{port.name}` is a leaf but its annotation declares a namespace.'
+        raise GraphTypeCheckError(msg)
+    _configure_port_validation(port, declaration)
 
 
 class TaskProcessSpec(GraphProcessSpec):
@@ -207,7 +245,7 @@ def _port_for_declaration(name: str, declaration: PortDeclaration) -> InputPort 
             options['default'] = value
     if isinstance(declaration, LeafPortDeclaration):
         port = InputPort(name, valid_type=declaration.types, mutable=declaration.mutable, **options)
-        _bind_port_validation(port, declaration)
+        _configure_port_validation(port, declaration)
         # The constructor normalizes `valid_type`; restore the declared types.
         port.valid_type = declaration.types
         if not declaration.required and port.valid_type is not None and type(None) not in port.valid_type:
@@ -215,6 +253,7 @@ def _port_for_declaration(name: str, declaration: PortDeclaration) -> InputPort 
             port.valid_type = (*port.valid_type, type(None))
         return port
     namespace = PortNamespace(name, populate_defaults=declaration.required, **options)
+    _configure_port_validation(namespace, declaration)
     for field, child in declaration.fields:
         namespace[field] = _port_for_declaration(field, child)
     return namespace

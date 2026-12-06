@@ -14,7 +14,7 @@ import typing as t
 from collections.abc import Collection, Mapping, Set
 from dataclasses import dataclass, field
 
-from aiida.common.exceptions import GraphMaxIterationsError, GraphRuntimeError
+from aiida.common.exceptions import GraphMaxIterationsError, GraphRuntimeError, GraphValidationError
 from aiida.common.links import LinkType
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.exit_code import ExitCode
@@ -54,6 +54,7 @@ from aiida.engine.processes.graphs.port_declarations import (
     PortNamespaceDeclaration,
     value_type_at,
 )
+from aiida.engine.processes.graphs.tasks import is_calcjob_call
 from aiida.engine.processes.ports import PORT_NAMESPACE_SEPARATOR, _runtime_value
 from aiida.orm import EnumData, GraphNode, Node, from_aiida_type, load_node, to_aiida_type
 from aiida.orm.nodes.data.bool import Bool
@@ -187,11 +188,44 @@ def _drops_none(step: GraphStep, path: str) -> bool:
     return bool(contracts) and all(_drops_none_value(contract) for contract in contracts)
 
 
-@dataclass
-class _Step:
-    """The dispatches decided by one scheduling step."""
+@dataclass(frozen=True, kw_only=True)
+class ConcurrencyConfig:
+    """Limits for the direct children of a single graph run."""
 
+    max_processes: int | None = None
+    max_calcjobs: int | None = None
+
+    @classmethod
+    def from_mapping(cls, value: object) -> ConcurrencyConfig:
+        """Validate launch configuration; omitted limits are unlimited."""
+        if not isinstance(value, Mapping):
+            msg = '`concurrency_config` must be a mapping.'
+            raise GraphValidationError(msg)
+        limits: dict[str, int] = {}
+        for key, limit in value.items():
+            if key not in ('max_processes', 'max_calcjobs'):
+                msg = f'unknown `concurrency_config` key {key!r}.'
+                raise GraphValidationError(msg)
+            if type(limit) is not int or limit < 1:
+                msg = f'`concurrency_config.{key}` must be a positive integer, got {limit!r}.'
+                raise GraphValidationError(msg)
+            limits[key] = limit
+        return cls(**limits)
+
+
+@dataclass(kw_only=True)
+class _Step:
+    """Dispatches decided in one scheduling pass and their remaining capacity."""
+
+    process_slots: int | None = None
+    calcjob_slots: int | None = None
     starts: list[_Start] = field(default_factory=list)
+
+    def can_start(self, step: GraphStep) -> bool:
+        """Return whether there is room to submit this child."""
+        if self.process_slots is not None and self.process_slots <= 0:
+            return False
+        return self.calcjob_slots is None or self.calcjob_slots > 0 or not is_calcjob_call(step)
 
     def begin(
         self,
@@ -202,7 +236,11 @@ class _Step:
         *,
         mutability: dict[str, BindingMutability] | None = None,
     ) -> None:
-        """Record one graph step instance to dispatch."""
+        """Reserve capacity and record one graph step instance to dispatch."""
+        if self.process_slots is not None:
+            self.process_slots -= 1
+        if self.calcjob_slots is not None and is_calcjob_call(step):
+            self.calcjob_slots -= 1
         self.starts.append(_Start(instance=instance, step=step, inputs=inputs, body=body, mutability=mutability))
 
 
@@ -223,6 +261,7 @@ class GraphRun:
     graph: GraphIR
     given: dict[str, t.Any] = field(default_factory=dict)
     mutability: dict[str, BindingMutability] = field(default_factory=dict)
+    concurrency: ConcurrencyConfig = field(default_factory=ConcurrencyConfig, kw_only=True)
     instances: dict[StepId, list[str]] = field(default_factory=dict)
     dispatched: dict[str, int] = field(default_factory=dict)
     done: dict[str, int] = field(default_factory=dict)
@@ -327,8 +366,9 @@ class GraphRun:
         return [step.id for step in self.graph.steps if step.id in failed]
 
     def step(self) -> _Step:
-        """Advance scheduling: continue loops, then dispatch every ready step."""
-        step = _Step()
+        """Continue loops, then dispatch ready steps with available capacity."""
+        step = self._dispatch_plan()
+        # A continuing loop reuses the slot freed by its previous iteration.
         for graph_step in self.graph.steps:
             if isinstance(graph_step, LoopControl) and graph_step.id in self.instances:
                 self._continue_loop(graph_step, step)
@@ -343,6 +383,25 @@ class GraphRun:
             if not advanced:
                 break
         return step
+
+    def _dispatch_plan(self) -> _Step:
+        """Account for already-submitted children before reserving slots for new ones."""
+        max_processes, max_calcjobs = self.concurrency.max_processes, self.concurrency.max_calcjobs
+        if max_processes is None and max_calcjobs is None:
+            return _Step()
+        pending = self.pending
+        calcjob_slots = None
+        if max_calcjobs is not None:
+            calcjob_slots = max_calcjobs - sum(
+                instance in pending
+                for step in self.graph.steps
+                if is_calcjob_call(step)
+                for instance in self.instances.get(step.id, ())
+            )
+        return _Step(
+            process_slots=None if max_processes is None else max_processes - len(pending),
+            calcjob_slots=calcjob_slots,
+        )
 
     def started(self, instance: str, pk: int) -> None:
         """Record the node dispatched for one step instance."""
@@ -415,6 +474,7 @@ class GraphRun:
         given: dict[str, t.Any],
         *,
         inherited_mutability: dict[str, BindingMutability] | None = None,
+        concurrency: ConcurrencyConfig = ConcurrencyConfig(),
     ) -> GraphRun:
         """Initialize scheduling progress without a checkpoint."""
         mutability = (
@@ -422,7 +482,7 @@ class GraphRun:
             if graph.identifier is not None
             else inherited_mutability or {}
         )
-        return cls(graph=graph, given=given, mutability=mutability)
+        return cls(graph=graph, given=given, mutability=mutability, concurrency=concurrency)
 
     @classmethod
     def from_dict(
@@ -432,6 +492,7 @@ class GraphRun:
         data: Mapping[str, t.Any],
         *,
         inherited_mutability: dict[str, BindingMutability] | None = None,
+        concurrency: ConcurrencyConfig = ConcurrencyConfig(),
     ) -> GraphRun:
         """Rebuild the scheduling progress from a checkpoint."""
         _require_version(data.get('version'), _STATE_VERSION, 'graph run')
@@ -443,7 +504,7 @@ class GraphRun:
                 msg = f'graph run checkpoint refers to unknown step `{key}`.'
                 raise GraphRuntimeError(msg) from exception
 
-        run = cls.start(graph, given, inherited_mutability=inherited_mutability)
+        run = cls.start(graph, given, inherited_mutability=inherited_mutability, concurrency=concurrency)
         run.instances = {step_id(key): list(runs) for key, runs in data.get('instances', {}).items()}
         run.dispatched = dict(data.get('dispatched', {}))
         run.done = dict(data.get('done', {}))
@@ -452,6 +513,8 @@ class GraphRun:
 
     def _try_begin(self, graph_step: GraphStep, done: Set[StepId], step: _Step) -> bool:
         """Advance one step if the upstream values it needs are ready."""
+        if not isinstance(graph_step, ExprStep) and not step.can_start(graph_step):
+            return False
         if isinstance(graph_step, BranchControl):
             return self._try_begin_branch(graph_step, done, step)
         step_id = graph_step.id

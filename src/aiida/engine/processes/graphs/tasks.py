@@ -561,7 +561,7 @@ class WorkChainTaskHandle:
         return self._process_class.spec()
 
 
-def _needs_metadata(task: t.Any) -> t.TypeGuard[TaskCall]:
+def is_calcjob_call(task: object) -> t.TypeGuard[TaskCall]:
     """Return whether a graph step dispatches a `CalcJob` directly."""
     from aiida.engine.processes.graphs.ir import TaskCall
 

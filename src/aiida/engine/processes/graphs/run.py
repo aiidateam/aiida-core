@@ -14,7 +14,7 @@ import typing as t
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 
-from aiida.common.exceptions import GraphMaxIterationsError, GraphRuntimeError
+from aiida.common.exceptions import GraphMaxIterationsError, GraphRuntimeError, GraphValidationError
 from aiida.common.links import LinkType
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.exit_code import ExitCode
@@ -23,6 +23,7 @@ from aiida.engine.processes.graphs.expressions import evaluate_expression
 from aiida.engine.processes.graphs.inputs import _at, _drops_none_value, _place, _prepare_graph_inputs
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
+    CheckpointTask,
     Endpoint,
     ExprStep,
     GraphCall,
@@ -44,8 +45,10 @@ from aiida.engine.processes.graphs.port_declarations import (
     PortNamespaceDeclaration,
     value_type_at,
 )
-from aiida.engine.processes.ports import _runtime_value
-from aiida.orm import EnumData, Node, from_aiida_type, load_node, to_aiida_type
+from aiida.engine.processes.graphs.tasks import TaskProcess
+from aiida.engine.processes.port_model import _namespace_value
+from aiida.engine.processes.ports import PortNamespace, _runtime_value, checkpoint_leaves
+from aiida.orm import Data, EnumData, Node, ProcessNode, from_aiida_type, load_node, to_aiida_type
 from aiida.orm.nodes.data.bool import Bool
 
 __all__ = ('GraphRun',)
@@ -99,6 +102,42 @@ def _mistyped_declared_outputs(declared: PortNamespaceDeclaration, node: Node) -
         expected: str = ', '.join(kind.__name__ for kind in declaration.types)
         messages.append(f'returned `{type(value).__name__}` for port `{name}`, expected `{expected}`')
     return messages
+
+
+def _child_outputs(task: GraphStep, node: Node) -> dict[str, t.Any]:
+    """Read a finished child's recorded outputs across both storage channels."""
+    if isinstance(task, ProcessCall):
+        ports = task.output_ports()
+    else:
+        assert isinstance(task, (BranchControl, LoopControl))
+        ports = task.body.build_output_namespace()
+    values = {key: node.outputs[key] for key in ports if key in node.outputs}
+    if next(checkpoint_leaves(ports), None) is not None:
+        from aiida.engine.processes.graphs._checkpoint_outputs import read_outputs
+
+        assert isinstance(node, ProcessNode)
+        for path, value in read_outputs(node).items():
+            _place(values, path, value)
+    return values
+
+
+def _durable_helper_output(port: t.Any, value: t.Any) -> t.Any:
+    """Convert synchronous durable outputs into data nodes before validating the result."""
+    if isinstance(port, PortNamespace):
+        value = _namespace_value(value)
+        if not isinstance(value, Mapping):
+            return value
+        return {name: _durable_helper_output(port[name], child) for name, child in value.items()}
+    return value if value is None or isinstance(value, Data) else to_aiida_type(value)
+
+
+def _store_helper_output(value: t.Any) -> None:
+    """Store a synchronous durable result without creating a child process."""
+    if isinstance(value, Mapping):
+        for child in value.values():
+            _store_helper_output(child)
+    elif isinstance(value, Data) and not value.is_stored:
+        value.store()
 
 
 def _regroup_carried_outputs(body_outputs: dict[str, OutputTree], resolved: dict[str, t.Any]) -> dict[str, t.Any]:
@@ -179,6 +218,7 @@ class _Step:
     """The dispatches decided by one scheduling step."""
 
     starts: list[_Start] = field(default_factory=list)
+    checkpoint: bool = False
 
     def begin(
         self,
@@ -405,6 +445,8 @@ class GraphRun:
                 for scope_key in list(self.scopes):
                     for step_id in self._ready(scope_key):
                         self._begin(scope_key, step_id, result)
+                        if result.checkpoint:
+                            return result
                 if self._progress(len(result.starts)) == before:
                     break
             return result
@@ -465,6 +507,8 @@ class GraphRun:
         """Return whether one placement of one scope completed successfully."""
         scope = self.scopes[scope_key]
         task = self._template_of(scope_key).step(name)
+        if name in scope.get('passed', {}):
+            return True
         if isinstance(task, (GraphCall, BranchControl)):
             children = scope.get('frames', {}).get(name, [])
             return bool(children) and self._scope_ok(children[-1])
@@ -475,7 +519,7 @@ class GraphRun:
             if not children or not self._scope_complete(children[-1]) or not self._scope_ok(children[-1]):
                 return False
             return not self._loop_holds(scope_key, task)
-        if isinstance(task, ExprStep):
+        if isinstance(task, (ExprStep, CheckpointTask)):
             return task.id in scope.get('passed', {})
         if name not in scope.get('instances', {}):
             return False
@@ -501,6 +545,8 @@ class GraphRun:
         """Return whether a placement has nothing left to run, successfully or not."""
         scope = self.scopes[scope_key]
         task = self._template_of(scope_key).step(name)
+        if name in scope.get('passed', {}):
+            return True
         if isinstance(task, TaskCall):
             labels = scope.get('instances', {}).get(name, [])
             return bool(labels) and all(label in self.done for label in labels)
@@ -516,7 +562,7 @@ class GraphRun:
             if not self._scope_ok(children[-1]):
                 return True
             return not self._loop_holds(scope_key, task)
-        if isinstance(task, ExprStep):
+        if isinstance(task, (ExprStep, CheckpointTask)):
             return task.id in scope.get('passed', {})
         msg = f'unsupported step `{task.name}`.'
         raise GraphRuntimeError(msg)
@@ -702,13 +748,9 @@ class GraphRun:
                     'selector': scope.get('selector', ''),
                     'prefix': scope.get('prefix', ''),
                     **({'given': scope['given']} if 'given' in scope else {}),
-                    'instances': {
-                        str(step_id): list(labels) for step_id, labels in scope.get('instances', {}).items()
-                    },
+                    'instances': {str(step_id): list(labels) for step_id, labels in scope.get('instances', {}).items()},
                     'frames': {str(step_id): list(keys) for step_id, keys in scope.get('frames', {}).items()},
-                    'passed': {
-                        str(step_id): dict(outputs) for step_id, outputs in scope.get('passed', {}).items()
-                    },
+                    'passed': {str(step_id): dict(outputs) for step_id, outputs in scope.get('passed', {}).items()},
                 }
                 for key, scope in self.scopes.items()
             },
@@ -761,16 +803,26 @@ class GraphRun:
         """Dispatch one ready placement of one scope."""
         scope = self.scopes[scope_key]
         task = self._template_of(scope_key).step(step_id)
+        if isinstance(task, CheckpointTask):
+            scope.setdefault('instances', {})[task.id] = [task.name]
+            scope.setdefault('passed', {})[task.id] = {}
+            result.checkpoint = True
+            return
         if isinstance(task, BranchControl):
             self._begin_branch(scope_key, task)
             return
         inputs = self._bindings_for(scope_key, task)
         if isinstance(task, GraphCall):
-            self._begin_subgraph(scope_key, task, inputs)
+            if task.body.helper:
+                self._evaluate_helper(scope_key, task, inputs)
+            else:
+                self._begin_subgraph(scope_key, task, inputs)
         elif isinstance(task, LoopControl):
             self._begin_loop(scope_key, task, inputs)
         elif isinstance(task, ExprStep):
             self._evaluate_expression(scope_key, task, inputs)
+        elif isinstance(task, TaskCall) and task.spec.helper:
+            self._evaluate_helper(scope_key, task, inputs)
         else:
             label = self._claim(scope['prefix'] + task.name)
             scope.setdefault('instances', {}).setdefault(task.id, []).append(label)
@@ -790,6 +842,50 @@ class GraphRun:
         scope = self.scopes[scope_key]
         scope.setdefault('instances', {})[task.id] = []
         scope.setdefault('passed', {})[task.id] = {'result': value}
+        self._invalidate()
+
+    def _evaluate_helper(self, scope_key: str, task: TaskCall | GraphCall, inputs: dict[str, t.Any]) -> None:
+        """Evaluate without a child process, holding results only in parent scheduling state."""
+        if isinstance(task, TaskCall):
+            ports = task.spec.inputs
+            given = _prepare_graph_inputs(ports, inputs, task.name)
+            arguments = ports.prepare(given).runtime
+            assert isinstance(arguments, Mapping)
+            if error := ports.validate(arguments):
+                raise GraphValidationError(error)
+            process_class = t.cast(type[TaskProcess], task.spec.process_class)
+            result = process_class._func(**dict(arguments))
+            if process_class._named_outputs:
+                value = _namespace_value(result)
+                if not isinstance(value, Mapping):
+                    msg = f'helper task `{task.name}` must return its named outputs as a mapping.'
+                    raise GraphRuntimeError(msg)
+                outputs = dict(value)
+            elif task.spec.result_port:
+                outputs = {task.spec.result_port: result}
+            else:
+                outputs = {}
+        else:
+            ports = task.body.build_input_namespace()
+            given = _prepare_graph_inputs(ports, inputs, task.name)
+            runtime = ports.prepare(given).runtime
+            assert isinstance(runtime, Mapping)
+            nested = GraphRun(graph=task.body, given=dict(runtime))
+            if nested.step().starts:
+                msg = f'helper graph `{task.name}` attempted to dispatch a child process.'
+                raise GraphRuntimeError(msg)
+            outputs = nested.outputs()
+        if isinstance(task, TaskCall) and not task.spec.checkpoint_only:
+            ports = task.output_ports()
+            outputs = {name: _durable_helper_output(ports[name], value) for name, value in outputs.items()}
+        if error := task.output_ports().validate(outputs):
+            raise GraphValidationError(error)
+        if isinstance(task, TaskCall) and not task.spec.checkpoint_only:
+            for value in outputs.values():
+                _store_helper_output(value)
+        scope = self.scopes[scope_key]
+        scope.setdefault('instances', {})[task.id] = [task.name]
+        scope.setdefault('passed', {})[task.id] = outputs
         self._invalidate()
 
     def _begin_subgraph(
@@ -925,9 +1021,7 @@ class GraphRun:
                 value = _at_or_default(self._scope_given(scope_key), source, default=UNSPECIFIED)
             if value is UNSPECIFIED or (value is None and _drops_none(task, target)):
                 continue
-            if isinstance(task, ExprStep) and isinstance(
-                leaf := value_type_at(task.input_type, target), LeafType
-            ):
+            if isinstance(task, ExprStep) and isinstance(leaf := value_type_at(task.input_type, target), LeafType):
                 # Graph inputs retain stored nodes for provenance; expressions read the declared runtime type.
                 value = _runtime_value(leaf.types, value)
             _place(inputs, target, value)
@@ -951,8 +1045,7 @@ class GraphRun:
         if isinstance(task, (GraphCall, BranchControl, LoopControl)):
             return _at_or_default(self._scope_outputs(scope['frames'][name][-1]), path, default=default)
         node = load_node(self.done[scope['instances'][name][-1]])
-        outputs = node.outputs
-        values = {key: outputs[key] for key, _ in task.output_type.fields if key in outputs}
+        values = _child_outputs(task, node)
         if (
             isinstance(task, TaskCall)
             and 'error' not in values

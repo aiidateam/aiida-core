@@ -20,7 +20,14 @@ from dataclasses import dataclass, replace
 from aiida.common.exceptions import GraphLanguageError, GraphTypeCheckError
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.generic.ports import UNSPECIFIED
-from aiida.engine.processes.port_model import _fields_of, _namespace_value, _port_field, _unwrap_annotated
+from aiida.engine.processes.port_model import (
+    PortField,
+    _fields_of,
+    _namespace_value,
+    _port_durable,
+    _port_field,
+    _unwrap_annotated,
+)
 from aiida.engine.processes.ports import _infer_node_types, _infer_runtime_types, _is_union
 from aiida.orm.nodes.data.container import DataDict, DataList
 from aiida.orm.nodes.data.data import Data
@@ -82,6 +89,7 @@ class LeafPortDeclaration(_PortDeclarationFields):
 
     types: tuple[type, ...] | None = None
     element: PortDeclaration | None = None
+    durable: bool = True
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -138,6 +146,16 @@ def stored_declaration(declaration: PortDeclaration) -> PortDeclaration:
         for node_type in ((type(None),) if kind is type(None) else _infer_node_types(kind) or (Data,))
     )
     return replace(declaration, types=tuple(dict.fromkeys(kinds)) or (Data,))
+
+
+def _checkpoint_declaration(declaration: PortDeclaration) -> PortDeclaration:
+    """Make every leaf checkpoint-only without changing its type or requiredness."""
+    if isinstance(declaration, LeafPortDeclaration):
+        return replace(declaration, durable=False)
+    assert isinstance(declaration, PortNamespaceDeclaration)
+    return replace(
+        declaration, fields=tuple((name, _checkpoint_declaration(child)) for name, child in declaration.fields)
+    )
 
 
 @t.overload
@@ -358,6 +376,10 @@ def declaration_for_annotation(
         default = json_serialize_port_default(default)
     contract = _port_field(annotation)
     resolved_help = help or contract.help
+    try:
+        durable = _port_durable(annotation)
+    except TypeError as exception:
+        raise GraphTypeCheckError(str(exception)) from exception
     marker = _forward_marker(annotation)
     if marker is not None:
         return _forwarded_declaration(marker.task, marker.exclude)
@@ -398,13 +420,17 @@ def declaration_for_annotation(
             required=required,
             default=default,
             help=resolved_help,
+            durable=durable,
         )
+    if not durable:
+        msg = 'checkpoint-only policy must be set on leaf ports, not namespaces.'
+        raise GraphTypeCheckError(msg)
     return PortNamespaceDeclaration(
         fields=tuple(
             (
                 field.name,
                 declaration_for_annotation(
-                    field.annotation,
+                    t.Annotated[field.annotation, PortField(durable=field.durable)],
                     required=field.required,
                     default=field.default,
                     help=field.help,
@@ -479,6 +505,8 @@ def dump_declaration(declaration: PortDeclaration, *, defaults: bool = True) -> 
         )
         if declaration.element is not None:
             result['element'] = dump_declaration(declaration.element, defaults=defaults)
+        if not declaration.durable:
+            result['durable'] = False
     elif isinstance(declaration, PortNamespaceDeclaration):
         result.update(
             kind='namespace',
@@ -500,8 +528,13 @@ def load_declaration(data: Mapping[str, t.Any]) -> PortDeclaration:
     default = json_default(data['default']) if 'default' in data else UNSPECIFIED
     if data['kind'] == 'leaf':
         types = data.get('types')
+        durable = data.get('durable', True)
+        if not isinstance(durable, bool):
+            msg = 'port declarations require a boolean durable flag.'
+            raise GraphTypeCheckError(msg)
         element_data = data.get('element')
         return LeafPortDeclaration(
+            durable=durable,
             types=None
             if types is None
             else tuple(type(None) if kind is None else get_object_loader().load_object(kind) for kind in types),

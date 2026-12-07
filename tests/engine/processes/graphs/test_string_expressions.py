@@ -205,6 +205,7 @@ def test_checkpoint_keeps_completed_string_producer() -> None:
     assert node.pk is not None
     run.started(producer.instance, node.pk)
     run.completed(producer.instance, node.pk)
+    assert run.step().starts == []  # the checkpoint boundary dispatches nothing
     [consumer] = run.step().starts
     assert consumer.instance == 'is_ready'
     assert consumer.inputs == {'label': 'ready'}
@@ -213,5 +214,5 @@ def test_checkpoint_keeps_completed_string_producer() -> None:
     saved = _checkpoint_pickle.loads_unsafe(_checkpoint_pickle.dumps(payload))['run']
     restored = GraphRun.from_dict(template, {}, saved)
     assert restored.done == {'read_label': node.pk}
-    assert restored.passed == {template.step('expression').id: {'result': 'ready'}}
+    assert restored.passed == {template.step('checkpoint').id: {}, template.step('expression').id: {'result': 'ready'}}
     assert restored.step().starts == []

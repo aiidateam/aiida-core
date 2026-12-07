@@ -10,7 +10,7 @@
 
 import typing as t
 
-from aiida.common.lang import override
+from aiida.common.lang import classproperty, override
 from aiida.common.links import LinkType
 from aiida.orm.nodes.process.calculation.calculation import CalculationNode
 from aiida.orm.nodes.process.process import ProcessNodeLinks
@@ -41,7 +41,13 @@ class TaskNodeLinks(ProcessNodeLinks):
 class TaskNode(FunctionCalculationMixin, CalculationNode):
     """Record the execution of a function-backed task."""
 
+    CHECKPOINT_OUTPUT_DIGEST = 'checkpoint_output_digest'
+
     _CLS_NODE_LINKS = TaskNodeLinks
+
+    @classproperty
+    def _updatable_attributes(cls) -> tuple[str, ...]:  # noqa: N805
+        return super()._updatable_attributes + (cls.CHECKPOINT_OUTPUT_DIGEST,)
 
     @property
     @override

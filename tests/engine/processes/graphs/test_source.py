@@ -20,6 +20,7 @@ from aiida.common.exceptions import GraphError, GraphLanguageError, GraphTypeChe
 from aiida.engine import PortModel, task
 from aiida.engine.processes.graphs.inputs import _prepare_graph_inputs
 from aiida.engine.processes.graphs.ir import (
+    CheckpointTask,
     Dependency,
     Endpoint,
     GraphIR,
@@ -57,19 +58,31 @@ def test_build_does_not_invoke_graph_or_task_bodies(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(tasks.add.process_class, '_func', staticmethod(fail))
     spec = calls.chain.build()
-    assert spec.step_names == ('add', 'add_2')
-    first, second = (step.id for step in spec.steps)
+    assert spec.step_names == ('add', 'checkpoint', 'add_2', 'checkpoint_2')
+    first, first_cp, second, second_cp = (step.id for step in spec.steps)
     assert spec.dependencies == (
         Dependency(Source.GRAPH_INPUT, first, 'x', 'x'),
         Dependency(Source.GRAPH_INPUT, first, 'y', 'y'),
         Dependency(Source.GRAPH_INPUT, second, 'y', 'y'),
+        OrderDependency(source=first, target=first_cp),
         Dependency(first, second, 'result', 'x'),
+        OrderDependency(source=first_cp, target=second),
+        OrderDependency(source=first, target=second_cp),
+        OrderDependency(source=second, target=second_cp),
     )
     assert spec.predecessors(first) == set()
-    assert spec.predecessors(second) == {first}
+    assert spec.predecessors(first_cp) == {first}
+    assert spec.predecessors(second) == {first, first_cp}
+    assert spec.predecessors(second_cp) == {first, second}
     stored = spec.to_dict()
     assert stored['inputs'] == {'x': [[first, 'x']], 'y': [[first, 'y'], [second, 'y']]}
-    assert stored['dependencies'] == [Dependency(first, second, 'result', 'x').to_dict()]
+    assert stored['dependencies'] == [
+        OrderDependency(source=first, target=first_cp).to_dict(),
+        Dependency(first, second, 'result', 'x').to_dict(),
+        OrderDependency(source=first_cp, target=second).to_dict(),
+        OrderDependency(source=first, target=second_cp).to_dict(),
+        OrderDependency(source=second, target=second_cp).to_dict(),
+    ]
     assert GraphIR.from_dict(stored) == spec
 
 
@@ -97,7 +110,11 @@ def test_region_unknown_name_points_at_use() -> None:
 
 def test_reserved_branch_name_builds() -> None:
     """A task named like generated step names does not collide with branch controls."""
-    assert 'branch_2_2' in branches.reserved_branch_name.build().step_names
+    from aiida.engine.processes.graphs.ir import BranchControl
+
+    spec = branches.reserved_branch_name.build()
+    assert 'branch_3' in spec.step_names
+    assert sum(isinstance(step, BranchControl) for step in spec.steps) == 1
 
 
 def _prepared(spec: GraphIR, given: dict[str, t.Any]) -> dict[str, t.Any]:
@@ -218,7 +235,7 @@ def test_graph_rejects_identifier_argument() -> None:
 
 
 def test_task_alias_does_not_collide_with_generated_name() -> None:
-    assert len(calls.collision.build().steps) == 3
+    assert len(calls.collision.build().steps) == 6
 
 
 def test_parameter_defaults_fill_missing_inputs() -> None:
@@ -347,8 +364,8 @@ def test_loops_expose_carried_bindings() -> None:
     assert loop.input_declarations == (loop.body.input_declaration,)
     assert {name for name, _ in loop.output_declaration.fields} == {'value', 'condition'}
     called = loops.countdown_call.build()
-    assert isinstance(called.steps[1], LoopControl)
-    assert set(called.steps[1].body.outputs) == {'value', 'condition'}
+    [loop] = [step for step in called.steps if isinstance(step, LoopControl)]
+    assert set(loop.body.outputs) == {'value', 'condition'}
 
 
 def test_namespace_loop_body_builds_nested_outputs() -> None:
@@ -517,8 +534,9 @@ def test_step_ids_survive_template_reordering() -> None:
     stored = spec.to_dict()
     stored['tasks'].reverse()
     restored = GraphIR.from_dict(stored)
-    first, second = (step.id for step in spec.steps)
-    assert restored.predecessors(second) == {first}
+    first, second = (step.id for step in spec.steps if not isinstance(step, CheckpointTask))
+    checkpoints = {step.id for step in restored.steps if isinstance(step, CheckpointTask)}
+    assert restored.predecessors(second) - checkpoints == {first}
     assert restored.outputs == spec.outputs
     assert restored.step(first) == spec.step(first)
 
@@ -552,7 +570,7 @@ def test_failing_default_factory_rejected() -> None:
 
 def test_cyclic_and_invalid_dependencies() -> None:
     spec = calls.chain.build()
-    first, second = (step.id for step in spec.steps)
+    first, second = (step.id for step in spec.steps if not isinstance(step, CheckpointTask))
     with pytest.raises(GraphTypeCheckError, match='contain a cycle between'):
         replace(spec, dependencies=(*spec.dependencies, Dependency(second, first, 'result', 'x')))
     with pytest.raises(GraphTypeCheckError, match='contain a cycle between'):
@@ -573,7 +591,7 @@ def test_duplicate_step_ids_fail_validation() -> None:
 
 def test_duplicate_provenance_labels_fail_validation() -> None:
     spec = calls.chain.build()
-    first, second = spec.steps
+    first, second = [step for step in spec.steps if not isinstance(step, CheckpointTask)]
     with pytest.raises(GraphTypeCheckError, match=f'duplicated: {first.name}'):
         replace(spec, steps=(first, replace(second, name=first.name)))
 

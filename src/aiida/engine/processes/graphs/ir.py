@@ -42,6 +42,7 @@ from aiida.engine.processes.graphs.port_declarations import (
     PortNamespaceDeclaration,
     ValueType,
     declaration_at,
+    declaration_for_annotation,
     dump_declaration,
     join_declarations,
     load_declaration,
@@ -49,12 +50,22 @@ from aiida.engine.processes.graphs.port_declarations import (
     value_type_at,
     value_type_of,
 )
-from aiida.engine.processes.ports import InputPort, OutputPort, PortNamespace, _infer_node_types
+from aiida.engine.processes.ports import (
+    InputPort,
+    OutputPort,
+    PortNamespace,
+    _infer_node_types,
+    checkpoint_leaves,
+)
 from aiida.engine.processes.process import Process
 from aiida.orm.nodes.data.data import Data
 
+if t.TYPE_CHECKING:
+    from aiida.engine.processes.graphs.tasks import TaskProcess
+
 __all__ = (
     'BranchControl',
+    'CheckpointTask',
     'Dependency',
     'Endpoint',
     'ExprStep',
@@ -76,7 +87,7 @@ __all__ = (
 _GRAPH_IR_VERSION: t.Final = '0.1'
 _TASK_IR_VERSION: t.Final = '0.1'
 _CONDITION_PORT: t.Final = 'condition'
-_StepKind: t.TypeAlias = t.Literal['process', 'graph', 'branch', 'loop', 'expression']
+_StepKind: t.TypeAlias = t.Literal['process', 'graph', 'branch', 'loop', 'expression', 'checkpoint']
 
 
 def _require_version(version: object, supported: str, what: str) -> str:
@@ -195,6 +206,23 @@ def _static_inputs(process_class: type[Process], declared: PortNamespaceDeclarat
     return ports
 
 
+def _helper_ports(ports: PortNamespace, shapes: Mapping[str, PortDeclaration]) -> PortNamespace:
+    """Keep process port validation while replacing helper leaves with runtime-only contracts."""
+    result = deepcopy(ports)
+    for name, shape in shapes.items():
+        if name not in result:
+            continue
+        port = result[name]
+        if isinstance(shape, PortNamespaceDeclaration) and isinstance(port, PortNamespace):
+            result[name] = _helper_ports(port, dict(shape.fields))
+        elif isinstance(shape, LeafPortDeclaration) and isinstance(port, (InputPort, OutputPort)):
+            port.durable = False
+            port.valid_type = shape.types
+            if isinstance(port, InputPort):
+                port.non_db = True
+    return result
+
+
 def _static_outputs(process_class: type[Process], declared: PortNamespaceDeclaration) -> PortNamespace:
     """Return the static output ports of a task process, rejecting dynamic namespaces."""
     ports = process_class.spec().outputs
@@ -300,6 +328,8 @@ class TaskIR:
     typevar_output: t.Any = field(default=None, compare=False)
     exit_codes: dict[str, ExitCode] = field(default_factory=dict)
     error_enums: tuple[str, ...] = field(default_factory=tuple)
+    helper: bool = False
+    checkpoint_only: bool = False
     version: str = _TASK_IR_VERSION
 
     def __post_init__(self) -> None:
@@ -318,6 +348,7 @@ class TaskIR:
         typevar_output: t.Any | None = None,
         exit_codes: Mapping[str, ExitCode] | None = None,
         error_enums: tuple[str, ...] | None = None,
+        helper: bool = False,
     ) -> TaskIR:
         """Reference a decorated task function, a `CalcJob` subclass, or a `WorkChain` subclass.
 
@@ -360,6 +391,8 @@ class TaskIR:
             typevar_output=typevar_output,
             exit_codes=dict(exit_codes or {}),
             error_enums=tuple(error_enums or ()),
+            helper=helper,
+            checkpoint_only=helper,
         )
 
     @cached_property
@@ -367,10 +400,59 @@ class TaskIR:
         """Return the task process class loaded from its executor reference."""
         return self.executor.load()
 
+    @cached_property
+    def execution_process_class(self) -> type[Process]:
+        """Use call-site checkpoint ports without changing the shared task process spec."""
+        process_class = self.process_class
+        if self.helper or not self.checkpoint_only:
+            return process_class
+        return self._configure_execution_ports(process_class)
+
+    def _configure_execution_ports(self, process_class: type[Process]) -> type[Process]:
+        label = process_class.__name__
+
+        def _build_process_label(_self: Process) -> str:
+            return label
+
+        # A distinct name forces checkpoint persistence to carry the specialized class to daemon workers.
+        configured = t.cast(
+            type[Process],
+            type(
+                f'{label}CheckpointOnly',
+                (process_class,),
+                {
+                    '_spec': deepcopy(process_class.spec()),
+                    '__module__': process_class.__module__,
+                    '_build_process_label': _build_process_label,
+                },
+            ),
+        )
+        for name, port in self.inputs.items():
+            configured.spec().inputs[name] = port
+        for name, port in self.outputs.items():
+            configured.spec().outputs[name] = port
+        return configured
+
+    @property
+    def helper_process_class(self) -> type[TaskProcess]:
+        """Return the function process of a helper, rejecting forged process-class helpers."""
+        from aiida.engine.processes.graphs.tasks import TaskProcess
+
+        process_class = self.process_class
+        if not issubclass(process_class, TaskProcess):
+            msg = 'helper tasks require a plain function task process.'
+            raise GraphTypeCheckError(msg)
+        return process_class
+
     @property
     def inputs(self) -> PortNamespace:
         """Return the fixed input ports of the task process."""
-        return _static_inputs(self.process_class, self.declared_inputs)
+        ports = _static_inputs(self.process_class, self.declared_inputs)
+        if not self.checkpoint_only:
+            return ports
+        hints = t.get_type_hints(self.helper_process_class._func, include_extras=True)
+        shapes = {name: declaration_for_annotation(hint) for name, hint in hints.items() if name != 'return'}
+        return _helper_ports(ports, shapes)
 
     @property
     def outputs(self) -> PortNamespace:
@@ -385,7 +467,17 @@ class TaskIR:
             ports = _with_error_arm(ports)
         if self.error_enums:
             ports = _optional_success_arms(ports)
-        return ports
+        if not self.checkpoint_only:
+            return ports
+        process_class = self.helper_process_class
+        annotation = t.get_type_hints(process_class._func, include_extras=True)['return']
+        if process_class._named_outputs:
+            shape = declaration_for_annotation(annotation)
+            assert isinstance(shape, PortNamespaceDeclaration)
+            shapes = dict(shape.fields)
+        else:
+            shapes = {next(iter(ports)): declaration_for_annotation(annotation)} if ports else {}
+        return _helper_ports(ports, shapes)
 
     @property
     def result_port(self) -> str:
@@ -432,6 +524,10 @@ class TaskIR:
             data['exit_codes'] = {label: code._asdict() for label, code in self.exit_codes.items()}
         if self.error_enums:
             data['error_enums'] = list(self.error_enums)
+        if self.helper:
+            data['helper'] = True
+        if self.checkpoint_only != self.helper:
+            data['checkpoint_only'] = self.checkpoint_only
         return {**data, 'version': self.version}
 
     @classmethod
@@ -444,6 +540,8 @@ class TaskIR:
             declared_outputs=_load_declared(data.get('declared_outputs')),
             exit_codes={label: ExitCode(**code) for label, code in data.get('exit_codes', {}).items()},
             error_enums=tuple(data.get('error_enums', ())),
+            helper=data.get('helper', False),
+            checkpoint_only=data.get('checkpoint_only', data.get('helper', False)),
             version=_require_version(data.get('version'), _TASK_IR_VERSION, 'task'),
         )
 
@@ -672,6 +770,8 @@ class GraphStep(abc.ABC):
             kind = data.get('kind')
             if kind == 'process':
                 return TaskCall(spec=TaskIR.from_dict(data['spec']), **common)
+            if kind == 'checkpoint':
+                return CheckpointTask(**common)
             if kind == 'expression':
                 input_declaration = load_declaration(data['input_type'])
                 if not isinstance(input_declaration, PortNamespaceDeclaration):
@@ -935,6 +1035,19 @@ class ExprStep(GraphStep):
 
 
 @dataclass(frozen=True, kw_only=True)
+class CheckpointTask(GraphStep):
+    """A scheduler boundary that persists progress without dispatching a child."""
+
+    KIND: t.ClassVar[_StepKind] = 'checkpoint'
+
+    @property
+    @override
+    def output_type(self) -> NamespaceType:
+        """Return no value types: the boundary carries ordering only."""
+        return NamespaceType()
+
+
+@dataclass(frozen=True, kw_only=True)
 class TaskCall(ProcessCall):
     """A decorated task function dispatched as one child process."""
 
@@ -980,7 +1093,9 @@ SubgraphTask = GraphCall
 
 def _output_port(name: str, declaration: PortDeclaration) -> OutputPort | PortNamespace:
     if isinstance(declaration, LeafPortDeclaration):
-        return OutputPort(name, valid_type=declaration.types, required=declaration.required)
+        port = OutputPort(name, valid_type=declaration.types, required=declaration.required)
+        port.durable = declaration.durable
+        return port
     namespace = PortNamespace(name, required=declaration.required)
     for key, child in declaration.fields:
         namespace[key] = _output_port(key, child)
@@ -998,8 +1113,18 @@ class GraphIR:
     identifier: str | None = None
     version: str = _GRAPH_IR_VERSION
     output_typehints: dict[str, tuple[type, ...]] = field(default_factory=dict)
+    checkpoint_outputs: tuple[str, ...] = ()
+    helper: bool = False
 
     def __post_init__(self) -> None:
+        if self.helper:
+            for step in self.steps:
+                if isinstance(step, TaskCall) and step.spec.helper:
+                    continue
+                if isinstance(step, GraphCall) and step.body.helper:
+                    continue
+                msg = f'helper graph `{self.identifier}` cannot contain non-helper or control-flow step `{step.name}`.'
+                raise GraphTypeCheckError(msg)
         # Imported here: validation reads this module's port helpers at runtime.
         from aiida.engine.processes.graphs.validate import validate_graph
 
@@ -1069,7 +1194,36 @@ class GraphIR:
         """Adapt the graph's stored output bindings to the process boundary."""
         namespace = _output_port('outputs', self.output_declaration)
         assert isinstance(namespace, PortNamespace)
+        if self.identifier is not None:
+            undeclared = set(checkpoint_leaves(namespace)) - set(self.checkpoint_outputs)
+            if undeclared:
+                msg = f'graph outputs {sorted(undeclared)} cannot wire a checkpoint-only value to a durable port.'
+                raise GraphTypeCheckError(msg)
+        for path in self.checkpoint_outputs:
+            port = _port_at(namespace, path)
+            if isinstance(port, OutputPort):
+                port.durable = False
+                port.required = False
         return namespace
+
+    @cached_property
+    def has_checkpoint_ports(self) -> bool:
+        """Whether this template or any nested step uses checkpoint-only ports."""
+        if self.checkpoint_outputs or next(checkpoint_leaves(self.build_input_namespace()), None) is not None:
+            return True
+        for step in self.steps:
+            if isinstance(step, ProcessCall):
+                if next(checkpoint_leaves(step.output_ports()), None) is not None:
+                    return True
+            if isinstance(step, GraphCall) and step.body.has_checkpoint_ports:
+                return True
+            if isinstance(step, BranchControl) and (
+                step.body.has_checkpoint_ports or step.otherwise.has_checkpoint_ports
+            ):
+                return True
+            if isinstance(step, LoopControl) and step.body.has_checkpoint_ports:
+                return True
+        return False
 
     def _output_binding(self, source: OutputTree, path: str) -> PortDeclaration:
         if isinstance(source, dict):
@@ -1099,14 +1253,17 @@ class GraphIR:
         present = isinstance(origin, LeafType) or origin.required
         required = present and (step is not None if types is None else type(None) not in types)
         top = path.split('.', maxsplit=1)[0]
-        if hint := self.output_typehints.get(top):
+        if isinstance(origin, LeafPortDeclaration) and not origin.durable:
+            types = types or ()
+        elif hint := self.output_typehints.get(top):
             types = tuple(kind for declared in hint for kind in _infer_node_types(declared))
         elif step is None:
             types = tuple(kind for declared in types or () for kind in _infer_node_types(declared))
         element = origin.element
         if isinstance(element, (LeafType, NamespaceType)):
             element = required_declaration(element)
-        return LeafPortDeclaration(types=types or (Data,), required=required, element=element)
+        durable = origin.durable if isinstance(origin, LeafPortDeclaration) else True
+        return LeafPortDeclaration(types=types or (Data,), required=required, element=element, durable=durable)
 
     def incoming(self, step_id: StepId, *, inputs: Collection[str] | None = None) -> Iterator[Dependency]:
         """Iterate over incoming value bindings, optionally filtering by top-level input name."""
@@ -1151,6 +1308,8 @@ class GraphIR:
             'identifier': self.identifier,
             'version': self.version,
             'input_namespace': dump_declaration(self.input_declaration),
+            **({'checkpoint_outputs': list(self.checkpoint_outputs)} if self.checkpoint_outputs else {}),
+            **({'helper': True} if self.helper else {}),
             'output_typehints': {
                 name: [None if kind is type(None) else get_object_loader().identify_object(kind) for kind in kinds]
                 for name, kinds in self.output_typehints.items()
@@ -1192,6 +1351,8 @@ class GraphIR:
             ),
             outputs={name: _load_output_tree(source) for name, source in data.get('outputs', {}).items()},
             identifier=data.get('identifier'),
+            checkpoint_outputs=tuple(data.get('checkpoint_outputs', ())),
+            helper=data.get('helper', False),
             output_typehints={
                 name: tuple(type(None) if kind is None else get_object_loader().load_object(kind) for kind in kinds)
                 for name, kinds in data.get('output_typehints', {}).items()

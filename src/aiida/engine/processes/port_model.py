@@ -37,9 +37,13 @@ class PortField:
     """Metadata for a port, written as ``Annotated[T, PortField(help='...')]``.
 
     :param help: the help displayed for the generated port or namespace.
+    :param durable: whether the port participates in persistent data provenance.
+        `None` infers the policy from the annotation type; `True` requires a
+        storable type, `False` keeps the value in checkpoint state only.
     """
 
     help: str | None = None
+    durable: bool | None = None
 
 
 @dataclass_transform(frozen_default=True, kw_only_default=True, field_specifiers=(dataclasses.field,))
@@ -103,6 +107,7 @@ class _Field:
     annotation: t.Any
     default: t.Any = UNSPECIFIED
     help: str | None = None
+    durable: bool = True
 
     @property
     def required(self) -> bool:
@@ -247,6 +252,7 @@ def _field_from_annotation(
         annotation=_as_port_model(_unwrap_annotated(annotation)),
         default=default,
         help=contract.help or help,
+        durable=_port_durable(annotation),
     )
 
 
@@ -311,7 +317,15 @@ def _port_model_fields(annotation: t.Any) -> tuple[_Field, ...]:
         else:
             default = UNSPECIFIED
         contract = _port_field(hint)
-        fields.append(_Field(name=declared.name, annotation=adapted, default=default, help=contract.help))
+        fields.append(
+            _Field(
+                name=declared.name,
+                annotation=adapted,
+                default=default,
+                help=contract.help,
+                durable=_port_durable(hint),
+            )
+        )
     return tuple(fields)
 
 
@@ -439,11 +453,39 @@ def _marks(annotation: t.Any) -> t.Iterator[t.Any]:
         args = t.get_args(annotation)
         yield from args[1:]
         annotation = args[0]
+    if t.get_origin(annotation) in (t.Union, types.UnionType):
+        for branch in t.get_args(annotation):
+            yield from _marks(branch)
 
 
 def _port_help(annotation: t.Any) -> str | None:
     """Return the help text of a `PortField` mark."""
     return _port_field(annotation).help
+
+
+def _port_durable(annotation: object) -> bool:
+    """Return whether the declaration participates in data provenance.
+
+    An explicit ``PortField(durable=...)`` overrides the inference from the
+    annotation type: a storable type is durable and a non-storable but
+    picklable type is checkpoint-only. ``durable=True`` on a non-storable type
+    is rejected because such a value has no provenance representation.
+    """
+    from aiida.engine.processes.ports import _is_storable
+
+    declared = [mark.durable for mark in _marks(annotation) if isinstance(mark, PortField) and mark.durable is not None]
+    if _fields_of(annotation) is not None:
+        # A namespace is durable; checkpoint-only policy belongs on its leaves.
+        return all(declared) if declared else True
+    if declared:
+        durable = all(declared)
+        if durable and not _is_storable(annotation):
+            bare = _unwrap_annotated(annotation)
+            name = getattr(bare, '__name__', str(bare))
+            msg = f'`durable=True` requires a storable type; `{name}` cannot be stored in provenance.'
+            raise TypeError(msg)
+        return durable
+    return _is_storable(annotation)
 
 
 def _port_field(annotation: t.Any) -> PortField:

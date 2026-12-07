@@ -1592,6 +1592,7 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
         state.steps.append(GraphCall(id=step_id, name=label, inputs=given, body=target))
     else:
         state.steps.append(TaskCall(id=step_id, name=label, inputs=given, spec=target))
+    # Helpers evaluate inline with the parent step and keep no checkpoint of their own.
     if (
         (isinstance(handle, FunctionTaskHandle) or isinstance(handle, GraphHandle))
         and handle.checkpoint

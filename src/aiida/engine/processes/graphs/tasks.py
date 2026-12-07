@@ -433,10 +433,12 @@ class FunctionTaskHandle(t.Generic[P, R]):
         function: ProcessFunctionType[P, R, TaskNode],
         *,
         checkpoint: bool = True,
+        helper: bool = False,
         typevar_inputs: TypevarPositions | None = None,
         typevar_output: t.Any | None = None,
         exit_codes: Mapping[str, ExitCode] | None = None,
     ) -> None:
+        self.helper: bool = helper
         self._function: ProcessFunctionType[P, R, TaskNode] = function
         self.checkpoint: bool = checkpoint
         self._task_spec: TaskIR = TaskIR.from_process(
@@ -444,6 +446,7 @@ class FunctionTaskHandle(t.Generic[P, R]):
             typevar_inputs=typevar_inputs,
             typevar_output=typevar_output,
             exit_codes=exit_codes,
+            helper=helper,
         )
         # Copy name and docstring, not the function state: the handle owns its task spec.
         functools.update_wrapper(self, function, updated=())
@@ -468,6 +471,9 @@ class FunctionTaskHandle(t.Generic[P, R]):
     @property
     def process_class(self) -> type[TaskProcess]:
         """Return the task process class behind the decorated function."""
+        if self.helper:
+            msg = 'helper tasks run only inside a parent graph.'
+            raise GraphError(msg)
         # `_build_task` always decorates with `TaskProcess` as the base class.
         return t.cast(type[TaskProcess], self._function.process_class)
 
@@ -478,6 +484,9 @@ class FunctionTaskHandle(t.Generic[P, R]):
 
     def get_launch_inputs(self, **inputs: t.Any) -> dict[str, t.Any]:
         """Validate the task inputs through the decorated function."""
+        if self.helper:
+            msg = 'helper tasks run only inside a parent graph.'
+            raise GraphError(msg)
         return self._function.get_launch_inputs(**inputs)
 
     def spec(self) -> ProcessSpec:
@@ -486,14 +495,23 @@ class FunctionTaskHandle(t.Generic[P, R]):
 
     def run(self, *args: P.args, **kwargs: P.kwargs) -> R:
         """Run the task function locally and return its outputs."""
+        if self.helper:
+            msg = 'helper tasks run only inside a parent graph.'
+            raise GraphError(msg)
         return self._function.run(*args, **kwargs)
 
     def run_get_node(self, *args: P.args, **kwargs: P.kwargs) -> tuple[dict[str, t.Any] | None, TaskNode]:
         """Run the task function locally and return its outputs with the node."""
+        if self.helper:
+            msg = 'helper tasks run only inside a parent graph.'
+            raise GraphError(msg)
         return self._function.run_get_node(*args, **kwargs)
 
     def run_get_pk(self, *args: P.args, **kwargs: P.kwargs) -> tuple[dict[str, t.Any] | None, int]:
         """Run the task function locally and return its outputs with the node pk."""
+        if self.helper:
+            msg = 'helper tasks run only inside a parent graph.'
+            raise GraphError(msg)
         return self._function.run_get_pk(*args, **kwargs)
 
     def recreate_from(self, *args: t.Any, **kwargs: t.Any) -> t.Any:
@@ -716,9 +734,13 @@ def _build_task(
     outputs: PortDeclarationMapping | None = None,
     errors: type[ExitCodeEnum] | UnionType | None = None,
     checkpoint: bool = True,
+    helper: bool = False,
 ) -> CalcJobTaskHandle | WorkChainTaskHandle | FunctionTaskHandle[P, R]:
     """Construct a task handle with static outputs and fixed graph inputs."""
     _check_task_contract(function, declares_ports=bool(inputs or outputs), outputs=outputs, errors=errors)
+    if helper and (inspect.isclass(function) or t.get_origin(t.get_type_hints(function).get('return')) is Result):
+        msg = 'helper tasks require plain functions without process classes or Result exit codes.'
+        raise GraphTypeCheckError(msg)
     if inspect.isclass(function) and issubclass(function, CalcJob):
         exit_codes, error_enums = _error_codes(errors) if errors is not None else ({}, ())
         return CalcJobTaskHandle(
@@ -747,6 +769,7 @@ def _build_task(
     return FunctionTaskHandle(
         decorated,
         checkpoint=checkpoint,
+        helper=helper,
         typevar_inputs=typevar_inputs,
         typevar_output=typevar_output,
         exit_codes=exit_codes,

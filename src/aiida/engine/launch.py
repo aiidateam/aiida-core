@@ -14,6 +14,7 @@ import time
 import typing as t
 
 from aiida.common import InvalidOperation
+from aiida.common.exceptions import GraphError
 from aiida.common.lang import type_check
 from aiida.common.log import AIIDA_LOGGER
 from aiida.engine.processes.builder import ProcessBuilder
@@ -105,6 +106,9 @@ def submit(
     from aiida.common.docs import URL_NO_BROKER
 
     inputs = prepare_inputs(inputs, **kwargs)
+    if getattr(process, 'helper', False):
+        msg = 'helper declarations run only inside a parent graph.'
+        raise GraphError(msg)
 
     # Submitting from within another process requires ``self.submit``, unless the current process is a legacy
     # function process (which always runs inline). Task processes may run in the daemon, so they stay guarded.

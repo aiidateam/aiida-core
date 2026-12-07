@@ -148,6 +148,16 @@ def stored_declaration(declaration: PortDeclaration) -> PortDeclaration:
     return replace(declaration, types=tuple(dict.fromkeys(kinds)) or (Data,))
 
 
+def _checkpoint_declaration(declaration: PortDeclaration) -> PortDeclaration:
+    """Make every leaf checkpoint-only without changing its type or requiredness."""
+    if isinstance(declaration, LeafPortDeclaration):
+        return replace(declaration, durable=False)
+    assert isinstance(declaration, PortNamespaceDeclaration)
+    return replace(
+        declaration, fields=tuple((name, _checkpoint_declaration(child)) for name, child in declaration.fields)
+    )
+
+
 @t.overload
 def value_type_of(declaration: LeafPortDeclaration) -> LeafType: ...
 

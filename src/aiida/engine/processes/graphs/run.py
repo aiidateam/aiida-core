@@ -14,7 +14,7 @@ import typing as t
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 
-from aiida.common.exceptions import GraphMaxIterationsError, GraphRuntimeError
+from aiida.common.exceptions import GraphMaxIterationsError, GraphRuntimeError, GraphValidationError
 from aiida.common.links import LinkType
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.exit_code import ExitCode
@@ -45,6 +45,8 @@ from aiida.engine.processes.graphs.port_declarations import (
     PortNamespaceDeclaration,
     value_type_at,
 )
+from aiida.engine.processes.graphs.tasks import TaskProcess
+from aiida.engine.processes.port_model import _namespace_value
 from aiida.engine.processes.ports import _runtime_value, checkpoint_leaves
 from aiida.orm import EnumData, Node, ProcessNode, from_aiida_type, load_node, to_aiida_type
 from aiida.orm.nodes.data.bool import Bool
@@ -486,6 +488,8 @@ class GraphRun:
         """Return whether one placement of one scope completed successfully."""
         scope = self.scopes[scope_key]
         task = self._template_of(scope_key).step(name)
+        if name in scope.get('passed', {}):
+            return True
         if isinstance(task, (GraphCall, BranchControl)):
             children = scope.get('frames', {}).get(name, [])
             return bool(children) and self._scope_ok(children[-1])
@@ -522,6 +526,8 @@ class GraphRun:
         """Return whether a placement has nothing left to run, successfully or not."""
         scope = self.scopes[scope_key]
         task = self._template_of(scope_key).step(name)
+        if name in scope.get('passed', {}):
+            return True
         if isinstance(task, TaskCall):
             labels = scope.get('instances', {}).get(name, [])
             return bool(labels) and all(label in self.done for label in labels)
@@ -788,11 +794,16 @@ class GraphRun:
             return
         inputs = self._bindings_for(scope_key, task)
         if isinstance(task, GraphCall):
-            self._begin_subgraph(scope_key, task, inputs)
+            if task.body.helper:
+                self._evaluate_helper(scope_key, task, inputs)
+            else:
+                self._begin_subgraph(scope_key, task, inputs)
         elif isinstance(task, LoopControl):
             self._begin_loop(scope_key, task, inputs)
         elif isinstance(task, ExprStep):
             self._evaluate_expression(scope_key, task, inputs)
+        elif isinstance(task, TaskCall) and task.spec.helper:
+            self._evaluate_helper(scope_key, task, inputs)
         else:
             label = self._claim(scope['prefix'] + task.name)
             scope.setdefault('instances', {}).setdefault(task.id, []).append(label)
@@ -812,6 +823,44 @@ class GraphRun:
         scope = self.scopes[scope_key]
         scope.setdefault('instances', {})[task.id] = []
         scope.setdefault('passed', {})[task.id] = {'result': value}
+        self._invalidate()
+
+    def _evaluate_helper(self, scope_key: str, task: TaskCall | GraphCall, inputs: dict[str, t.Any]) -> None:
+        """Evaluate without a child process, holding results only in parent scheduling state."""
+        if isinstance(task, TaskCall):
+            ports = task.spec.inputs
+            given = _prepare_graph_inputs(ports, inputs, task.name)
+            arguments = ports.prepare(given).runtime
+            assert isinstance(arguments, Mapping)
+            if error := ports.validate(arguments):
+                raise GraphValidationError(error)
+            process_class = t.cast(type[TaskProcess], task.spec.process_class)
+            result = process_class._func(**dict(arguments))
+            if process_class._named_outputs:
+                value = _namespace_value(result)
+                if not isinstance(value, Mapping):
+                    msg = f'helper task `{task.name}` must return its named outputs as a mapping.'
+                    raise GraphRuntimeError(msg)
+                outputs = dict(value)
+            elif task.spec.result_port:
+                outputs = {task.spec.result_port: result}
+            else:
+                outputs = {}
+        else:
+            ports = task.body.build_input_namespace()
+            given = _prepare_graph_inputs(ports, inputs, task.name)
+            runtime = ports.prepare(given).runtime
+            assert isinstance(runtime, Mapping)
+            nested = GraphRun(graph=task.body, given=dict(runtime))
+            if nested.step().starts:
+                msg = f'helper graph `{task.name}` attempted to dispatch a child process.'
+                raise GraphRuntimeError(msg)
+            outputs = nested.outputs()
+        if error := task.output_ports().validate(outputs):
+            raise GraphValidationError(error)
+        scope = self.scopes[scope_key]
+        scope.setdefault('instances', {})[task.id] = [task.name]
+        scope.setdefault('passed', {})[task.id] = outputs
         self._invalidate()
 
     def _begin_subgraph(

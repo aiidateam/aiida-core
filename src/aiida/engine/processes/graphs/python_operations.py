@@ -49,7 +49,6 @@ class Operation:
     infer: Callable[[tuple[ValueType, ...]], LeafType]
     execute: Callable[[tuple[object, ...]], object]
     builtin: object = None
-    aliases: t.Literal['none', 'receiver', 'all'] = 'none'
 
 
 def _kinds(value: ValueType) -> tuple[type, ...]:
@@ -405,10 +404,10 @@ _OPERATIONS = {
     'abs': Operation(_abs_type, lambda args: abs(_int(args[0])), builtin=abs),
     'sum': Operation(_sum_type, _sum, builtin=sum),
     'bytes': Operation(_bytes_type, _encode, builtin=bytes),
-    'index': Operation(_index_type, _index, aliases='receiver'),
-    'slice': Operation(_slice_type, _slice, aliases='receiver'),
-    'list_display': Operation(lambda args: _display_type(list, args), list, aliases='all'),
-    'dict_display': Operation(_dict_display_type, _dict_display, aliases='all'),
+    'index': Operation(_index_type, _index),
+    'slice': Operation(_slice_type, _slice),
+    'list_display': Operation(lambda args: _display_type(list, args), list),
+    'dict_display': Operation(_dict_display_type, _dict_display),
     'range': Operation(_range_type, _range, builtin=range),
     'scalar_value': Operation(_value_type, _value),
     'enum_test': Operation(_enum_test_type, _enum_test),

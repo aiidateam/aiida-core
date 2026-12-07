@@ -18,7 +18,6 @@ from dataclasses import replace
 from types import UnionType
 
 from aiida.common.exceptions import GraphError, GraphTypeCheckError, GraphValidationError
-from aiida.common.extendeddicts import AttributesFrozendict
 from aiida.common.lang import override
 from aiida.common.links import validate_link_label
 from aiida.common.loaders import get_object_loader
@@ -45,7 +44,7 @@ from aiida.engine.processes.port_model import (
     _namespace_value,
     _unwrap_annotated,
 )
-from aiida.engine.processes.ports import InputPort, PortNamespace, _infer_node_types
+from aiida.engine.processes.ports import PortNamespace, _infer_node_types
 from aiida.engine.processes.process import Process
 from aiida.engine.processes.process_spec import ProcessSpec
 from aiida.engine.processes.workchains.workchain import WorkChain
@@ -154,15 +153,6 @@ def _declare_output_ports(return_annotation: t.Any, spec: ProcessSpec) -> None:
     )
 
 
-def _task_argument(port: Port | PortNamespace, value: object) -> object:
-    """Copy writable leaves for the invocation, not for input links or caching."""
-    if isinstance(port, PortNamespace) and isinstance(value, Mapping):
-        return AttributesFrozendict({name: _task_argument(port[name], child) for name, child in value.items()})
-    if isinstance(port, InputPort) and port.mutable and isinstance(value, Data):
-        return value.clone()
-    return value
-
-
 class TaskProcess(FunctionProcessBase):
     """Task process with plain Python inputs and static outputs."""
 
@@ -228,15 +218,6 @@ class TaskProcess(FunctionProcessBase):
             name = None if cls._named_outputs else Process.SINGLE_OUTPUT_LINKNAME
             spec.bind_output(declaration_for_annotation(return_annotation, include_defaults=False), name=name)
         spec.outputs.dynamic = False
-
-    @override
-    def _function_arguments(self) -> tuple[list[t.Any], dict[str, t.Any]]:
-        args, kwargs = super()._function_arguments()
-        bound = inspect.signature(self._func).bind(*args, **kwargs)
-        for name, value in bound.arguments.items():
-            if (port := self.spec().inputs.get(name)) is not None:
-                bound.arguments[name] = _task_argument(port, value)
-        return list(bound.args), bound.kwargs
 
     @override
     def _prepare_result(self, result: t.Any) -> t.Any:

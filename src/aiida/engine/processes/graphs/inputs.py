@@ -99,7 +99,6 @@ def _leaf_port_declaration(port: Port, declared: LeafPortDeclaration = LeafPortD
         required=port.required,
         help=port.help,
         default=UNSPECIFIED,
-        mutable=isinstance(port, InputPort) and port.mutable,
     )
 
 
@@ -206,7 +205,7 @@ def _port_for_declaration(name: str, declaration: PortDeclaration) -> InputPort 
         else:
             options['default'] = value
     if isinstance(declaration, LeafPortDeclaration):
-        port = InputPort(name, valid_type=declaration.types, mutable=declaration.mutable, **options)
+        port = InputPort(name, valid_type=declaration.types, **options)
         _bind_port_validation(port, declaration)
         # The constructor normalizes `valid_type`; restore the declared types.
         port.valid_type = declaration.types

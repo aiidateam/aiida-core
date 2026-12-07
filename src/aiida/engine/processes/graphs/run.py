@@ -19,16 +19,6 @@ from aiida.common.links import LinkType
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.exit_code import ExitCode
 from aiida.engine.processes.generic.ports import UNSPECIFIED
-from aiida.engine.processes.graphs.bindings import (
-    BindingMutability,
-    check_write_permissions,
-    declared_input_mutability,
-    expression_mutability,
-    output_mutability,
-    process_output_mutability,
-    select_mutability,
-    set_binding_mutability,
-)
 from aiida.engine.processes.graphs.expressions import evaluate_expression
 from aiida.engine.processes.graphs.inputs import _at, _drops_none_value, _place
 from aiida.engine.processes.graphs.ir import (
@@ -55,7 +45,7 @@ from aiida.engine.processes.graphs.port_declarations import (
     value_type_at,
 )
 from aiida.engine.processes.ports import PORT_NAMESPACE_SEPARATOR, _runtime_value
-from aiida.orm import EnumData, GraphNode, Node, from_aiida_type, load_node, to_aiida_type
+from aiida.orm import EnumData, Node, from_aiida_type, load_node, to_aiida_type
 from aiida.orm.nodes.data.bool import Bool
 
 __all__ = ('GraphRun',)
@@ -178,7 +168,6 @@ class _Start:
     step: ProcessCall | BranchControl | LoopControl
     inputs: dict[str, t.Any]
     body: GraphIR | None = None
-    mutability: dict[str, BindingMutability] | None = None
 
 
 def _drops_none(step: GraphStep, path: str) -> bool:
@@ -199,11 +188,9 @@ class _Step:
         step: ProcessCall | BranchControl | LoopControl,
         inputs: dict[str, t.Any],
         body: GraphIR | None = None,
-        *,
-        mutability: dict[str, BindingMutability] | None = None,
     ) -> None:
         """Record one graph step instance to dispatch."""
-        self.starts.append(_Start(instance=instance, step=step, inputs=inputs, body=body, mutability=mutability))
+        self.starts.append(_Start(instance=instance, step=step, inputs=inputs, body=body))
 
 
 class _GraphRunState(t.TypedDict, total=False):
@@ -222,7 +209,6 @@ class GraphRun:
 
     graph: GraphIR
     given: dict[str, t.Any] = field(default_factory=dict)
-    mutability: dict[str, BindingMutability] = field(default_factory=dict)
     instances: dict[StepId, list[str]] = field(default_factory=dict)
     dispatched: dict[str, int] = field(default_factory=dict)
     done: dict[str, int] = field(default_factory=dict)
@@ -356,28 +342,6 @@ class GraphRun:
         """Collect the graph outputs from passthrough inputs and step outputs."""
         return self._resolve_output_tree(self.graph.outputs)
 
-    def output_mutability(self) -> BindingMutability:
-        """Collect permissions for the outputs as they were actually bound."""
-        return output_mutability(
-            self.graph.outputs,
-            lambda end: select_mutability(
-                self.mutability if end.step is None else self._step_output_mutability(end.step), end.port
-            ),
-        )
-
-    def _step_output_mutability(self, name: StepId) -> BindingMutability:
-        step = self.graph.step(name)
-        if isinstance(step, TaskCall):
-            return process_output_mutability(step)
-        if isinstance(step, ExprStep):
-            _, mutability = self._bindings_for(step)
-            return {'result': expression_mutability(step.expression, mutability)}
-        if name in self.passed:
-            _, mutability = self._bindings_for(step)
-            return mutability
-        node = self._produced_by(name)
-        return node.base.attributes.get(GraphNode.OUTPUT_MUTABILITY_KEY, False)
-
     def _resolve_output_tree(self, tree: OutputTree) -> t.Any:
         """Resolve one output leaf or nested mapping to its stored nodes.
 
@@ -409,29 +373,11 @@ class GraphRun:
         }
 
     @classmethod
-    def start(
-        cls,
-        graph: GraphIR,
-        given: dict[str, t.Any],
-        *,
-        inherited_mutability: dict[str, BindingMutability] | None = None,
-    ) -> GraphRun:
-        """Initialize scheduling progress without a checkpoint."""
-        mutability = (
-            declared_input_mutability(graph.build_input_namespace())
-            if graph.identifier is not None
-            else inherited_mutability or {}
-        )
-        return cls(graph=graph, given=given, mutability=mutability)
-
-    @classmethod
     def from_dict(
         cls,
         graph: GraphIR,
         given: dict[str, t.Any],
         data: Mapping[str, t.Any],
-        *,
-        inherited_mutability: dict[str, BindingMutability] | None = None,
     ) -> GraphRun:
         """Rebuild the scheduling progress from a checkpoint."""
         _require_version(data.get('version'), _STATE_VERSION, 'graph run')
@@ -443,7 +389,7 @@ class GraphRun:
                 msg = f'graph run checkpoint refers to unknown step `{key}`.'
                 raise GraphRuntimeError(msg) from exception
 
-        run = cls.start(graph, given, inherited_mutability=inherited_mutability)
+        run = cls(graph=graph, given=given)
         run.instances = {step_id(key): list(runs) for key, runs in data.get('instances', {}).items()}
         run.dispatched = dict(data.get('dispatched', {}))
         run.done = dict(data.get('done', {}))
@@ -457,15 +403,13 @@ class GraphRun:
         step_id = graph_step.id
         if not self.graph.predecessors(step_id) <= done:
             return False
-        inputs, mutability = self._bindings_for(graph_step)
+        inputs = self._bindings_for(graph_step)
         if isinstance(graph_step, LoopControl):
-            self._begin_loop(graph_step, inputs, mutability, step)
+            self._begin_loop(graph_step, inputs, step)
         elif isinstance(graph_step, ExprStep):
             self._evaluate_expression(graph_step, inputs)
         else:
             assert isinstance(graph_step, ProcessCall)
-            for ports in graph_step.input_ports():
-                check_write_permissions(ports, mutability, graph_step.name, values=inputs)
             self.instances[step_id] = [graph_step.name]
             step.begin(
                 graph_step.name, graph_step, inputs, graph_step.body if isinstance(graph_step, GraphCall) else None
@@ -512,14 +456,12 @@ class GraphRun:
             for edge in self.graph.incoming(graph_step.id, inputs=ports)
         ):
             return False
-        inputs, mutability = self._bindings_for(graph_step, ports=ports)
+        inputs = self._bindings_for(graph_step, ports=ports)
         self.instances[graph_step.id] = [graph_step.name]
-        step.begin(graph_step.name, graph_step, inputs, taken, mutability=mutability)
+        step.begin(graph_step.name, graph_step, inputs, taken)
         return True
 
-    def _begin_loop(
-        self, graph_step: LoopControl, inputs: dict[str, t.Any], mutability: dict[str, BindingMutability], step: _Step
-    ) -> None:
+    def _begin_loop(self, graph_step: LoopControl, inputs: dict[str, t.Any], step: _Step) -> None:
         """Start iterating a loop, or pass through never-entered initial state."""
         if graph_step.condition_port not in inputs:
             msg = f'loop `{graph_step.name}` is missing its condition port `{graph_step.condition_port}`.'
@@ -528,7 +470,7 @@ class GraphRun:
             self._pass_initial_state(graph_step, inputs)
             return
         self.instances[graph_step.id] = []
-        self._begin_iteration(graph_step, inputs, mutability, step)
+        self._begin_iteration(graph_step, inputs, step)
 
     def _pass_initial_state(self, graph_step: LoopControl, inputs: dict[str, t.Any]) -> None:
         """Complete a never-entered loop with its initial state, like Python would."""
@@ -560,14 +502,10 @@ class GraphRun:
         # and regroup nested outputs from their flat iteration labels.
         carried = _regroup_returned_outputs(graph_step.body, outputs)
         absent = {name: None for name in graph_step.body.outputs if name not in outputs and name not in carried}
-        inputs, mutability = self._bindings_for(graph_step)
-        updated = last.base.attributes.get(GraphNode.OUTPUT_MUTABILITY_KEY, False)
-        mutability.update({name: select_mutability(updated, name) for name in graph_step.body.outputs})
-        self._begin_iteration(graph_step, {**inputs, **absent, **outputs, **carried}, mutability, step)
+        inputs = self._bindings_for(graph_step)
+        self._begin_iteration(graph_step, {**inputs, **absent, **outputs, **carried}, step)
 
-    def _begin_iteration(
-        self, graph_step: LoopControl, inputs: dict[str, t.Any], mutability: dict[str, BindingMutability], step: _Step
-    ) -> None:
+    def _begin_iteration(self, graph_step: LoopControl, inputs: dict[str, t.Any], step: _Step) -> None:
         """Dispatch one numbered loop iteration over the loop body."""
         instance = f'{graph_step.name}_iteration_{len(self.instances[graph_step.id])}'
         self.instances[graph_step.id].append(instance)
@@ -576,20 +514,16 @@ class GraphRun:
             graph_step,
             {name: value for name, value in inputs.items() if name in graph_step.body.input_names},
             graph_step.body,
-            mutability=mutability,
         )
 
-    def _bindings_for(
-        self, graph_step: GraphStep, *, ports: Collection[str] | None = None
-    ) -> tuple[dict[str, t.Any], dict[str, BindingMutability]]:
-        """Resolve the requested step inputs and permissions from their dependencies."""
+    def _bindings_for(self, graph_step: GraphStep, *, ports: Collection[str] | None = None) -> dict[str, t.Any]:
+        """Resolve the requested step inputs from their dependencies."""
 
         # Namespace dictionaries are mutable during wiring; never mutate the saved declaration.
         def copy(value: t.Any) -> t.Any:
             return {name: copy(item) for name, item in value.items()} if isinstance(value, dict) else value
 
         inputs = {name: copy(value) for name, value in graph_step.inputs.items() if ports is None or name in ports}
-        mutability: dict[str, BindingMutability] = {}
         for edge in self.graph.incoming(graph_step.id, inputs=ports):
             source, target = edge.source_port, edge.target_port
             if edge.source is not Source.GRAPH_INPUT:
@@ -598,10 +532,8 @@ class GraphRun:
                     value = _at_or_default(self.passed[edge.source], source, default=default)
                 else:
                     value = self._produced_value(edge.source, source, default=default)
-                origin = self._step_output_mutability(edge.source)
             else:
                 value = _at_or_default(self.given, source, default=UNSPECIFIED)
-                origin = self.mutability
             if value is UNSPECIFIED or (value is None and _drops_none(graph_step, target)):
                 continue
             if isinstance(graph_step, ExprStep) and isinstance(
@@ -610,8 +542,7 @@ class GraphRun:
                 # Graph inputs retain stored nodes for provenance; expressions read the declared runtime type.
                 value = _runtime_value(leaf.types, value)
             _place(inputs, target, value)
-            set_binding_mutability(mutability, target, select_mutability(origin, source))
-        return inputs, mutability
+        return inputs
 
     def _produced_value(self, name: StepId, path: str, *, default: object = None) -> t.Any:
         """Return the value one step produced at a path, or the fallback for an omitted output.

@@ -37,11 +37,9 @@ class PortField:
     """Metadata for a port, written as ``Annotated[T, PortField(help='...')]``.
 
     :param help: the help displayed for the generated port or namespace.
-    :param mutable: allow a function task to edit a private copy of this data input.
     """
 
     help: str | None = None
-    mutable: bool = False
 
 
 @dataclass_transform(frozen_default=True, kw_only_default=True, field_specifiers=(dataclasses.field,))
@@ -105,7 +103,6 @@ class _Field:
     annotation: t.Any
     default: t.Any = UNSPECIFIED
     help: str | None = None
-    mutable: bool = False
 
     @property
     def required(self) -> bool:
@@ -250,7 +247,6 @@ def _field_from_annotation(
         annotation=_as_port_model(_unwrap_annotated(annotation)),
         default=default,
         help=contract.help or help,
-        mutable=contract.mutable,
     )
 
 
@@ -315,11 +311,7 @@ def _port_model_fields(annotation: t.Any) -> tuple[_Field, ...]:
         else:
             default = UNSPECIFIED
         contract = _port_field(hint)
-        fields.append(
-            _Field(
-                name=declared.name, annotation=adapted, default=default, help=contract.help, mutable=contract.mutable
-            )
-        )
+        fields.append(_Field(name=declared.name, annotation=adapted, default=default, help=contract.help))
     return tuple(fields)
 
 

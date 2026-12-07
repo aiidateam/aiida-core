@@ -23,9 +23,6 @@ class GraphNode(WorkflowNode):
     ran where `process_type` alone cannot.
     """
 
-    OUTPUT_MUTABILITY_KEY = 'output_binding_permissions'
-    _updatable_attributes = (*WorkflowNode._updatable_attributes, OUTPUT_MUTABILITY_KEY)
-
     @property
     @override
     def inputs(self) -> NodeLinksManager:

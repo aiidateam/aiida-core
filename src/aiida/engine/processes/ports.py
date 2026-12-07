@@ -241,9 +241,8 @@ class InputPort(WithMetadata, WithSerialize, WithNonDb, ports.InputPort):
     process their specific keywords.
     """
 
-    def __init__(self, *args, mutable: bool = False, **kwargs) -> None:
-        """Set input mutability and warn when the default is a node instance."""
-        self.mutable = mutable
+    def __init__(self, *args, **kwargs) -> None:
+        """Warn when the default is a node instance."""
         if 'default' in kwargs:
             default = kwargs['default']
             # If the default is specified and it is a node instance, raise a warning. This is to try and prevent that

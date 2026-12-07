@@ -741,6 +741,12 @@ def _build_task(
     if helper and (inspect.isclass(function) or t.get_origin(t.get_type_hints(function).get('return')) is Result):
         msg = 'helper tasks require plain functions without process classes or Result exit codes.'
         raise GraphTypeCheckError(msg)
+    if not checkpoint and inspect.isclass(function):
+        msg = (
+            'submitted sub-processes need their checkpoint for resumability, so `checkpoint=False` '
+            + f'is rejected for process class `{function.__name__}`; only synchronous function tasks opt out.'
+        )
+        raise GraphTypeCheckError(msg)
     if inspect.isclass(function) and issubclass(function, CalcJob):
         exit_codes, error_enums = _error_codes(errors) if errors is not None else ({}, ())
         return CalcJobTaskHandle(

@@ -11,6 +11,8 @@ See [Data containers](https://aiida-core.readthedocs.io/en/stable/topics/data_co
 
 `@task(checkpoint=True)` and `@graph(checkpoint=True)` (the default) persist scheduling progress at an internal boundary after each synchronous call site, independently of child-process dispatch. `checkpoint=False` opts out and emits none. The bare `checkpoint()` call is rejected, as before.
 
+A graph launch accepts `checkpoint_config` mapping call-site paths to independent `checkpoint` and `durable` boolean overrides, without changing the declaration: `checkpoint=True` dispatches a child process for a helper call site, and `durable=True` stores its outputs as data nodes.
+
 ### Breaking changes
 
 #### Function-backed tasks have a dedicated node type

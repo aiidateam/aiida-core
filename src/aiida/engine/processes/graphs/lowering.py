@@ -118,7 +118,7 @@ from aiida.engine.processes.graphs.tasks import (
     _build_task,
     _typevar_solution,
 )
-from aiida.engine.processes.ports import _node_type
+from aiida.engine.processes.ports import _node_type, checkpoint_leaves
 from aiida.engine.processes.workchains.workchain import WorkChain
 
 __all__ = ('Forward', 'GraphHandle', 'graph', 'task')
@@ -192,13 +192,16 @@ class GraphHandle(t.Generic[P, R]):
         """Validate graph arguments and prepare the declaration and provenance inputs.
 
         Binds the function signature by name first, so every parameter arrives as a keyword.
-        `task_metadata` holds `CalcJob` options for each call site. Standard `metadata` passes through.
+        `task_metadata` holds `CalcJob` options for each call site. `checkpoint_config`
+        maps call-site paths to independent `checkpoint` and `durable` boolean overrides.
+        Standard `metadata` passes through.
         """
         if self.helper:
             msg = f'helper graph `{self.identifier}` runs only inside a parent graph.'
             raise GraphError(msg)
-        # `task_metadata` carries `CalcJob` options for each call site, not graph inputs.
+        # Launch configuration belongs to this run, never the cached graph declaration.
         task_metadata = inputs.pop('task_metadata', None)
+        checkpoint_config = inputs.pop('checkpoint_config', None)
         metadata = inputs.pop('metadata', None)
         if isinstance(metadata, Mapping) and any(
             key != 'options' and isinstance(value, Mapping) and 'options' in value for key, value in metadata.items()
@@ -218,10 +221,80 @@ class GraphHandle(t.Generic[P, R]):
             for parameter in inspect.signature(self.function).parameters.values()
         ]
         bound = inspect.Signature(parameters).bind_partial(**inputs)
-        launch_inputs = GraphProcess._launch_inputs(self.build(), dict(bound.arguments), task_metadata=task_metadata)
+        body = self.build()
+        if checkpoint_config is not None:
+            body = _configure_checkpoints(body, checkpoint_config)
+        launch_inputs = GraphProcess._launch_inputs(body, dict(bound.arguments), task_metadata=task_metadata)
         if metadata is not None:
             launch_inputs['metadata'] = metadata
         return launch_inputs
+
+
+def _configure_checkpoints(body: GraphIR, config: object) -> GraphIR:
+    """Override helper execution and durability independently for this launch."""
+    if not isinstance(config, Mapping):
+        msg = '`checkpoint_config` must map call-site paths to checkpoint/durable boolean overrides.'
+        raise GraphValidationError(msg)
+    result = body
+    for path, override in t.cast(Mapping[object, object], config).items():
+        if (
+            not isinstance(path, str)
+            or not path
+            or not isinstance(override, Mapping)
+            or not override
+            or set(override) - {'checkpoint', 'durable'}
+            or any(type(value) is not bool for value in override.values())
+        ):
+            msg = f'checkpoint_config[{path!r}] must contain checkpoint/durable boolean overrides.'
+            raise GraphValidationError(msg)
+        result, found = _configure_task(result, path.split('.'), path, t.cast(Mapping[str, bool], override))
+        if not found:
+            msg = f'unknown checkpoint_config call-site path `{path}`.'
+            raise GraphValidationError(msg)
+    return result
+
+
+def _configure_task(body: GraphIR, parts: list[str], path: str, override: Mapping[str, bool]) -> tuple[GraphIR, bool]:
+    """Replace a matching helper task, retaining the original graph template."""
+    changed = False
+    steps: list[GraphStep] = []
+    for step in body.steps:
+        configured: GraphStep = step
+        if step.name == parts[0]:
+            if len(parts) == 1:
+                if not isinstance(step, TaskCall) or not step.spec.helper:
+                    msg = f'checkpoint_config call site `{path}` must name a helper task.'
+                    raise GraphValidationError(msg)
+                configured = replace(
+                    step,
+                    spec=replace(
+                        step.spec,
+                        helper=not override.get('checkpoint', False),
+                        checkpoint_only=not override.get('durable', False),
+                    ),
+                )
+                if override.get('durable', False) and (
+                    next(checkpoint_leaves(configured.spec.inputs), None) is not None
+                    or next(checkpoint_leaves(configured.spec.outputs), None) is not None
+                ):
+                    msg = f'checkpoint_config call site `{path}` has checkpoint-only ports that cannot become durable.'
+                    raise GraphValidationError(msg)
+                changed = True
+            elif isinstance(step, (GraphCall, BranchControl, LoopControl)):
+                if step.body.helper or (isinstance(step, BranchControl) and step.otherwise.helper):
+                    msg = f'checkpoint_config call site `{path}` cannot override inside an inline helper graph.'
+                    raise GraphValidationError(msg)
+                nested, found = _configure_task(step.body, parts[1:], path, override)
+                if isinstance(step, BranchControl):
+                    other, other_found = _configure_task(step.otherwise, parts[1:], path, override)
+                    if found or other_found:
+                        configured = replace(step, body=nested, otherwise=other)
+                        changed = True
+                elif found:
+                    configured = replace(step, body=nested)
+                    changed = True
+        steps.append(configured)
+    return (replace(body, steps=tuple(steps)) if changed else body), changed
 
 
 @dataclass(frozen=True)

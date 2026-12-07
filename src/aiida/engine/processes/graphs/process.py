@@ -279,7 +279,7 @@ class GraphProcess(Process):
         """Submit one task under the scope node that owns it, or run it inline."""
         process_class: type[Process]
         if isinstance(start.step, TaskCall):
-            process_class, inputs = start.step.spec.process_class, start.inputs
+            process_class, inputs = start.step.spec.execution_process_class, start.inputs
         else:
             msg = f'unsupported step `{start.step.name}`.'
             raise GraphTypeCheckError(msg)

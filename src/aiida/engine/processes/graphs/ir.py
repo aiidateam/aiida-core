@@ -51,6 +51,7 @@ from aiida.engine.processes.graphs.port_declarations import (
 )
 from aiida.engine.processes.ports import InputPort, OutputPort, PortNamespace, _infer_node_types
 from aiida.engine.processes.process import Process
+from aiida.orm import Code
 from aiida.orm.nodes.data.data import Data
 
 __all__ = (
@@ -193,6 +194,55 @@ def _static_inputs(process_class: type[Process], declared: PortNamespaceDeclarat
         ports = _close_dynamic(ports, declared, InputPort)
     _reject_dynamic_inputs(ports)
     return ports
+
+
+def _code_only_types(valid_type: t.Any) -> bool:
+    """Return whether every accepted non-`None` type is an `orm.Code` subclass."""
+    kinds = valid_type if isinstance(valid_type, (tuple, list)) else (valid_type,)
+    kept = tuple(kind for kind in kinds if kind is not None and kind is not type(None))
+    return bool(kept) and all(isinstance(kind, type) and issubclass(kind, Code) for kind in kept)
+
+
+def _is_runtime_config_path(
+    process_class: type[Process],
+    ports: PortNamespace,
+    segments: tuple[str, ...],
+    seen: frozenset[type[Process]] | None = None,
+) -> bool:
+    """Return whether one concrete input path may be supplied by runtime configuration."""
+    from aiida.engine.processes.calcjobs import CalcJob
+    from aiida.engine.processes.workchains.workchain import WorkChain
+
+    port = _port_at(ports, '.'.join(segments))
+    if port is None:
+        return False
+    for base in (CalcJob, WorkChain):
+        if issubclass(process_class, base) and segments[0] in base.spec().inputs:
+            return True
+    if _code_only_types(getattr(port, 'valid_type', None)):
+        return True
+    return _is_exposed_runtime_path(process_class, segments, seen or frozenset())
+
+
+def _is_exposed_runtime_path(
+    process_class: type[Process], segments: tuple[str, ...], seen: frozenset[type[Process]]
+) -> bool:
+    """Return whether an input path classifies through an `expose_inputs` chain."""
+    if process_class in seen:
+        return False
+    seen = seen | {process_class}
+    for namespace, source_class, absorbed in process_class.spec().input_exposures():
+        if not issubclass(source_class, Process):
+            continue
+        prefix = tuple(namespace.split('.')) if namespace else ()
+        if len(segments) <= len(prefix) or segments[: len(prefix)] != prefix:
+            continue
+        rest = segments[len(prefix) :]
+        if rest[0] not in absorbed:
+            continue
+        if _is_runtime_config_path(source_class, source_class.spec().inputs, rest, seen):
+            return True
+    return False
 
 
 def _static_outputs(process_class: type[Process], declared: PortNamespaceDeclaration) -> PortNamespace:
@@ -420,6 +470,29 @@ class TaskIR:
         """Return the result port contracts, or the whole outputs namespace."""
         declaration = self.output_declaration
         return declaration.select(self.result_port) if self.result_port else declaration
+
+    def runtime_input_paths(self) -> frozenset[str]:
+        """Return the minimal input path prefixes runtime configuration may supply."""
+        from aiida.engine.processes.calcjobs import CalcJob
+        from aiida.engine.processes.workchains.workchain import WorkChain
+
+        process_class = self.process_class
+        if not (issubclass(process_class, CalcJob) or issubclass(process_class, WorkChain)):
+            return frozenset()
+        ports = self.inputs
+        found: set[str] = set()
+
+        def visit(namespace: PortNamespace, prefix: str) -> None:
+            """Collect the topmost configuration-capable paths without descending beneath them."""
+            for name, child in namespace.items():
+                path = f'{prefix}.{name}' if prefix else name
+                if _is_runtime_config_path(process_class, ports, tuple(path.split('.'))):
+                    found.add(path)
+                elif isinstance(child, PortNamespace):
+                    visit(child, path)
+
+        visit(ports, '')
+        return frozenset(found)
 
     def to_dict(self) -> dict[str, t.Any]:
         """Return the task declaration without the live process class."""

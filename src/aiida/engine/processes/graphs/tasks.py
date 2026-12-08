@@ -51,9 +51,6 @@ from aiida.engine.processes.workchains.workchain import WorkChain
 from aiida.engine.utils import is_process_function
 from aiida.orm import CalcJobNode, Data, EnumData, TaskNode, WorkChainNode, to_aiida_type
 
-if t.TYPE_CHECKING:
-    from aiida.engine.processes.graphs.ir import TaskCall
-
 __all__ = (
     'CalcJobTaskHandle',
     'FunctionTaskHandle',
@@ -439,7 +436,7 @@ class FunctionTaskHandle(t.Generic[P, R]):
 
 
 class CalcJobTaskHandle:
-    """A `CalcJob` subclass carrying its graph declaration, launched with metadata for each call site."""
+    """A `CalcJob` subclass carrying its graph declaration and execution input contract."""
 
     is_process_function: t.ClassVar[bool] = False
 
@@ -544,34 +541,6 @@ class WorkChainTaskHandle:
     def spec(self) -> ProcessSpec:
         """Return the process spec of the task process class."""
         return self._process_class.spec()
-
-
-def _needs_metadata(task: t.Any) -> t.TypeGuard[TaskCall]:
-    """Return whether a graph step dispatches a `CalcJob` directly."""
-    from aiida.engine.processes.graphs.ir import TaskCall
-
-    if not isinstance(task, TaskCall):
-        return False
-    return issubclass(task.spec.process_class, CalcJob)
-
-
-def _merge_task_metadata(task: TaskCall, provided: Mapping[str, t.Any], inputs: dict[str, t.Any]) -> dict[str, t.Any]:
-    """Merge the `CalcJob` metadata for this call site, failing loudly when absent."""
-    call_site_name = task.name
-    try:
-        metadata = provided[call_site_name]
-    except KeyError:
-        msg = (
-            f'task `{call_site_name}` is a `CalcJob` and needs launch metadata; '
-            f"pass it keyed by call site name, e.g. `task_metadata={{'{call_site_name}': {{...}}}}`."
-        )
-        raise GraphValidationError(msg) from None
-    if not isinstance(metadata, Mapping):
-        msg = f'task `{call_site_name}` metadata must be a mapping of metadata inputs, not `{type(metadata)}`.'
-        raise GraphValidationError(msg)
-    # The stash wins: graph-wired inputs never carry `metadata` (it is excluded from the
-    # graph contract and popped at launch).
-    return {**inputs, 'metadata': dict(metadata)}
 
 
 def _error_codes(errors: type[ExitCodeEnum] | UnionType) -> tuple[dict[str, ExitCode], tuple[str, ...]]:

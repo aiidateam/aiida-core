@@ -271,6 +271,14 @@ class _Reference:
         return required_declaration(self.contract) if isinstance(self.contract, LeafType) else self.contract
 
 
+@dataclass(frozen=True, eq=False)
+class _ScopedReference:
+    """A wire whose step and port are relative to its defining scope."""
+
+    scope: object
+    reference: _Reference
+
+
 _Value: t.TypeAlias = _Reference | Literal
 _CallInput: t.TypeAlias = _Value | dict[str, object] | None
 _CapturedValue: t.TypeAlias = 'Scalar | dict[str, _CapturedValue]'
@@ -383,7 +391,12 @@ class _LoweringState:
     steps: list[GraphStep] = field(default_factory=list)
     dependencies: list[Dependency | OrderDependency] = field(default_factory=list)
     input_declarations: dict[str, PortDeclaration] = field(default_factory=dict)
+    captures: dict[str, _Reference] = field(default_factory=dict)
     _names: dict[str, _Reference] = field(default_factory=dict)
+    source_names: frozenset[str] = frozenset()
+    _scope: object = field(default_factory=object)
+    _captured_wires: dict[tuple[object, StepId | None, str], _Reference] = field(default_factory=dict)
+    _capture_ids: Iterator[int] = field(default_factory=lambda: count(1))
     _step_ids: Iterator[int] = field(default_factory=count)
     _expression_labels: Iterator[int] = field(default_factory=lambda: count(1))
     used_call_labels: set[str] = field(default_factory=set)
@@ -414,15 +427,49 @@ class _LoweringState:
         """Check visibility without capturing the value."""
         return name in self._names or (self.enclosing is not None and self.enclosing.has_name(name))
 
-    def resolve(self, name: str) -> _Reference:
-        """Look up a name, capturing it as a region input if it comes from an enclosing scope."""
-        if self.enclosing is None or name in self._names:
-            return self._names[name]
-        declaration = self.enclosing.resolve(name).boundary_declaration
-        reference = _Reference(None, port=name, contract=declaration)
-        self.input_declarations[name] = declaration
-        self.bind(name, reference)
+    def scoped_reference(self, reference: _Reference) -> _ScopedReference:
+        """Identify a wire independently of the source name that resolved to it."""
+        return _ScopedReference(self._scope, reference)
+
+    def import_wire(self, wire: _ScopedReference, *, name: str | None = None) -> _Reference:
+        """Route a resolved wire through each intervening region."""
+        if wire.scope is self._scope:
+            return wire.reference
+        key = (wire.scope, wire.reference.step, wire.reference.port)
+        if key in self._captured_wires:
+            return self._captured_wires[key]
+        assert self.enclosing is not None, 'wire must originate in an enclosing scope'
+        source = self.enclosing.import_wire(wire, name=name)
+        port = self._allocate_capture_name() if name is None else name
+        reference = self.capture(port, source)
+        self._captured_wires[key] = reference
         return reference
+
+    def _allocate_capture_name(self) -> str:
+        """Reserve a port shared by neither source names nor sibling region captures."""
+        root = self
+        while root.enclosing is not None:
+            root = root.enclosing
+        name = f'capture_{next(root._capture_ids)}'
+        while name in root.source_names:
+            name = f'capture_{next(root._capture_ids)}'
+        return name
+
+    def resolve(self, name: str) -> _Reference:
+        """Find the nearest binding, then route its wire into this graph body."""
+        if name in self._names or self.enclosing is None:
+            return self._names[name]
+        owner = self.enclosing
+        while name not in owner._names and owner.enclosing is not None:
+            owner = owner.enclosing
+        return self.import_wire(owner.scoped_reference(owner._names[name]), name=name)
+
+    def capture(self, name: str, source: _Reference) -> _Reference:
+        """Route an enclosing wire through a region input port."""
+        declaration = source.boundary_declaration
+        self.captures[name] = source
+        self.input_declarations[name] = declaration
+        return _Reference(None, port=name, contract=declaration)
 
     @property
     def key(self) -> str:
@@ -436,6 +483,7 @@ class _Arm(t.NamedTuple):
     name: str
     contract: PortDeclaration | LeafType
     body: GraphIR
+    state: _LoweringState
 
 
 # `type[CalcJob]`/`type[WorkChain]` intentionally precede `Callable`: classes are
@@ -660,6 +708,11 @@ def _declare_graph_inputs(state: _LoweringState, function: ast.FunctionDef) -> P
 def _lower_function(state: _LoweringState) -> GraphIR:
     """Lower one registered graph definition to a static template."""
     function = _parse_function(state.definition)
+    state.source_names = frozenset(
+        node.id if isinstance(node, ast.Name) else node.arg
+        for node in ast.walk(function)
+        if isinstance(node, (ast.Name, ast.arg))
+    )
     _check_signature(state, function=function)
     boundary = _declare_graph_inputs(state, function=function)
     statements = function.body
@@ -911,7 +964,7 @@ def _expose_arm(child: _LoweringState, *, name: str) -> _Arm:
     """Expose the arm's value, capturing it if the arm forwards a prior binding."""
     reference = child.resolve(name)
     outputs = _fields(reference) if isinstance(reference.contract, PortNamespaceDeclaration) else {name: reference}
-    return _Arm(name, reference.contract, _lower_region_body(child, outputs))
+    return _Arm(name, reference.contract, _lower_region_body(child, outputs), child)
 
 
 def _single_assign_target(statement: ast.stmt) -> str | None:
@@ -950,7 +1003,7 @@ def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
     step_id = state.allocate_step()
     label = _claim_call_label(state, f'branch_{len(state.steps) + 1}')
     condition = _lower_value(state, test)
-    _wire_captures(state, step_id=step_id, bodies=(first.body, second.body))
+    _wire_captures(state, step_id=step_id, children=(first.state, second.state))
     branch = BranchControl(
         id=step_id,
         name=label,
@@ -1151,7 +1204,7 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
         _reject(state, node=statement, reason=msg)
     condition = test.id
     assigned = _body_state_names(body)
-    header: dict[str, PortDeclaration] = {}
+    header: dict[str, _Reference] = {}
     initial = []
     for name in sorted(assigned):
         if not state.has_name(name):
@@ -1162,16 +1215,17 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
             _reject(state, node=statement, reason=msg)
         source = state.resolve(name)
         declaration = source.boundary_declaration
-        header[name] = declaration
+        header[name] = source
         initial.append((name, stored_declaration(declaration) if source.step is None else declaration))
     if condition not in assigned:
         msg = 'without an update the loop never ends; ' + 'update the check inside the loop body instead'
         _reject(state, node=statement, reason=msg)
     # Validate feedback against the same contract used to lower the body.
-    body_spec = _lower_loop_body(state, body, header=header)
+    child = _lower_loop_body(state, body, header=header)
+    body_spec = _lower_region_body(child, outputs={name: child.resolve(name) for name in header})
     step_id = state.allocate_step()
     label = _claim_call_label(state, f'loop_{len(state.steps) + 1}')
-    _wire_captures(state, step_id=step_id, bodies=(body_spec,))
+    _wire_captures(state, step_id=step_id, children=(child,))
     loop = LoopControl(
         id=step_id,
         name=label,
@@ -1184,12 +1238,14 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
         state.bind(name, _Reference(step_id, port=name, contract=declaration))
 
 
-def _lower_loop_body(state: _LoweringState, body: list[ast.stmt], *, header: Mapping[str, PortDeclaration]) -> GraphIR:
+def _lower_loop_body(
+    state: _LoweringState, body: list[ast.stmt], *, header: Mapping[str, _Reference]
+) -> _LoweringState:
     """Lower the loop body against the contracts of its initial bindings."""
     child = state.child()
-    child.input_declarations.update(header)
-    for name, declaration in header.items():
-        child.bind(name, _Reference(None, port=name, contract=declaration))
+    for name, source in header.items():
+        # Feedback replaces this input each iteration; imports of the initial wire must use a separate port.
+        child.bind(name, child.capture(name, source))
     for node in body:
         if isinstance(node, ast.If):
             _lower_branch(child, statement=node)
@@ -1204,15 +1260,18 @@ def _lower_loop_body(state: _LoweringState, body: list[ast.stmt], *, header: Map
             _lower_unpack(child, node, rebind=True)
             continue
         _lower_assignment(child, node, rebind=True)
-    return _lower_region_body(child, outputs={name: child.resolve(name) for name in header})
+    return child
 
 
-def _wire_captures(state: _LoweringState, *, step_id: StepId, bodies: tuple[GraphIR, ...]) -> None:
-    """Connect each captured name to its enclosing value once across all bodies."""
-    for name in dict.fromkeys(name for body in bodies for name in body.input_names):
-        value = state.resolve(name)
-        source = Source.GRAPH_INPUT if value.step is None else value.step
-        state.dependencies.append(Dependency(source, target=step_id, source_port=value.port, target_port=name))
+def _wire_captures(state: _LoweringState, *, step_id: StepId, children: tuple[_LoweringState, ...]) -> None:
+    """Connect each region input port to the wire recorded when it was captured."""
+    captures: dict[str, _Reference] = {}
+    for child in children:
+        for name, value in child.captures.items():
+            previous = captures.setdefault(name, value)
+            assert previous == value, 'shared region ports must capture the same wire'
+    for name, value in captures.items():
+        _wire(state, step_id, name, value, {})
 
 
 def _bind_call_condition(state: _LoweringState, test: ast.Call) -> ast.Name:
@@ -1230,7 +1289,7 @@ def _bind_call_condition(state: _LoweringState, test: ast.Call) -> ast.Name:
 
 
 def _lower_region_body(state: _LoweringState, outputs: dict[str, _Reference]) -> GraphIR:
-    """Lower collected region state to a nested graph template."""
+    """Build the nested graph template from the collected region state."""
     endpoints: dict[str, OutputTree] = {name: _endpoint_tree(value) for name, value in outputs.items()}
     return GraphIR(
         steps=tuple(state.steps),

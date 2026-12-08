@@ -9,6 +9,7 @@
 """Calls declarations shared by the graph behavior suites."""
 
 import typing as t
+from functools import partial
 
 from aiida.engine import Forward
 from aiida.engine.processes.graphs.lowering import graph
@@ -48,8 +49,9 @@ def chain(x: int, y: int) -> int:
 @graph
 def reused_subgraph(x: int, enabled: bool) -> int:
     first = multiply_add(x=x, y=2, z=1)
+    configured = partial(multiply_add, y=2)
     if enabled:
-        result = multiply_add(x=first, y=2, z=1)
+        result = configured(x=first, z=1)
     else:
         result = multiply_add(x=first, y=2, z=1)
     return result
@@ -225,6 +227,80 @@ def duplicate_call_option(x: int) -> int:
 
 
 @graph
+def reused_partial(x: int) -> int:
+    configured = partial(tasks.add, y=1 + x)
+    first = configured(x)
+    return configured(first)
+
+
+@graph
+def partial_subgraph(x: int, z: int) -> int:
+    configured = partial(partial(multiply_add.bind('calibrated'), x=x), z=z)
+    return configured(3)
+
+
+@graph
+def partial_namespace(count: int) -> int:
+    return partial(read_nested_count, config={'settings': {'count': count}})(config={'settings': {'nullable': None}})
+
+
+@graph
+def partial_in_loop(start: int, total: int) -> int:
+    remaining = add(x=start, y=0)
+    add_initial = partial(add, x=1 + remaining)
+    while is_positive(value=remaining):
+        remaining = decrement(value=remaining)
+        if remaining >= 0:
+            total = add_initial(total)
+    return total
+
+
+@graph
+def partial_shares_region_input(value: int, enabled: bool) -> int:
+    configured = partial(add, x=value)
+    if enabled:
+        result = configured(y=value)
+    else:
+        result = add(x=value, y=value)
+    return result
+
+
+@graph
+def partial_keeps_initial_loop_value(start: int, total: int) -> int:
+    remaining = add(x=start, y=0)
+    add_initial = partial(add, x=remaining)
+    while is_positive(value=remaining):
+        remaining = decrement(value=remaining)
+        total = add_initial(total)
+    return total
+
+
+@graph
+def partial_duplicate_at_invocation(x: int) -> int:
+    return partial(add, x=1)(x=x, y=2)
+
+
+@graph
+def partial_duplicate_at_configuration(x: int) -> int:
+    return partial(partial(add, x=1), x=x)(y=2)
+
+
+@graph
+def partial_unknown_input(x: int) -> int:
+    return partial(add, z=1)(x=x, y=2)
+
+
+@graph
+def partial_computed_input(x: int) -> int:
+    return partial(add, y=add(x=x, y=1))(x)
+
+
+@graph
+def partial_positional_input(x: int) -> int:
+    return partial(add, 2)(x)
+
+
+@graph
 def nested_multiply_add(x: int, y: int, z: int) -> int:
     """Nest the multiply-add graph once."""
     intermediate = multiply_add(x=x, y=y, z=z)
@@ -296,6 +372,12 @@ def recursive_call(value: int) -> int:
 def unused_recursive_bind(value: int) -> int:
     _unused = unused_recursive_bind.bind('unused')
     return value
+
+
+@graph
+def recursive_partial(value: int) -> int:
+    configured = partial(recursive_partial, value=value)
+    return configured()
 
 
 # rejected at lowering: built-ins cannot run here.

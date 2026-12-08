@@ -110,7 +110,8 @@ def ratio_signed(numerator: float, denominator: float) -> float:
 @graph
 def ratio_fallback(numerator: float, denominator: float) -> float:
     """Divide, recovering failures from either error enum."""
-    value, error = divide_signed.bind('signed_ratio', True)(numerator=numerator, denominator=denominator)
+    configured = partial(divide_signed, denominator=denominator).bind('signed_ratio', True)  # noqa: F821
+    value, error = configured(numerator=numerator)
     if error is not None:
         selected = union_fallback(error=error)
     else:

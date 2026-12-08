@@ -23,6 +23,7 @@ from aiida.engine.processes.graphs.ir import (
     BranchControl,
     Dependency,
     Endpoint,
+    ExprStep,
     GraphCall,
     GraphIR,
     LoopControl,
@@ -277,6 +278,53 @@ def test_invalid_call_site_options(declaration: GraphHandle, message: str) -> No
         declaration.build()
 
 
+def test_partial_preserves_subgraph_boundary_and_wires() -> None:
+    spec = calls.partial_subgraph.build()
+    assert spec.step_names == ('calibrated',)
+    (step,) = spec.steps
+    assert step.inputs == {'y': 3}
+    assert spec.dependencies == (
+        Dependency(Source.GRAPH_INPUT, step.id, 'x', 'x'),
+        Dependency(Source.GRAPH_INPUT, step.id, 'z', 'z'),
+    )
+    assert GraphIR.from_dict(json.loads(json.dumps(spec.to_dict()))) == spec
+
+
+def test_partial_reuses_computed_input_wire() -> None:
+    spec = calls.reused_partial.build()
+    expression, first, second = spec.steps
+    assert isinstance(expression, ExprStep)
+    assert Dependency(expression.id, first.id, 'result', 'y') in spec.dependencies
+    assert Dependency(expression.id, second.id, 'result', 'y') in spec.dependencies
+
+
+def test_partial_and_name_use_same_region_input() -> None:
+    spec = calls.partial_shares_region_input.build()
+    (branch,) = spec.steps
+    assert isinstance(branch, BranchControl)
+    (port,) = branch.body.input_names
+    (call,) = branch.body.steps
+    assert set(branch.body.dependencies) == {
+        Dependency(Source.GRAPH_INPUT, call.id, port, 'x'),
+        Dependency(Source.GRAPH_INPUT, call.id, port, 'y'),
+    }
+    assert Dependency(Source.GRAPH_INPUT, branch.id, 'value', port) in spec.dependencies
+
+
+@pytest.mark.parametrize(
+    ('declaration', 'reason'),
+    [
+        pytest.param(calls.partial_duplicate_at_invocation, "input 'x' is already fixed", id='duplicate-call'),
+        pytest.param(calls.partial_duplicate_at_configuration, "input 'x' is already fixed", id='duplicate-binding'),
+        pytest.param(calls.partial_unknown_input, "'z' is not an input", id='unknown'),
+        pytest.param(calls.partial_positional_input, 'fixed inputs by keyword', id='positional'),
+    ],
+)
+def test_invalid_partial_inputs(declaration: GraphHandle, reason: str) -> None:
+    with pytest.raises(GraphLanguageError, match=reason):
+        declaration.build()
+
+
 def test_parameter_defaults_fill_missing_inputs() -> None:
     """Literal parameter defaults apply without passing the input."""
     spec = parameters.default_parameter.build()
@@ -314,6 +362,7 @@ def test_call_validates_effective_options() -> None:
         pytest.param(calls.expanded_task_arguments, 'only a namespace-typed name spreads', id='expanded'),
         pytest.param(calls.recursive_call, 'Recursive graph call', id='recursive'),
         pytest.param(calls.unused_recursive_bind, 'Recursive graph call', id='unused-recursive-bind'),
+        pytest.param(calls.recursive_partial, 'Recursive graph call', id='recursive-partial'),
         pytest.param(calls.missing_task_input, 'is missing required inputs', id='missing-input'),
         pytest.param(calls.unregistered_call, 'unregistered call', id='unregistered'),
         pytest.param(calls.unknown_call, 'check the spelling', id='unknown'),

@@ -95,6 +95,17 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
         pytest.param(call_programs.generic_mixed, {'x': 2, 'y': 2.5}, {'result': 4.5}, id='generic-mixed'),
         pytest.param(call_programs.namespaced_call, {'x': 1, 'y': 2}, {'result': 3}, id='namespaced'),
         pytest.param(call_programs.positional_task_arguments, {'value': 2}, {'result': 3}, id='positional-arguments'),
+        pytest.param(call_programs.reused_partial, {'x': 2}, {'result': 8}, id='reused-partial'),
+        pytest.param(call_programs.partial_computed_input, {'x': 2}, {'result': 5}, id='partial-task-input'),
+        pytest.param(call_programs.partial_subgraph, {'x': 2, 'z': 5}, {'result': 11}, id='partial-subgraph'),
+        pytest.param(call_programs.partial_namespace, {'count': 5}, {'result': 5}, id='partial-namespace'),
+        pytest.param(call_programs.partial_in_loop, {'start': 3, 'total': 0}, {'result': 12}, id='partial-in-loop'),
+        pytest.param(
+            call_programs.partial_keeps_initial_loop_value,
+            {'start': 3, 'total': 0},
+            {'result': 9},
+            id='partial-keeps-initial-loop-value',
+        ),
         pytest.param(ports.direct_result, {'value': 2}, {'result': 12}, id='direct-result'),
         pytest.param(ports.named, {'x': 2, 'y': 3}, {'total': 5, 'product': 6}, id='named-outputs'),
         pytest.param(

@@ -21,7 +21,7 @@ from aiida.common.processes import ProcessState
 from aiida.engine.processes.exit_code import ExitCode
 from aiida.engine.processes.graphs.inputs import _at, _prepare_graph_inputs
 from aiida.engine.processes.graphs.ir import Dependency, GraphIR, Source, TaskCall, _input_ports_at
-from aiida.engine.processes.graphs.run import GraphRun, _Start
+from aiida.engine.processes.graphs.run import GraphRun, InstanceKey, _Start
 from aiida.engine.processes.graphs.tasks import _merge_task_metadata, _needs_metadata
 from aiida.engine.processes.ports import PortNamespace
 from aiida.engine.processes.process import Process
@@ -200,11 +200,11 @@ class GraphProcess(Process):
         if _needs_metadata(start.step):
             stored = self._stored_task_metadata()
             inputs = _merge_task_metadata(start.step, stored, inputs)
-        metadata = {**inputs.get('metadata', {}), 'call_link_label': start.instance}
+        metadata = {**inputs.get('metadata', {}), 'call_link_label': start.call_link_label}
         node = self.submit(process_class, **{**inputs, 'metadata': metadata})
         assert node.pk is not None
-        self._run_state.started(start.instance, node.pk)
-        self.report(f'dispatched step `{start.instance}` as {node.pk}')
+        self._run_state.started(start.key, node.pk)
+        self.report(f'dispatched step `{start.call_link_label}` as {node.pk}')
 
     def _stored_body(self, body: GraphIR, declaration: Dict) -> Dict:
         """Return the stored declaration node for a body, storing it on first dispatch.
@@ -239,7 +239,7 @@ class GraphProcess(Process):
                 pk, functools.partial(self.call_soon, self._on_step_finished, instance, pk)
             )
 
-    def _on_step_finished(self, instance: str, pk: int) -> None:
+    def _on_step_finished(self, instance: InstanceKey, pk: int) -> None:
         """Record one finished step instance and resume a waiting graph."""
         self._run_state.completed(instance, pk)
         if self.state == ProcessState.WAITING:

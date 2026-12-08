@@ -255,7 +255,7 @@ def test_operator_survives_checkpoint_without_reevaluation() -> None:
     state = GraphRun(template, given={'value': 4})
     first = state.step()
     assert state.passed == {template.step('expression').id: {'result': 5}}
-    assert [start.instance for start in first.starts] == ['add']
+    assert [start.call_link_label for start in first.starts] == ['add']
     assert first.starts[0].inputs == {'x': 5, 'y': 2}
     payload = CheckpointPayload({'run': state.to_dict()})
     saved = _checkpoint_pickle.loads_unsafe(_checkpoint_pickle.dumps(payload))['run']

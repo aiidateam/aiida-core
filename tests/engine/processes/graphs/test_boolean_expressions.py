@@ -205,7 +205,7 @@ def test_logic_survives_checkpoint_without_reevaluation() -> None:
     state = GraphRun(template, given={'flag': True, 'value': 3})
     first = state.step()
     assert state.passed == {template.step('expression').id: {'result': 4}}
-    assert [start.instance for start in first.starts] == ['consume_number']
+    assert [start.call_link_label for start in first.starts] == ['consume_number']
     payload = CheckpointPayload({'run': state.to_dict()})
     saved = _checkpoint_pickle.loads_unsafe(_checkpoint_pickle.dumps(payload))['run']
     restored = GraphRun.from_dict(template, state.given, saved)

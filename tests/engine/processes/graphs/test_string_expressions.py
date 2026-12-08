@@ -183,7 +183,7 @@ def test_string_expression_survives_checkpoint_without_reevaluation(
     first = state.step()
     expected_passed = {template.step('expression').id: {'result': expected}}
     assert state.passed == expected_passed
-    assert [start.instance for start in first.starts] == [consumer]
+    assert [start.call_link_label for start in first.starts] == [consumer]
     assert first.starts[0].inputs == inputs
     payload = CheckpointPayload({'run': state.to_dict()})
     saved = _checkpoint_pickle.loads_unsafe(_checkpoint_pickle.dumps(payload))['run']
@@ -200,18 +200,18 @@ def test_checkpoint_keeps_completed_string_producer() -> None:
     template = GraphIR.from_dict(string_expressions.check_label.build().to_dict())
     run = GraphRun(template, given={})
     [producer] = run.step().starts
-    assert producer.instance == 'read_label'
+    assert producer.call_link_label == 'read_label'
     _, node = run_get_node(string_expressions.read_label, **producer.inputs)
     assert node.pk is not None
-    run.started(producer.instance, node.pk)
-    run.completed(producer.instance, node.pk)
+    run.started(producer.key, node.pk)
+    run.completed(producer.key, node.pk)
     [consumer] = run.step().starts
-    assert consumer.instance == 'is_ready'
+    assert consumer.call_link_label == 'is_ready'
     assert consumer.inputs == {'label': 'ready'}
 
     payload = CheckpointPayload({'run': run.to_dict()})
     saved = _checkpoint_pickle.loads_unsafe(_checkpoint_pickle.dumps(payload))['run']
     restored = GraphRun.from_dict(template, {}, saved)
-    assert restored.done == {'read_label': node.pk}
+    assert restored.done == {producer.key: node.pk}
     assert restored.passed == {template.step('expression').id: {'result': 'ready'}}
     assert restored.step().starts == []

@@ -410,8 +410,8 @@ def test_task_can_publish_an_explicitly_edited_copy() -> None:
 def test_on_wait_registers_each_pending_task_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Repeated wake-ups register one finish callback per pending task."""
     process = GraphProcess(inputs=call_programs.chain.get_launch_inputs(x=Int(2), y=3))
-    name = call_programs.chain.build().step_names[0]
-    process._run_state.started(name, 123)
+    [start] = process._run_state.step().starts
+    process._run_state.started(start.key, 123)
     calls: list[int] = []
     monkeypatch.setattr(process.runner, 'call_on_process_finish', lambda pk, _callback: calls.append(pk))
     process._watch_pending()
@@ -427,8 +427,8 @@ def test_load_waiting_checkpoint_rearms_child_callbacks(runner, monkeypatch: pyt
     calls: list[int] = []
     monkeypatch.setattr(type(runner), 'call_on_process_finish', lambda self, pk, _cb: calls.append(pk))
     process = GraphProcess(inputs=call_programs.chain.get_launch_inputs(x=Int(2), y=3))
-    name = call_programs.chain.build().step_names[0]
-    process._run_state.started(name, 123)
+    [start] = process._run_state.step().starts
+    process._run_state.started(start.key, 123)
     bundle = CheckpointPayload.from_object(process)
     process.close()
     calls.clear()
@@ -462,7 +462,7 @@ def test_branch_condition_rejects_non_bool() -> None:
 def test_missing_else_keeps_prior_binding(flag: bool, expected: int) -> None:
     """Only the implicit else needs the previous binding."""
     state = GraphRun(branches.overwrite_if.build(), given={'value': Int(2), 'flag': flag})
-    assert [start.instance for start in state.step().starts] == (['add', 'branch_2'] if flag else ['add'])
+    assert [start.call_link_label for start in state.step().starts] == (['add', 'branch_2'] if flag else ['add'])
 
     outputs, node = run_get_node(branches.overwrite_if, value=2, flag=flag)
     assert node.is_finished_ok
@@ -532,7 +532,7 @@ def test_alias_both_runs() -> None:
 def test_alias_call_runs(flag: bool, expected: int) -> None:
     """Only the alias arm waits for the upstream result; both arms expose the same output."""
     state = GraphRun(branches.alias_call.build(), given={'condition': Int(2), 'flag': flag})
-    assert [start.instance for start in state.step().starts] == (['add', 'branch_2'] if flag else ['add'])
+    assert [start.call_link_label for start in state.step().starts] == (['add', 'branch_2'] if flag else ['add'])
 
     outputs, node = run_get_node(branches.alias_call, condition=2, flag=flag)
     assert node.is_finished_ok
@@ -806,17 +806,19 @@ def test_loop_raises_after_max_iterations(monkeypatch: pytest.MonkeyPatch) -> No
     assert isinstance(loop, LoopControl)
     capped = dataclasses.replace(spec, steps=(dataclasses.replace(loop, max_iterations=2),))
     state = GraphRun(capped, given={'value': 3, 'condition': True})
-    assert [start.instance for start in state.step().starts] == ['loop_1_iteration_0']
+    [first] = state.step().starts
+    assert first.call_link_label == 'loop_1_iteration_0'
 
     iteration = orm.GraphNode().store()
     iteration.set_process_state('finished')
     iteration.set_exit_status(0)
     monkeypatch.setattr(run_module, 'load_node', lambda _pk: iteration)
     monkeypatch.setattr(run_module, '_returned', lambda _node: {'condition': True, 'value': 3})
-    state.completed('loop_1_iteration_0', 111)
+    state.completed(first.key, 111)
     # One finished iteration below the cap still dispatches: the bound is `>=`, not an early trigger.
-    assert [start.instance for start in state.step().starts] == ['loop_1_iteration_1']
-    state.completed('loop_1_iteration_1', 112)
+    [second] = state.step().starts
+    assert second.call_link_label == 'loop_1_iteration_1'
+    state.completed(second.key, 112)
     # At the cap the scheduler raises instead of dispatching: with `>` this would start iteration 2.
     with pytest.raises(GraphMaxIterationsError, match='exceeded 2 iterations'):
         state.step()
@@ -828,15 +830,27 @@ def test_failed_loop_iteration_dispatches_no_next_iteration(monkeypatch: pytest.
     import aiida.engine.processes.graphs.run as run_module
 
     state = GraphRun(loops.countdown.build(), given={'value': 3, 'condition': True})
-    assert [start.instance for start in state.step().starts] == ['loop_1_iteration_0']
+    [start] = state.step().starts
+    assert start.call_link_label == 'loop_1_iteration_0'
 
     class _Failed:
         is_finished_ok = False
 
     monkeypatch.setattr(run_module, 'load_node', lambda _pk: _Failed())
-    state.completed('loop_1_iteration_0', 111)
+    state.completed(start.key, 111)
     assert state.step().starts == []
     assert state.failed == [state.graph.step('loop_1').id]
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_task_alias_can_match_loop_iteration_label() -> None:
+    """The task still runs and produces its own result after an iteration with the same label."""
+    outputs, node = run_get_node(loops.countdown_with_iteration_alias, value=2, condition=True)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 1
+    calls = node.base.links.get_outgoing(link_type=LinkType.CALL, link_label_filter='loop_1_iteration_0').all()
+    assert len(calls) == 2
+    assert len({call.node.pk for call in calls}) == 2
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -1004,13 +1018,14 @@ def test_checkpoint_preserves_boundary_node_and_runtime_values() -> None:
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_checkpointed_scheduler_does_not_repeat_completed_tasks() -> None:
     state = GraphRun(call_programs.chain.build(), given={'x': Int(2), 'y': Int(3)})
-    assert [start.instance for start in state.step().starts] == ['add']
+    [start] = state.step().starts
+    assert start.call_link_label == 'add'
     _, completed = tasks.add.run_get_node(x=2, y=3)
     assert completed.pk is not None
-    state.started('add', completed.pk)
-    state.completed('add', completed.pk)
+    state.started(start.key, completed.pk)
+    state.completed(start.key, completed.pk)
     restored = GraphRun.from_dict(state.graph, state.given, state.to_dict())
-    assert [start.instance for start in restored.step().starts] == ['add_2']
+    assert [start.call_link_label for start in restored.step().starts] == ['add_2']
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -1434,8 +1449,9 @@ def test_continue_loop_missing_condition_port_names_loop(monkeypatch: pytest.Mon
     monkeypatch.setattr(run_module, 'load_node', lambda _pk: _Finished())
     monkeypatch.setattr(run_module, '_returned', lambda _node: {})
     state = GraphRun(loops.countdown.build(), given={'value': 3, 'condition': True})
-    assert [start.instance for start in state.step().starts] == ['loop_1_iteration_0']
-    state.completed('loop_1_iteration_0', 111)
+    [start] = state.step().starts
+    assert start.call_link_label == 'loop_1_iteration_0'
+    state.completed(start.key, 111)
     with pytest.raises(GraphRuntimeError, match='loop `loop_1` is missing its condition port'):
         state.step()
 

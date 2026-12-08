@@ -48,9 +48,12 @@ from aiida.engine.processes.ports import PORT_NAMESPACE_SEPARATOR, _runtime_valu
 from aiida.orm import EnumData, Node, from_aiida_type, load_node, to_aiida_type
 from aiida.orm.nodes.data.bool import Bool
 
-__all__ = ('GraphRun',)
+__all__ = ('GraphRun', 'InstanceKey')
 
 _STATE_VERSION = '0.1'
+
+# An execution is identified within its parent graph run, independently of its call-link label.
+InstanceKey: t.TypeAlias = tuple[StepId, int]
 
 
 def _holds(condition: t.Any) -> bool:
@@ -164,10 +167,22 @@ def _error_member(task: TaskCall, node: Node) -> t.Any:
 class _Start:
     """A run to dispatch under an explicit provenance call-link name."""
 
-    instance: str
     step: ProcessCall | BranchControl | LoopControl
     inputs: dict[str, t.Any]
     body: GraphIR | None = None
+    index: int = 0
+
+    @property
+    def key(self) -> InstanceKey:
+        """Return the scheduler identity of this execution."""
+        return self.step.id, self.index
+
+    @property
+    def call_link_label(self) -> str:
+        """Return the label used in provenance, not in scheduler state."""
+        if isinstance(self.step, LoopControl):
+            return f'{self.step.name}_iteration_{self.index}'
+        return self.step.name
 
 
 def _drops_none(step: GraphStep, path: str) -> bool:
@@ -184,22 +199,23 @@ class _Step:
 
     def begin(
         self,
-        instance: str,
         step: ProcessCall | BranchControl | LoopControl,
         inputs: dict[str, t.Any],
         body: GraphIR | None = None,
+        *,
+        index: int = 0,
     ) -> None:
         """Record one graph step instance to dispatch."""
-        self.starts.append(_Start(instance=instance, step=step, inputs=inputs, body=body))
+        self.starts.append(_Start(step=step, inputs=inputs, body=body, index=index))
 
 
 class _GraphRunState(t.TypedDict, total=False):
     """The checkpointable scheduling progress of a graph run."""
 
     version: str
-    instances: dict[str, list[str]]
-    dispatched: dict[str, int]
-    done: dict[str, int]
+    instances: dict[str, int]
+    dispatched: list[tuple[int, int, int]]
+    done: list[tuple[int, int, int]]
     passed: dict[str, dict[str, t.Any]]
 
 
@@ -209,14 +225,14 @@ class GraphRun:
 
     graph: GraphIR
     given: dict[str, t.Any] = field(default_factory=dict)
-    instances: dict[StepId, list[str]] = field(default_factory=dict)
-    dispatched: dict[str, int] = field(default_factory=dict)
-    done: dict[str, int] = field(default_factory=dict)
+    instances: dict[StepId, int] = field(default_factory=dict)
+    dispatched: dict[InstanceKey, int] = field(default_factory=dict)
+    done: dict[InstanceKey, int] = field(default_factory=dict)
     passed: dict[StepId, dict[str, t.Any]] = field(default_factory=dict)
     _ok: dict[int, bool] = field(default_factory=dict, repr=False, compare=False)
 
     @property
-    def pending(self) -> dict[str, int]:
+    def pending(self) -> dict[InstanceKey, int]:
         """Return the dispatched instances that have not completed yet."""
         return {instance: pk for instance, pk in self.dispatched.items() if instance not in self.done}
 
@@ -226,7 +242,7 @@ class GraphRun:
         return {
             name
             for name, runs in self.instances.items()
-            if name in self.passed or all(instance in self.done for instance in runs)
+            if name in self.passed or all((name, index) in self.done for index in range(runs))
         }
 
     def _is_finished_ok(self, pk: int) -> bool:
@@ -247,7 +263,7 @@ class GraphRun:
             for name in self.finished
             if name in self.passed
             or (
-                all(self._has_result(name, self.done[instance]) for instance in self.instances[name])
+                all(self._has_result(name, self.done[name, index]) for index in range(self.instances[name]))
                 and not self.missing_outputs(name)
                 and not self.mistyped_outputs(name)
             )
@@ -330,11 +346,11 @@ class GraphRun:
                 break
         return step
 
-    def started(self, instance: str, pk: int) -> None:
+    def started(self, instance: InstanceKey, pk: int) -> None:
         """Record the node dispatched for one step instance."""
         self.dispatched[instance] = pk
 
-    def completed(self, instance: str, pk: int) -> None:
+    def completed(self, instance: InstanceKey, pk: int) -> None:
         """Record the node produced by one step instance."""
         self.done[instance] = pk
 
@@ -366,9 +382,9 @@ class GraphRun:
         """Return the checkpointable scheduling progress, without the graph or inputs."""
         return {
             'version': _STATE_VERSION,
-            'instances': {str(step_id): list(runs) for step_id, runs in self.instances.items()},
-            'dispatched': dict(self.dispatched),
-            'done': dict(self.done),
+            'instances': {str(step_id): count for step_id, count in self.instances.items()},
+            'dispatched': [(step_id, index, pk) for (step_id, index), pk in self.dispatched.items()],
+            'done': [(step_id, index, pk) for (step_id, index), pk in self.done.items()],
             'passed': {str(step_id): dict(outputs) for step_id, outputs in self.passed.items()},
         }
 
@@ -382,7 +398,7 @@ class GraphRun:
         """Rebuild the scheduling progress from a checkpoint."""
         _require_version(data.get('version'), _STATE_VERSION, 'graph run')
 
-        def step_id(key: str) -> StepId:
+        def step_id(key: str | int) -> StepId:
             try:
                 return graph.step(StepId(int(key))).id
             except (KeyError, ValueError) as exception:
@@ -390,9 +406,9 @@ class GraphRun:
                 raise GraphRuntimeError(msg) from exception
 
         run = cls(graph=graph, given=given)
-        run.instances = {step_id(key): list(runs) for key, runs in data.get('instances', {}).items()}
-        run.dispatched = dict(data.get('dispatched', {}))
-        run.done = dict(data.get('done', {}))
+        run.instances = {step_id(key): count for key, count in data.get('instances', {}).items()}
+        run.dispatched = {(step_id(key), index): pk for key, index, pk in data.get('dispatched', [])}
+        run.done = {(step_id(key), index): pk for key, index, pk in data.get('done', [])}
         run.passed = {step_id(key): dict(outputs) for key, outputs in data.get('passed', {}).items()}
         return run
 
@@ -410,10 +426,8 @@ class GraphRun:
             self._evaluate_expression(graph_step, inputs)
         else:
             assert isinstance(graph_step, ProcessCall)
-            self.instances[step_id] = [graph_step.name]
-            step.begin(
-                graph_step.name, graph_step, inputs, graph_step.body if isinstance(graph_step, GraphCall) else None
-            )
+            self.instances[step_id] = 1
+            step.begin(graph_step, inputs, graph_step.body if isinstance(graph_step, GraphCall) else None)
         return True
 
     def _evaluate_expression(self, step: ExprStep, inputs: dict[str, t.Any]) -> None:
@@ -426,7 +440,7 @@ class GraphRun:
             expected = ', '.join(kind.__name__ for kind in types)
             msg = f'expression step `{step.name}` expected {expected}, got {type(value).__name__}.'
             raise GraphRuntimeError(msg)
-        self.instances[step.id] = []
+        self.instances[step.id] = 0
         self.passed[step.id] = {'result': value}
 
     def _try_begin_branch(self, graph_step: BranchControl, done: Set[StepId], step: _Step) -> bool:
@@ -457,8 +471,8 @@ class GraphRun:
         ):
             return False
         inputs = self._bindings_for(graph_step, ports=ports)
-        self.instances[graph_step.id] = [graph_step.name]
-        step.begin(graph_step.name, graph_step, inputs, taken)
+        self.instances[graph_step.id] = 1
+        step.begin(graph_step, inputs, taken)
         return True
 
     def _begin_loop(self, graph_step: LoopControl, inputs: dict[str, t.Any], step: _Step) -> None:
@@ -469,29 +483,28 @@ class GraphRun:
         if not _holds(inputs[graph_step.condition_port]):
             self._pass_initial_state(graph_step, inputs)
             return
-        self.instances[graph_step.id] = []
+        self.instances[graph_step.id] = 0
         self._begin_iteration(graph_step, inputs, step)
 
     def _pass_initial_state(self, graph_step: LoopControl, inputs: dict[str, t.Any]) -> None:
         """Complete a never-entered loop with its initial state, like Python would."""
-        self.instances[graph_step.id] = []
+        self.instances[graph_step.id] = 0
         self.passed[graph_step.id] = {name: inputs[name] for name in graph_step.body.outputs if name in inputs}
 
     def _continue_loop(self, graph_step: LoopControl, step: _Step) -> None:
         """Dispatch the next iteration once the previous one finished successfully."""
-        runs = self.instances[graph_step.id]
-        if not runs or any(instance not in self.done for instance in runs):
+        count = self.instances[graph_step.id]
+        last_pk = self.done.get((graph_step.id, count - 1))
+        if last_pk is None or not self._is_finished_ok(last_pk):
             return
-        if not self._is_finished_ok(self.done[runs[-1]]):
-            return
-        last = load_node(self.done[runs[-1]])
+        last = load_node(last_pk)
         outputs = _returned(last)
         if graph_step.condition_port not in outputs:
             msg = f'loop `{graph_step.name}` is missing its condition port `{graph_step.condition_port}`.'
             raise GraphRuntimeError(msg)
         if not _holds(outputs[graph_step.condition_port]):
             return
-        if len(runs) >= graph_step.max_iterations:
+        if count >= graph_step.max_iterations:
             msg = (
                 f'loop `{graph_step.name}` exceeded {graph_step.max_iterations} iterations; '
                 'check that its condition terminates.'
@@ -507,13 +520,13 @@ class GraphRun:
 
     def _begin_iteration(self, graph_step: LoopControl, inputs: dict[str, t.Any], step: _Step) -> None:
         """Dispatch one numbered loop iteration over the loop body."""
-        instance = f'{graph_step.name}_iteration_{len(self.instances[graph_step.id])}'
-        self.instances[graph_step.id].append(instance)
+        index = self.instances[graph_step.id]
+        self.instances[graph_step.id] += 1
         step.begin(
-            instance,
             graph_step,
             {name: value for name, value in inputs.items() if name in graph_step.body.input_names},
             graph_step.body,
+            index=index,
         )
 
     def _bindings_for(self, graph_step: GraphStep, *, ports: Collection[str] | None = None) -> dict[str, t.Any]:
@@ -565,4 +578,4 @@ class GraphRun:
 
     def _produced_by(self, name: StepId) -> Node:
         """Return the node produced by the latest instance of one step."""
-        return load_node(self.done[self.instances[name][-1]])
+        return load_node(self.done[name, self.instances[name] - 1])

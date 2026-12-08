@@ -378,8 +378,8 @@ class _LoweringState:
     """The steps, dependencies, and references collected while lowering one graph body."""
 
     definition: _SourceDefinition
-    stack: tuple[str, ...]
-    lowered_graphs: dict[str, GraphIR]
+    stack: tuple[Callable[..., t.Any], ...]
+    lowered_graphs: dict[Callable[..., t.Any], GraphIR]
     steps: list[GraphStep] = field(default_factory=list)
     dependencies: list[Dependency | OrderDependency] = field(default_factory=list)
     input_declarations: dict[str, PortDeclaration] = field(default_factory=dict)
@@ -2217,18 +2217,22 @@ def _select_field(
 
 
 def _lower_graph(
-    function: Callable[..., t.Any], *, identifier: str, stack: tuple[str, ...], lowered_graphs: dict[str, GraphIR]
+    function: Callable[..., t.Any],
+    *,
+    identifier: str,
+    stack: tuple[Callable[..., t.Any], ...],
+    lowered_graphs: dict[Callable[..., t.Any], GraphIR],
 ) -> GraphIR:
-    """Reuse lowered graph IR within this build, rejecting recursive calls."""
-    if identifier in stack:
-        cycle = ' -> '.join((*stack, identifier))
+    """Reuse lowered graph IR by function identity, not by a name that can be rebound."""
+    if function in stack:
+        cycle = ' -> '.join([*(_function_identifier(active) for active in stack), identifier])
         msg = (
             "a call copies the callee's steps into the graph, so self-reference never ends; "
             + f'Recursive graph call: {cycle}; express repetition with a while loop instead'
         )
         raise GraphLanguageError(msg)
-    if identifier not in lowered_graphs:
+    if function not in lowered_graphs:
         definition = _SourceDefinition.capture(function, identifier=identifier)
-        state = _LoweringState(definition, stack=(*stack, identifier), lowered_graphs=lowered_graphs)
-        lowered_graphs[identifier] = _lower_function(state)
-    return lowered_graphs[identifier]
+        state = _LoweringState(definition, stack=(*stack, function), lowered_graphs=lowered_graphs)
+        lowered_graphs[function] = _lower_function(state)
+    return lowered_graphs[function]

@@ -335,6 +335,31 @@ def test_subgraph_ir_is_shared_within_one_build() -> None:
     assert separate_call.body is not first.body
 
 
+def test_subgraph_cache_distinguishes_redefined_functions() -> None:
+    """A saved alias keeps its original body even after the graph name is rebound."""
+    spec = calls.calls_redefined_child.build()
+    first, second, third = spec.steps
+    assert isinstance(first, GraphCall) and isinstance(second, GraphCall) and isinstance(third, GraphCall)
+    assert spec.step_names == ('original_child', 'redefined_child', 'original_child_2')
+    assert first.body.identifier == second.body.identifier
+    assert first.body is third.body
+    assert first.body is not second.body
+    nested = second.body.steps[0]
+    assert isinstance(nested, GraphCall)
+    assert nested.body is first.body
+    assert first.body.steps[0].inputs == {'y': 1}
+    assert second.body.steps[1].inputs == {'y': 10}
+
+
+def test_redefined_graph_can_call_original_definition() -> None:
+    """Calling a different function with the same qualified name is not recursion."""
+    spec = calls.redefined_child.build()
+    first = spec.steps[0]
+    assert isinstance(first, GraphCall)
+    assert first.body.identifier == spec.identifier
+    assert first.body.steps[0].inputs == {'y': 1}
+
+
 @pytest.mark.parametrize(
     ('declaration', 'producer_ports'),
     [(branches.external_choice, ('result', 'result')), (branches.distinct_producer_ports, ('alpha', 'beta'))],

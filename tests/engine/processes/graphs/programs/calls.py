@@ -50,6 +50,30 @@ def reused_subgraph(x: int, enabled: bool) -> int:
 
 
 @graph
+def redefined_child(value: int) -> int:
+    """Provide the original definition, as if declared in an earlier notebook cell."""
+    return add(x=value, y=1)
+
+
+original_child = redefined_child
+
+
+@graph
+def redefined_child(value: int) -> int:
+    """Provide a different definition with the same qualified name."""
+    first = original_child(value=value)
+    return add(x=first, y=10)
+
+
+@graph
+def calls_redefined_child(value: int) -> int:
+    """Call both definitions and reuse the first by its saved name."""
+    first = original_child(value=value)
+    second = redefined_child(value=first)
+    return original_child(value=second)
+
+
+@graph
 def multiply_add(x: int, y: int, z: int) -> int:
     """Return the arithmetic result for the local multiply-add workflow example."""
     product = multiply(x=x, y=y)

@@ -93,7 +93,7 @@ def absent_arm_resets() -> str:
     """Rebind a `Result` in a loop; an absent arm reads as `None`, not stale state."""
     attempt = zero()
     marker = mark_absent()
-    value, error = flip_step(attempt=attempt)
+    value, error = flip_step.bind(catch=True)(attempt=attempt)
     retry = keep_going(attempt=attempt)
     while retry:
         attempt = step(attempt=attempt)
@@ -101,7 +101,7 @@ def absent_arm_resets() -> str:
             marker = mark_absent()
         else:
             marker = mark_present(value=value)
-        value, error = flip_step(attempt=attempt)
+        value, error = flip_step.bind(catch=True)(attempt=attempt)
         retry = keep_going(attempt=attempt)
     return check_recovered(marker=marker, value=value, error=error)
 
@@ -118,11 +118,11 @@ def read_last(value: float | None) -> float:
 def discarded_arm() -> float:
     """Discard the error arm with `_`; only the value arm carries across iterations."""
     attempt = zero()
-    value, _ = flip_step(attempt=attempt)
+    value, _ = flip_step.bind(catch=True)(attempt=attempt)
     retry = keep_going(attempt=attempt)
     while retry:
         attempt = step(attempt=attempt)
-        value, _ = flip_step(attempt=attempt)
+        value, _ = flip_step.bind(catch=True)(attempt=attempt)
         retry = keep_going(attempt=attempt)
     return read_last(value=value)
 
@@ -139,11 +139,11 @@ def report_unhandled(value: float | None, error: StepErrors | None) -> Result[fl
 def restartable(structure: StructureData, max_attempts: int) -> float:
     """Retry a fallible step until it succeeds or attempts run out."""
     attempt = zero()
-    value, error = run_step(structure=structure, attempt=attempt)
+    value, error = run_step.bind(catch=True)(structure=structure, attempt=attempt)
     retry = should_restart(error=error, attempt=attempt, max_attempts=max_attempts)
     while retry:
         attempt = step(attempt=attempt)
-        value, error = run_step(structure=structure, attempt=attempt)
+        value, error = run_step.bind(catch=True)(structure=structure, attempt=attempt)
         retry = should_restart(error=error, attempt=attempt, max_attempts=max_attempts)
     return ensure(value=value, error=error)
 
@@ -229,12 +229,12 @@ def ensure_chain(value: float | None, error: CalculationFailure | None) -> float
 def chained_retry(parameters: dict, max_attempts: int) -> float:
     """Retry with the handler chain until the step succeeds."""
     attempt = zero()
-    value, error = mock_step(attempt=attempt)
+    value, error = mock_step.bind(catch=True)(attempt=attempt)
     fixed = fix_chain(error=error, parameters=parameters)
     retry = should_retry(error=error, attempt=attempt, max_attempts=max_attempts)
     while retry:
         attempt = step(attempt=attempt)
-        value, error = mock_step(attempt=attempt)
+        value, error = mock_step.bind(catch=True)(attempt=attempt)
         fixed = fix_chain(error=error, parameters=fixed)
         retry = should_retry(error=error, attempt=attempt, max_attempts=max_attempts)
     return ensure_chain(value=value, error=error)

@@ -112,9 +112,9 @@ def read_stdout(content: SinglefileData) -> str:
 @graph
 def recover_failing(text: SinglefileData, code: Code, arguments: list[str]) -> str:
     """Run a command that may fail, recovering with `recover_shell` when it does."""
-    ran = fail(code=code, arguments=arguments, nodes={'text': text})
+    ran = fail.bind(catch=True)(code=code, arguments=arguments, nodes={'text': text})
     if ran.error is not None:
         selected = recover_shell(error=ran.error)
     else:
-        selected = read_stdout(content=ran.stdout)
+        selected = read_stdout(content=ran.value.stdout)
     return selected

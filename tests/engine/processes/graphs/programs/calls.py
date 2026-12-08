@@ -132,7 +132,7 @@ def nested(x: int, y: int) -> int:
 def named_calls(x: int) -> int:
     """Name a module-qualified task call and a subgraph call."""
     prepare = tasks.add.bind('prepare_sum')
-    finish = chain.bind('unused').bind('finish_sum')
+    finish = chain.bind(catch=False).bind('unused').bind('finish_sum')
     first = prepare(x, 2)
     return finish(x=first, y=1)
 
@@ -206,6 +206,17 @@ def unpacked_call_options(x: int) -> int:
 @graph
 def starred_call_options(x: int) -> int:
     return add.bind(*('named',))(x=x, y=1)
+
+
+@graph
+def override_graph_catch(x: int, y: int) -> int:
+    configured = chain.bind(catch=True)
+    return configured.bind(catch=False)(x=x, y=y)
+
+
+@graph
+def invalid_graph_catch(x: int, y: int) -> int:
+    return chain.bind(catch=True)(x=x, y=y)
 
 
 @graph

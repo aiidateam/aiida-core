@@ -269,6 +269,7 @@ def test_explicit_name_is_reserved_before_nested_call() -> None:
         pytest.param(calls.unpacked_call_options, 'accepts only explicit', id='unpacked-options'),
         pytest.param(calls.starred_call_options, 'does not support positional unpacking', id='starred-options'),
         pytest.param(calls.duplicate_call_option, r'duplicate `bind\(\)` option', id='duplicate-option'),
+        pytest.param(calls.invalid_graph_catch, 'requires a task with declared failures', id='graph-catch'),
     ],
 )
 def test_invalid_call_site_options(declaration: GraphHandle, message: str) -> None:
@@ -300,6 +301,11 @@ def test_defaulted_none_falls_back_to_default() -> None:
     """An explicit `None` for a defaulted non-nullable port yields the default."""
     spec = parameters.default_parameter.build()
     assert _prepared(spec, {'value': None}) == {'value': 2}
+
+
+def test_call_validates_effective_options() -> None:
+    (call,) = calls.override_graph_catch.build().steps
+    assert isinstance(call, GraphCall)
 
 
 @pytest.mark.parametrize(

@@ -57,6 +57,11 @@ To pass the fields of a namespace as separate arguments, see :ref:`topics:workfl
 Bind each name once outside :ref:`branches and loops <topics:workflows:graphs:control_flow>`, and assign even a call without a result to a name.
 Finish with one ``return``; use a dictionary with literal string keys to name multiple outputs.
 
+Graph bodies cannot modify values in place.
+For example, ``a[0] = 1`` and ``a.append(1)`` are not supported.
+Rebinding a name in a branch or loop changes what the name refers to, not the original value.
+To update a value, have a task return an updated copy.
+
 For simple transformations, you can use an inline expression instead of writing another task.
 For example, ``return add(x=1 + add(x=x, y=2) * 3, y=0)`` uses the inner task's result in the outer task's argument.
 An inline expression can supply a task input, but a graph can only return existing nodes.

@@ -17,7 +17,7 @@ import sys
 import typing as t
 from collections.abc import Collection, Iterator, Mapping
 from copy import copy, deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from functools import cached_property
 
@@ -671,7 +671,11 @@ class GraphStep(abc.ABC):
             common = {'id': _decode_step_id(data['id']), 'name': data['name'], 'inputs': data.get('inputs', {})}
             kind = data.get('kind')
             if kind == 'process':
-                return TaskCall(spec=TaskIR.from_dict(data['spec']), **common)
+                catch = data.get('catch', False)
+                if not isinstance(catch, bool):
+                    msg = 'a task call requires a boolean catch flag.'
+                    raise GraphTypeCheckError(msg)
+                return TaskCall(spec=TaskIR.from_dict(data['spec']), catch=catch, **common)
             if kind == 'expression':
                 input_declaration = load_declaration(data['input_type'])
                 if not isinstance(input_declaration, PortNamespaceDeclaration):
@@ -940,6 +944,12 @@ class TaskCall(ProcessCall):
 
     KIND: t.ClassVar[_StepKind] = 'process'
     spec: TaskIR
+    catch: bool = False
+
+    def __post_init__(self) -> None:
+        if self.catch and not self.spec.exit_codes:
+            msg = 'a task call may only catch declared failures.'
+            raise GraphTypeCheckError(msg)
 
     @property
     @override
@@ -954,19 +964,66 @@ class TaskCall(ProcessCall):
 
     @override
     def output_ports(self) -> PortNamespace:
-        """Return the static outputs of the task process."""
-        return self.spec.outputs
+        """Return the outputs visible to callers of this step."""
+        if not self.spec.exit_codes:
+            return self.spec.outputs
+        ports = _output_port('outputs', self.output_declaration)
+        assert isinstance(ports, PortNamespace)
+        return ports
+
+    @cached_property
+    def success_declaration(self) -> PortNamespaceDeclaration:
+        """Describe the child's successful outputs at their original paths."""
+        if not self.spec.exit_codes:
+            return self.spec.output_declaration
+        spec = self.spec.process_class.spec()
+        if isinstance(spec, TaskProcessSpec):
+            value = self.spec.output_declaration.select('value')
+            required = spec.output_contract.select('value').required
+            return PortNamespaceDeclaration(fields=(('value', replace(value, required=required)),))
+        ports = _static_outputs(self.spec.process_class, self.spec.declared_outputs)
+        declaration = _declaration_from_port(ports)
+        assert isinstance(declaration, PortNamespaceDeclaration)
+        return declaration
+
+    @property
+    def success_port(self) -> str:
+        """Return the original port for the success value, or the whole namespace."""
+        if self.spec.exit_codes and isinstance(self.spec.process_class.spec(), TaskProcessSpec):
+            return 'value'
+        fields = self.success_declaration.fields
+        if len(fields) == 1 and isinstance(fields[0][1], LeafPortDeclaration):
+            return fields[0][0]
+        return ''
 
     @property
     @override
     def output_declaration(self) -> PortNamespaceDeclaration:
-        """Describe the task result, including any collection member contracts."""
-        return self.spec.output_declaration
+        """Expose the success outputs, or the optional value/error pair when catching."""
+        success = self.success_declaration
+        if not self.catch:
+            return success
+        value = success.select(self.success_port) if self.success_port else success
+        error = self.spec.output_declaration.select('error')
+        return PortNamespaceDeclaration(fields=(('value', replace(value, required=False)), ('error', error)))
+
+    @property
+    def result_port(self) -> str:
+        """Return the call's value path, or the whole pair for a caught call."""
+        return '' if self.catch else self.success_port
+
+    @property
+    def result_declaration(self) -> PortDeclaration:
+        """Describe the value bound by invoking the task."""
+        return self.output_declaration.select(self.result_port) if self.result_port else self.output_declaration
 
     @override
     def to_dict(self) -> dict[str, t.Any]:
-        """Return the step with its task declaration."""
-        return {**super().to_dict(), 'spec': self.spec.to_dict()}
+        """Return the step with its task declaration and failure policy."""
+        data = {**super().to_dict(), 'spec': self.spec.to_dict()}
+        if self.catch:
+            data['catch'] = True
+        return data
 
 
 OutputTree: t.TypeAlias = 'Endpoint | dict[str, OutputTree]'

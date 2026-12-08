@@ -20,6 +20,7 @@ from aiida.common.loaders import get_object_loader
 from aiida.engine import Err, ExitCode, ExitCodeEnum, Ok, Result, task
 from aiida.engine.launch import run_get_node
 from aiida.engine.processes.graphs.ir import BranchControl, GraphIR, ProcessTask, TaskIR
+from aiida.engine.processes.graphs.lowering import GraphHandle
 from aiida.engine.processes.graphs.results import RestartErrors, _error_types, _result_contract
 from aiida.orm import CalculationNode, Int, SinglefileData, WorkflowNode
 from tests.engine.processes.graphs.programs import results, shelljobs, workchains
@@ -386,6 +387,51 @@ def test_matched_condition_rejected(declaration: t.Any, match: str) -> None:
     """Only `is` tests against declared enum members lower to member branches."""
     with pytest.raises(GraphLanguageError, match=match):
         declaration.build()
+
+
+@pytest.mark.parametrize(
+    ('declaration', 'match'),
+    [
+        pytest.param(results.catch_without_declared_failures, 'task with declared failures', id='infallible'),
+        pytest.param(results.catch_with_extra_arguments, 'at most two positional arguments', id='extra-positional'),
+        pytest.param(results.catch_with_conversion, 'requires a literal boolean', id='conversion'),
+        pytest.param(results.catch_with_integer, 'requires a literal boolean', id='integer'),
+        pytest.param(results.catch_after_invocation, 'before invoking', id='already-invoked'),
+        pytest.param(results.caller_reassignment, 'cannot be reassigned', id='reassignment'),
+    ],
+)
+def test_invalid_catch_modifier(declaration: GraphHandle, match: str) -> None:
+    with pytest.raises(GraphLanguageError, match=match):
+        declaration.build()
+
+
+def test_catch_can_be_combined_with_alias() -> None:
+    spec = results.ratio_fallback.build()
+    call = spec.step('signed_ratio')
+    assert isinstance(call, ProcessTask)
+    assert call.catch
+    assert [name for name, _ in call.output_declaration.fields] == ['value', 'error']
+    assert GraphIR.from_dict(spec.to_dict()) == spec
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize('declaration', [results.bare_ratio, results.uncaught_ratio], ids=['default', 'explicit-false'])
+def test_uncaught_result_exposes_only_success(declaration: GraphHandle) -> None:
+    call = declaration.build().step('divide')
+    assert isinstance(call, ProcessTask)
+    assert not call.catch
+    assert call.result_port == 'value'
+    assert [name for name, _ in call.output_declaration.fields] == ['value']
+
+    outputs, success = run_get_node(declaration, numerator=4.0, denominator=2.0)
+    assert success.is_finished_ok
+    assert outputs['result'].value == 1.0
+
+    outputs, failure = run_get_node(declaration, numerator=4.0, denominator=0.0)
+    assert failure.is_failed
+    assert outputs == {}
+    (child,) = failure.called
+    assert child.exit_status == DivisionErrors.ZERO_DENOMINATOR.value.status
 
 
 def test_legacy_task_ir_without_exit_codes() -> None:

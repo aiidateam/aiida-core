@@ -207,7 +207,11 @@ class TaskProcess(FunctionProcessBase):
             else:
                 kinds = _infer_node_types(annotation)
                 spec.output('value', valid_type=kinds or (Data,), required=False)
-            spec.bind_output(declaration_for_annotation(annotation, include_defaults=False), name='value')
+            # The process port must also allow absence on failure; the annotation describes success only.
+            success_required = annotation is not type(None) and type(None) not in t.get_args(annotation)
+            spec.bind_output(
+                declaration_for_annotation(annotation, required=success_required, include_defaults=False), name='value'
+            )
             spec.output('error', valid_type=EnumData, required=False)
             spec.outputs.dynamic = False
             cls._named_outputs = False

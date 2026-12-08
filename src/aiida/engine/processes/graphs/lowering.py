@@ -289,6 +289,7 @@ class _CallTarget:
     name: str
     callee: TaskIR | GraphIR
     alias: tuple[str, ast.Call] | None = None
+    catch: bool = False
 
 
 _CapturedValue: t.TypeAlias = 'Scalar | dict[str, _CapturedValue]'
@@ -970,7 +971,8 @@ def _lower_unpack(state: _LoweringState, statement: ast.Assign, *, rebind: bool 
     for name, (field_name, field_declaration) in zip(names, fields):
         # `_` discards its arm: it never becomes a wire, so regions never route it.
         if name != '_':
-            state.bind(name, _Reference(ref.step, port=field_name, contract=field_declaration))
+            port = f'{ref.port}.{field_name}' if ref.port else field_name
+            state.bind(name, _Reference(ref.step, port=port, contract=field_declaration))
 
 
 def _lower_arm(state: _LoweringState, statements: list[ast.stmt]) -> _Arm:
@@ -1466,28 +1468,36 @@ def _resolve_dotted(state: _LoweringState, expression: ast.expr, *, base: str, p
 
 
 def _bind_call_site_options(state: _LoweringState, receiver: _CallTarget, source: ast.Call) -> _CallTarget:
-    """Read a call-site alias from literal syntax without evaluating Python."""
-    if len(source.args) > 1:
-        _reject(state, node=source, reason='`bind()` accepts at most one positional argument: alias')
-    alias = source.args[0] if source.args else None
-    if isinstance(alias, ast.Starred):
-        _reject(state, node=alias, reason='`bind()` does not support positional unpacking')
+    """Record literal options without claiming a call label."""
+    order = ('alias', 'catch')
+    if len(source.args) > len(order):
+        _reject(state, node=source, reason='`bind()` accepts at most two positional arguments: alias, catch')
+    for argument in source.args:
+        if isinstance(argument, ast.Starred):
+            _reject(state, node=argument, reason='`bind()` does not support positional unpacking')
+    options: dict[str, ast.expr] = dict(zip(order, source.args))
     for keyword in source.keywords:
-        if keyword.arg != 'alias':
-            _reject(state, node=keyword, reason='`bind()` accepts only explicit keywords for `alias`')
-        if alias is not None:
-            _reject(state, node=keyword, reason="duplicate `bind()` option 'alias'")
-        alias = keyword.value
-    if alias is None:
-        return receiver
-    if not isinstance(alias, ast.Constant) or not isinstance(alias.value, str):
-        _reject(state, node=alias, reason='`alias` requires a literal string name')
-    name = alias.value
-    try:
-        validate_link_label(name)
-    except ValueError as exception:
-        _reject(state, node=alias, reason=f'invalid call-site name {name!r}: {exception}')
-    return replace(receiver, alias=(name, source))
+        option = keyword.arg
+        if option not in order:
+            _reject(state, node=keyword, reason='`bind()` accepts only explicit `alias` and `catch` keywords')
+        if option in options:
+            _reject(state, node=keyword, reason=f'duplicate `bind()` option {option!r}')
+        options[option] = keyword.value
+    for option, argument in options.items():
+        if option == 'alias':
+            if not isinstance(argument, ast.Constant) or not isinstance(argument.value, str):
+                _reject(state, node=argument, reason='`alias` requires a literal string name')
+            name = argument.value
+            try:
+                validate_link_label(name)
+            except ValueError as exception:
+                _reject(state, node=argument, reason=f'invalid call-site name {name!r}: {exception}')
+            receiver = replace(receiver, alias=(name, source))
+        else:
+            if not isinstance(argument, ast.Constant) or not isinstance(argument.value, bool):
+                _reject(state, node=argument, reason='`catch` requires a literal boolean')
+            receiver = replace(receiver, catch=argument.value)
+    return receiver
 
 
 def _claim_call_label(state: _LoweringState, name: str, *, alias_source: ast.Call | None = None) -> str:
@@ -1554,6 +1564,8 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
         _reject(state, node=state.deferred, reason=msg)
     caller = _bind_callable(state, source.func)
     target = caller.callee
+    if caller.catch and (not isinstance(target, TaskIR) or not target.exit_codes):
+        _reject(state, node=source, reason='`catch=True` requires a task with declared failures')
     name, alias_source = caller.alias if caller.alias is not None else (caller.name, None)
     inputs = target.input_declaration
     keywords = _bind_positional(state, expression=source, name=name, inputs=inputs)
@@ -1569,10 +1581,10 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
         )
         _reject(state, node=source, reason=msg)
     if isinstance(target, TaskIR):
-        target = _solved_spec(target, values)
-        state.steps.append(TaskCall(id=step_id, name=label, inputs=given, spec=target))
-    else:
-        state.steps.append(GraphCall(id=step_id, name=label, inputs=given, body=target))
+        call = TaskCall(id=step_id, name=label, inputs=given, spec=_solved_spec(target, values), catch=caller.catch)
+        state.steps.append(call)
+        return _Reference(step_id, port=call.result_port, contract=call.result_declaration)
+    state.steps.append(GraphCall(id=step_id, name=label, inputs=given, body=target))
     return _Reference(step_id, port=target.result_port, contract=target.result_declaration)
 
 

@@ -145,9 +145,10 @@ Invoke the configured caller immediately or assign it to a name at the top level
         return prepare.bind('final_sum')(x=first, y=2)
 
 The name must be a string literal and a valid link label.
-Pass the alias by position or as ``alias='name'``.
-Names, f-strings, and function calls are not evaluated.
-Calling ``bind()`` on a configured caller creates a new caller without changing the original.
+You can pass the options by keyword or position (``alias`` first, ``catch`` second).
+The options must be literal values: names, f-strings, and function calls are not evaluated.
+You can chain modifiers, for example ``target.bind('attempt').bind(catch=True)(...)``.
+Each modifier retains options it does not set and overrides options it does, without changing the original caller.
 An explicit name cannot reuse a step name already claimed in the same graph body.
 Generated names skip names that have already been claimed.
 The alias becomes the child process's call link label and, for a ``CalcJob``, the key for its entry in ``task_metadata``.
@@ -378,7 +379,7 @@ The body returns ``Ok`` with the outputs, or ``Err`` with the declared member:
 
     @graph
     def ratio_signed(numerator: float, denominator: float) -> float:
-        value, error = divide_signed(numerator=numerator, denominator=denominator)
+        value, error = divide_signed.bind(catch=True)(numerator=numerator, denominator=denominator)
         if error is None:
             selected = value
         elif error is DivisionErrors.ZERO_DENOMINATOR:
@@ -387,7 +388,13 @@ The body returns ``Ok`` with the outputs, or ``Err`` with the declared member:
             selected = recover_negative(numerator=numerator, error=error)
         return selected
 
-The call unpacks into ``(value, error)``; exactly one arm is present.
+Use ``target.bind(catch=True)(...)`` to explicitly capture a task's declared failures.
+The ``catch`` option accepts only the boolean literals ``True`` and ``False``.
+Omit it or use ``catch=False`` to get only the success value; a failed task then fails the graph instead of producing an error value.
+You can combine it with a call-site name in the same modifier: ``target.bind(alias='attempt', catch=True)(...)`` or ``target.bind('attempt', True)(...)``.
+Use ``catch=True`` as a keyword when you want to capture failures without naming the call site.
+With ``catch=True``, a call exposes a ``(value, error)`` pair that you can unpack.
+On success the error arm is absent; on a declared failure the value arm is absent.
 The success arm passes the value through, and each declared member routes to its own handler task.
 Only the present arm creates data nodes; the absent arm reaches downstream inputs as ``None``.
 The success type may be structured: a ``PortModel``, a pydantic model, or a named tuple declares a ``value`` namespace, stored field by field, and consuming tasks take the model as their input type:
@@ -413,15 +420,17 @@ Branches test the arms with ``is None`` and ``is not None``, or match one declar
 An unknown compared name fails when the graph is built.
 A branch nests inside an error arm, so each declared member routes to its own handler task with the dispatch visible in the body.
 
-A declared failure sets the child's exit status but counts as completed, so dependents still run; its absent success arms read as ``None`` downstream.
-Undeclared failures, exceptions, and outputs missing from a completed task keep the previous behavior: dependents never start and the graph exits with ``ERROR_TASK_FAILED``.
+A caught failure still sets the child's exit status, but dependent steps can run and read the error value.
+Uncaught failures, undeclared failures, exceptions, and missing required outputs prevent dependent steps from starting and cause the graph to fail.
 A task without ``Result`` keeps its behavior too: returning an ``ExitCode`` exits the child with that status.
 ``Err`` accepts a member or its ``ExitCode`` value, formatted to fill a message template; anything else fails the task itself, as do bare returns from a ``Result`` task.
 
 Error enums need unique positive statuses with string messages; statuses must not clash with the engine exit codes.
 
 Process classes cannot annotate their returns, so a ``CalcJob`` or ``WorkChain`` task declares its failures with ``errors``.
-The enum maps the exit statuses the process may finish with onto declared members, and the call gains an ``error`` arm:
+The enum maps exit statuses to declared members.
+When you use ``bind(catch=True)`` on a mapped task, a single success output becomes ``value``; multiple outputs keep their names under ``value``.
+The mapped failure is exposed as ``error``:
 
 .. code:: python
 
@@ -448,14 +457,14 @@ The enum maps the exit statuses the process may finish with onto declared member
 
     @graph
     def recover_failing(text: SinglefileData, code: Code, arguments: list[str]) -> str:
-        ran = fail(code=code, arguments=arguments, nodes={'text': text})
+        ran = fail.bind(catch=True)(code=code, arguments=arguments, nodes={'text': text})
         if ran.error is not None:
             selected = recover_shell(error=ran.error)
         else:
-            selected = read_stdout(content=ran.stdout)
+            selected = read_stdout(content=ran.value.stdout)
         return selected
 
-A child finishing with a mapped status counts as completed, with its success outputs absent; other statuses fail the task as before.
+A caught child finishing with a mapped status counts as completed, with its success outputs absent.
 ``errors`` takes one enum or a union of them, and a process class that already declares an ``error`` output cannot take it.
 
 .. _topics:workflows:graphs:retries:
@@ -486,11 +495,11 @@ A ``while`` loop retries a fallible task: its body unpacks the ``Result`` on eve
     @graph
     def restartable(structure: StructureData, max_attempts: int) -> float:
         attempt = zero()
-        value, error = run_step(structure=structure, attempt=attempt)
+        value, error = run_step.bind(catch=True)(structure=structure, attempt=attempt)
         retry = should_restart(error=error, attempt=attempt, max_attempts=max_attempts)
         while retry:
             attempt = step(attempt=attempt)
-            value, error = run_step(structure=structure, attempt=attempt)
+            value, error = run_step.bind(catch=True)(structure=structure, attempt=attempt)
             retry = should_restart(error=error, attempt=attempt, max_attempts=max_attempts)
         return ensure(value=value, error=error)
 
@@ -597,7 +606,7 @@ Failures and restarts
 ---------------------
 
 Tasks that depend on a failed task never start; independent tasks still run, and the graph then exits with ``ERROR_TASK_FAILED``.
-A declared ``Result`` failure is not a failure in this sense: the child exits with the declared status, the graph branches on it, and the graph itself can exit cleanly; see :ref:`topics:workflows:graphs:declared_failures`.
+A caught ``Result`` failure is not a failure in this sense: the child exits with the declared status, the graph can branch on it, and the graph itself can exit cleanly; see :ref:`topics:workflows:graphs:declared_failures`.
 A graph that resumes after an interruption does not rerun finished work.
 Caching applies to tasks as to any other process.
 

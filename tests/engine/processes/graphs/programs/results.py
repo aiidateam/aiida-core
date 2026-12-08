@@ -97,7 +97,7 @@ def missing_result_wrapper(value: int) -> Result[int, DivisionErrors]:
 @graph
 def ratio_signed(numerator: float, denominator: float) -> float:
     """Divide, routing each declared failure to its own handler."""
-    value, error = divide_signed(numerator=numerator, denominator=denominator)
+    value, error = divide_signed.bind(catch=True)(numerator=numerator, denominator=denominator)
     if error is None:
         selected = value
     elif error is DivisionErrors.ZERO_DENOMINATOR:
@@ -110,7 +110,7 @@ def ratio_signed(numerator: float, denominator: float) -> float:
 @graph
 def ratio_fallback(numerator: float, denominator: float) -> float:
     """Divide, recovering failures from either error enum."""
-    value, error = divide_signed(numerator=numerator, denominator=denominator)
+    value, error = divide_signed.bind('signed_ratio', True)(numerator=numerator, denominator=denominator)
     if error is not None:
         selected = union_fallback(error=error)
     else:
@@ -119,9 +119,57 @@ def ratio_fallback(numerator: float, denominator: float) -> float:
 
 
 @graph
+def bare_ratio(numerator: float, denominator: float) -> float:
+    value = divide(numerator=numerator, denominator=denominator)
+    return divide(numerator=value, denominator=2.0)
+
+
+@graph
+def uncaught_ratio(numerator: float, denominator: float) -> float:
+    value = divide.bind(catch=True).bind(catch=False)(numerator=numerator, denominator=denominator)
+    return divide(numerator=value, denominator=2.0)
+
+
+@graph
+def catch_without_declared_failures(value: int) -> ExitCode:
+    return legacy_exit.bind(catch=True)(value=value)
+
+
+@graph
+def catch_with_extra_arguments(value: float) -> float | None:
+    outcome = divide.bind('quotient', True, False)(numerator=value, denominator=1)
+    return outcome.value
+
+
+@graph
+def catch_with_conversion(value: float) -> float | None:
+    outcome = divide.bind('quotient', bool(5))(numerator=value, denominator=1)
+    return outcome.value
+
+
+@graph
+def catch_with_integer(value: float) -> float | None:
+    outcome = divide.bind(catch=1)(numerator=value, denominator=1)
+    return outcome.value
+
+
+@graph
+def catch_after_invocation(value: float) -> float | None:
+    outcome = divide(numerator=value, denominator=1).bind(catch=True)(numerator=value, denominator=1)
+    return outcome.value
+
+
+@graph
+def caller_reassignment(value: float) -> float | None:
+    configured = divide.bind(catch=True)
+    configured = divide.bind(catch=False)
+    return configured(numerator=value, denominator=1).value
+
+
+@graph
 def matched_signed(numerator: float, denominator: float) -> float:
     """Branch on one declared member; a union handler takes the rest."""
-    value, error = divide_signed(numerator=numerator, denominator=denominator)
+    value, error = divide_signed.bind(catch=True)(numerator=numerator, denominator=denominator)
     if error is None:
         selected = value
     elif error is DivisionErrors.ZERO_DENOMINATOR:
@@ -134,7 +182,7 @@ def matched_signed(numerator: float, denominator: float) -> float:
 @graph
 def matched_negated(numerator: float, denominator: float) -> float:
     """Branch away from one declared member; a union handler takes the rest."""
-    value, error = divide_signed(numerator=numerator, denominator=denominator)
+    value, error = divide_signed.bind(catch=True)(numerator=numerator, denominator=denominator)
     if error is None:
         selected = value
     elif error is not DivisionErrors.ZERO_DENOMINATOR:
@@ -159,7 +207,7 @@ def recover_alias(error: AliasErrors) -> float:
 @graph
 def matched_distinct_enum(numerator: float, denominator: float) -> float:
     """Branch against a same-valued member of another enum; the identity test selects the arm."""
-    value, error = divide(numerator=numerator, denominator=denominator)
+    value, error = divide.bind(catch=True)(numerator=numerator, denominator=denominator)
     if error is None:
         selected = value
     elif error is AliasErrors.ALSO_ZERO:
@@ -173,7 +221,7 @@ def matched_distinct_enum(numerator: float, denominator: float) -> float:
 @graph
 def matched_equality(value: float) -> float:
     """Compare an error arm for equality; only `is` tests members."""
-    outcome, error = divide(numerator=value, denominator=0.0)
+    outcome, error = divide.bind(catch=True)(numerator=value, denominator=0.0)
     if error == 1:
         selected = recover_zero(error=error)
     else:
@@ -185,7 +233,7 @@ def matched_equality(value: float) -> float:
 @graph
 def matched_unknown_member(value: float) -> float:
     """Test an unknown name; the compared member must exist."""
-    outcome, error = divide(numerator=value, denominator=0.0)
+    outcome, error = divide.bind(catch=True)(numerator=value, denominator=0.0)
     if error is MISSING:  # noqa: F821 - the unknown member is rejected
         selected = recover_zero(error=error)
     else:
@@ -197,7 +245,7 @@ def matched_unknown_member(value: float) -> float:
 @graph
 def matched_member_typo(value: float) -> float:
     """Test a misspelled member of a known enum; the member must exist."""
-    outcome, error = divide(numerator=value, denominator=0.0)
+    outcome, error = divide.bind(catch=True)(numerator=value, denominator=0.0)
     if error is DivisionErrors.ZERO_DENOMINATORR:
         selected = recover_zero(error=error)
     else:
@@ -216,7 +264,7 @@ def divide_quotient(numerator: float, denominator: float) -> Result[Quotient, Di
 @graph
 def selected_ratio(numerator: float, denominator: float) -> float:
     """Bind the whole result, then select arms and fields from it."""
-    outcome = divide_quotient(numerator=numerator, denominator=denominator)
+    outcome = divide_quotient.bind(catch=True)(numerator=numerator, denominator=denominator)
     if outcome.error is None:
         selected = read_quotient(value=outcome.value)
     else:
@@ -251,7 +299,7 @@ def divide_tuple(numerator: float, denominator: float) -> Result[TupleQuotient, 
 @graph
 def field_ratio(numerator: float, denominator: float) -> float:
     """Select a structured field without a call on one arm; recover on the other."""
-    outcome = divide_quotient(numerator=numerator, denominator=denominator)
+    outcome = divide_quotient.bind(catch=True)(numerator=numerator, denominator=denominator)
     if outcome.error is None:
         selected = outcome.value.ratio
     else:
@@ -275,7 +323,7 @@ def extra_field(value: float) -> Result[Quotient, DivisionErrors]:
 @graph
 def quotient_ratio(numerator: float, denominator: float) -> float:
     """Divide, recovering with zero on any declared failure."""
-    value, error = divide_quotient(numerator=numerator, denominator=denominator)
+    value, error = divide_quotient.bind(catch=True)(numerator=numerator, denominator=denominator)
     if error is not None:
         selected = recover_zero(error=error)
     else:
@@ -310,14 +358,14 @@ def divide_maybe(numerator: float, denominator: float) -> Result[MaybeQuotient, 
 @graph
 def direct_arm(numerator: float, denominator: float) -> float:
     """Return the success arm itself; the graph output is absent on failure."""
-    value, _error = divide(numerator=numerator, denominator=denominator)
+    value, _error = divide.bind(catch=True)(numerator=numerator, denominator=denominator)
     return value
 
 
 @graph
 def direct_field(numerator: float, denominator: float) -> float:
     """Return a field of the structured success; the graph output is absent on failure."""
-    value, _error = divide_quotient(numerator=numerator, denominator=denominator)
+    value, _error = divide_quotient.bind(catch=True)(numerator=numerator, denominator=denominator)
     return value.ratio
 
 

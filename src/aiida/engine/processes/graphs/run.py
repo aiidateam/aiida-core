@@ -270,17 +270,16 @@ class GraphRun:
         }
 
     def _has_result(self, name: StepId, pk: int) -> bool:
-        """Return whether a finished step completed, counting declared failures as completed.
+        """Return whether a finished step produced its result or a caught failure.
 
-        Function tasks store the declared member on an `error` output. Process
-        tasks cannot gain outputs, so their declaration matches the child exit
-        status alone; the member is synthesized when the arm is read.
+        Function tasks store the declared member on an `error` output. For wrapped
+        processes the declared member is synthesized from the child exit status.
         """
         node = load_node(pk)
         if node.is_finished_ok:
             return True
         task = self.graph.step(name)
-        if not isinstance(task, TaskCall) or not task.spec.exit_codes or not node.is_failed:
+        if not isinstance(task, TaskCall) or not task.catch or not node.is_failed:
             return False
         if 'error' not in node.outputs:
             return bool(task.spec.error_enums) and node.exit_status in {
@@ -562,19 +561,25 @@ class GraphRun:
 
         An empty path names the whole declared outputs namespace, resolved to
         a plain mapping so region inputs receive values instead of a link
-        manager. Undeclared outputs of a dynamic namespace stay behind, since
-        validation checked the edge against the declared ports only. Process
-        tasks declare no error output, so a mapped failure synthesizes its
-        member from the child exit status. Absent success arms read as `None`,
-        like the missing arm of a `Result` task.
+        manager. Only declared outputs can supply dependencies.
         """
         node = self._produced_by(name)
         step = self.graph.step(name)
-        outputs = node.outputs
-        values = {key: outputs[key] for key, _ in step.output_type.fields if key in outputs}
-        if isinstance(step, TaskCall) and 'error' not in values and self._is_mapped_failure(name):
-            values['error'] = _error_member(step, node)
+        if isinstance(step, TaskCall) and step.catch:
+            values = self._caught_outputs(step, node)
+        else:
+            outputs = node.outputs
+            values = {key: outputs[key] for key, _ in step.output_type.fields if key in outputs}
         return _at_or_default(values, path, default=default)
+
+    def _caught_outputs(self, step: TaskCall, node: Node) -> dict[str, t.Any]:
+        """Project the child outputs onto one arm of the catch pair."""
+        outputs = node.outputs
+        if self._is_mapped_failure(step.id):
+            return {'error': outputs['error'] if 'error' in outputs else _error_member(step, node)}
+        success = {key: outputs[key] for key, _ in step.success_declaration.fields if key in outputs}
+        value = _at_or_default(success, step.success_port, default=UNSPECIFIED)
+        return {} if value is UNSPECIFIED else {'value': value}
 
     def _produced_by(self, name: StepId) -> Node:
         """Return the node produced by the latest instance of one step."""

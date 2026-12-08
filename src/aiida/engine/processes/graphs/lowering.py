@@ -114,7 +114,6 @@ from aiida.engine.processes.graphs.tasks import (
     PortDeclarationMapping,
     WorkChainTaskHandle,
     _build_task,
-    _typevar_solution,
 )
 from aiida.engine.processes.ports import _node_type
 from aiida.engine.processes.workchains.workchain import WorkChain
@@ -281,6 +280,16 @@ class _ScopedReference:
 
 _Value: t.TypeAlias = _Reference | Literal
 _CallInput: t.TypeAlias = _Value | dict[str, object] | None
+
+
+@dataclass(frozen=True)
+class _CallTarget:
+    """A lowered callee and its options, before it is wired into the graph."""
+
+    name: str
+    callee: TaskIR | GraphIR
+
+
 _CapturedValue: t.TypeAlias = 'Scalar | dict[str, _CapturedValue]'
 _ReferenceTree: t.TypeAlias = '_Reference | dict[str, _ReferenceTree]'
 
@@ -393,6 +402,7 @@ class _LoweringState:
     input_declarations: dict[str, PortDeclaration] = field(default_factory=dict)
     captures: dict[str, _Reference] = field(default_factory=dict)
     _names: dict[str, _Reference] = field(default_factory=dict)
+    _callers: dict[str, _CallTarget] = field(default_factory=dict)
     source_names: frozenset[str] = frozenset()
     _scope: object = field(default_factory=object)
     _captured_wires: dict[tuple[object, StepId | None, str], _Reference] = field(default_factory=dict)
@@ -426,6 +436,18 @@ class _LoweringState:
     def has_name(self, name: str) -> bool:
         """Check visibility without capturing the value."""
         return name in self._names or (self.enclosing is not None and self.enclosing.has_name(name))
+
+    def bind_caller(self, name: str, target: _CallTarget) -> None:
+        """Bind a configured caller without adding a step or a wire."""
+        self._callers[name] = target
+
+    def find_caller(self, name: str) -> _CallTarget | None:
+        """Look up a configured caller without capturing a region input."""
+        if name in self._callers:
+            return self._callers[name]
+        if self.enclosing is not None:
+            return self.enclosing.find_caller(name)
+        return None
 
     def scoped_reference(self, reference: _Reference) -> _ScopedReference:
         """Identify a wire independently of the source name that resolved to it."""
@@ -879,6 +901,8 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
         msg = 'assignment targets cannot nest or repeat; ' + 'assign to a plain name instead, one per line'
         _reject(state, node=statement, reason=msg)
     for name in names:
+        if state.find_caller(name) is not None:
+            _reject(state, node=statement, reason=f'configured caller {name!r} cannot be reassigned')
         if not rebind and state.has_name(name):
             if name in state.input_declarations:
                 msg = (
@@ -891,9 +915,14 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
                 + 'assign each result a new name instead of reusing one'
             )
             _reject(state, node=statement, reason=msg)
-    reference = _lower_value(
-        state, statement.value, allow_call=isinstance(statement.value, ast.Call), place_literal=True
-    )
+    value = statement.value
+    if isinstance(value, ast.Call) and _is_configured_call(state, value):
+        if state.enclosing is not None or len(names) != 1:
+            _reject(state, node=statement, reason='bind a configured caller to one name at the graph body level')
+        caller = _bind_callable(replace(state, order=_EvaluationOrder()), value)
+        state.bind_caller(names[0], caller)
+        return names[0]
+    reference = _lower_value(state, value, allow_call=isinstance(value, ast.Call), place_literal=True)
     assert isinstance(reference, _Reference)
     for name in names:
         state.bind(name, reference)
@@ -905,7 +934,12 @@ def _lower_unpack(state: _LoweringState, statement: ast.Assign, *, rebind: bool 
     target: ast.expr = statement.targets[0]
     assert isinstance(target, ast.Tuple)
     names: list[str] = [elt.id for elt in target.elts if isinstance(elt, ast.Name)]
-    if not names or len(names) != len(target.elts) or (not rebind and any(state.has_name(name) for name in names)):
+    if (
+        not names
+        or len(names) != len(target.elts)
+        or any(state.find_caller(name) is not None for name in names)
+        or (not rebind and any(state.has_name(name) for name in names))
+    ):
         msg = (
             'unpacking maps positions to declared output ports, so every element needs a fresh name; '
             + 'give each unpacked output a new name instead'
@@ -1106,7 +1140,7 @@ def _unknown_member(state: _LoweringState, node: ast.expr) -> str | None:
 def _enum_base(state: _LoweringState, node: ast.Attribute) -> type | None:
     """Return the enum class a dotted member reference starts from, or `None`."""
     base, _ = _attribute_path(node)
-    if not isinstance(base, ast.Name) or state.has_name(base.id):
+    if not isinstance(base, ast.Name) or state.has_name(base.id) or state.find_caller(base.id) is not None:
         return None
     resolved = state.definition.function.__globals__.get(base.id)
     return resolved if isinstance(resolved, type) and issubclass(resolved, enum.Enum) else None
@@ -1117,14 +1151,23 @@ def _known_name(state: _LoweringState, node: ast.expr) -> bool:
     base, _ = _attribute_path(node)
     if not isinstance(base, ast.Name):
         return True
-    return state.has_name(base.id) or base.id in state.definition.function.__globals__
+    return (
+        state.has_name(base.id)
+        or state.find_caller(base.id) is not None
+        or base.id in state.definition.function.__globals__
+    )
 
 
 def _resolve_enum_member(state: _LoweringState, node: ast.expr) -> tuple[str, str] | None:
     """Return the enum identifier and member name behind a reference, or `None`."""
     base, parts = _attribute_path(node)
     # A local binding shadows globals, as with dotted calls.
-    if not isinstance(base, ast.Name) or state.has_name(base.id) or base.id in state.locals:
+    if (
+        not isinstance(base, ast.Name)
+        or state.has_name(base.id)
+        or base.id in state.locals
+        or state.find_caller(base.id) is not None
+    ):
         return None
     try:
         resolved: t.Any = state.definition.function.__globals__[base.id]
@@ -1278,7 +1321,7 @@ def _bind_call_condition(state: _LoweringState, test: ast.Call) -> ast.Name:
     """Lower a call condition to a fresh binding."""
     name = 'condition'
     count = 2
-    while state.has_name(name):
+    while state.has_name(name) or state.find_caller(name) is not None:
         name = f'condition_{count}'
         count += 1
     bound = ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=test)
@@ -1299,83 +1342,93 @@ def _lower_region_body(state: _LoweringState, outputs: dict[str, _Reference]) ->
     )
 
 
-def _call_target_name(state: _LoweringState, expression: ast.expr) -> str:
-    """Return the name of a direct call site, rejecting shadowed or indirect calls."""
-    if not isinstance(expression, ast.Call):
-        msg = (
-            'calls resolve by module-level name to importable declarations; '
-            + 'call tasks and graphs by their plain names instead'
-        )
-        _reject(state, node=expression, reason=msg)
-    if isinstance(expression.func, ast.Name):
-        if state.has_name(expression.func.id):
-            msg = (
-                'a name cannot be both a wire and a declaration; '
-                + f'{expression.func.id!r} is also used as a result name; rename one of them instead'
-            )
-            _reject(state, node=expression, reason=msg)
-        return expression.func.id
-    if isinstance(expression.func, ast.Attribute):
-        return _dotted_name(state, expression=expression)
-    msg = (
-        'calls resolve by module-level name to importable declarations; '
-        + 'call tasks and graphs by their plain names instead'
-    )
-    _reject(state, node=expression, reason=msg)
-
-
-def _split_dotted(expression: ast.Call) -> tuple[str, list[str]] | None:
-    """Split a dotted call target into its base name and attributes, innermost first."""
-    if not isinstance(expression.func, ast.Attribute):
-        return None
-    node: ast.expr = expression.func
+def _split_dotted(expression: ast.Attribute) -> tuple[str, list[str]] | None:
+    """Split a dotted expression into its base name and attributes in lookup order."""
+    node: ast.expr = expression
     parts: list[str] = []
     while isinstance(node, ast.Attribute):
         parts.append(node.attr)
         node = node.value
     if not isinstance(node, ast.Name):
         return None
+    parts.reverse()
     return node.id, parts
 
 
-def _dotted_name(state: _LoweringState, expression: ast.Call) -> str:
-    """Return the last attribute of a dotted call target like `my_module.add`."""
-    split = _split_dotted(expression)
-    if split is None:
+def _call_options_receiver(state: _LoweringState, expression: ast.expr) -> ast.expr | None:
+    """Recognize modifier syntax without intercepting a module's declaration."""
+    if not isinstance(expression, ast.Attribute) or expression.attr != 'bind':
+        return None
+    base, parts = _attribute_path(expression.value)
+    if (
+        isinstance(base, ast.Name)
+        and not state.has_name(base.id)
+        and base.id not in state.locals
+        and state.find_caller(base.id) is None
+    ):
+        target = state.definition.function.__globals__.get(base.id)
+        for part in parts:
+            if not inspect.ismodule(target):
+                break
+            target = getattr(target, part, None)
+        else:
+            if inspect.ismodule(target):
+                return None
+    return expression.value
+
+
+def _is_configured_call(state: _LoweringState, expression: ast.Call) -> bool:
+    """Distinguish a caller configuration from a process invocation."""
+    return _call_options_receiver(state, expression.func) is not None
+
+
+def _bind_callable(state: _LoweringState, expression: ast.expr) -> _CallTarget:
+    """Resolve the callee to IR before processing its call-site modifiers."""
+    if isinstance(expression, ast.Call):
+        if (receiver := _call_options_receiver(state, expression.func)) is not None:
+            if isinstance(receiver, ast.Call) and not _is_configured_call(state, receiver):
+                _reject(state, node=receiver, reason='apply `bind()` before invoking the target')
+            return _bind_call_site_options(state, _bind_callable(state, receiver), expression)
+
+    namespace = state.definition.function.__globals__
+    if isinstance(expression, ast.Name):
+        base = expression.id
+        parts: list[str] = []
+    elif isinstance(expression, ast.Attribute) and (dotted := _split_dotted(expression)) is not None:
+        base, parts = dotted
+    else:
         msg = (
             'calls resolve by module-level name to importable declarations; '
             + 'call tasks and graphs by their plain names instead'
         )
         _reject(state, node=expression, reason=msg)
-    base, parts = split
-    if state.has_name(base):
+    if state.has_name(base) or base in state.locals:
         msg = (
             'a name cannot be both a wire and a declaration; '
             + f'{base!r} is also used as a result name; rename one of them instead'
         )
         _reject(state, node=expression, reason=msg)
-    return parts[0]
-
-
-def _registered_target(
-    state: _LoweringState, expression: ast.expr, name: str
-) -> FunctionTaskHandle[t.Any, t.Any] | CalcJobTaskHandle | WorkChainTaskHandle | GraphHandle:
-    """Return the task handle or graph behind a call target."""
-    namespace = state.definition.function.__globals__
-    label = name
-    if isinstance(expression, ast.Call) and isinstance(expression.func, ast.Attribute):
-        target, label = _resolve_dotted(state, expression=expression)
-    else:
-        target = namespace.get(name)
-    if isinstance(target, (FunctionTaskHandle, CalcJobTaskHandle, WorkChainTaskHandle, GraphHandle)):
-        return target
-    if target is None and label in vars(builtins):
+    if (caller := state.find_caller(base)) is not None:
+        if parts:
+            _reject(state, node=expression, reason='invoke a configured caller or apply `bind()` to it')
+        return caller
+    label = '.'.join([base, *parts])
+    handle = _resolve_dotted(state, expression, base=base, parts=parts, label=label) if parts else namespace.get(base)
+    name = parts[-1] if parts else base
+    if isinstance(handle, GraphHandle):
+        callee = _lower_graph(
+            handle.function, identifier=handle.identifier, stack=state.stack, lowered_graphs=state.lowered_graphs
+        )
+        return _CallTarget(name=name, callee=callee)
+    if isinstance(handle, (FunctionTaskHandle, CalcJobTaskHandle, WorkChainTaskHandle)):
+        return _CallTarget(name=name, callee=handle._task_spec)
+    if handle is None and label in vars(builtins):
         msg = (
             'built-ins run as plain Python with no record kept; '
             + f'built-in {label!r} cannot run here; wrap it in a task instead'
         )
         _reject(state, node=expression, reason=msg)
-    if target is None and label not in namespace:
+    if handle is None and label not in namespace:
         msg = 'calls must name an importable declaration; ' + f'unknown name {label!r}; check the spelling instead'
         _reject(state, node=expression, reason=msg)
     msg = (
@@ -1385,29 +1438,37 @@ def _registered_target(
     _reject(state, node=expression, reason=msg)
 
 
-def _resolve_dotted(state: _LoweringState, expression: ast.Call) -> tuple[t.Any, str]:
-    """Resolve a dotted call target through modules, returning the declaration and its path."""
-    split = _split_dotted(expression)
-    assert split is not None, 'dotted targets are validated before resolution'
-    base, parts = split
-    namespace = state.definition.function.__globals__
-    dotted = '.'.join([base, *reversed(parts)])
-    target = namespace.get(base)
+def _resolve_dotted(state: _LoweringState, expression: ast.expr, *, base: str, parts: list[str], label: str) -> object:
+    """Resolve a dotted declaration starting from a module in the global scope."""
+    target = state.definition.function.__globals__.get(base)
     if target is None:
-        msg = 'calls must name an importable declaration; ' + f'unknown name {dotted!r}; check the spelling instead'
+        msg = 'calls must name an importable declaration; ' + f'unknown name {label!r}; check the spelling instead'
         _reject(state, node=expression, reason=msg)
-    if not inspect.ismodule(target):
-        msg = (
-            'calls resolve through modules to registered declarations; '
-            + f'{base!r} is not a module; import the module instead'
-        )
-        _reject(state, node=expression, reason=msg)
-    for attr in reversed(parts):
+    for index, attr in enumerate(parts):
+        if (
+            attr == 'bind'
+            and index == len(parts) - 1
+            and isinstance(target, (GraphHandle, FunctionTaskHandle, CalcJobTaskHandle, WorkChainTaskHandle))
+        ):
+            _reject(state, node=expression, reason='invoke the configured caller or assign it to a name')
+        if index == 0 and not inspect.ismodule(target):
+            msg = (
+                'calls resolve through modules to registered declarations; '
+                + f'{base!r} is not a module; import the module instead'
+            )
+            _reject(state, node=expression, reason=msg)
         target = getattr(target, attr, None)
         if target is None:
-            msg = 'calls must name an importable declaration; ' + f'unknown name {dotted!r}; check the spelling instead'
+            msg = 'calls must name an importable declaration; ' + f'unknown name {label!r}; check the spelling instead'
             _reject(state, node=expression, reason=msg)
-    return target, dotted
+    return target
+
+
+def _bind_call_site_options(state: _LoweringState, receiver: _CallTarget, source: ast.Call) -> _CallTarget:
+    """Configure the caller without emitting a call step."""
+    if source.args or source.keywords:
+        _reject(state, node=source, reason='`bind()` does not accept arguments')
+    return receiver
 
 
 def _claim_call_label(state: _LoweringState, name: str) -> str:
@@ -1434,20 +1495,15 @@ def _wired_type(argument: _CallInput) -> type | None:
     return mapped[0] if len(mapped) == 1 else None
 
 
-def _solved_spec(
-    target: FunctionTaskHandle[t.Any, t.Any] | CalcJobTaskHandle | WorkChainTaskHandle,
-    arguments: Mapping[str, _CallInput],
-    *,
-    spec: TaskIR,
-    result_port: str,
-) -> TaskIR:
+def _solved_spec(spec: TaskIR, arguments: Mapping[str, _CallInput]) -> TaskIR:
     """Solve a generic result from the types of the supplied arguments."""
-    typevars, output_var = _typevar_solution(target)
+    output_var = spec.typevar_output
+    result_port = spec.result_port
     if output_var is None or not result_port:
         return spec
     kinds: list[type] = []
     tainted = False
-    for name in typevars.get(output_var, []):
+    for name in spec.typevar_inputs.get(output_var, []):
         if name not in arguments:
             continue
         kind = _wired_type(arguments[name])
@@ -1465,8 +1521,6 @@ def _solved_spec(
 
 def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
     """Add a process step after lowering the expressions that supply its inputs."""
-    name = _call_target_name(state, expression=source)
-    handle = _registered_target(state, expression=source, name=name)
     if state.deferred is not None:
         msg = (
             'deferred operands and branches run only when selected, so a call inside one would '
@@ -1474,16 +1528,10 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
             + 'and use its result here instead'
         )
         _reject(state, node=state.deferred, reason=msg)
-    target: TaskIR | GraphIR = (
-        _lower_graph(
-            handle.function, identifier=handle.identifier, stack=state.stack, lowered_graphs=state.lowered_graphs
-        )
-        if isinstance(handle, GraphHandle)
-        else handle._task_spec
-    )
+    caller = _bind_callable(state, source.func)
+    target = caller.callee
+    name = caller.name
     inputs = target.input_declaration
-    if isinstance(handle, CalcJobTaskHandle):
-        assert all(field != 'metadata' for field, _ in inputs.fields), 'CalcJob metadata is not a graph input'
     keywords = _bind_positional(state, expression=source, name=name, inputs=inputs)
     step_id = state.allocate_step()
     label = _claim_call_label(state, name)
@@ -1496,13 +1544,11 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
             + f'task {name!r} is missing required inputs: {missing}; pass them as call arguments'
         )
         _reject(state, node=source, reason=msg)
-    if not isinstance(handle, GraphHandle):
-        assert isinstance(target, TaskIR)
-        target = _solved_spec(handle, values, spec=target, result_port=target.result_port)
-    if isinstance(target, GraphIR):
-        state.steps.append(GraphCall(id=step_id, name=label, inputs=given, body=target))
-    else:
+    if isinstance(target, TaskIR):
+        target = _solved_spec(target, values)
         state.steps.append(TaskCall(id=step_id, name=label, inputs=given, spec=target))
+    else:
+        state.steps.append(GraphCall(id=step_id, name=label, inputs=given, body=target))
     return _Reference(step_id, port=target.result_port, contract=target.result_declaration)
 
 
@@ -1893,13 +1939,19 @@ def _lower_call_expression(state: _LoweringState, inputs: _ExpressionInputs, sou
     target = source.func
     scope = state.definition.function.__globals__
     candidate: object = None
-    if isinstance(target, ast.Name) and not state.has_name(target.id) and target.id not in state.locals:
+    if (
+        isinstance(target, ast.Name)
+        and not state.has_name(target.id)
+        and target.id not in state.locals
+        and state.find_caller(target.id) is None
+    ):
         candidate = scope.get(target.id, getattr(builtins, target.id, None))
     elif (
         isinstance(target, ast.Attribute)
         and isinstance(target.value, ast.Name)
         and not state.has_name(target.value.id)
         and target.value.id not in state.locals
+        and state.find_caller(target.value.id) is None
         and scope.get(target.value.id) is builtins
     ):
         candidate = getattr(builtins, target.attr, None)
@@ -1920,10 +1972,11 @@ def _lower_call_expression(state: _LoweringState, inputs: _ExpressionInputs, sou
             and parent.id == 'int'
             and not state.has_name(parent.id)
             and parent.id not in state.locals
+            and state.find_caller(parent.id) is None
             and state.definition.function.__globals__.get(parent.id, int) is int
         ):
             return _lower_member_call(state, inputs, source, source.func, on_int_type=True)
-        split = _split_dotted(source)
+        split = _split_dotted(source.func)
         if split is None or (
             split[0] in state.locals
             or (state.has_name(split[0]) and not inspect.ismodule(state.definition.function.__globals__.get(split[0])))
@@ -2076,6 +2129,8 @@ def _lower_expression_node(
     if isinstance(expression, ast.Name):
         if expression.id in state.locals:
             return state.locals[expression.id]
+        if state.find_caller(expression.id) is not None:
+            _reject(state, node=expression, reason='a configured caller is not a graph value; invoke it instead')
         if not state.has_name(expression.id):
             msg = (
                 'names only exist after a call or an input introduces them; '

@@ -254,6 +254,7 @@ def test_defaulted_none_falls_back_to_default() -> None:
     [
         pytest.param(calls.expanded_task_arguments, 'only a namespace-typed name spreads', id='expanded'),
         pytest.param(calls.recursive_call, 'Recursive graph call', id='recursive'),
+        pytest.param(calls.unused_recursive_bind, 'Recursive graph call', id='unused-recursive-bind'),
         pytest.param(calls.missing_task_input, 'is missing required inputs', id='missing-input'),
         pytest.param(calls.unregistered_call, 'unregistered call', id='unregistered'),
         pytest.param(calls.unknown_call, 'check the spelling', id='unknown'),
@@ -307,6 +308,12 @@ def test_rejected_source_syntax_fails_during_build(declaration: GraphHandle, mes
     """Rejected syntax raises `GraphLanguageError` before graph execution."""
     with pytest.raises(GraphLanguageError, match=message):
         declaration.build()
+
+
+def test_argument_free_bind_emits_only_the_invocation() -> None:
+    (call,) = calls.argument_free_bind.build().steps
+    assert isinstance(call, GraphCall)
+    assert call.name == 'chain'
 
 
 def test_nested_graph_builds_process_call() -> None:

@@ -154,6 +154,28 @@ Generated names skip names that have already been claimed.
 The alias becomes the child process's call link label and, for a ``CalcJob``, the key for its entry in ``task_metadata``.
 The modifier creates no step of its own and does not change the call's inputs or outputs.
 
+Fixing inputs with partial
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Use ``partial(target, port=value)`` in a graph body to fix one or more inputs of a task or subgraph before calling it.
+The graph builder recognizes ``partial`` with or without ``from functools import partial`` and does not execute the Python function.
+Like ``bind()``, ``partial()`` configures a caller without invoking it.
+Invoke it immediately, combine it with ``bind()``, nest it in another ``partial()``, or assign it at the top level and invoke it later:
+
+.. code:: python
+
+    @graph
+    def calibrated(x: int, offset: int) -> int:
+        configured = partial(add, y=offset + 1)
+        first = configured(x)
+        return configured.bind('second_add')(x=first)
+
+Supply fixed inputs by explicit keyword, using the same expressions as for an ordinary call.
+Any steps needed to compute them are placed where the partial is declared, and every invocation shares their results.
+This also applies when the caller is invoked inside a branch or loop: it uses the captured wires, not any later bindings.
+Each invocation supplies the remaining inputs; positional arguments fill open ports in declared order.
+Fixed inputs cannot be supplied again, but dictionary displays for a namespace can fill disjoint fields across configuration and invocation.
+
 Calculation job options
 ^^^^^^^^^^^^^^^^^^^^^^^
 

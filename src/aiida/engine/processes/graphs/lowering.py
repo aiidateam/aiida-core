@@ -91,6 +91,7 @@ from aiida.engine.processes.graphs.port_declarations import (
     PortDeclaration,
     PortNamespaceDeclaration,
     ValueType,
+    declaration_at,
     declaration_for_annotation,
     input_field,
     input_guarantees_value,
@@ -280,6 +281,7 @@ class _ScopedReference:
 
 _Value: t.TypeAlias = _Reference | Literal
 _CallInput: t.TypeAlias = _Value | dict[str, object] | None
+_FixedInput: t.TypeAlias = _ScopedReference | Literal | dict[str, object] | None
 
 
 @dataclass(frozen=True)
@@ -290,6 +292,7 @@ class _CallTarget:
     callee: TaskIR | GraphIR
     alias: tuple[str, ast.Call] | None = None
     catch: bool = False
+    fixed_inputs: tuple[tuple[str, _FixedInput], ...] = ()
 
 
 _CapturedValue: t.TypeAlias = 'Scalar | dict[str, _CapturedValue]'
@@ -1380,14 +1383,29 @@ def _call_options_receiver(state: _LoweringState, expression: ast.expr) -> ast.e
     return expression.value
 
 
+def _is_partial_call(state: _LoweringState, expression: ast.Call) -> bool:
+    """Recognize bare `partial` syntax unless a different binding shadows it."""
+    target = expression.func
+    return (
+        isinstance(target, ast.Name)
+        and target.id == 'partial'
+        and not state.has_name(target.id)
+        and target.id not in state.locals
+        and state.find_caller(target.id) is None
+        and state.definition.function.__globals__.get(target.id, functools.partial) is functools.partial
+    )
+
+
 def _is_configured_call(state: _LoweringState, expression: ast.Call) -> bool:
     """Distinguish a caller configuration from a process invocation."""
-    return _call_options_receiver(state, expression.func) is not None
+    return _is_partial_call(state, expression) or _call_options_receiver(state, expression.func) is not None
 
 
 def _bind_callable(state: _LoweringState, expression: ast.expr) -> _CallTarget:
     """Resolve the callee to IR before processing its call-site modifiers."""
     if isinstance(expression, ast.Call):
+        if _is_partial_call(state, expression):
+            return _bind_call_site_partial(state, expression)
         if (receiver := _call_options_receiver(state, expression.func)) is not None:
             if isinstance(receiver, ast.Call) and not _is_configured_call(state, receiver):
                 _reject(state, node=receiver, reason='apply `bind()` before invoking the target')
@@ -1413,7 +1431,7 @@ def _bind_callable(state: _LoweringState, expression: ast.expr) -> _CallTarget:
         _reject(state, node=expression, reason=msg)
     if (caller := state.find_caller(base)) is not None:
         if parts:
-            _reject(state, node=expression, reason='invoke a configured caller or apply `bind()` to it')
+            _reject(state, node=expression, reason='invoke a configured caller or apply `bind()` or `partial()` to it')
         return caller
     label = '.'.join([base, *parts])
     handle = _resolve_dotted(state, expression, base=base, parts=parts, label=label) if parts else namespace.get(base)
@@ -1500,6 +1518,54 @@ def _bind_call_site_options(state: _LoweringState, receiver: _CallTarget, source
     return receiver
 
 
+def _bind_call_site_partial(state: _LoweringState, source: ast.Call) -> _CallTarget:
+    """Lower fixed inputs in the current scope without invoking the configured caller."""
+    if len(source.args) != 1 or isinstance(source.args[0], ast.Starred):
+        _reject(state, node=source, reason='`partial()` requires one positional target and fixed inputs by keyword')
+    if not source.keywords or any(keyword.arg is None for keyword in source.keywords):
+        _reject(state, node=source, reason='`partial()` requires at least one explicit keyword input')
+    target = source.args[0]
+    if isinstance(target, ast.Call) and not _is_configured_call(state, target):
+        _reject(state, node=target, reason='apply `partial()` before invoking the target')
+    receiver = _bind_callable(state, target)
+    inputs = receiver.callee.input_declaration
+    name = receiver.alias[0] if receiver.alias is not None else receiver.name
+    values = dict(_call_inputs(state, name=name, inputs=inputs, keywords=source.keywords))
+    values = {path: value for path, value in values.items() if value is not None}
+    if not values:
+        _reject(state, node=source, reason='`partial()` requires at least one fixed input')
+    fixed = dict(receiver.fixed_inputs)
+    _check_fixed_inputs(state, source, inputs=inputs, fixed=fixed, values=values)
+    for path, value in values.items():
+        fixed[path] = state.scoped_reference(value) if isinstance(value, _Reference) else value
+    return replace(receiver, fixed_inputs=tuple(fixed.items()))
+
+
+def _check_fixed_inputs(
+    state: _LoweringState,
+    source: ast.Call,
+    *,
+    inputs: PortNamespaceDeclaration,
+    fixed: Mapping[str, _FixedInput],
+    values: Mapping[str, _CallInput],
+) -> None:
+    """Reject overlapping values, allowing disjoint leaves of a spelled-out namespace."""
+    for path, value in values.items():
+        for bound, previous in fixed.items():
+            if not (path == bound or path.startswith(f'{bound}.') or bound.startswith(f'{path}.')):
+                continue
+            namespace = isinstance(value, dict) and isinstance(declaration_at(inputs, path), PortNamespaceDeclaration)
+            bound_namespace = isinstance(previous, dict) and isinstance(
+                declaration_at(inputs, bound), PortNamespaceDeclaration
+            )
+            if path == bound:
+                if namespace and bound_namespace:
+                    continue
+            elif (path.startswith(f'{bound}.') and bound_namespace) or (bound.startswith(f'{path}.') and namespace):
+                continue
+            _reject(state, node=source, reason=f'input {path!r} is already fixed by `partial()`')
+
+
 def _claim_call_label(state: _LoweringState, name: str, *, alias_source: ast.Call | None = None) -> str:
     """Reserve an unused provenance call-link label, independently of step identity."""
     if alias_source is not None:
@@ -1568,10 +1634,23 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
         _reject(state, node=source, reason='`catch=True` requires a task with declared failures')
     name, alias_source = caller.alias if caller.alias is not None else (caller.name, None)
     inputs = target.input_declaration
-    keywords = _bind_positional(state, expression=source, name=name, inputs=inputs)
+    fixed = dict(caller.fixed_inputs)
+    keywords = _bind_positional(state, expression=source, name=name, inputs=inputs, fixed=fixed)
     step_id = state.allocate_step()
     label = _claim_call_label(state, name, alias_source=alias_source)
-    values, given = _lower_call_inputs(state, step_id=step_id, name=name, inputs=inputs, keywords=keywords)
+    supplied = dict(_call_inputs(state, name=name, inputs=inputs, keywords=keywords))
+    _check_fixed_inputs(state, source, inputs=inputs, fixed=fixed, values=supplied)
+    values = {
+        path: state.import_wire(value) if isinstance(value, _ScopedReference) else value
+        for path, value in fixed.items()
+    }
+    values.update(supplied)
+    given: dict[str, _CapturedValue] = {}
+    for path, argument in values.items():
+        if isinstance(argument, dict):
+            _place(given, path, copy.deepcopy(argument))
+        elif argument is not None:
+            _wire(state, step_id, path, argument, given)
     assert state.order is not None
     state.order.before(step_id, dependencies=state.dependencies)
     if missing := _missing_required_inputs(inputs, values):
@@ -1589,13 +1668,18 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
 
 
 def _bind_positional(
-    state: _LoweringState, expression: ast.Call, name: str, inputs: PortNamespaceDeclaration
+    state: _LoweringState,
+    expression: ast.Call,
+    name: str,
+    inputs: PortNamespaceDeclaration,
+    *,
+    fixed: Mapping[str, _FixedInput],
 ) -> list[ast.keyword]:
-    """Bind positional arguments through declared input order, like the explicit keywords."""
+    """Bind positional arguments to the remaining inputs in declared order."""
     if not expression.args:
         keywords = list(expression.keywords)
     else:
-        order: list[str] = [field for field, _ in inputs.fields]
+        order = [field for field, _ in inputs.fields if field not in fixed]
         if len(expression.args) > len(order):
             msg = (
                 'positional arguments follow declared input order, so extras map to nothing; '
@@ -1676,13 +1760,15 @@ def _spread_keywords(
     return expanded
 
 
-def _lower_call_inputs(
-    state: _LoweringState, *, step_id: StepId, name: str, inputs: PortNamespaceDeclaration, keywords: list[ast.keyword]
-) -> tuple[dict[str, _CallInput], dict[str, _CapturedValue]]:
-    """Lower arguments in source order into literal inputs and dependencies."""
+def _call_inputs(
+    state: _LoweringState,
+    *,
+    name: str,
+    inputs: PortNamespaceDeclaration,
+    keywords: list[ast.keyword],
+) -> Iterator[tuple[str, _CallInput]]:
+    """Lower arguments in source order against the target's port declarations."""
     seen: set[str] = set()
-    values: dict[str, _CallInput] = {}
-    given: dict[str, _CapturedValue] = {}
     for keyword in keywords:
         port = keyword.arg
         assert port is not None
@@ -1698,13 +1784,7 @@ def _lower_call_inputs(
                 + f'{port!r} is not an input of {name!r}; check the spelling instead'
             )
             _reject(state, node=keyword, reason=msg)
-        for path, argument in _lower_input(state, path=port, expression=keyword.value, declaration=declaration):
-            values[path] = argument
-            if isinstance(argument, dict):
-                _place(given, path, copy.deepcopy(argument))
-            elif argument is not None:
-                _wire(state, step_id, path, argument, given)
-    return values, given
+        yield from _lower_input(state, path=port, expression=keyword.value, declaration=declaration)
 
 
 def _missing_required_inputs(
@@ -1972,6 +2052,8 @@ def _application(name: str, operands: tuple[_Operand, ...]) -> _Operand:
 
 
 def _lower_call_expression(state: _LoweringState, inputs: _ExpressionInputs, source: ast.Call) -> _Reference | _Operand:
+    if _is_partial_call(state, source):
+        _reject(state, node=source, reason='invoke the configured caller or assign it to a name')
     target = source.func
     scope = state.definition.function.__globals__
     candidate: object = None

@@ -20,8 +20,10 @@ from aiida.common.exceptions import GraphError, GraphLanguageError, GraphTypeChe
 from aiida.engine import PortModel, task
 from aiida.engine.processes.graphs.inputs import _prepare_graph_inputs
 from aiida.engine.processes.graphs.ir import (
+    BranchControl,
     Dependency,
     Endpoint,
+    GraphCall,
     GraphIR,
     LoopControl,
     OrderDependency,
@@ -308,13 +310,29 @@ def test_rejected_source_syntax_fails_during_build(declaration: GraphHandle, mes
 
 
 def test_nested_graph_builds_process_call() -> None:
-    from aiida.engine.processes.graphs.ir import GraphCall, ProcessCall
+    from aiida.engine.processes.graphs.ir import ProcessCall
 
     spec = calls.nested_multiply_add.build()
     call = spec.steps[0]
     assert issubclass(GraphCall, ProcessCall)
     assert isinstance(call, GraphCall)
     assert call.body.identifier == f'{calls.__name__}:multiply_add'
+
+
+def test_subgraph_ir_is_shared_within_one_build() -> None:
+    spec = calls.reused_subgraph.build()
+    first, branch = spec.steps
+    assert isinstance(first, GraphCall)
+    assert isinstance(branch, BranchControl)
+    for arm in branch.branches:
+        (call,) = arm.steps
+        assert isinstance(call, GraphCall)
+        assert call.body is first.body
+
+    separate_call = calls.nested_multiply_add.build().steps[0]
+    assert isinstance(separate_call, GraphCall)
+    assert separate_call.body.identifier == first.body.identifier
+    assert separate_call.body is not first.body
 
 
 @pytest.mark.parametrize(
@@ -486,10 +504,11 @@ def test_nonfinite_dict_value_rejected() -> None:
         ports.nonfinite_dict_value.build()
 
 
-def test_malformed_forward_ref_rejected() -> None:
-    """Unresolvable hints raise a diagnostic instead of escaping as `SyntaxError`."""
+def test_malformed_forward_ref_rejected_during_build() -> None:
+    """Unresolvable hints raise a build diagnostic instead of escaping as `SyntaxError`."""
+    handle = GraphHandle(tasks.unhinted)
     with pytest.raises(GraphLanguageError, match='Cannot resolve type hints'):
-        GraphHandle(tasks.unhinted)
+        handle.build()
 
 
 @pytest.mark.parametrize('version', ['0.2', '0.3', '0.4', '99'])

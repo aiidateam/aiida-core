@@ -151,7 +151,8 @@ class GraphHandle(t.Generic[P, R]):
     """An importable source declaration that builds without executing its body."""
 
     def __init__(self, function: Callable[P, R]) -> None:
-        self._definition: _SourceDefinition = _SourceDefinition.capture(function)
+        self._identifier = _function_identifier(function)
+        self._function = function
         self._template: GraphIR | None = None
         # Copy name and docstring, not the function state: the handle owns its identifier.
         functools.update_wrapper(self, function, updated=())
@@ -163,12 +164,12 @@ class GraphHandle(t.Generic[P, R]):
     @property
     def identifier(self) -> str:
         """Return the fully qualified name of the graph declaration."""
-        return self._definition.key
+        return self._identifier
 
     @property
     def function(self) -> Callable[..., t.Any]:
         """Return the declared function for the lowering pipeline."""
-        return self._definition.function
+        return self._function
 
     def build(self) -> GraphIR:
         """Lower the declaration once and return the cached template.
@@ -176,7 +177,7 @@ class GraphHandle(t.Generic[P, R]):
         Lowering validates the source, so this raises its diagnostics early.
         """
         if self._template is None:
-            self._template = _lower_graph(self, stack=())
+            self._template = _lower_graph(self.function, identifier=self.identifier, stack=(), lowered_graphs={})
         return self._template
 
     @property
@@ -219,7 +220,7 @@ class GraphHandle(t.Generic[P, R]):
 
 @dataclass(frozen=True)
 class _SourceDefinition:
-    """The source and annotations captured by a graph handle."""
+    """The source, annotations, and diagnostic context for one lowering pass."""
 
     key: str
     function: Callable[..., t.Any]
@@ -229,21 +230,20 @@ class _SourceDefinition:
     hints: Mapping[str, t.Any]
 
     @classmethod
-    def capture(cls, function: Callable[..., t.Any]) -> _SourceDefinition:
-        """Capture a graph declaration without executing its body."""
-        key = _function_identifier(function)
+    def capture(cls, function: Callable[..., t.Any], *, identifier: str) -> _SourceDefinition:
+        """Read a graph declaration without executing its body."""
         try:
             lines, first_line = inspect.getsourcelines(function)
         except OSError as exception:
-            msg = f'Cannot read the source of {key}: definitions need retrievable source.'
+            msg = f'Cannot read the source of {identifier}: definitions need retrievable source.'
             raise GraphLanguageError(msg) from exception
         try:
             hints = t.get_type_hints(function, include_extras=True)
         except (NameError, AttributeError, SyntaxError, TypeError) as exception:
-            msg = f'Cannot resolve type hints for {key}: {exception}'
+            msg = f'Cannot resolve type hints for {identifier}: {exception}'
             raise GraphLanguageError(msg) from exception
         return cls(
-            key=key,
+            key=identifier,
             function=function,
             source=textwrap.dedent(''.join(lines)),
             filename=inspect.getsourcefile(function) or '<unknown>',
@@ -379,6 +379,7 @@ class _LoweringState:
 
     definition: _SourceDefinition
     stack: tuple[str, ...]
+    lowered_graphs: dict[str, GraphIR]
     steps: list[GraphStep] = field(default_factory=list)
     dependencies: list[Dependency | OrderDependency] = field(default_factory=list)
     input_declarations: dict[str, PortDeclaration] = field(default_factory=dict)
@@ -391,6 +392,10 @@ class _LoweringState:
     locals: Mapping[str, _Operand] = field(default_factory=dict)
     deferred: ast.expr | None = None
     enclosing: _LoweringState | None = None
+
+    def child(self) -> _LoweringState:
+        """Start a nested region in the same compilation."""
+        return _LoweringState(self.definition, stack=self.stack, lowered_graphs=self.lowered_graphs, enclosing=self)
 
     def allocate_step(self) -> StepId:
         """Return the next ID for this graph body, including across copied lowering contexts."""
@@ -535,7 +540,7 @@ def graph(function: Callable[..., t.Any] | None = None) -> t.Any:
     """
 
     def decorate(target: Callable[..., t.Any]) -> GraphHandle[t.Any, t.Any]:
-        """Capture the graph source without executing its body."""
+        """Wrap the graph function without executing its body."""
         return GraphHandle(target)
 
     if function is not None:
@@ -882,7 +887,7 @@ def _lower_unpack(state: _LoweringState, statement: ast.Assign, *, rebind: bool 
 
 def _lower_arm(state: _LoweringState, statements: list[ast.stmt]) -> _Arm:
     """Lower one branch arm to a named region body."""
-    child = _LoweringState(state.definition, stack=state.stack, enclosing=state)
+    child = state.child()
     statement = statements[0]
     if isinstance(statement, ast.While):
         _lower_loop(child, statement=statement)
@@ -939,7 +944,7 @@ def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
                 + f'`{first.name}` must be assigned before the `if`; assign it first or add an `else` arm instead'
             )
             _reject(state, node=statement, reason=msg)
-        child = _LoweringState(state.definition, stack=state.stack, enclosing=state)
+        child = state.child()
         second = _expose_arm(child, name=first.name)
     _check_arms_agree(state, statement=statement, first=first, second=second)
     step_id = state.allocate_step()
@@ -1181,7 +1186,8 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
 
 def _lower_loop_body(state: _LoweringState, body: list[ast.stmt], *, header: Mapping[str, PortDeclaration]) -> GraphIR:
     """Lower the loop body against the contracts of its initial bindings."""
-    child = _LoweringState(state.definition, stack=state.stack, enclosing=state, input_declarations=dict(header))
+    child = state.child()
+    child.input_declarations.update(header)
     for name, declaration in header.items():
         child.bind(name, _Reference(None, port=name, contract=declaration))
     for node in body:
@@ -1410,7 +1416,11 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
         )
         _reject(state, node=state.deferred, reason=msg)
     target: TaskIR | GraphIR = (
-        _lower_graph(handle, stack=state.stack) if isinstance(handle, GraphHandle) else handle._task_spec
+        _lower_graph(
+            handle.function, identifier=handle.identifier, stack=state.stack, lowered_graphs=state.lowered_graphs
+        )
+        if isinstance(handle, GraphHandle)
+        else handle._task_spec
     )
     inputs = target.input_declaration
     if isinstance(handle, CalcJobTaskHandle):
@@ -2206,14 +2216,19 @@ def _select_field(
     return _Reference(value.step, port=path, contract=declaration)
 
 
-def _lower_graph(handle: GraphHandle, stack: tuple[str, ...]) -> GraphIR:
-    """Lower a graph and its callees, rejecting recursive calls."""
-    definition = handle._definition
-    key = definition.key
-    if key in stack:
+def _lower_graph(
+    function: Callable[..., t.Any], *, identifier: str, stack: tuple[str, ...], lowered_graphs: dict[str, GraphIR]
+) -> GraphIR:
+    """Reuse lowered graph IR within this build, rejecting recursive calls."""
+    if identifier in stack:
+        cycle = ' -> '.join((*stack, identifier))
         msg = (
             "a call copies the callee's steps into the graph, so self-reference never ends; "
-            + f'Recursive graph call: {" -> ".join((*stack, key))}; express repetition with a while loop instead'
+            + f'Recursive graph call: {cycle}; express repetition with a while loop instead'
         )
         raise GraphLanguageError(msg)
-    return _lower_function(_LoweringState(definition, stack=(*stack, key)))
+    if identifier not in lowered_graphs:
+        definition = _SourceDefinition.capture(function, identifier=identifier)
+        state = _LoweringState(definition, stack=(*stack, identifier), lowered_graphs=lowered_graphs)
+        lowered_graphs[identifier] = _lower_function(state)
+    return lowered_graphs[identifier]

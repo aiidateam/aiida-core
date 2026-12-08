@@ -40,6 +40,16 @@ def chain(x: int, y: int) -> int:
 
 
 @graph
+def reused_subgraph(x: int, enabled: bool) -> int:
+    first = multiply_add(x=x, y=2, z=1)
+    if enabled:
+        result = multiply_add(x=first, y=2, z=1)
+    else:
+        result = multiply_add(x=first, y=2, z=1)
+    return result
+
+
+@graph
 def multiply_add(x: int, y: int, z: int) -> int:
     """Return the arithmetic result for the local multiply-add workflow example."""
     product = multiply(x=x, y=y)

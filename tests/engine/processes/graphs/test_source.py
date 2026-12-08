@@ -223,6 +223,59 @@ def test_task_alias_does_not_collide_with_generated_name() -> None:
     assert len(calls.collision.build().steps) == 3
 
 
+def test_call_site_aliases_survive_serialization() -> None:
+    """Aliases name calls and their wiring without adding steps of their own."""
+    spec = calls.named_calls.build()
+    assert spec.step_names == ('prepare_sum', 'finish_sum')
+    first, second = (step.id for step in spec.steps)
+    assert spec.dependencies == (
+        Dependency(Source.GRAPH_INPUT, first, 'x', 'x'),
+        Dependency(first, second, 'result', 'x'),
+    )
+    assert GraphIR.from_dict(json.loads(json.dumps(spec.to_dict()))) == spec
+
+
+def test_reconfiguring_a_caller_does_not_change_the_original() -> None:
+    assert calls.reconfigured_callers.build().step_names == ('second', 'first')
+
+
+def test_configured_callers_are_visible_in_branch_bodies() -> None:
+    from aiida.engine.processes.graphs.ir import BranchControl
+
+    spec = calls.caller_in_branches.build()
+    assert len(spec.steps) == 2
+    branch = spec.steps[-1]
+    assert isinstance(branch, BranchControl)
+    assert branch.body.step_names == branch.otherwise.step_names == ('adjust',)
+
+
+def test_explicit_name_is_reserved_before_nested_call() -> None:
+    spec = calls.named_nested_call.build()
+    assert spec.step_names == ('add_2', 'add')
+    inner, outer = (step.id for step in spec.steps)
+    assert Dependency(inner, outer, 'result', 'x') in spec.dependencies
+
+
+@pytest.mark.parametrize(
+    ('declaration', 'message'),
+    [
+        pytest.param(calls.duplicate_call_alias, "call-site name 'same' is already in use", id='duplicate'),
+        pytest.param(calls.alias_after_generated_name, "call-site name 'add' is already in use", id='generated'),
+        pytest.param(calls.invalid_call_alias, "invalid call-site name 'not-a-label'", id='invalid-label'),
+        pytest.param(calls.dynamic_call_alias, 'requires a literal string name', id='dynamic'),
+        pytest.param(calls.caller_as_output, 'a configured caller is not a graph value', id='caller-as-output'),
+        pytest.param(calls.fstring_call_alias, 'requires a literal string name', id='fstring'),
+        pytest.param(calls.unknown_call_option, 'accepts only explicit', id='unknown-option'),
+        pytest.param(calls.unpacked_call_options, 'accepts only explicit', id='unpacked-options'),
+        pytest.param(calls.starred_call_options, 'does not support positional unpacking', id='starred-options'),
+        pytest.param(calls.duplicate_call_option, r'duplicate `bind\(\)` option', id='duplicate-option'),
+    ],
+)
+def test_invalid_call_site_options(declaration: GraphHandle, message: str) -> None:
+    with pytest.raises(GraphLanguageError, match=message):
+        declaration.build()
+
+
 def test_parameter_defaults_fill_missing_inputs() -> None:
     """Literal parameter defaults apply without passing the input."""
     spec = parameters.default_parameter.build()

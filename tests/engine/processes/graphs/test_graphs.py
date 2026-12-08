@@ -321,6 +321,18 @@ def test_supported_graph_syntax_executes(
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
+def test_call_site_aliases_become_provenance_labels() -> None:
+    spec = _roundtrip(call_programs.named_calls)
+    outputs, node = run_get_node(GraphProcess, **GraphProcess._launch_inputs(spec, {'x': 3}))
+    assert node.is_finished_ok
+    assert outputs['result'].value == 7
+    assert set(node.base.links.get_outgoing(link_type=LinkType.CALL).all_link_labels()) == {
+        'prepare_sum',
+        'finish_sum',
+    }
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
 def test_orm_typed_inputs_arrive_as_nodes() -> None:
     outputs, node = run_get_node(ports.orm_passthrough, value=Int(4))
     assert node.is_finished_ok
@@ -1264,6 +1276,23 @@ def test_calcjob_task_runs_straight_line_graph(aiida_code_installed) -> None:
     assert child.outputs.sum.value == 5
     assert set(child.inputs) == {'x', 'y', 'code'}
     assert child.get_option('custom_scheduler_commands') == '# sentinel'
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_calcjob_task_metadata_uses_call_site_alias(aiida_code_installed) -> None:
+    code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')
+    outputs, node = run_get_node(
+        calcjobs.add_named,
+        x=2,
+        y=3,
+        code=code,
+        task_metadata={'sum_values': {'options': {'custom_scheduler_commands': '# named'}}},
+    )
+    assert node.is_finished_ok
+    assert outputs['result'].value == 5
+    (link,) = node.base.links.get_outgoing(link_type=LinkType.CALL).all()
+    assert link.link_label == 'sum_values'
+    assert link.node.get_option('custom_scheduler_commands') == '# named'
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')

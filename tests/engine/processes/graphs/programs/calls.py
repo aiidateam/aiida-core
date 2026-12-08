@@ -129,6 +129,91 @@ def nested(x: int, y: int) -> int:
 
 
 @graph
+def named_calls(x: int) -> int:
+    """Name a module-qualified task call and a subgraph call."""
+    prepare = tasks.add.bind('prepare_sum')
+    finish = chain.bind('unused').bind('finish_sum')
+    first = prepare(x, 2)
+    return finish(x=first, y=1)
+
+
+@graph
+def named_nested_call(x: int) -> int:
+    """Reserve the explicit name before the inner call generates its name."""
+    return add.bind(alias='add')(x=add(x=x, y=1), y=2)
+
+
+@graph
+def duplicate_call_alias(x: int) -> int:
+    first = add.bind(alias='same')(x=x, y=1)
+    return add.bind(alias='same')(x=first, y=2)
+
+
+@graph
+def alias_after_generated_name(x: int) -> int:
+    first = add(x=x, y=1)
+    return add.bind(alias='add')(x=first, y=2)
+
+
+@graph
+def invalid_call_alias(x: int) -> int:
+    return add.bind(alias='not-a-label')(x=x, y=1)
+
+
+@graph
+def dynamic_call_alias(x: int, name: str) -> int:
+    return add.bind(alias=name)(x=x, y=1)
+
+
+@graph
+def reconfigured_callers(x: int) -> int:
+    original = add.bind('first')
+    second = original.bind('second')(x=x, y=2)
+    return original(x=second, y=1)
+
+
+@graph
+def caller_in_branches(x: int) -> int:
+    condition = add.bind('adjust')
+    if is_positive(value=x):
+        result = condition(x=x, y=1)
+    else:
+        result = condition(x=x, y=-1)
+    return result
+
+
+@graph
+def caller_as_output(x: int) -> int:
+    configured = add.bind(alias='named')
+    return configured
+
+
+@graph
+def fstring_call_alias(x: int) -> int:
+    return add.bind(f'sum_{x}')(x=x, y=1)
+
+
+@graph
+def unknown_call_option(x: int) -> int:
+    return add.bind(name='named')(x=x, y=1)
+
+
+@graph
+def unpacked_call_options(x: int) -> int:
+    return add.bind(**{'alias': 'named'})(x=x, y=1)
+
+
+@graph
+def starred_call_options(x: int) -> int:
+    return add.bind(*('named',))(x=x, y=1)
+
+
+@graph
+def duplicate_call_option(x: int) -> int:
+    return add.bind('first', alias='second')(x=x, y=1)
+
+
+@graph
 def nested_multiply_add(x: int, y: int, z: int) -> int:
     """Nest the multiply-add graph once."""
     intermediate = multiply_add(x=x, y=y, z=z)

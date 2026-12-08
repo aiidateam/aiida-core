@@ -288,6 +288,7 @@ class _CallTarget:
 
     name: str
     callee: TaskIR | GraphIR
+    alias: tuple[str, ast.Call] | None = None
 
 
 _CapturedValue: t.TypeAlias = 'Scalar | dict[str, _CapturedValue]'
@@ -1465,14 +1466,37 @@ def _resolve_dotted(state: _LoweringState, expression: ast.expr, *, base: str, p
 
 
 def _bind_call_site_options(state: _LoweringState, receiver: _CallTarget, source: ast.Call) -> _CallTarget:
-    """Configure the caller without emitting a call step."""
-    if source.args or source.keywords:
-        _reject(state, node=source, reason='`bind()` does not accept arguments')
-    return receiver
+    """Read a call-site alias from literal syntax without evaluating Python."""
+    if len(source.args) > 1:
+        _reject(state, node=source, reason='`bind()` accepts at most one positional argument: alias')
+    alias = source.args[0] if source.args else None
+    if isinstance(alias, ast.Starred):
+        _reject(state, node=alias, reason='`bind()` does not support positional unpacking')
+    for keyword in source.keywords:
+        if keyword.arg != 'alias':
+            _reject(state, node=keyword, reason='`bind()` accepts only explicit keywords for `alias`')
+        if alias is not None:
+            _reject(state, node=keyword, reason="duplicate `bind()` option 'alias'")
+        alias = keyword.value
+    if alias is None:
+        return receiver
+    if not isinstance(alias, ast.Constant) or not isinstance(alias.value, str):
+        _reject(state, node=alias, reason='`alias` requires a literal string name')
+    name = alias.value
+    try:
+        validate_link_label(name)
+    except ValueError as exception:
+        _reject(state, node=alias, reason=f'invalid call-site name {name!r}: {exception}')
+    return replace(receiver, alias=(name, source))
 
 
-def _claim_call_label(state: _LoweringState, name: str) -> str:
+def _claim_call_label(state: _LoweringState, name: str, *, alias_source: ast.Call | None = None) -> str:
     """Reserve an unused provenance call-link label, independently of step identity."""
+    if alias_source is not None:
+        if name in state.used_call_labels:
+            _reject(state, node=alias_source, reason=f'call-site name {name!r} is already in use')
+        state.used_call_labels.add(name)
+        return name
     index = state.call_label_counts.get(name, 0) + 1
     label = name if index == 1 else f'{name}_{index}'
     while label in state.used_call_labels:
@@ -1530,11 +1554,11 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
         _reject(state, node=state.deferred, reason=msg)
     caller = _bind_callable(state, source.func)
     target = caller.callee
-    name = caller.name
+    name, alias_source = caller.alias if caller.alias is not None else (caller.name, None)
     inputs = target.input_declaration
     keywords = _bind_positional(state, expression=source, name=name, inputs=inputs)
     step_id = state.allocate_step()
-    label = _claim_call_label(state, name)
+    label = _claim_call_label(state, name, alias_source=alias_source)
     values, given = _lower_call_inputs(state, step_id=step_id, name=name, inputs=inputs, keywords=keywords)
     assert state.order is not None
     state.order.before(step_id, dependencies=state.dependencies)

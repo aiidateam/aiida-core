@@ -463,7 +463,7 @@ def test_expression_evaluation_wiring() -> None:
     state = GraphRun(template, given={'x': 2})
     step = state.step()
     assert state.passed == {_PRODUCER_ID: {'result': 2}}
-    assert [start.instance for start in step.starts] == ['doubled']
+    assert [start.call_link_label for start in step.starts] == ['doubled']
     assert step.starts[0].inputs == {'y': 2, 'x': 2}
 
 

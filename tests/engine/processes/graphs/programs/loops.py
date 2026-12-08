@@ -43,6 +43,15 @@ def countdown_then_add(value: int, condition: bool) -> int:
 
 
 @graph
+def countdown_with_iteration_alias(value: int, condition: bool) -> int:
+    """Use a task alias equal to a loop iteration's call-link label."""
+    while condition:
+        value = decrement(value=value)
+        condition = is_positive(value=value)
+    return add.bind('loop_1_iteration_0')(x=value, y=1)
+
+
+@graph
 def countdown_call(value: int) -> int:
     """Loop on a direct predicate call, re-evaluated every iteration."""
     while is_positive(value=value):

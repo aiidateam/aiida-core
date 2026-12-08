@@ -23,6 +23,13 @@ def add_single(x: int, y: int, code: Code) -> int | float:
 
 
 @graph
+def add_named(x: int, y: int, code: Code) -> int | float:
+    """Use the explicit call-site name for scheduler options."""
+    total = add_calc.bind(alias='sum_values')(x=x, y=y, code=code)
+    return total.sum
+
+
+@graph
 def add_nested(x: int, y: int, code: Code) -> int | float:
     """Add two numbers through a nested graph holding the `CalcJob` call."""
     return add_inner(x=x, y=y, code=code)

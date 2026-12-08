@@ -33,6 +33,12 @@ def plain_add(x: int, y: int) -> int:
 
 
 @graph
+def argument_free_bind(x: int, y: int) -> int:
+    configured = chain.bind()
+    return configured(x=x, y=y)
+
+
+@graph
 def chain(x: int, y: int) -> int:
     """Use two calls that return whole results."""
     first = add(x=x, y=y)
@@ -188,6 +194,12 @@ def expanded_task_arguments(values: dict[str, int]) -> int:
 def recursive_call(value: int) -> int:
     """Call itself; the spec would be infinite."""
     return recursive_call(value=value)
+
+
+@graph
+def unused_recursive_bind(value: int) -> int:
+    _unused = unused_recursive_bind.bind('unused')
+    return value
 
 
 # rejected at lowering: built-ins cannot run here.

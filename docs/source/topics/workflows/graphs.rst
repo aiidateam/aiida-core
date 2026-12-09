@@ -103,6 +103,10 @@ Graphs and tasks take no ``*args`` or ``**kwargs``, because every input needs it
 Graph outputs can be task outputs or graph inputs.
 A graph is a workflow, so it returns existing data nodes; only tasks create new data (see :ref:`topics:provenance:concepts`).
 
+To rerun a graph from its node, pass ``node.get_graph_handle()`` to ``run`` or ``submit``.
+This starts a new run of the stored graph with the original inputs and settings, without rebuilding it from source.
+Pass an input explicitly to replace its saved value, for example ``submit(node.get_graph_handle(), x=5)``.
+
 Tasks can be run independently: ``run_get_node(add, x=1, y=2)`` launches a single task.
 Calling ``add(x=1, y=2)`` directly raises a :py:class:`~aiida.common.exceptions.GraphError`, as for graphs.
 
@@ -151,7 +155,7 @@ You can chain modifiers, for example ``target.bind('attempt').bind(catch=True)(.
 Each modifier retains options it does not set and overrides options it does, without changing the original caller.
 An explicit name cannot reuse a step name already claimed in the same graph body.
 Generated names skip names that have already been claimed.
-The alias becomes the child process's call link label and, for a ``CalcJob``, the key for its entry in ``task_metadata``.
+The alias appears in the provenance call label.
 The modifier creates no step of its own and does not change the call's inputs or outputs.
 
 Fixing inputs with partial
@@ -176,33 +180,57 @@ This also applies when the caller is invoked inside a branch or loop: it uses th
 Each invocation supplies the remaining inputs; positional arguments fill open ports in declared order.
 Fixed inputs cannot be supplied again, but dictionary displays for a namespace can fill disjoint fields across configuration and invocation.
 
-Calculation job options
-^^^^^^^^^^^^^^^^^^^^^^^
+Runtime configuration
+^^^^^^^^^^^^^^^^^^^^^
 
-Calls to a ``CalcJob`` task inside a graph pass all inputs except ``metadata``:
+Use ``runtime_config`` to pass execution settings, such as a code and scheduler options, when you launch a graph:
 
 .. code:: python
 
     from aiida.calculations.arithmetic.add import ArithmeticAddCalculation
-    from aiida.orm import Code
+    from aiida.engine import graph, run_get_node, task
 
     add_calc = task(ArithmeticAddCalculation)
 
     @graph
-    def multiply_add_calc(x: int, y: int, z: int, code: Code) -> int | float:
-        product = multiply(x=x, y=y)
-        total = add_calc(x=product, y=z, code=code)
+    def add_numbers(x: int, y: int) -> int | float:
+        total = add_calc(x=x, y=y)
         return total.sum
 
-Scheduler options are given at launch under ``task_metadata``, keyed by call site name:
+    config = {
+        'add_calc': {
+            'code': code,  # An existing AiiDA code node.
+            'metadata': {'options': {'resources': {'num_machines': 1}, 'withmpi': False}},
+        },
+    }
+    outputs, node = run_get_node(add_numbers, x=2, y=3, runtime_config=config)
 
-.. code:: python
+Key settings by the call's name or its ``bind()`` alias.
+Subgraphs add a level, as in ``{'relax': {'add_calc': {'code': code}}}``, but branches and loops do not.
 
-    run_get_node(multiply_add_calc, x=2, y=3, z=4, code=code, task_metadata={'add_calc': {'options': {...}}})
+.. list-table:: Metadata fields by process type
+   :header-rows: 1
 
-Every ``CalcJob`` call site needs an entry. A missing entry fails the launch with a ``GraphValidationError`` naming the call site.
-Nested graphs receive the same ``task_metadata``, keyed by their inner call site names, so give call sites with different options distinct names.
-Standard ``metadata`` such as ``label`` applies to the graph process itself.
+   * - Process type
+     - Fields under ``metadata``
+   * - Plain ``@task``, ``@graph``, ``WorkChain``
+     - ``label``, ``description``, ``disable_cache``, ``call_link_label``, ``store_provenance``.
+   * - ``CalcJob``
+     - The same fields, plus ``computer``, ``dry_run``, and these fields under ``options``:
+
+       * **Scheduler:** ``resources``, ``max_wallclock_seconds``, ``max_memory_kb``, ``queue_name``, ``account``, ``qos``, ``priority``, ``rerunnable``, ``custom_scheduler_commands``.
+       * **Execution:** ``withmpi``, ``mpirun_extra_params``, ``import_sys_environment``, ``environment_variables``, ``environment_variables_double_quotes``, ``prepend_text``, ``append_text``.
+       * **Files and parsing:** ``input_filename``, ``output_filename``, ``submit_script_filename``, ``scheduler_stdout``, ``scheduler_stderr``, ``parser_name``, ``additional_retrieve_list``.
+       * **Stash:** ``stash.target_base``, ``stash.source_list``, ``stash.stash_mode``, ``stash.dereference``, ``stash.fail_on_missing``, ``unstash.source_list``, ``unstash.unstash_target_mode``.
+
+       Calculation plugins can add fields under ``options``.
+
+Use ``runtime_config`` for ``CalcJob`` and ``WorkChain`` calls only; metadata on a directly launched graph or plain task goes in the launch's ``metadata`` argument.
+In a graph, keep provenance enabled and leave ``call_link_label`` and ``dry_run`` unset.
+
+Besides metadata, ``runtime_config`` accepts ``code``, ``monitors``, and ``remote_folder`` for ``CalcJob`` calls.
+For both types of call, it also accepts ports that only take AiiDA codes (or ``None``) and execution inputs exposed with ``spec.expose_inputs(...)``.
+It cannot replace inputs already supplied by the graph.
 
 Static optional inputs, such as a restart folder, need no declaration.
 Omit the argument or pass ``None`` to leave the input out of the launch, or pass a node to supply it.

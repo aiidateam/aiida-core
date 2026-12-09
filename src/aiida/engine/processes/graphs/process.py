@@ -20,16 +20,35 @@ from aiida.common.lang import override
 from aiida.common.processes import ProcessState
 from aiida.engine.processes.exit_code import ExitCode
 from aiida.engine.processes.graphs.inputs import _at, _prepare_graph_inputs
-from aiida.engine.processes.graphs.ir import Dependency, GraphIR, Source, TaskCall, _input_ports_at
+from aiida.engine.processes.graphs.ir import Dependency, GraphCall, GraphIR, Source, TaskCall, _input_ports_at
 from aiida.engine.processes.graphs.run import GraphRun, InstanceKey, _Start
-from aiida.engine.processes.graphs.tasks import _merge_task_metadata, _needs_metadata
+from aiida.engine.processes.graphs.runtime_config import (
+    bind_runtime_config,
+    copy_config,
+    merge_runtime_inputs,
+    subconfig_for_body,
+)
 from aiida.engine.processes.ports import PortNamespace
 from aiida.engine.processes.process import Process
 from aiida.engine.processes.process_spec import GraphProcessSpec, ProcessSpec
 from aiida.engine.processes.states import Wait
-from aiida.orm import Dict, GraphNode
+from aiida.orm import Dict, GraphNode, Node
+from aiida.orm.utils.serialize import serialize_data
 
 __all__ = ('GraphProcess',)
+
+
+def _store_run_nodes(data: t.Any) -> None:
+    """Store every unstored node in checkpointable run state, without adding provenance links."""
+    if isinstance(data, Node):
+        if not data.is_stored:
+            data.store()
+    elif isinstance(data, Mapping):
+        for value in data.values():
+            _store_run_nodes(value)
+    elif isinstance(data, (list, tuple)):
+        for value in data:
+            _store_run_nodes(value)
 
 
 def _serialize_graph_inputs(graph: GraphIR, given: Mapping[str, t.Any]) -> dict[str, t.Any]:
@@ -75,17 +94,16 @@ class GraphProcess(Process):
     _spec_class = GraphProcessSpec
     _GRAPH = 'graph'
     _GRAPH_INPUTS = 'graph_inputs'
-    _TASK_METADATA = 'task_metadata'
+    _RUNTIME_CONFIG = 'runtime_config'
 
     @classmethod
     def define(cls, spec: ProcessSpec) -> None:  # type: ignore[override]
-        """Declare the stored graph and its per-instance inputs namespace."""
+        """Declare the engine launch envelope, distinct from the scientific input links."""
         super().define(spec)
         spec.input(cls._GRAPH, valid_type=Dict)
         # The stored graph supplies the fixed contract for these per-instance ports.
         spec.input_namespace(cls._GRAPH_INPUTS, dynamic=True, required=False)
-        # `CalcJob` metadata keyed by call site name, separate from graph inputs.
-        spec.input(cls._TASK_METADATA, valid_type=Dict, required=False, is_metadata=False)
+        spec.input_namespace(cls._RUNTIME_CONFIG, dynamic=True, required=False, non_db=True)
         spec.outputs.dynamic = True
         spec.exit_code(400, 'ERROR_TASK_FAILED', message='The step `{task}` did not finish successfully.')
 
@@ -99,23 +117,35 @@ class GraphProcess(Process):
     def _create_and_setup_db_record(self) -> t.Any:
         graph = GraphIR.from_dict(self.inputs[self._GRAPH].get_dict())
         stored = _serialize_graph_inputs(graph, dict(self.inputs.get(self._GRAPH_INPUTS, {})))
+        config = bind_runtime_config(graph, self.inputs.get(self._RUNTIME_CONFIG, {}))
+        _store_run_nodes(config)
         self._input_sources = AttributesFrozendict({**self._input_sources, self._GRAPH_INPUTS: stored})
         self._parsed_inputs = AttributesFrozendict(
-            {**self.inputs, self._GRAPH_INPUTS: graph.build_input_namespace().prepare(stored).runtime}
+            {
+                **self.inputs,
+                self._GRAPH_INPUTS: graph.build_input_namespace().prepare(stored).runtime,
+                self._RUNTIME_CONFIG: config,
+            }
         )
         self._run = GraphRun(graph=graph, given=stored)
         return super()._create_and_setup_db_record()
 
+    @override
+    def _setup_db_record(self) -> None:
+        super()._setup_db_record()
+        if config := self.inputs.get(self._RUNTIME_CONFIG):
+            self.node.base.attributes.set(GraphNode.RUNTIME_CONFIG_KEY, serialize_data(config))
+
     @classmethod
     def _launch_inputs(
-        cls, body: GraphIR, inputs: dict[str, t.Any], task_metadata: Mapping[str, Mapping[str, t.Any]] | None = None
+        cls, body: GraphIR, inputs: dict[str, t.Any], runtime_config: Mapping[str, t.Any] | None = None
     ) -> dict[str, t.Any]:
-        """Fill graph arguments and stash `CalcJob` metadata by call site."""
+        """Fill workflow arguments and snapshot execution configuration before process setup."""
         prepared = _prepare_graph_inputs(body.build_input_namespace(), inputs, body.identifier)
         return {
             cls._GRAPH: Dict(dict=body.to_dict()),
             cls._GRAPH_INPUTS: prepared,
-            **({cls._TASK_METADATA: Dict(dict=dict(task_metadata))} if task_metadata else {}),
+            cls._RUNTIME_CONFIG: copy_config(runtime_config) if runtime_config is not None else {},
         }
 
     @property
@@ -188,18 +218,22 @@ class GraphProcess(Process):
     def _submit(self, start: _Start) -> None:
         """Submit one step instance as a child process with an explicit call link."""
         process_class: type[Process]
+        configured = self.inputs.get(self._RUNTIME_CONFIG, {})
         if start.body is not None:
             process_class = GraphProcess
-            inputs = self._launch_inputs(start.body, start.inputs, task_metadata=self._stored_task_metadata() or None)
+            if isinstance(start.step, GraphCall):
+                configured = configured.get(start.step.name, {})
+            else:
+                configured = subconfig_for_body(start.body, configured)
+            inputs = self._launch_inputs(start.body, start.inputs, runtime_config=configured)
             inputs[self._GRAPH] = self._stored_body(start.body, inputs[self._GRAPH])
         elif isinstance(start.step, TaskCall):
             process_class, inputs = start.step.spec.process_class, start.inputs
+            if bindings := configured.get(start.step.name):
+                inputs = merge_runtime_inputs(start.step, bindings, inputs)
         else:
             msg = f'unsupported step `{start.step.name}`.'
             raise GraphTypeCheckError(msg)
-        if _needs_metadata(start.step):
-            stored = self._stored_task_metadata()
-            inputs = _merge_task_metadata(start.step, stored, inputs)
         metadata = {**inputs.get('metadata', {}), 'call_link_label': start.call_link_label}
         node = self.submit(process_class, **{**inputs, 'metadata': metadata})
         assert node.pk is not None
@@ -217,11 +251,6 @@ class GraphProcess(Process):
         if key not in self._body_nodes:
             self._body_nodes[key] = declaration.store()
         return self._body_nodes[key]
-
-    def _stored_task_metadata(self) -> dict[str, t.Any]:
-        """Return the launch metadata stored by call site name."""
-        stored = self.inputs.get(self._TASK_METADATA, None)
-        return stored.get_dict() if stored is not None else {}
 
     @override
     def on_wait(self, awaitables: t.Sequence[t.Awaitable]) -> None:

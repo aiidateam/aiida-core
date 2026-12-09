@@ -74,7 +74,7 @@ def dataclass_constructor(loader: yaml.Loader, serialized: yaml.Node) -> t.Any:
     return cls(**data)
 
 
-def represent_node(dumper: yaml.Dumper, node: orm.Node) -> yaml.ScalarNode:
+def represent_node(dumper: yaml.representer.BaseRepresenter, node: orm.Node) -> yaml.ScalarNode:
     """Represent a node in yaml."""
     if not node.is_stored:
         msg = f'node {type(node)}<{node.uuid}> cannot be represented because it is not stored'
@@ -111,7 +111,7 @@ def node_links_manager_constructor(loader: yaml.Loader, node_links_manager: yaml
     return NodeLinksManager(node=node, link_type=link_type, incoming=incoming)
 
 
-def represent_group(dumper: yaml.Dumper, group: orm.Group) -> yaml.ScalarNode:
+def represent_group(dumper: yaml.representer.BaseRepresenter, group: orm.Group) -> yaml.ScalarNode:
     """Represent a group in yaml."""
     if not group.is_stored:
         msg = f'group {group} cannot be represented because it is not stored'
@@ -125,7 +125,7 @@ def group_constructor(loader: yaml.Loader, group: yaml.Node) -> orm.Group:
     return orm.load_group(uuid=yaml_node)
 
 
-def represent_computer(dumper: yaml.Dumper, computer: orm.Computer) -> yaml.ScalarNode:
+def represent_computer(dumper: yaml.representer.BaseRepresenter, computer: orm.Computer) -> yaml.ScalarNode:
     """Represent a computer in yaml."""
     if not computer.is_stored:
         msg = f'computer {computer} cannot be represented because it is not stored'
@@ -209,6 +209,36 @@ yaml.add_constructor(_GROUP_TAG, group_constructor, Loader=AiiDALoader)
 yaml.add_constructor(_COMPUTER_TAG, computer_constructor, Loader=AiiDALoader)
 yaml.add_constructor(_ENUM_TAG, enum_constructor, Loader=AiiDALoader)
 yaml.add_constructor(_DATACLASS_TAG, dataclass_constructor, Loader=AiiDALoader)
+
+
+class _DataDumper(yaml.SafeDumper):
+    """Serialize plain data and stored entity references without Python object tags."""
+
+
+class _DataLoader(yaml.SafeLoader):
+    """Load only plain data and stored entity references."""
+
+
+_DataDumper.add_multi_representer(orm.Node, represent_node)
+_DataDumper.add_multi_representer(orm.Computer, represent_computer)
+_DataDumper.add_multi_representer(orm.Group, represent_group)
+_DataDumper.add_representer(tuple, lambda dumper, value: dumper.represent_sequence('!tuple', value))
+_DataLoader.add_constructor(_NODE_TAG, node_constructor)
+_DataLoader.add_constructor(_COMPUTER_TAG, computer_constructor)
+_DataLoader.add_constructor(_GROUP_TAG, group_constructor)
+_DataLoader.add_constructor(
+    '!tuple', lambda loader, node: tuple(loader.construct_sequence(t.cast(yaml.SequenceNode, node)))
+)
+
+
+def serialize_data(data: object) -> str:
+    """Serialize plain data with stored entity references for use in exported attributes."""
+    return yaml.dump(data, Dumper=_DataDumper)
+
+
+def deserialize_data(serialized: str) -> t.Any:
+    """Read plain data and resolve stored entity references without constructing Python objects from tags."""
+    return yaml.load(serialized, Loader=_DataLoader)
 
 
 @t.overload

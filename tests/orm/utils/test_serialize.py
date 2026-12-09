@@ -14,13 +14,23 @@ from dataclasses import dataclass
 
 import numpy as np
 import pytest
+from yaml.constructor import ConstructorError
 
 from aiida import orm
 from aiida.common.links import LinkType
 from aiida.orm.utils import serialize
 
 
-def test_serialize_round_trip():
+def test_deserialize_data_rejects_python_tags():
+    with pytest.raises(ConstructorError):
+        serialize.deserialize_data('!!python/tuple [1, 2]')
+
+
+@pytest.mark.parametrize(
+    'dump,load',
+    [(serialize.serialize, serialize.deserialize_unsafe), (serialize.serialize_data, serialize.deserialize_data)],
+)
+def test_serialize_round_trip(dump, load):
     """Test the serialization of a dictionary with Nodes in various data structure
     Also make sure that the serialized data is json-serializable
     """
@@ -29,8 +39,7 @@ def test_serialize_round_trip():
 
     data = {'test': 1, 'list': [1, 2, 3, node_a], 'dict': {('Si',): node_b, 'foo': 'bar'}, 'baz': 'aar'}
 
-    serialized_data = serialize.serialize(data)
-    deserialized_data = serialize.deserialize_unsafe(serialized_data)
+    deserialized_data = load(dump(data))
 
     # For now manual element-for-element comparison until we come up with general
     # purpose function that can equate two node instances properly

@@ -26,7 +26,13 @@ from dataclasses import dataclass, field, replace
 from itertools import count
 from types import UnionType
 
-from aiida.common.exceptions import GraphError, GraphLanguageError, GraphTypeCheckError, GraphValidationError
+from aiida.common.exceptions import (
+    GraphError,
+    GraphLanguageError,
+    GraphTypeCheckError,
+    GraphValidationError,
+    InvalidOperation,
+)
 from aiida.common.links import validate_link_label
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.calcjobs import CalcJob
@@ -109,6 +115,7 @@ from aiida.engine.processes.graphs.python_operations import (
     operation_spec,
     projection_operation,
 )
+from aiida.engine.processes.graphs.runtime_config import copy_config
 from aiida.engine.processes.graphs.tasks import (
     CalcJobTaskHandle,
     FunctionTaskHandle,
@@ -148,14 +155,19 @@ _VALUE_REJECTIONS: dict[tuple[type[ast.expr], ...], str] = {
 
 
 class GraphHandle(t.Generic[P, R]):
-    """An importable source declaration that builds without executing its body."""
+    """A launchable graph backed by a source declaration or a stored definition."""
 
-    def __init__(self, function: Callable[P, R]) -> None:
-        self._identifier = _function_identifier(function)
-        self._function = function
+    def __init__(self, function: Callable[P, R] | GraphIR, *, defaults: Mapping[str, t.Any] | None = None) -> None:
+        self._source = function
+        self._defaults = copy_config(defaults) if defaults is not None else {}
         self._template: GraphIR | None = None
-        # Copy name and docstring, not the function state: the handle owns its identifier.
-        functools.update_wrapper(self, function, updated=())
+        if isinstance(function, GraphIR):
+            self._identifier = function.identifier or '<stored graph>'
+            self._template = function
+        else:
+            self._identifier = _function_identifier(function)
+            # Copy name and docstring, not the function state: the handle owns its identifier.
+            functools.update_wrapper(self, function, updated=())
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
         msg = f'`{self.identifier}` declares a graph; launch it with `run` or `submit`.'
@@ -168,14 +180,17 @@ class GraphHandle(t.Generic[P, R]):
 
     @property
     def function(self) -> Callable[..., t.Any]:
-        """Return the declared function for the lowering pipeline."""
-        return self._function
+        """Return the declared function for the lowering pipeline.
+
+        :raises InvalidOperation: if the handle was restored without a source declaration.
+        """
+        if isinstance(self._source, GraphIR):
+            msg = 'a restart handle has no source declaration; use it to launch the stored graph.'
+            raise InvalidOperation(msg)
+        return self._source
 
     def build(self) -> GraphIR:
-        """Lower the declaration once and return the cached template.
-
-        Lowering validates the source, so this raises its diagnostics early.
-        """
+        """Return the stored template or lower the source declaration once and cache it."""
         if self._template is None:
             self._template = _lower_graph(self.function, identifier=self.identifier, stack=(), lowered_graphs={})
         return self._template
@@ -188,31 +203,34 @@ class GraphHandle(t.Generic[P, R]):
     def get_launch_inputs(self, **inputs: t.Any) -> dict[str, t.Any]:
         """Validate graph arguments and prepare the declaration and provenance inputs.
 
-        Binds the function signature by name first, so every parameter arrives as a keyword.
-        `task_metadata` holds `CalcJob` options for each call site. Standard `metadata` passes through.
+        Bind source-backed graphs by their function signature and stored graphs by their input ports.
+        Execution inputs ride under `runtime_config`; standard `metadata` passes through.
         """
-        # `task_metadata` carries `CalcJob` options for each call site, not graph inputs.
-        task_metadata = inputs.pop('task_metadata', None)
+        inputs = {**copy_config(self._defaults), **inputs}
+        runtime_config = inputs.pop('runtime_config', {})
+        if not isinstance(runtime_config, Mapping):
+            msg = '`runtime_config` must be a mapping keyed by placement path.'
+            raise GraphValidationError(msg)
         metadata = inputs.pop('metadata', None)
         if isinstance(metadata, Mapping) and any(
             key != 'options' and isinstance(value, Mapping) and 'options' in value for key, value in metadata.items()
         ):
             msg = (
-                'pass options under `task_metadata`, keyed by call site name; '
+                'per-placement execution inputs ride under `runtime_config`, keyed by placement name; '
                 'standard keys (label, `store_provenance`, ...) go directly under `metadata`'
             )
             raise GraphValidationError(msg)
-        # Launching binds by name, so positional-only parameters accept keywords at launch.
-        # Keyword-only parameters already bind by name and must keep their kind: converting
-        # them breaks signatures where a default precedes them.
-        parameters = [
-            parameter.replace(kind=inspect.Parameter.POSITIONAL_OR_KEYWORD)
-            if parameter.kind is inspect.Parameter.POSITIONAL_ONLY
-            else parameter
-            for parameter in inspect.signature(self.function).parameters.values()
-        ]
-        bound = inspect.Signature(parameters).bind_partial(**inputs)
-        launch_inputs = GraphProcess._launch_inputs(self.build(), dict(bound.arguments), task_metadata=task_metadata)
+        if not isinstance(self._source, GraphIR):
+            # Positional-only parameters accept keywords at launch. Keep keyword-only parameters in place
+            # so a required keyword-only parameter can still follow a positional parameter with a default.
+            parameters = [
+                parameter.replace(kind=inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                if parameter.kind is inspect.Parameter.POSITIONAL_ONLY
+                else parameter
+                for parameter in inspect.signature(self._source).parameters.values()
+            ]
+            inputs = dict(inspect.Signature(parameters).bind_partial(**inputs).arguments)
+        launch_inputs = GraphProcess._launch_inputs(self.build(), inputs, runtime_config=runtime_config)
         if metadata is not None:
             launch_inputs['metadata'] = metadata
         return launch_inputs
@@ -561,7 +579,7 @@ def task(
 
     Accepts a task function, a `CalcJob` subclass, or a `WorkChain` subclass.
     Task inputs can come from graph inputs or earlier task outputs.
-    `CalcJob` tasks read their metadata from the launch inputs instead.
+    Execution inputs for `CalcJob` and `WorkChain` tasks may also come from `runtime_config` at launch.
 
     :param function: the function, `CalcJob` subclass, or `WorkChain` subclass to decorate.
     :param inputs: names and node types inside dynamic input namespaces of a process class,
@@ -1653,7 +1671,8 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
             _wire(state, step_id, path, argument, given)
     assert state.order is not None
     state.order.before(step_id, dependencies=state.dependencies)
-    if missing := _missing_required_inputs(inputs, values):
+    runtime_paths = target.runtime_input_paths() if isinstance(target, TaskIR) else frozenset()
+    if missing := _missing_required_inputs(inputs, values, runtime_paths=runtime_paths):
         msg = (
             'required inputs must be wired before the graph is stored; '
             + f'task {name!r} is missing required inputs: {missing}; pass them as call arguments'
@@ -1787,17 +1806,32 @@ def _call_inputs(
         yield from _lower_input(state, path=port, expression=keyword.value, declaration=declaration)
 
 
+def _covered_by_runtime(path: str, runtime_paths: frozenset[str]) -> bool:
+    """Return whether an unwired input path sits at or beneath a runtime prefix."""
+    return any(path == prefix or path.startswith(f'{prefix}.') for prefix in runtime_paths)
+
+
 def _missing_required_inputs(
-    declaration: PortNamespaceDeclaration, arguments: Mapping[str, _CallInput], prefix: str = ''
+    declaration: PortNamespaceDeclaration,
+    arguments: Mapping[str, _CallInput],
+    prefix: str = '',
+    *,
+    runtime_paths: frozenset[str] = frozenset(),
 ) -> list[str]:
-    """Check that all required ports have an argument."""
+    """Check that all required ports have an argument.
+
+    Unwired configuration-capable inputs stay buildable: explicit wiring owns an
+    input, otherwise an externally bindable one may arrive through `runtime_config`.
+    """
     missing: list[str] = []
     for name, child in declaration.fields:
         path = f'{prefix}.{name}' if prefix else name
+        if _covered_by_runtime(path, runtime_paths):
+            continue
         if isinstance(child, PortNamespaceDeclaration):
             # A dictionary display binds fields separately, unlike an expression supplying the whole namespace.
             if not isinstance(arguments.get(path), _Reference):
-                missing.extend(_missing_required_inputs(child, arguments, prefix=path))
+                missing.extend(_missing_required_inputs(child, arguments, prefix=path, runtime_paths=runtime_paths))
         elif child.required and arguments.get(path) is None:
             missing.append(path)
     return missing

@@ -15,7 +15,7 @@ import pytest
 
 from aiida.calculations.arithmetic.add import ArithmeticAddCalculation
 from aiida.common import exceptions
-from aiida.engine import Process, calcfunction, launch
+from aiida.engine import Process, ProcessState, calcfunction, launch
 from aiida.engine.processes.builder import ProcessBuilder
 from aiida.engine.processes.generic.futures import Future
 from aiida.manage.caching import enable_caching
@@ -59,8 +59,9 @@ def the_hans_klok_comeback(loop):
 
 
 @pytest.mark.requires_broker
-def test_call_on_process_finish(runner):
-    """Test call on calculation finish."""
+def test_call_on_process_finish(runner, monkeypatch):
+    """The state broadcast of a finished process notifies finish callbacks without the polling fallback."""
+    monkeypatch.setattr(runner, '_poll_interval', 3600)
     loop = runner.loop
     proc = Proc(runner=runner, inputs={'a': Str('input')})
     future = Future()
@@ -83,6 +84,48 @@ def test_call_on_process_finish(runner):
 
     assert not future.exception()
     assert future.result()
+
+
+@pytest.mark.parametrize('method', [pytest.param('submit', id='submit'), pytest.param('schedule', id='schedule')])
+def test_call_on_process_finish_local(runner, monkeypatch, method):
+    """A process on the runner's own loop notifies finish callbacks without waiting for the polling fallback."""
+    monkeypatch.setattr(runner, '_communicator', None)
+    monkeypatch.setattr(runner, '_poll_interval', 3600)
+    loop = runner.loop
+    states = []
+
+    def calc_done():
+        states.append(node.process_state)
+        loop.stop()
+
+    node = getattr(runner, method)(Proc, {'a': Str('input')})
+    runner.call_on_process_finish(node.pk, calc_done)
+    loop.call_later(5, loop.stop)
+    loop.run_forever()
+
+    assert states == [ProcessState.FINISHED], 'finish callback did not fire before the 5 s deadline'
+    assert runner._process_finish_callbacks == {}
+
+
+def test_call_on_process_finish_polled_releases_callback(runner, monkeypatch):
+    """A process finishing outside the runner releases its registered callback once the poll observes it."""
+    monkeypatch.setattr(runner, '_communicator', None)
+    loop = runner.loop
+    node = WorkflowNode().store()
+    node.set_process_state(ProcessState.RUNNING)
+    states = []
+
+    def calc_done():
+        states.append(node.process_state)
+        loop.stop()
+
+    runner.call_on_process_finish(node.pk, calc_done)
+    node.set_process_state(ProcessState.FINISHED)
+    loop.call_later(5, loop.stop)
+    loop.run_forever()
+
+    assert states == [ProcessState.FINISHED], 'polling fallback did not fire before the 5 s deadline'
+    assert runner._process_finish_callbacks == {}
 
 
 def test_submit(runner):

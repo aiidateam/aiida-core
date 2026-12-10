@@ -179,14 +179,14 @@ def handle_diagonalization(parameters: dict) -> dict:
 
 @graph
 def attempt_with_recovery(attempt: int, parameters: dict) -> dict:
-    """Apply the handler selected by this attempt's outcome."""
-    result = mock_step.bind(catch=True)(attempt=attempt)
+    """Apply the handler for this attempt's failure."""
+    value, failure = mock_step.bind(catch=True)(attempt=attempt)
     fixed = parameters
-    if isinstance(result.failure, OutOfWalltime):
+    if isinstance(failure, OutOfWalltime):
         fixed = handle_walltime(parameters=fixed)
-    if isinstance(result.failure, ComputingCholesky):
+    if isinstance(failure, ComputingCholesky):
         fixed = handle_diagonalization(parameters=fixed)
-    return {'value': result.value, 'parameters': fixed}
+    return {'value': value, 'parameters': fixed}
 
 
 @graph

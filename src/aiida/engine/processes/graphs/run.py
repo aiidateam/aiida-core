@@ -586,20 +586,11 @@ class GraphRun:
         if isinstance(step, ProcessCall) and step.catch:
             if step.is_failure_path(path):
                 return _caught_failure(step, node) if self._is_mapped_failure(name) else None
-            values = self._caught_outputs(step, node)
-        else:
-            outputs = node.outputs
-            values = {key: outputs[key] for key, _ in step.output_type.fields if key in outputs}
-        return _at_or_default(values, path, default=default)
-
-    def _caught_outputs(self, step: ProcessCall, node: Node) -> dict[str, t.Any]:
-        """Project the child outputs onto the success arm only."""
-        if self._is_mapped_failure(step.id):
-            return {}
+            if self._is_mapped_failure(name):
+                return default
         outputs = node.outputs
-        success = {key: outputs[key] for key, _ in step.success_declaration.fields if key in outputs}
-        value = _at_or_default(success, step.success_port, default=UNSPECIFIED)
-        return {} if value is UNSPECIFIED else {'value': value}
+        values = {key: outputs[key] for key, _ in step.output_type.fields if key in outputs}
+        return _at_or_default(values, path, default=default)
 
     def _produced_by(self, name: StepId) -> Node:
         """Return the node produced by the latest instance of one step."""

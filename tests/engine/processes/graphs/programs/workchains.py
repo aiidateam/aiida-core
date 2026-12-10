@@ -217,11 +217,11 @@ def ensure_result(value: float | None) -> str:
 def recover_unproduced(fail: bool) -> str:
     """Recover using the caught failure metadata when the chain produces no outputs."""
     caller = flaky_chain.bind(catch=True)
-    ran = caller.bind('flaky_chain')(fail=fail)
-    if isinstance(ran.failure, Failure):
+    value, failure = caller.bind('flaky_chain')(fail=fail)
+    if isinstance(failure, Failure):
         selected = recover_chain()
     else:
-        selected = read_result(result=ran.value)
+        selected = read_result(result=value)
     return selected
 
 
@@ -244,8 +244,8 @@ def uncaught_using_spec(fail: bool) -> float:
 @graph
 def read_absent_arm(fail: bool) -> str:
     """Read the success value even when it is absent."""
-    ran = flaky_chain.bind(catch=True)(fail=fail)
-    return ensure_result(value=ran.value)
+    value, _ = flaky_chain.bind(catch=True)(fail=fail)
+    return ensure_result(value=value)
 
 
 class FlakyStaticChain(WorkChain):
@@ -272,16 +272,16 @@ flaky_static_chain = task(FlakyStaticChain)
 @graph
 def recover_static(fail: bool) -> str:
     """Recover from a mapped failure that leaves a static output absent."""
-    ran = flaky_static_chain.bind(catch=True)(fail=fail)
-    if isinstance(ran.failure, Failure):
+    value, failure = flaky_static_chain.bind(catch=True)(fail=fail)
+    if isinstance(failure, Failure):
         selected = recover_chain()
     else:
-        selected = read_result(result=ran.value)
+        selected = read_result(result=value)
     return selected
 
 
 @graph
 def read_absent_static(fail: bool) -> str:
     """Read a static success arm unconditionally; absence arrives as `None`."""
-    ran = flaky_static_chain.bind(catch=True)(fail=fail)
-    return ensure_result(value=ran.value)
+    value, _ = flaky_static_chain.bind(catch=True)(fail=fail)
+    return ensure_result(value=value)

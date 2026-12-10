@@ -170,17 +170,46 @@ def recover_by_failure_presence(numerator: float, denominator: float) -> float:
 
 
 @graph
+def unpack_bound_pair(numerator: float, denominator: float) -> float:
+    pair = divide.bind(catch=True)(numerator=numerator, denominator=denominator)
+    value, failure = pair
+    if failure is None:
+        selected = value
+    else:
+        selected = recover_zero()
+    return selected
+
+
+@graph
+def unpack_caught_wrong_arity(value: float) -> float:
+    success, _, _ = divide.bind(catch=True)(numerator=value, denominator=1)
+    return success
+
+
+@graph
+def select_caught_pair_field(value: float) -> float:
+    pair = divide.bind(catch=True)(numerator=value, denominator=1)
+    return pair.value
+
+
+@graph
+def pass_caught_pair_as_value(value: float) -> int:
+    pair = divide.bind(catch=True)(numerator=value, denominator=1)
+    return increment_status(status=pair)
+
+
+@graph
 def return_failure_as_data(value: float) -> Failure | None:
-    """Reject using process outcome metadata as a provenance output."""
-    attempt = divide.bind(catch=True)(numerator=value, denominator=0)
-    return attempt.failure
+    """Reject returning a caught failure as a provenance output."""
+    _, failure = divide.bind(catch=True)(numerator=value, denominator=0)
+    return failure
 
 
 @graph
 def pass_failure_as_data(value: float) -> int:
-    """Reject wiring process outcome metadata to a process input."""
-    attempt = divide.bind(catch=True)(numerator=value, denominator=0)
-    return increment_status(status=attempt.failure)
+    """Reject wiring a caught failure to a process input."""
+    _, failure = divide.bind(catch=True)(numerator=value, denominator=0)
+    return increment_status(status=failure)
 
 
 @graph
@@ -190,26 +219,26 @@ def catch_without_declared_failures(value: int) -> ExitCode:
 
 @graph
 def catch_with_extra_arguments(value: float) -> float | None:
-    outcome = divide.bind('quotient', True, False)(numerator=value, denominator=1)
-    return outcome.value
+    result, _ = divide.bind('quotient', True, False)(numerator=value, denominator=1)
+    return result
 
 
 @graph
 def catch_with_conversion(value: float) -> float | None:
-    outcome = divide.bind('quotient', bool(5))(numerator=value, denominator=1)
-    return outcome.value
+    result, _ = divide.bind('quotient', bool(5))(numerator=value, denominator=1)
+    return result
 
 
 @graph
 def catch_with_integer(value: float) -> float | None:
-    outcome = divide.bind(catch=1)(numerator=value, denominator=1)
-    return outcome.value
+    result, _ = divide.bind(catch=1)(numerator=value, denominator=1)
+    return result
 
 
 @graph
 def catch_after_invocation(value: float) -> float | None:
-    outcome = divide(numerator=value, denominator=1).bind(catch=True)(numerator=value, denominator=1)
-    return outcome.value
+    result, _ = divide(numerator=value, denominator=1).bind(catch=True)(numerator=value, denominator=1)
+    return result
 
 
 @graph
@@ -310,10 +339,10 @@ def divide_quotient(numerator: float, denominator: float) -> Result[Quotient, Ze
 
 @graph
 def selected_ratio(numerator: float, denominator: float) -> float:
-    """Bind the whole result, then select arms and fields from it."""
-    outcome = divide_quotient.bind(catch=True)(numerator=numerator, denominator=denominator)
-    if outcome.failure is None:
-        selected = read_quotient(value=outcome.value)
+    """Pass a structured success value to a task."""
+    value, failure = divide_quotient.bind(catch=True)(numerator=numerator, denominator=denominator)
+    if failure is None:
+        selected = read_quotient(value=value)
     else:
         selected = recover_zero()
     return selected
@@ -346,9 +375,9 @@ def divide_tuple(numerator: float, denominator: float) -> Result[TupleQuotient, 
 @graph
 def field_ratio(numerator: float, denominator: float) -> float:
     """Select a structured field without a call on one arm; recover on the other."""
-    outcome = divide_quotient.bind(catch=True)(numerator=numerator, denominator=denominator)
-    if outcome.failure is None:
-        selected = outcome.value.ratio
+    value, failure = divide_quotient.bind(catch=True)(numerator=numerator, denominator=denominator)
+    if failure is None:
+        selected = value.ratio
     else:
         selected = recover_zero()
     return selected

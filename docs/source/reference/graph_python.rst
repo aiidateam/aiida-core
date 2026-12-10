@@ -32,7 +32,7 @@ Supported syntax
      - ``is`` and ``is not`` as boolean expressions, comparing with ``None`` or testing a present enum value against a declared member.
        An ``EnumData`` node is compared by its enum and member, not by node identity.
    * - Failure type tests
-     - ``isinstance(result.failure, ZeroDenominator)`` and its negation in a graph condition.
+     - ``isinstance(failure, ZeroDenominator)`` and its negation in a graph condition.
        The second argument names a ``Failure`` subclass such as ``ZeroDenominator`` in :ref:`topics:workflows:graphs:declared_failures`.
    * - Membership
      - ``in`` and ``not in`` for compatible scalar values in typed lists, string keys in typed mappings, substrings in strings, and integers in ranges.

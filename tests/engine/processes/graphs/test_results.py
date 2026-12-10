@@ -85,9 +85,17 @@ def test_inferred_process_errors_round_trip() -> None:
     graph = workchains.recover_using_spec.build()
     step = graph.step('flaky_chain_from_spec')
     assert isinstance(step, ProcessTask)
-    assert step.spec.failure_types == {
-        get_object_loader().identify_object(workchains.FlakyChain.ExitCodes.ERROR_UNSTABLE): 410
-    }
+    kind = workchains.FlakyChain.ExitCodes.ERROR_UNSTABLE
+    assert step.spec.failure_types == {get_object_loader().identify_object(kind): 410}
+    bindings = step.result_binding
+    assert isinstance(bindings, tuple)
+    success, failure = bindings
+    assert success.path == step.success_port
+    assert [name for name, _ in step.output_declaration.fields] == ['result']
+    assert not success.declaration.required
+    assert failure == step.failure_output
+    assert failure.path not in step.output_ports()
+    assert failure.declaration.types == (kind,)
     assert GraphIR.from_dict(json.loads(json.dumps(graph.to_dict()))) == graph
 
 
@@ -364,6 +372,26 @@ def test_invalid_catch_modifier(declaration: GraphHandle, match: str) -> None:
         declaration.build()
 
 
+def test_caught_call_uses_tuple_arity_check() -> None:
+    with pytest.raises(GraphTypeCheckError, match='cannot unpack a 2-element tuple into 3 names'):
+        results.unpack_caught_wrong_arity.build()
+
+
+@pytest.mark.parametrize(
+    'declaration, expected',
+    [
+        (results.select_caught_pair_field, "a value with a 'value' field"),
+        (results.pass_caught_pair_as_value, 'int | None'),
+    ],
+)
+def test_caught_call_result_type_mismatch(declaration: GraphHandle, expected: str) -> None:
+    with pytest.raises(GraphTypeCheckError) as exception:
+        declaration.build()
+
+    assert 'tuple[Float | None, ZeroDenominator | None]' in str(exception.value)
+    assert f'expected {expected}' in str(exception.value)
+
+
 @pytest.mark.parametrize(
     'declaration, error',
     [
@@ -378,7 +406,8 @@ def test_outcome_metadata_is_not_port_data(declaration: GraphHandle, error: str)
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 @pytest.mark.parametrize(
-    'declaration, expected', [(results.recover_subgraph, 2.0), (results.recover_by_failure_presence, 4.0)]
+    'declaration, expected',
+    [(results.recover_subgraph, 2.0), (results.recover_by_failure_presence, 4.0), (results.unpack_bound_pair, 4.0)],
 )
 @pytest.mark.parametrize('denominator', [0.0, 1.0])
 def test_recover_from_process_metadata(declaration: GraphHandle, expected: float, denominator: float) -> None:
@@ -393,7 +422,8 @@ def test_catch_can_be_combined_with_alias() -> None:
     assert isinstance(call, ProcessTask)
     assert call.catch
     assert [name for name, _ in call.output_declaration.fields] == ['value']
-    assert [name for name, _ in call.result_declaration.fields] == ['value', 'failure']
+    assert isinstance(call.result_binding, tuple)
+    assert call.result_binding[0].path == 'value'
     assert GraphIR.from_dict(spec.to_dict()) == spec
 
 
@@ -403,7 +433,8 @@ def test_uncaught_result_exposes_only_success(declaration: GraphHandle) -> None:
     call = declaration.build().step('divide')
     assert isinstance(call, ProcessTask)
     assert not call.catch
-    assert call.result_port == 'value'
+    assert not isinstance(call.result_binding, tuple)
+    assert call.result_binding.path == 'value'
     assert [name for name, _ in call.output_declaration.fields] == ['value']
 
     outputs, success = run_get_node(declaration, numerator=4.0, denominator=2.0)
@@ -643,10 +674,10 @@ def test_graph_returns_only_present_arm(
         pytest.param({'numerator': 1.0, 'denominator': 0.0}, 0.0, 200, 'recover_zero', id='selected-zero-denominator'),
     ],
 )
-def test_single_name_binding_selects_arms(
+def test_failure_presence_selects_structured_result(
     inputs: dict[str, t.Any], expected: float, task_status: int, handler: str
 ) -> None:
-    """A bound whole result selects arms and fields through dotted paths."""
+    """An unpacked failure selects whether to consume the structured success value."""
     outputs, node = run_get_node(results.selected_ratio, **inputs)
     assert node.is_finished_ok
     assert outputs['result'].value == expected

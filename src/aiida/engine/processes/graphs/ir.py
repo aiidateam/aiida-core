@@ -25,7 +25,6 @@ from aiida.common import _callables as callables
 from aiida.common.exceptions import GraphTypeCheckError
 from aiida.common.lang import override
 from aiida.common.loaders import get_object_loader
-from aiida.common.process_failure import Failure
 from aiida.engine.processes.graphs.expressions import (
     Literal,
     ValueExpr,
@@ -277,15 +276,14 @@ def input_declarations_at(step: GraphStep, path: str) -> tuple[PortDeclaration, 
     )
 
 
-_CAUGHT_FAILURE = LeafPortDeclaration(types=(Failure,), required=False)
-
-
 def output_binding_at(step: GraphStep, path: str) -> PortDeclaration | ValueType | None:
     """Read a result's declaration, or just its type if it has no port."""
     if isinstance(step, ExprStep):
         return value_type_at(step.output_type, path)
     if isinstance(step, ProcessCall) and step.is_failure_path(path):
-        return _CAUGHT_FAILURE
+        failure = step.failure_output
+        assert failure is not None
+        return failure.declaration
     assert isinstance(step, (ProcessCall, BranchControl, LoopControl))
     return declaration_at(step.output_declaration, path)
 
@@ -775,6 +773,18 @@ class GraphStep(abc.ABC):
         raise GraphTypeCheckError(msg)
 
 
+@dataclass(frozen=True)
+class CallOutputBinding:
+    """A typed logical result of a call, addressed independently of assignment names."""
+
+    path: str
+    declaration: PortDeclaration
+
+
+# Metadata bindings use an address that cannot be a provenance link label.
+_FAILURE_OUTPUT_PATH = '@failure'
+
+
 @dataclass(frozen=True, kw_only=True)
 class ProcessCall(GraphStep):
     """An explicit call across a process boundary."""
@@ -819,27 +829,31 @@ class ProcessCall(GraphStep):
     def output_declaration(self) -> PortNamespaceDeclaration:
         """Expose only success data, which may be absent when catching."""
         success = self.success_declaration
-        if not self.catch:
-            return success
-        value = success.select(self.success_port) if self.success_port else success
-        return PortNamespaceDeclaration(fields=(('value', replace(value, required=False)),))
+        return replace(success, required=False) if self.catch else success
 
-    @property
-    def result_port(self) -> str:
-        """Return the call's value path, or the whole result for a caught call."""
-        return '' if self.catch else self.success_port
+    @cached_property
+    def result_binding(self) -> CallOutputBinding | tuple[CallOutputBinding, CallOutputBinding]:
+        """Describe a single data result or the two ordered results of a caught call."""
+        path = self.success_port
+        declaration = declaration_at(self.output_declaration, path)
+        assert declaration is not None
+        success = CallOutputBinding(path, declaration)
+        return (success, failure) if (failure := self.failure_output) is not None else success
 
-    @property
-    def result_declaration(self) -> PortDeclaration:
-        """Describe the success value and optional failure for a caught call."""
-        outputs = self.output_declaration
+    @cached_property
+    def failure_output(self) -> CallOutputBinding | None:
+        """Declare a predicate-only result backed by the child's failure metadata."""
         if not self.catch:
-            return outputs.select(self.result_port) if self.result_port else outputs
-        return PortNamespaceDeclaration(fields=(*outputs.fields, ('failure', _CAUGHT_FAILURE)))
+            return None
+        loader = get_object_loader()
+        declaration = LeafPortDeclaration(
+            types=tuple(loader.load_object(identifier) for identifier in self.failure_types), required=False
+        )
+        return CallOutputBinding(_FAILURE_OUTPUT_PATH, declaration)
 
     def is_failure_path(self, path: str) -> bool:
         """Return whether a path reads the caught failure rather than output data."""
-        return self.catch and path == 'failure'
+        return self.catch and path == _FAILURE_OUTPUT_PATH
 
     @override
     def to_dict(self) -> dict[str, t.Any]:

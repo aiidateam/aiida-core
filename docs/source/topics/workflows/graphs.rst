@@ -423,11 +423,11 @@ The body returns ``Ok`` with the outputs or ``Err`` with a failure instance:
 
     @graph
     def ratio(numerator: float, denominator: float) -> float:
-        result = divide.bind(catch=True)(numerator=numerator, denominator=denominator)
-        if isinstance(result.failure, ZeroDenominator):
+        value, failure = divide.bind(catch=True)(numerator=numerator, denominator=denominator)
+        if isinstance(failure, ZeroDenominator):
             selected = recover_zero()
         else:
-            selected = result.value
+            selected = value
         return selected
 
 Use ``target.bind(catch=True)(...)`` to catch a task's declared failures or typed failures propagated by a called graph.
@@ -436,9 +436,11 @@ Omit it or use ``catch=False`` to get only the success value.
 A declared failure then fails the graph.
 You can combine catching with a call-site name: ``target.bind(alias='attempt', catch=True)(...)``.
 
-A caught call exposes the named fields ``value`` and ``failure``.
-On success, the failure field is ``None``.
-On a declared failure, the success value is ``None`` and the failure field holds an instance of the declared ``Failure`` subclass.
+A caught call returns a positional pair, not a record with named fields.
+You can unpack it directly with ``value, failure = target.bind(catch=True)(...)`` or bind the pair to a name and unpack it later.
+Use ``_`` in either position to discard that element.
+On success, ``failure`` is ``None``.
+On a declared failure, ``value`` is ``None`` and ``failure`` is an instance of the declared ``Failure`` subclass.
 For a task with no success data, use ``Result[None, Errors]`` and return ``Ok(None)``.
 
 The success type may be structured: a ``PortModel``, a pydantic model, or a named tuple declares a ``value`` namespace, stored field by field, and consuming tasks take the model as their input type:
@@ -459,7 +461,7 @@ The success type may be structured: a ``PortModel``, a pydantic model, or a name
         return value.ratio
 
 Only static namespaces are supported for function tasks.
-Use ``isinstance(result.failure, ZeroDenominator)`` to match a declared failure or ``result.failure is None`` to check for success.
+Use ``isinstance(failure, ZeroDenominator)`` to match a declared failure or ``failure is None`` to check for success.
 The failure can be tested in the graph that made the call, but it cannot be passed to another process or returned as graph output.
 
 Python failures do not define numeric statuses.
@@ -498,11 +500,11 @@ A single success output becomes ``value``, and multiple success outputs keep the
 
     @graph
     def recover_failing(text: SinglefileData, code: Code, arguments: list[str]) -> str:
-        result = fail.bind(catch=True)(code=code, arguments=arguments, nodes={'text': text})
-        if isinstance(result.failure, Failure):
+        value, failure = fail.bind(catch=True)(code=code, arguments=arguments, nodes={'text': text})
+        if isinstance(failure, Failure):
             selected = recover_shell()
         else:
-            selected = read_stdout(content=result.value.stdout)
+            selected = read_stdout(content=value.stdout)
         return selected
 
 A caught child finishing with a mapped status counts as completed, with its success outputs absent.
@@ -544,7 +546,7 @@ Here success always produces a value, so the retry check uses the absence of tha
         return ensure(value=value)
 
 Here ``zero`` seeds the counter, ``step`` increments it, and ``ensure`` returns the value or fails when no attempt succeeded.
-Unpacking the named fields follows their declaration order, and ``_`` discards the failure field rather than carrying it into the next iteration.
+``_`` discards the failure element so only the success value is carried into the next iteration.
 
 .. _topics:workflows:graphs:control_flow:
 

@@ -80,6 +80,18 @@ def test_is_valid_cache(process_nodes):
         assert node.base.caching.is_valid_cache == is_valid_cache, node
 
 
+def test_is_valid_cache_process_class_from_other_main(aiida_profile, caplog):
+    """A cache candidate whose class another interpreter's `__main__` held is skipped with a readable warning."""
+    node = WorkflowNode(process_type='__main__.absent_function')
+    node.set_process_state(ProcessState.FINISHED)
+    node.store().seal()
+    assert not node.base.caching.is_valid_cache
+    assert [record.getMessage() for record in caplog.records] == [
+        f'Not considering Node<{node.pk}> as a cache source: the process class of Node<{node.pk}> was defined in '
+        '`__main__` of the interpreter that ran it, and `__main__` here does not hold it, so it cannot be loaded.'
+    ]
+
+
 def test_get_builder_restart(aiida_code_installed):
     """Test :meth:`aiida.orm.nodes.process.process.ProcessNode.get_builder_restart`."""
     inputs = {

@@ -90,9 +90,7 @@ class ProcessNodeCaching(NodeCaching):
         try:
             process_class = self._node.process_class
         except ValueError as exc:
-            self._node.logger.warning(
-                f"Not considering {self} for caching, '{exc!r}' when accessing its process class."
-            )
+            self._node.logger.warning(f'Not considering Node<{self._node.pk}> as a cache source: {exc}')
             return False
 
         # For process functions, the `process_class` does not have an is_valid_cache attribute

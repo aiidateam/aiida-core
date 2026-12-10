@@ -270,7 +270,9 @@ def test_explicit_name_is_reserved_before_nested_call() -> None:
         pytest.param(calls.unpacked_call_options, 'accepts only explicit', id='unpacked-options'),
         pytest.param(calls.starred_call_options, 'does not support positional unpacking', id='starred-options'),
         pytest.param(calls.duplicate_call_option, r'duplicate `bind\(\)` option', id='duplicate-option'),
-        pytest.param(calls.invalid_graph_catch, 'requires a task with declared failures', id='graph-catch'),
+        pytest.param(
+            calls.invalid_graph_catch, 'requires a task or graph with declared failures', id='infallible-graph'
+        ),
     ],
 )
 def test_invalid_call_site_options(declaration: GraphHandle, message: str) -> None:

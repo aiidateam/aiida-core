@@ -204,9 +204,9 @@ class GraphProcess(Process):
     @override
     async def run(self) -> t.Any:
         """Dispatch one scheduling step; the engine re-enters `_do_step` until no steps pend."""
-        return self._do_step()
+        return await self._do_step()
 
-    def _do_step(self) -> t.Any:
+    async def _do_step(self) -> t.Any:
         """Dispatch the ready steps, then wait for them or finish the graph."""
         step = self._run_state.step()
         for start in step.starts:
@@ -284,10 +284,23 @@ class GraphProcess(Process):
                 self.report(f'step `{label}` finished without its declared outputs {missing}')
             for message in state.mistyped_outputs(failed):
                 self.report(f'step `{label}` {message}')
-            return self.exit_codes.ERROR_TASK_FAILED.format(task=label)
-        for name, value in state.outputs().items():
-            self.out(name, value)
+            code = self.exit_codes.ERROR_TASK_FAILED.format(task=label)
+            if (failure := state.failure(failed)) is not None:
+                self.report(code.message)
+                self.node.set_failure_type(type(failure))
+                return ExitCode(code.status, failure.message, failure.invalidates_cache)
+            return code
+        self._emit_graph_outputs(state.outputs())
         return None
+
+    def _emit_graph_outputs(self, outputs: Mapping[str, t.Any], prefix: str = '') -> None:
+        """Return existing data nodes from the graph."""
+        for name, value in outputs.items():
+            path = f'{prefix}.{name}' if prefix else name
+            if isinstance(value, Mapping):
+                self._emit_graph_outputs(value, path)
+            else:
+                self.out(path, value)
 
     @override
     def _build_process_label(self) -> str:

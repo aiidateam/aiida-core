@@ -9,10 +9,10 @@
 """Source programs for typed collection expressions."""
 
 import builtins
+from enum import Enum
 
 from aiida import orm
 from aiida.engine import graph, task
-from tests.engine.processes.graphs.programs.results import DivisionErrors
 from tests.engine.processes.graphs.programs.string_expressions import flag_ready
 from tests.engine.processes.graphs.programs.tasks import add
 
@@ -139,10 +139,15 @@ def scalar_node(value: orm.Int) -> int:
     return add(x=value.value, y=offset)
 
 
+class ComparisonCase(Enum):
+    MATCH = 1
+    OTHER = 2
+
+
 @graph
 def enum_match(value: orm.EnumData) -> bool:
     """Compare a declared enum member as a task argument."""
-    return flag_ready(flag=value is DivisionErrors.ZERO_DENOMINATOR)
+    return flag_ready(flag=value is ComparisonCase.MATCH)
 
 
 @task

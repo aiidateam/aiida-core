@@ -15,14 +15,14 @@ import inspect
 import typing as t
 from collections.abc import Callable, Mapping
 from dataclasses import replace
-from types import UnionType
 
 from aiida.common.exceptions import GraphError, GraphTypeCheckError, GraphValidationError
 from aiida.common.lang import override
 from aiida.common.links import validate_link_label
 from aiida.common.loaders import get_object_loader
+from aiida.common.process_failure import Failure
 from aiida.engine.processes.calcjobs import CalcJob
-from aiida.engine.processes.exit_code import ExitCode, ExitCodeEnum
+from aiida.engine.processes.exit_code import ExitCode
 from aiida.engine.processes.functions import FunctionProcessBase, P, ProcessFunctionType, process_function
 from aiida.engine.processes.generic.ports import UNSPECIFIED, Port
 from aiida.engine.processes.graphs.inputs import TaskProcessSpec
@@ -36,7 +36,7 @@ from aiida.engine.processes.graphs.port_declarations import (
     declaration_for_annotation,
     json_serialize_port_default,
 )
-from aiida.engine.processes.graphs.results import Err, Ok, Result, _error_contract, _error_types, _result_contract
+from aiida.engine.processes.graphs.results import Err, Ok, Result, _result_contract
 from aiida.engine.processes.port_model import (
     _as_port_model,
     _field_from_annotation,
@@ -49,7 +49,7 @@ from aiida.engine.processes.process import Process
 from aiida.engine.processes.process_spec import ProcessSpec
 from aiida.engine.processes.workchains.workchain import WorkChain
 from aiida.engine.utils import is_process_function
-from aiida.orm import CalcJobNode, Data, EnumData, TaskNode, WorkChainNode, to_aiida_type
+from aiida.orm import CalcJobNode, Data, TaskNode, WorkChainNode, to_aiida_type
 
 __all__ = (
     'CalcJobTaskHandle',
@@ -62,7 +62,7 @@ __all__ = (
 
 R = t.TypeVar('R')
 _V = t.TypeVar('_V')
-_E = t.TypeVar('_E')
+_E = t.TypeVar('_E', bound=Failure)
 
 
 def _typevar_solution(
@@ -189,14 +189,9 @@ class TaskProcess(FunctionProcessBase):
     def _declare_outputs(cls, spec: ProcessSpec, annotations: dict[str, t.Any]) -> None:
         assert isinstance(spec, TaskProcessSpec)
         return_annotation = annotations.get('return')
-        annotation, codes = _result_contract(return_annotation)
-        for label, code in codes.items():
-            if label in spec.exit_codes or any(existing.status == code.status for existing in spec.exit_codes.values()):
-                msg = f'task exit code `{label}` ({code.status}) conflicts with an engine exit code.'
-                raise GraphTypeCheckError(msg)
-            assert code.message is not None
-            spec.exit_code(code.status, label, code.message, invalidates_cache=code.invalidates_cache)
-        if t.get_origin(return_annotation) is Result:
+        annotation, failures = _result_contract(return_annotation)
+        if failures:
+            spec.exit_code(200, 'ERROR_DECLARED_FAILURE', 'The task returned a declared failure.')
             success = _as_port_model(annotation)
             if _is_structured(success):
                 spec.outputs_from(t.cast(type, success), prefix='value.')
@@ -209,10 +204,12 @@ class TaskProcess(FunctionProcessBase):
             spec.bind_output(
                 declaration_for_annotation(annotation, required=success_required, include_defaults=False), name='value'
             )
-            spec.output('error', valid_type=EnumData, required=False)
             spec.outputs.dynamic = False
             cls._named_outputs = False
             return
+        spec.returns_exit_code = _unwrap_annotated(return_annotation) is ExitCode
+        if spec.returns_exit_code:
+            return_annotation = _as_port_model(ExitCode)
         _declare_output_ports(return_annotation, spec)
         cls._named_outputs = _is_structured(return_annotation)
         if spec.outputs:
@@ -223,35 +220,32 @@ class TaskProcess(FunctionProcessBase):
     @override
     def _prepare_result(self, result: t.Any) -> t.Any:
         annotation = t.get_type_hints(self._func, include_extras=True).get('return')
-        _, codes = _result_contract(annotation)
-        if t.get_origin(annotation) is not Result:
-            if isinstance(result, Result):
-                msg = 'task exit codes must be declared in a Result return annotation.'
-                raise GraphValidationError(msg)
+        success, failures = _result_contract(annotation)
+        if not failures:
+            if isinstance(result, ExitCode):
+                # Keep the code available to the graph as well as setting the child's process status.
+                self._out_result(result)
+                return result
             return super()._prepare_result(result)
         if isinstance(result, Ok):
-            return self._prepare_ok(result, annotation)
+            return self._prepare_ok(result, success)
         if isinstance(result, Err):
-            return self._prepare_error(result, annotation, codes)
+            return self._prepare_error(result, failures)
         msg = 'a task annotated with Result must return `Ok` outputs or `Err` error.'
         raise GraphValidationError(msg)
 
-    def _prepare_ok(self, result: Ok[t.Any, t.Any], annotation: t.Any) -> ExitCode:
+    def _prepare_ok(self, result: Ok[t.Any, t.Any], success: object) -> ExitCode:
         """Store successful outputs and exit cleanly."""
-        if isinstance(result.value, (ExitCode, Result)):
-            msg = 'Ok must contain task outputs, not an exit code or another Result.'
+        if isinstance(result.value, Result):
+            msg = 'Ok must contain task outputs, not another Result.'
             raise GraphValidationError(msg)
-        success = t.get_args(annotation)[0]
         if result.value is None and success is not type(None) and type(None) not in t.get_args(success):
             msg = 'the successful Result type does not allow None.'
             raise GraphValidationError(msg)
         if result.value is None:
             # No value arm is stored; dependents read the absent arm as `None`.
             return ExitCode()
-        if _is_structured(_as_port_model(success)):
-            self._store_value(self.spec().outputs['value'], result.value, 'value')
-            return ExitCode()
-        self.out('value', result.value if isinstance(result.value, Data) else to_aiida_type(result.value))
+        self._store_value(self.spec().outputs['value'], result.value, 'value')
         return ExitCode()
 
     def _store_value(self, port: Port | PortNamespace, value: t.Any, path: str) -> None:
@@ -313,25 +307,14 @@ class TaskProcess(FunctionProcessBase):
             if name in value:
                 self._store_value(port, value[name], name)
 
-    def _prepare_error(self, result: Err[t.Any, t.Any], annotation: t.Any, codes: Mapping[str, ExitCode]) -> ExitCode:
-        """Store the declared error member and exit with its code."""
+    def _prepare_error(self, result: Err[t.Any, t.Any], failures: tuple[type[Failure], ...]) -> ExitCode:
+        """Store the failure and set a generic process status."""
         error = result.error
-        kinds = _error_types(t.get_args(annotation)[1])
-        if isinstance(error, ExitCodeEnum):
-            if not isinstance(error, kinds):
-                msg = f'task returned an error from an undeclared enum: {error!r}.'
-                raise GraphValidationError(msg)
-            error = error.value
-        if isinstance(error, ExitCode) and any(
-            error.status == code.status and error.invalidates_cache == code.invalidates_cache for code in codes.values()
-        ):
-            member = next(member for kind in kinds for member in kind if member.value.status == error.status)
-            stored = to_aiida_type(member)
-            stored.label = f'{type(member).__name__}.{member.name}'
-            self.out('error', stored)
-            return error
-        msg = f'task returned an undeclared exit code: {error!r}.'
-        raise GraphValidationError(msg)
+        if type(error) not in failures:
+            msg = f'task returned an undeclared failure: {error!r}.'
+            raise GraphValidationError(msg)
+        self.node.set_failure_type(type(error))
+        return ExitCode(self.exit_codes.ERROR_DECLARED_FAILURE.status, error.message, error.invalidates_cache)
 
     @override
     def _out_result(self, result: t.Any) -> None:
@@ -370,14 +353,14 @@ class FunctionTaskHandle(t.Generic[P, R]):
         *,
         typevar_inputs: TypevarPositions | None = None,
         typevar_output: t.Any | None = None,
-        exit_codes: Mapping[str, ExitCode] | None = None,
+        failure_types: Mapping[str, int | None] | None = None,
     ) -> None:
         self._function: ProcessFunctionType[P, R, TaskNode] = function
         self._task_spec: TaskIR = TaskIR.from_process(
             function,
             typevar_inputs=typevar_inputs,
             typevar_output=typevar_output,
-            exit_codes=exit_codes,
+            failure_types=failure_types,
         )
         # Copy name and docstring, not the function state: the handle owns its task spec.
         functools.update_wrapper(self, function, updated=())
@@ -446,16 +429,12 @@ class CalcJobTaskHandle:
         *,
         inputs: PortDeclarationMapping | None = None,
         outputs: PortDeclarationMapping | None = None,
-        exit_codes: Mapping[str, ExitCode] | None = None,
-        error_enums: tuple[str, ...] | None = None,
     ) -> None:
         self._process_class: type[CalcJob] = process_class
         self._task_spec: TaskIR = TaskIR.from_process(
             process_class,
             declared_inputs=_declared_namespace(inputs),
             declared_outputs=_declared_namespace(outputs, leaves=True),
-            exit_codes=exit_codes,
-            error_enums=error_enums,
         )
         # Copy name and docstring, not the class state: the handle owns its task spec.
         functools.update_wrapper(self, process_class, updated=())
@@ -500,16 +479,12 @@ class WorkChainTaskHandle:
         *,
         inputs: PortDeclarationMapping | None = None,
         outputs: PortDeclarationMapping | None = None,
-        exit_codes: Mapping[str, ExitCode] | None = None,
-        error_enums: tuple[str, ...] | None = None,
     ) -> None:
         self._process_class: type[WorkChain] = process_class
         self._task_spec: TaskIR = TaskIR.from_process(
             process_class,
             declared_inputs=_declared_namespace(inputs),
             declared_outputs=_declared_namespace(outputs, leaves=True),
-            exit_codes=exit_codes,
-            error_enums=error_enums,
         )
         # Copy name and docstring, not the class state: the handle owns its task spec.
         functools.update_wrapper(self, process_class, updated=())
@@ -543,22 +518,27 @@ class WorkChainTaskHandle:
         return self._process_class.spec()
 
 
-def _error_codes(errors: type[ExitCodeEnum] | UnionType) -> tuple[dict[str, ExitCode], tuple[str, ...]]:
-    """Validate a task-level error declaration and return its codes and enum identifiers.
-
-    The declaration mirrors the error half of a `Result` annotation, so unions
-    qualify their labels and duplicate statuses fail here, not at runtime.
-    """
-    kinds = _error_types(errors)
-    return _error_contract(kinds), tuple(get_object_loader().identify_object(kind) for kind in kinds)
+def with_process_errors(spec: TaskIR) -> TaskIR:
+    """Derive the wrapped process failure mapping when the caller opts into catching."""
+    if spec.failure_types:
+        return spec
+    process = spec.process_class
+    if not issubclass(process, (CalcJob, WorkChain)):
+        return spec
+    types = vars(process.ExitCodes)
+    if not types:
+        return spec
+    loader = get_object_loader()
+    codes = process.spec().exit_codes
+    return replace(
+        spec, failure_types={loader.identify_object(kind): codes[label].status for label, kind in types.items()}
+    )
 
 
 def _check_task_contract(
     function: type[CalcJob] | type[WorkChain] | Callable[..., t.Any],
     *,
     declares_ports: bool,
-    outputs: PortDeclarationMapping | None = None,
-    errors: type[ExitCodeEnum] | UnionType | None = None,
 ) -> None:
     """Reject task declarations the graph runtime cannot represent.
 
@@ -566,9 +546,6 @@ def _check_task_contract(
     """
     if is_process_function(function):
         msg = 'tasks take plain functions, not decorated process functions; pass the undecorated function instead.'
-        raise GraphTypeCheckError(msg)
-    if errors is not None and not (inspect.isclass(function) and issubclass(function, (CalcJob, WorkChain))):
-        msg = 'task errors belong in the `Result` return annotation; `errors` applies to process classes.'
         raise GraphTypeCheckError(msg)
     if inspect.isclass(function) and issubclass(function, (CalcJob, WorkChain)):
         try:
@@ -579,12 +556,6 @@ def _check_task_contract(
                 + 'use alphanumerics and underscores without leading or trailing underscores instead'
             )
             raise GraphTypeCheckError(msg) from exception
-        if errors is not None and ('error' in function.spec().outputs or 'error' in (outputs or {})):
-            msg = (
-                f'`{function.__name__}` already declares an `error` output, which the declared failure arm needs; '
-                + 'map its failures with a wrapping work chain, or drop `errors`'
-            )
-            raise GraphTypeCheckError(msg)
         return
     if declares_ports:
         msg = 'task functions declare their ports through annotations; `inputs` and `outputs` apply to process classes.'
@@ -616,28 +587,22 @@ def _build_task(
     *,
     inputs: PortDeclarationMapping | None = None,
     outputs: PortDeclarationMapping | None = None,
-    errors: type[ExitCodeEnum] | UnionType | None = None,
 ) -> CalcJobTaskHandle | WorkChainTaskHandle | FunctionTaskHandle[P, R]:
     """Construct a task handle with static outputs and fixed graph inputs."""
-    _check_task_contract(function, declares_ports=bool(inputs or outputs), outputs=outputs, errors=errors)
+    _check_task_contract(function, declares_ports=bool(inputs or outputs))
     if inspect.isclass(function) and issubclass(function, CalcJob):
-        exit_codes, error_enums = _error_codes(errors) if errors is not None else ({}, ())
-        return CalcJobTaskHandle(
-            function, inputs=inputs, outputs=outputs, exit_codes=exit_codes, error_enums=error_enums
-        )
+        return CalcJobTaskHandle(function, inputs=inputs, outputs=outputs)
     if inspect.isclass(function) and issubclass(function, WorkChain):
-        exit_codes, error_enums = _error_codes(errors) if errors is not None else ({}, ())
-        return WorkChainTaskHandle(
-            function, inputs=inputs, outputs=outputs, exit_codes=exit_codes, error_enums=error_enums
-        )
+        return WorkChainTaskHandle(function, inputs=inputs, outputs=outputs)
     assert not inspect.isclass(function)
     decorated = process_function(node_class=TaskNode, base_class=TaskProcess)(function)
     typevar_inputs, typevar_output = _typevar_positions(function)
     returned = t.get_type_hints(function, include_extras=True).get('return')
-    _, exit_codes = _result_contract(returned)
+    _, failures = _result_contract(returned)
+    loader = get_object_loader()
     return FunctionTaskHandle(
         decorated,
         typevar_inputs=typevar_inputs,
         typevar_output=typevar_output,
-        exit_codes=exit_codes,
+        failure_types={loader.identify_object(kind): None for kind in failures},
     )

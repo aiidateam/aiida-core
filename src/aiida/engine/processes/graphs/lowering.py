@@ -24,7 +24,6 @@ import typing as t
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from itertools import count
-from types import UnionType
 
 from aiida.common.exceptions import (
     GraphError,
@@ -35,8 +34,8 @@ from aiida.common.exceptions import (
 )
 from aiida.common.links import validate_link_label
 from aiida.common.loaders import get_object_loader
+from aiida.common.process_failure import Failure
 from aiida.engine.processes.calcjobs import CalcJob
-from aiida.engine.processes.exit_code import ExitCodeEnum
 from aiida.engine.processes.graphs.expressions import (
     INT_PROPERTIES,
     Application,
@@ -84,10 +83,12 @@ from aiida.engine.processes.graphs.ir import (
     LoopControl,
     OrderDependency,
     OutputTree,
+    ProcessCall,
     Source,
     StepId,
     TaskCall,
     TaskIR,
+    _ConditionTest,
 )
 from aiida.engine.processes.graphs.port_declarations import (
     Forward,
@@ -122,6 +123,7 @@ from aiida.engine.processes.graphs.tasks import (
     PortDeclarationMapping,
     WorkChainTaskHandle,
     _build_task,
+    with_process_errors,
 )
 from aiida.engine.processes.ports import _node_type
 from aiida.engine.processes.workchains.workchain import WorkChain
@@ -512,6 +514,12 @@ class _LoweringState:
     def capture(self, name: str, source: _Reference) -> _Reference:
         """Route an enclosing wire through a region input port."""
         declaration = source.boundary_declaration
+        if self.enclosing is not None and not source.port:
+            for step in self.enclosing.steps:
+                if step.id == source.step and isinstance(step, ProcessCall) and step.catch:
+                    # A region can capture the call's data, not its local process metadata.
+                    declaration = step.output_declaration
+                    break
         self.captures[name] = source
         self.input_declarations[name] = declaration
         return _Reference(None, port=name, contract=declaration)
@@ -541,7 +549,6 @@ def task(  # type: ignore[overload-overlap]
     *,
     inputs: PortDeclarationMapping | None = None,
     outputs: PortDeclarationMapping | None = None,
-    errors: type[ExitCodeEnum] | UnionType | None = None,
 ) -> CalcJobTaskHandle: ...
 
 
@@ -551,7 +558,6 @@ def task(  # type: ignore[overload-overlap]
     *,
     inputs: PortDeclarationMapping | None = None,
     outputs: PortDeclarationMapping | None = None,
-    errors: type[ExitCodeEnum] | UnionType | None = None,
 ) -> WorkChainTaskHandle: ...
 
 
@@ -573,7 +579,6 @@ def task(
     *,
     inputs: PortDeclarationMapping | None = None,
     outputs: PortDeclarationMapping | None = None,
-    errors: type[ExitCodeEnum] | UnionType | None = None,
 ) -> t.Any:
     """Register an importable task with static ports and fixed graph inputs.
 
@@ -585,8 +590,6 @@ def task(
     :param inputs: names and node types inside dynamic input namespaces of a process class,
         e.g. ``{'nodes': {'text': SinglefileData}}``.
     :param outputs: names and node types of the dynamic outputs of a process class.
-    :param errors: an `ExitCodeEnum` subclass, or a union of them, mapping the exit
-        statuses a `CalcJob` or `WorkChain` task may finish with onto declared failures.
     :return: a callable, launchable task handle.
     """
 
@@ -594,7 +597,7 @@ def task(
         """Validate the importable task reference and construct its process wrapper."""
         if not inspect.isclass(target):
             _function_identifier(target)
-        return _build_task(target, inputs=inputs, outputs=outputs, errors=errors)
+        return _build_task(target, inputs=inputs, outputs=outputs)
 
     if function is not None:
         return decorate(function)
@@ -1036,13 +1039,16 @@ def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
     """Lower an if statement to a branch step and return a reference to its output."""
     _check_branch_syntax(state, statement=statement)
     test: ast.expr = statement.test
-    if isinstance(test, ast.Call):
-        test = _bind_call_condition(state, test=test)
-    condition_test: t.Literal['truthy', 'is_none', 'is_not_none', 'is_member', 'is_not_member'] = 'truthy'
+    condition_test: _ConditionTest = 'truthy'
     condition_member: tuple[str, str] | None = None
+    condition_type: str | None = None
+    if (failure_test := _match_failure_test(state, test)) is not None:
+        test, condition_test, condition_type = failure_test
+    elif isinstance(test, ast.Call):
+        test = _bind_call_condition(state, test=test)
     if (none_test := _match_none_test(test)) is not None:
         test, condition_test = none_test
-    elif (matched := _match_member_test(state, test)) is not None:
+    elif condition_type is None and (matched := _match_member_test(state, test)) is not None:
         test, operation, condition_member = matched
         condition_test = 'is_member' if operation is ComparisonOperator.IS else 'is_not_member'
     first = _lower_arm(state, statements=statement.body)
@@ -1072,6 +1078,7 @@ def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
         otherwise=second.body,
         condition_test=condition_test,
         condition_member=condition_member,
+        condition_type=condition_type,
     )
     state.steps.append(branch)
     # Namespace arms expose their fields at the branch root.
@@ -1100,6 +1107,25 @@ def _attribute_path(node: ast.expr) -> tuple[ast.expr, list[str]]:
         parts.append(node.attr)
         node = node.value
     return node, parts[::-1]
+
+
+def _match_failure_test(
+    state: _LoweringState, test: ast.expr
+) -> tuple[ast.expr, t.Literal['is_instance', 'is_not_instance'], str] | None:
+    """Lower isinstance with a statically named Failure subclass in a graph condition."""
+    negate = isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not)
+    call = test.operand if isinstance(test, ast.UnaryOp) and negate else test
+    if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == 'isinstance'):
+        return None
+    if (
+        state.has_name('isinstance')
+        or state.definition.function.__globals__.get('isinstance', isinstance) is not isinstance
+    ):
+        return None
+    kind = _resolve_static_name(state, call.args[1]) if len(call.args) == 2 and not call.keywords else None
+    if not isinstance(kind, type) or not issubclass(kind, Failure):
+        _reject(state, node=call, reason='`isinstance` in graph conditions needs a value and a Failure type')
+    return call.args[0], 'is_not_instance' if negate else 'is_instance', get_object_loader().identify_object(kind)
 
 
 def _match_none_test(test: ast.expr) -> tuple[ast.expr, t.Literal['is_none', 'is_not_none']] | None:
@@ -1140,10 +1166,7 @@ def _reject_unknown_member(state: _LoweringState, left: ast.expr, right: ast.exp
     for value, other in ((left, right), (right, left)):
         reason = _unknown_member(state, other) if _compares_wire_to_name(state, value, other) else None
         if reason is not None:
-            msg = (
-                'conditions test declared error members, so the compared name must be one; '
-                + f'{ast.unparse(other)!r} {reason}; check the spelling instead'
-            )
+            msg = f'enum identity tests require an enum member: {ast.unparse(other)!r} {reason}.'
             _reject(state, node=other, reason=msg)
 
 
@@ -1184,6 +1207,14 @@ def _known_name(state: _LoweringState, node: ast.expr) -> bool:
 
 def _resolve_enum_member(state: _LoweringState, node: ast.expr) -> tuple[str, str] | None:
     """Return the enum identifier and member name behind a reference, or `None`."""
+    resolved = _resolve_static_name(state, node)
+    if isinstance(resolved, enum.Enum):
+        return get_object_loader().identify_object(type(resolved)), resolved.name
+    return None
+
+
+def _resolve_static_name(state: _LoweringState, node: ast.expr) -> object:
+    """Resolve a global name or dotted attribute chain without evaluating expressions."""
     base, parts = _attribute_path(node)
     # A local binding shadows globals, as with dotted calls.
     if (
@@ -1199,9 +1230,7 @@ def _resolve_enum_member(state: _LoweringState, node: ast.expr) -> tuple[str, st
             resolved = getattr(resolved, part)
     except (KeyError, AttributeError):
         return None
-    if isinstance(resolved, enum.Enum):
-        return get_object_loader().identify_object(type(resolved)), resolved.name
-    return None
+    return resolved
 
 
 def _check_branch_syntax(state: _LoweringState, statement: ast.If) -> None:
@@ -1648,8 +1677,11 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
         _reject(state, node=state.deferred, reason=msg)
     caller = _bind_callable(state, source.func)
     target = caller.callee
-    if caller.catch and (not isinstance(target, TaskIR) or not target.exit_codes):
-        _reject(state, node=source, reason='`catch=True` requires a task with declared failures')
+    if caller.catch:
+        if isinstance(target, TaskIR):
+            target = with_process_errors(target)
+        if not target.failure_types:
+            _reject(state, node=source, reason='`catch=True` requires a task or graph with declared failures')
     name, alias_source = caller.alias if caller.alias is not None else (caller.name, None)
     inputs = target.input_declaration
     fixed = dict(caller.fixed_inputs)
@@ -1679,11 +1711,13 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
         )
         _reject(state, node=source, reason=msg)
     if isinstance(target, TaskIR):
-        call = TaskCall(id=step_id, name=label, inputs=given, spec=_solved_spec(target, values), catch=caller.catch)
-        state.steps.append(call)
-        return _Reference(step_id, port=call.result_port, contract=call.result_declaration)
-    state.steps.append(GraphCall(id=step_id, name=label, inputs=given, body=target))
-    return _Reference(step_id, port=target.result_port, contract=target.result_declaration)
+        call: ProcessCall = TaskCall(
+            id=step_id, name=label, inputs=given, spec=_solved_spec(target, values), catch=caller.catch
+        )
+    else:
+        call = GraphCall(id=step_id, name=label, inputs=given, body=target, catch=caller.catch)
+    state.steps.append(call)
+    return _Reference(step_id, port=call.result_port, contract=call.result_declaration)
 
 
 def _bind_positional(

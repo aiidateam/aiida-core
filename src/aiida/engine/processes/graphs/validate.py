@@ -124,6 +124,9 @@ def _validate_edge(graph: GraphIR, edge: Dependency) -> None:
     assert edge.source is not Source.GRAPH_INPUT
     source = _step_at(graph, edge.source, 'dependency')
     target = _step_at(graph, edge.target, 'dependency')
+    if isinstance(source, ProcessCall) and source.is_failure_path(edge.source_port):
+        msg = 'a caught failure is only available to graph conditions, not as a process input.'
+        raise GraphTypeCheckError(msg)
     if isinstance(source, ProcessCall) and isinstance(target, ProcessCall):
         origin = _port_at(source.output_ports(), edge.source_port)
         if origin is None:

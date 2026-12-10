@@ -31,10 +31,10 @@ class ObjectLoader(abc.ABC):
 
 
 class DefaultObjectLoader(ObjectLoader):
-    """Load module-level classes, functions, and constants."""
+    """Load classes, functions, and constants reachable through a module."""
 
     def load_object(self, identifier: str) -> t.Any:
-        """Load an object identified as ``module:name``."""
+        """Load an object identified as ``module:qualified.name``."""
         try:
             module_name, name = identifier.split(':')
         except ValueError as exception:
@@ -48,15 +48,26 @@ class DefaultObjectLoader(ObjectLoader):
             raise ImportError(msg) from exception
 
         try:
-            return getattr(module, name)
+            obj: t.Any = module
+            for part in name.split('.'):
+                obj = getattr(obj, part)
+            return obj
         except AttributeError as exception:
             msg = f"object '{name}' from identifier '{identifier}' could not be loaded"
             raise ImportError(msg) from exception
 
     def identify_object(self, obj: t.Any) -> str:
         """Return an importable identifier for an object."""
-        identifier = f'{obj.__module__}:{obj.__name__}'
-        self.load_object(identifier)
+        name = getattr(obj, '__qualname__', obj.__name__)
+        identifier = f'{obj.__module__}:{name}'
+        try:
+            self.load_object(identifier)
+        except ImportError:
+            if name == obj.__name__:
+                raise
+            # A nested object may instead be exported under its short name.
+            identifier = f'{obj.__module__}:{obj.__name__}'
+            self.load_object(identifier)
         return identifier
 
 

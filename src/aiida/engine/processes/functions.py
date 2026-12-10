@@ -528,7 +528,7 @@ class FunctionProcessBase(Process):
         # been overridden by the engine to `Running` so we cannot check that, but if the `exit_status` is anything other
         # than `None`, it should mean this node was taken from the cache, so the process should not be rerun.
         if self.node.exit_status is not None:
-            return ExitCode(self.node.exit_status, self.node.exit_message)
+            return ExitCode(self.node.exit_status, self.node.exit_message, self.node.exit_invalidates_cache)
 
         args, kwargs = self._function_arguments()
 

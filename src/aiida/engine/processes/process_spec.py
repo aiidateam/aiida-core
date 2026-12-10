@@ -14,8 +14,10 @@ import copy
 import dataclasses
 import typing as t
 from collections.abc import Callable, Mapping
+from types import SimpleNamespace
 
 from aiida.common.lang import override
+from aiida.common.process_failure import Failure
 from aiida.engine.processes.exit_code import ExitCode, ExitCodesNamespace
 from aiida.engine.processes.generic import spec
 from aiida.engine.processes.generic.ports import UNSPECIFIED
@@ -171,6 +173,7 @@ class ProcessSpec(spec.ProcessSpec):
     def __init__(self) -> None:
         super().__init__()
         self._exit_codes = ExitCodesNamespace()
+        self._failure_types: SimpleNamespace | None = None
 
     @override
     def output(self, name: str, **kwargs: t.Any) -> None:
@@ -274,6 +277,28 @@ class ProcessSpec(spec.ProcessSpec):
         :returns: ExitCodesNamespace of ExitCode named tuples
         """
         return self._exit_codes
+
+    def get_failure_types(self, process: type, *, exclude: Mapping[str, ExitCode]) -> SimpleNamespace:
+        """Return failure types named by the process's non-framework exit codes."""
+        if self._failure_types is None:
+            types: dict[str, type[Failure]] = {}
+            statuses = {code.status for code in exclude.values()}
+            for label, code in self.exit_codes.items():
+                if label in exclude or code.status == 0:
+                    continue
+                if code.status in statuses:
+                    msg = (
+                        f'Exit code `{label}` on `{process.__name__}` uses duplicate or reserved status {code.status}.'
+                    )
+                    raise ValueError(msg)
+                statuses.add(code.status)
+                types[label] = type(
+                    label,
+                    (Failure,),
+                    {'__module__': process.__module__, '__qualname__': f'{process.__qualname__}.ExitCodes.{label}'},
+                )
+            self._failure_types = SimpleNamespace(**types)
+        return self._failure_types
 
     def exit_code(self, status: int, label: str, message: str, invalidates_cache: bool = False) -> None:
         """Add an exit code to the ProcessSpec

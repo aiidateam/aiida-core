@@ -20,7 +20,7 @@ import traceback
 import typing as t
 from collections.abc import Hashable, Iterable, Iterator, Mapping, MutableMapping
 from functools import partial
-from types import TracebackType
+from types import SimpleNamespace, TracebackType
 from uuid import UUID
 
 from aio_pika.exceptions import ConnectionClosed
@@ -99,6 +99,18 @@ class Process(ProcessBase):
     @classmethod
     def spec(cls) -> ProcessSpec:
         return super().spec()  # type: ignore[return-value]
+
+    @classmethod
+    def _get_failure_types(cls) -> SimpleNamespace:
+        return cls.spec().get_failure_types(cls, exclude=cls._framework_exit_codes())
+
+    ExitCodes: classproperty[SimpleNamespace] = classproperty(lambda cls: cls._get_failure_types())
+    """Typed failures for the process-specific numeric codes in ``exit_codes``."""
+
+    @classmethod
+    def _framework_exit_codes(cls) -> ExitCodesNamespace:
+        """Return exit codes reserved by the engine rather than declared by a plugin."""
+        return Process.spec().exit_codes
 
     @property
     @override
@@ -631,6 +643,8 @@ class Process(ProcessBase):
         elif isinstance(result, ExitCode):
             self.node.set_exit_status(result.status)
             self.node.set_exit_message(result.message)
+            if result.invalidates_cache:
+                self.node.set_exit_invalidates_cache(invalidates_cache=True)
         else:
             msg = f'the result should be an integer, ExitCode or None, got {type(result)} {result} {self.pid}'
             raise ValueError(msg)

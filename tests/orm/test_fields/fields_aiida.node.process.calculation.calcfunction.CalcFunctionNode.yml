@@ -6,11 +6,15 @@ ctime: QbNumericField('ctime', dtype=<class 'datetime.datetime'>, doc='The creat
 description: QbStrField('description', dtype=<class 'str'>, doc='The node description')
 exception: QbStrField('attributes.exception', dtype=str | None, doc='The process exception
   message')
+exit_invalidates_cache: QbBoolField('attributes.exit_invalidates_cache', dtype=bool
+  | None, doc='The outcome prevents reuse from cache')
 exit_message: QbStrField('attributes.exit_message', dtype=str | None, doc='The process
   exit message')
 exit_status: QbNumericField('attributes.exit_status', dtype=int | None, doc='The process
   exit status')
 extras: QbDictField('extras', dtype=dict[str, typing.Any], doc='The node extras')
+failure_type: QbStrField('attributes.failure_type', dtype=str | None, doc='Importable
+  type of a declared Python failure')
 label: QbStrField('label', dtype=<class 'str'>, doc='The node label')
 mtime: QbNumericField('mtime', dtype=<class 'datetime.datetime'>, doc='The modification
   time of the node')

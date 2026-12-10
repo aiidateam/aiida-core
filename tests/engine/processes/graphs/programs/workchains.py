@@ -10,8 +10,7 @@
 
 import typing as t
 
-from aiida.engine import Forward, WorkChain, calcfunction, task
-from aiida.engine.processes.exit_code import ExitCode, ExitCodeEnum
+from aiida.engine import Failure, Forward, WorkChain, calcfunction, task
 from aiida.engine.processes.graphs.lowering import graph
 from aiida.orm import Bool, Dict, Float, Int
 from tests.engine.processes.graphs.programs.tasks import combine_model, decrement, is_positive
@@ -166,12 +165,6 @@ def loop_into_dynamic_input(text: Dict, rounds: int) -> Dict:
     return consume_dynamic_input(items=items)
 
 
-class ChainErrors(ExitCodeEnum):
-    """Declared failures of the `flaky_chain` task."""
-
-    UNSTABLE = ExitCode(410, 'Unstable chain.')
-
-
 @calcfunction
 def make_result() -> Float:
     """Store the successful result."""
@@ -186,22 +179,24 @@ class FlakyChain(WorkChain):
         super().define(spec)
         spec.input('fail', valid_type=Bool)
         spec.outputs.dynamic = True
+        spec.exit_code(410, 'ERROR_UNSTABLE', message='Unstable chain.')
         spec.outline(cls.produce)
 
     def produce(self):
         """Exit mapped without outputs, or store the result."""
         if self.inputs.fail.value:
-            return ChainErrors.UNSTABLE.value
+            return self.exit_codes.ERROR_UNSTABLE
         self.out('result', make_result())
 
 
-flaky_chain = task(FlakyChain, outputs={'result': Float}, errors=ChainErrors)
+flaky_chain = task(FlakyChain, outputs={'result': Float})
+flaky_chain_from_spec = task(FlakyChain, outputs={'result': Float})
 
 
 @task
-def recover_chain(error: ChainErrors) -> str:
+def recover_chain() -> str:
     """Recover from the declared chain failure."""
-    return f'recovered from {error.value.status}'
+    return 'recovered from Unstable chain.'
 
 
 @task
@@ -211,31 +206,46 @@ def read_result(result: float) -> str:
 
 
 @task
-def ensure_result(value: float | None, error: ChainErrors | None) -> str:
-    """Read both arms; the absent success arm arrives as `None`."""
-    if error is not None:
-        return f'recovered from {error.value.status}'
-    assert value is not None
+def ensure_result(value: float | None) -> str:
+    """Handle a success value or its absence."""
+    if value is None:
+        return 'recovered from Unstable chain.'
     return f'result:{value}'
 
 
 @graph
 def recover_unproduced(fail: bool) -> str:
-    """Run a chain that may fail mapped without outputs, recovering on its error arm."""
+    """Recover using the caught failure metadata when the chain produces no outputs."""
     caller = flaky_chain.bind(catch=True)
     ran = caller.bind('flaky_chain')(fail=fail)
-    if ran.error is not None:
-        selected = recover_chain(error=ran.error)
+    if isinstance(ran.failure, Failure):
+        selected = recover_chain()
     else:
         selected = read_result(result=ran.value)
     return selected
 
 
 @graph
+def recover_using_spec(fail: bool) -> str:
+    """Catch a WorkChain failure by its spec label without an explicit mapping."""
+    value, failure = flaky_chain_from_spec.bind(catch=True)(fail=fail)
+    if isinstance(failure, FlakyChain.ExitCodes.ERROR_UNSTABLE):
+        selected = read_result(result=0.0)
+    else:
+        selected = read_result(result=value)
+    return selected
+
+
+@graph
+def uncaught_using_spec(fail: bool) -> float:
+    return flaky_chain_from_spec(fail=fail).result
+
+
+@graph
 def read_absent_arm(fail: bool) -> str:
-    """Read both arms unconditionally; the absent success arm arrives as `None`."""
+    """Read the success value even when it is absent."""
     ran = flaky_chain.bind(catch=True)(fail=fail)
-    return ensure_result(value=ran.value, error=ran.error)
+    return ensure_result(value=ran.value)
 
 
 class FlakyStaticChain(WorkChain):
@@ -246,37 +256,25 @@ class FlakyStaticChain(WorkChain):
         super().define(spec)
         spec.input('fail', valid_type=Bool)
         spec.output('result', valid_type=Float)
+        spec.exit_code(410, 'ERROR_UNSTABLE', message='Unstable chain.')
         spec.outline(cls.produce)
 
     def produce(self):
         """Exit mapped without outputs, or store the static result."""
         if self.inputs.fail.value:
-            return ChainErrors.UNSTABLE.value
+            return self.exit_codes.ERROR_UNSTABLE
         self.out('result', make_result())
 
 
-flaky_static_chain = task(FlakyStaticChain, errors=ChainErrors)
-
-
-class ErrorOutputChain(WorkChain):
-    """Declare an `error` output of its own, the name a declared failure arm takes."""
-
-    @classmethod
-    def define(cls, spec) -> None:  # type: ignore[override]
-        super().define(spec)
-        spec.output('error', valid_type=Int, required=False)
-        spec.outline(cls.finish)
-
-    def finish(self) -> None:
-        """Finish without outputs."""
+flaky_static_chain = task(FlakyStaticChain)
 
 
 @graph
 def recover_static(fail: bool) -> str:
     """Recover from a mapped failure that leaves a static output absent."""
     ran = flaky_static_chain.bind(catch=True)(fail=fail)
-    if ran.error is not None:
-        selected = recover_chain(error=ran.error)
+    if isinstance(ran.failure, Failure):
+        selected = recover_chain()
     else:
         selected = read_result(result=ran.value)
     return selected
@@ -286,4 +284,4 @@ def recover_static(fail: bool) -> str:
 def read_absent_static(fail: bool) -> str:
     """Read a static success arm unconditionally; absence arrives as `None`."""
     ran = flaky_static_chain.bind(catch=True)(fail=fail)
-    return ensure_result(value=ran.value, error=ran.error)
+    return ensure_result(value=ran.value)

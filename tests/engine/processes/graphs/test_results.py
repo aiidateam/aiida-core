@@ -17,183 +17,101 @@ from aiida.calculations.shell import ShellJob
 from aiida.common.exceptions import GraphError, GraphLanguageError, GraphTypeCheckError, GraphValidationError
 from aiida.common.links import LinkType
 from aiida.common.loaders import get_object_loader
-from aiida.engine import Err, ExitCode, ExitCodeEnum, Ok, Result, task
+from aiida.engine import CalcJob, ExitCode, Failure, Result, task
 from aiida.engine.launch import run_get_node
 from aiida.engine.processes.graphs.ir import BranchControl, GraphIR, ProcessTask, TaskIR
 from aiida.engine.processes.graphs.lowering import GraphHandle
-from aiida.engine.processes.graphs.results import RestartErrors, _error_types, _result_contract
-from aiida.orm import CalculationNode, Int, SinglefileData, WorkflowNode
+from aiida.engine.processes.graphs.results import _result_contract
+from aiida.manage.caching import enable_caching
+from aiida.orm import CalculationNode, WorkflowNode, load_node
+from aiida.workflows.arithmetic.multiply_add import MultiplyAddWorkChain
 from tests.engine.processes.graphs.programs import results, shelljobs, workchains
-from tests.engine.processes.graphs.programs.results import DivisionErrors, InputErrors
+from tests.engine.processes.graphs.programs.results import NegativeNumerator, ZeroDenominator
 
 pytestmark = pytest.mark.presto
 
 
-@pytest.mark.parametrize(
-    'annotation, success, labels',
-    [
-        pytest.param(Result[float, DivisionErrors], float, {'ZERO_DENOMINATOR'}, id='single-enum'),
-        pytest.param(
-            Result[float, DivisionErrors | InputErrors],
-            float,
-            {'DivisionErrors_ZERO_DENOMINATOR', 'InputErrors_NEGATIVE_NUMERATOR'},
-            id='union-enums',
-        ),
-    ],
-)
-def test_contract_supported(annotation: t.Any, success: t.Any, labels: set[str]) -> None:
-    """A `Result` annotation declares its success type and its exit codes."""
-    resolved, codes = _result_contract(annotation)
-    assert resolved is success
-    assert set(codes) == labels
-
-
-def test_result_union_qualifies_shared_member_names() -> None:
-    """Union alternatives keep their enum name, so shared member names stay distinct."""
-    assert _error_types(DivisionErrors | InputErrors) == (DivisionErrors, InputErrors)
-
-
-class DuplicateFirst(ExitCodeEnum):
-    """First enum with a status shared with `DuplicateSecond`."""
-
-    FAILURE = ExitCode(410, 'first')
-
-
-class DuplicateSecond(ExitCodeEnum):
-    """Second enum with a status shared with `DuplicateFirst`."""
-
-    FAILURE = ExitCode(410, 'second')
-
-
-class EmptyErrors(ExitCodeEnum):
-    """An enum without members declares no failure."""
-
-
-@pytest.mark.parametrize(
-    'annotation, match',
-    [
-        pytest.param(Result, 'requires a success type', id='bare-result'),
-        pytest.param(Result[Result[float, DivisionErrors], DivisionErrors], 'nested Result', id='nested-result'),
-        pytest.param(Result[float, DivisionErrors | None], 'non-empty ExitCodeEnum', id='none-alternative'),
-        pytest.param(Result[float, EmptyErrors], 'non-empty ExitCodeEnum', id='empty-enum'),
-        pytest.param(Result[float, DuplicateFirst | DuplicateSecond], 'duplicate exit status', id='shared-status'),
-    ],
-)
-def test_contract_rejected(annotation: t.Any, match: str) -> None:
-    """Error types outside non-empty `ExitCodeEnum` alternatives fail the contract."""
-    with pytest.raises(GraphTypeCheckError, match=match):
-        _result_contract(annotation)
-
-
-def test_restart_errors_contract() -> None:
-    """The shared machinery vocabulary declares the `BaseRestartWorkChain` statuses."""
-    success, codes = _result_contract(Result[float, RestartErrors])
+@pytest.mark.parametrize('failures', [ZeroDenominator, ZeroDenominator | NegativeNumerator])
+def test_result_failure_types(failures: t.Any) -> None:
+    success, kinds = _result_contract(Result[float, failures])
     assert success is float
-    assert set(codes) == {
-        'SUB_PROCESS_EXCEPTED',
-        'SUB_PROCESS_KILLED',
-        'MAXIMUM_ITERATIONS_EXCEEDED',
-        'UNHANDLED_FAILURE',
-    }
-    assert codes['UNHANDLED_FAILURE'].status == 402
+    assert kinds == (t.get_args(failures) or (failures,))
+
+
+@pytest.mark.parametrize('invalid', [int, ExitCode, ZeroDenominator | None])
+def test_result_rejects_non_failure_types(invalid: t.Any) -> None:
+    with pytest.raises(GraphTypeCheckError, match='Failure subclass'):
+        _result_contract(Result[float, invalid])
+
+
+def test_failure_has_no_status() -> None:
+    failure = ZeroDenominator('Cannot divide by {denominator}', invalidates_cache=True).format(denominator='zero')
+    assert isinstance(failure, Failure)
+    assert not isinstance(failure, ExitCode)
+    assert not hasattr(failure, 'status')
+    assert failure.message == 'Cannot divide by zero'
+    assert failure.invalidates_cache
 
 
 def test_plain_annotation_has_no_contract() -> None:
-    """A task without `Result` declares no failures."""
-    assert _result_contract(float) == (float, {})
+    assert _result_contract(float) == (float, ())
 
 
-def test_calcjob_task_declares_error_mapping() -> None:
-    """A `CalcJob` task maps exit statuses onto declared failures without touching its spec."""
+def test_calcjob_task_failure_mapping_round_trip() -> None:
     placed = shelljobs.recover_failing.build().step('fail')
     assert isinstance(placed, ProcessTask)
-    assert placed.spec.exit_codes == {'COMMAND_FAILED': shelljobs.ShellErrors.COMMAND_FAILED.value}
-    assert placed.spec.error_enums == (get_object_loader().identify_object(shelljobs.ShellErrors),)
-    assert 'error' in placed.spec.outputs
-    assert not placed.spec.outputs['error'].required
-    assert set(ShellJob.spec().exit_codes) >= {'ERROR_COMMAND_FAILED'}
-    assert 'COMMAND_FAILED' not in ShellJob.spec().exit_codes
+    kind = ShellJob.ExitCodes.ERROR_COMMAND_FAILED
+    identifier = get_object_loader().identify_object(kind)
+    assert placed.spec.failure_types[identifier] == ShellJob.spec().exit_codes.ERROR_COMMAND_FAILED.status
+    restored = TaskIR.from_dict(json.loads(json.dumps(placed.spec.to_dict())))
+    assert restored.failure_types == placed.spec.failure_types
 
 
-def test_calcjob_task_ir_round_trips_error_mapping() -> None:
-    """The exit codes and enum identifiers survive an IR round trip."""
-    placed = shelljobs.recover_failing.build().step('fail')
-    assert isinstance(placed, ProcessTask)
-    data = placed.spec.to_dict()
-    assert set(data['exit_codes']) == {'COMMAND_FAILED'}
-    assert data['error_enums'] == [get_object_loader().identify_object(shelljobs.ShellErrors)]
-    rebuilt = TaskIR.from_dict(json.loads(json.dumps(data)))
-    assert rebuilt.exit_codes == placed.spec.exit_codes
-    assert rebuilt.error_enums == placed.spec.error_enums
+def test_process_failure_types_use_spec_labels() -> None:
+    exit_codes = MultiplyAddWorkChain.ExitCodes
+    assert exit_codes is MultiplyAddWorkChain.ExitCodes
+    assert list(vars(exit_codes)) == ['ERROR_NEGATIVE_NUMBER']
+    failure_type = exit_codes.ERROR_NEGATIVE_NUMBER
+    assert issubclass(failure_type, Failure)
+    loader = get_object_loader()
+    identifier = loader.identify_object(failure_type)
+    assert identifier.endswith(':MultiplyAddWorkChain.ExitCodes.ERROR_NEGATIVE_NUMBER')
+    assert loader.load_object(identifier) is failure_type
+    assert vars(ShellJob.ExitCodes).keys().isdisjoint(CalcJob.spec().exit_codes)
 
 
-def test_legacy_task_ir_without_error_mapping() -> None:
-    """Task declarations stored before error enums default to no mapping."""
+def test_inferred_process_errors_round_trip() -> None:
+    """A caught graph call retains the generated failure type's identifier."""
+    graph = workchains.recover_using_spec.build()
+    step = graph.step('flaky_chain_from_spec')
+    assert isinstance(step, ProcessTask)
+    assert step.spec.failure_types == {
+        get_object_loader().identify_object(workchains.FlakyChain.ExitCodes.ERROR_UNSTABLE): 410
+    }
+    assert GraphIR.from_dict(json.loads(json.dumps(graph.to_dict()))) == graph
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize('fail, expected', [(False, 'result:1.0'), (True, 'result:0.0')])
+def test_workchain_catches_spec_error(fail: bool, expected: str) -> None:
+    outputs, node = run_get_node(workchains.recover_using_spec, fail=fail)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_spec_errors_are_not_caught_by_default() -> None:
+    outputs, node = run_get_node(workchains.uncaught_using_spec, fail=True)
+    assert node.is_failed
+    assert outputs == {}
+    (child,) = node.called
+    assert child.exit_status == workchains.FlakyChain.spec().exit_codes.ERROR_UNSTABLE.status
+
+
+def test_uncaught_task_does_not_include_failure_mapping() -> None:
     placed = shelljobs.copy_and_count.build().step('cat')
     assert isinstance(placed, ProcessTask)
-    data = placed.spec.to_dict()
-    assert 'exit_codes' not in data
-    assert 'error_enums' not in data
-    assert TaskIR.from_dict(data).error_enums == ()
-
-
-@pytest.mark.parametrize(
-    'declaration, errors, match',
-    [
-        pytest.param(
-            shelljobs.double,
-            shelljobs.ShellErrors,
-            'belong in the `Result` return annotation',
-            id='function-task',
-        ),
-        pytest.param(ShellJob, int, 'non-empty ExitCodeEnum', id='unresolvable'),
-    ],
-)
-def test_task_errors_rejected(declaration: t.Any, errors: t.Any, match: str) -> None:
-    """Error mappings belong on process classes, with resolvable enums."""
-    with pytest.raises(GraphTypeCheckError, match=match):
-        task(
-            declaration,
-            inputs={'nodes': {'text': SinglefileData}},
-            outputs={'stdout': SinglefileData},
-            errors=errors,
-        )
-
-
-@pytest.mark.parametrize(
-    'declaration, outputs, name',
-    [
-        pytest.param(workchains.ErrorOutputChain, None, 'ErrorOutputChain', id='spec-output'),
-        pytest.param(workchains.FlakyChain, {'error': Int}, 'FlakyChain', id='declared-output'),
-    ],
-)
-def test_task_errors_rejected_on_error_output(declaration: t.Any, outputs: dict[str, t.Any] | None, name: str) -> None:
-    """A process class with its own `error` output, in its spec or declared, cannot take an error mapping."""
-    with pytest.raises(GraphTypeCheckError, match=f'`{name}` already declares an `error` output'):
-        task(declaration, outputs=outputs, errors=workchains.ChainErrors)
-
-
-@pytest.mark.parametrize(
-    'value, message',
-    [
-        pytest.param(400, 'must be `ExitCode` values', id='int'),
-        pytest.param(ExitCode(0, 'success'), 'positive exit status', id='zero'),
-        pytest.param(ExitCode(400), 'string message', id='missing-message'),
-        pytest.param(ExitCode(400, 'ok', invalidates_cache='yes'), 'boolean cache flag', id='cache-flag'),
-    ],
-)
-def test_invalid_error_values_rejected_at_definition(value: object, message: str) -> None:
-    """Invalid enum members fail when the enum class is defined."""
-    with pytest.raises((TypeError, ValueError), match=message):
-        ExitCodeEnum('Errors', {'BAD': value})
-
-
-def test_ok_err_carry_declared_values() -> None:
-    """`Ok` holds outputs and `Err` holds a member or a formatted exit code."""
-    assert Ok(0.5).value == 0.5
-    assert Err(DivisionErrors.ZERO_DENOMINATOR).error is DivisionErrors.ZERO_DENOMINATOR
-    code = DivisionErrors.ZERO_DENOMINATOR.value.format()
-    assert Err(code).error == code
+    assert 'failure_types' not in placed.spec.to_dict()
 
 
 @pytest.mark.parametrize(
@@ -212,23 +130,22 @@ def test_result_declaration_rejected(declaration: t.Any, match: str) -> None:
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 @pytest.mark.parametrize(
-    'declaration, labels',
+    'declaration, failures',
     [
-        pytest.param(results.divide, {'ZERO_DENOMINATOR'}, id='single-enum'),
+        pytest.param(results.divide, {ZeroDenominator}, id='single-failure'),
         pytest.param(
             results.divide_signed,
-            {'DivisionErrors_ZERO_DENOMINATOR', 'InputErrors_NEGATIVE_NUMERATOR'},
-            id='union-enums',
+            {ZeroDenominator, NegativeNumerator},
+            id='failure-union',
         ),
     ],
 )
-def test_result_task_declares_value_and_error_ports(declaration: t.Any, labels: set[str]) -> None:
-    """A `Result` task stores its arms under `value` and `error`, registering each exit code."""
+def test_result_task_declares_only_success_output(declaration: t.Any, failures: set[type[Failure]]) -> None:
+    """A `Result` task declares a success port and records failures on the node."""
     spec = declaration.spec()
-    assert set(spec.outputs) == {'value', 'error'}
+    assert set(spec.outputs) == {'value'}
     assert not spec.outputs['value'].required
-    assert not spec.outputs['error'].required
-    assert labels <= set(spec.exit_codes)
+    assert set(declaration._task_spec.failure_types) == {get_object_loader().identify_object(kind) for kind in failures}
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -248,58 +165,72 @@ def test_ok_result_stores_value_arm(declaration: t.Any, inputs: dict[str, t.Any]
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 @pytest.mark.parametrize(
-    'declaration, inputs, status, member',
+    'declaration, inputs, status, failure_type',
     [
         pytest.param(
             results.divide,
             {'numerator': 1.0, 'denominator': 0.0},
-            410,
-            DivisionErrors.ZERO_DENOMINATOR,
-            id='declared-member',
+            200,
+            ZeroDenominator,
+            id='single-failure',
         ),
         pytest.param(
             results.divide_signed,
             {'numerator': -1.0, 'denominator': 2.0},
-            411,
-            InputErrors.NEGATIVE_NUMERATOR,
-            id='union-member',
+            200,
+            NegativeNumerator,
+            id='failure-union',
         ),
     ],
 )
-def test_err_result_stores_error_arm(
-    declaration: t.Any, inputs: dict[str, t.Any], status: int, member: ExitCodeEnum
+def test_err_result_records_failure(
+    declaration: t.Any, inputs: dict[str, t.Any], status: int, failure_type: type[Failure]
 ) -> None:
-    """A declared failure exits with its status and stores the error member."""
+    """A declared failure records its type and outcome metadata on the process node."""
     outputs, node = run_get_node(declaration, **inputs)
     assert node.exit_status == status
-    assert node.exit_message == member.value.message
-    assert outputs['error'].get_member() is member
-    assert set(node.outputs) == {'error'}
+    failure = load_node(node.pk).failure
+    assert type(failure) is failure_type
+    assert failure.message == node.exit_message
+    assert failure.invalidates_cache is (failure_type is ZeroDenominator)
+    assert node.exit_invalidates_cache is failure.invalidates_cache
+    assert not outputs
+    assert not set(node.outputs)
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-def test_error_member_feeds_recovery_input() -> None:
-    """The stored error member arrives at the recovery task unwrapped."""
-    outputs, node = run_get_node(results.recover_zero, error=DivisionErrors.ZERO_DENOMINATOR)
-    assert node.is_finished_ok
-    assert t.cast(t.Any, outputs).value == 0.0
+@pytest.mark.parametrize(
+    ('denominator', 'invalidates_cache'),
+    [pytest.param(0.0, True, id='invalidates-cache'), pytest.param(2.0, False, id='allows-cache')],
+)
+def test_declared_failure_cache_policy(denominator: float, invalidates_cache: bool) -> None:
+    """A function task's recorded failure policy controls cache reuse."""
+    inputs = {'numerator': -1.0, 'denominator': denominator}
+    with enable_caching():
+        _, source = run_get_node(results.divide_signed, **inputs)
+        _, repeated = run_get_node(results.divide_signed, **inputs)
+
+    assert source.is_failed
+    assert repeated.is_failed
+    assert source.exit_invalidates_cache is invalidates_cache
+    assert repeated.base.caching.get_cache_source() == (None if invalidates_cache else source.uuid)
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-def test_error_member_carries_member_label() -> None:
-    """The stored error member is labeled with its dotted enum name."""
+def test_process_metadata_carries_failure_type_identifier() -> None:
+    """The stored failure retains its importable type."""
     outputs, node = run_get_node(results.divide, numerator=1.0, denominator=0.0)
-    assert node.exit_status == 410
-    assert outputs['error'].label == 'DivisionErrors.ZERO_DENOMINATOR'
+    assert node.exit_status == 200
+    assert not outputs
+    assert node.failure_type == get_object_loader().identify_object(ZeroDenominator)
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 @pytest.mark.parametrize(
     'declaration, inputs, match',
     [
-        pytest.param(results.undeclared_error, {'value': 1}, 'undeclared exit code', id='undeclared-enum'),
+        pytest.param(results.undeclared_error, {'value': 1}, 'undeclared failure', id='undeclared-failure'),
         pytest.param(results.missing_result_wrapper, {'value': 1}, 'must return `Ok`', id='bare-return'),
-        pytest.param(results.stray_ok, {'value': 1}, 'must be declared', id='stray-ok'),
         pytest.param(results.extra_field, {'value': 1.0}, 'undeclared outputs', id='extra-field'),
     ],
 )
@@ -310,40 +241,71 @@ def test_result_task_misuse_fails_task(declaration: t.Any, inputs: dict[str, t.A
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-def test_legacy_exit_code_preserved() -> None:
-    """A task without `Result` keeps exiting with a returned `ExitCode`."""
-    _, node = run_get_node(results.legacy_exit, value=1)
+def test_ordinary_task_rejects_unsupported_return_type() -> None:
+    """Without a Result annotation, the returned value follows ordinary output conversion."""
+    with pytest.raises(TypeError, match=r'Cannot convert value of type .*\.Ok'):
+        run_get_node(results.stray_ok, value=1)
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_exit_code_as_task_output() -> None:
+    """The returned status and message are recorded on the task and published as outputs."""
+    outputs, node = run_get_node(results.report_exit_code, value=500)
+    assert node.is_failed
     assert node.exit_status == 500
+    assert node.exit_code == ExitCode(500, 'Reported status', invalidates_cache=True)
+    assert {key: item.value for key, item in outputs.items()} == {
+        'status': 500,
+        'message': 'Reported status',
+        'invalidates_cache': True,
+    }
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_exit_code_as_success_payload() -> None:
+    """`Ok` can carry an exit code, including one with no message."""
+    outputs, node = run_get_node(results.report_exit_code_result, value=500)
+    assert node.is_finished_ok
+    assert {key: item.value for key, item in outputs['value'].items()} == {'status': 500, 'invalidates_cache': False}
+    assert set(outputs) == {'value'}
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_graph_reads_exit_code_output() -> None:
+    """Even with catch=False, downstream steps can use the failed child's returned code."""
+    outputs, node = run_get_node(results.reported_status, value=500)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 501
+    assert sorted(child.exit_status for child in node.called) == [0, 500]
 
 
 @pytest.mark.parametrize(
-    'declaration, handle, labels',
+    'declaration, handle, failures',
     [
         pytest.param(
             results.ratio_signed,
             results.divide_signed,
-            {'DivisionErrors_ZERO_DENOMINATOR', 'InputErrors_NEGATIVE_NUMERATOR'},
+            {ZeroDenominator, NegativeNumerator},
             id='ratio',
         ),
         pytest.param(
             results.ratio_fallback,
             results.divide_signed,
-            {'DivisionErrors_ZERO_DENOMINATOR', 'InputErrors_NEGATIVE_NUMERATOR'},
+            {ZeroDenominator, NegativeNumerator},
             id='signed-ratio',
         ),
     ],
 )
-def test_contract_in_ir(declaration: t.Any, handle: t.Any, labels: set[str]) -> None:
-    """The declared exit codes and the presence test survive an IR round trip."""
+def test_contract_in_ir(declaration: t.Any, handle: t.Any, failures: set[type[Failure]]) -> None:
+    """The failure types and the presence test survive an IR round trip."""
     spec = declaration.build()
     placed = next(entry for entry in spec.steps if isinstance(entry, ProcessTask))
     assert isinstance(placed, ProcessTask)
     assert isinstance(placed.spec, TaskIR)
-    assert set(placed.spec.exit_codes) == labels
-    assert placed.spec.exit_codes == {label: handle.spec().exit_codes[label] for label in labels}
+    assert placed.spec.failure_types == {get_object_loader().identify_object(kind): None for kind in failures}
     branch = next(entry for entry in spec.steps if isinstance(entry, BranchControl))
     assert isinstance(branch, BranchControl)
-    assert branch.condition_test in ('is_none', 'is_not_none')
+    assert branch.condition_test in ('is_none', 'is_not_none', 'is_instance')
     assert branch.condition_member is None
     assert GraphIR.from_dict(json.loads(json.dumps(spec.to_dict()))).to_dict() == spec.to_dict()
 
@@ -351,12 +313,12 @@ def test_contract_in_ir(declaration: t.Any, handle: t.Any, labels: set[str]) -> 
 @pytest.mark.parametrize(
     'declaration, test',
     [
-        pytest.param(results.matched_signed, 'is_member', id='matched'),
-        pytest.param(results.matched_negated, 'is_not_member', id='negated'),
+        pytest.param(results.matched_signed, 'is_instance', id='matched'),
+        pytest.param(results.matched_negated, 'is_not_instance', id='negated'),
     ],
 )
 def test_matched_condition_in_ir(declaration: t.Any, test: str) -> None:
-    """A member test stores its enum identifier and member name through a round trip."""
+    """A failure test stores an importable type identifier through a round trip."""
     spec = declaration.build()
 
     def branches(template: t.Any) -> t.Iterator[BranchControl]:
@@ -366,12 +328,10 @@ def test_matched_condition_in_ir(declaration: t.Any, test: str) -> None:
                 yield from branches(entry.body)
                 yield from branches(entry.otherwise)
 
-    branch = next(entry for entry in branches(spec) if entry.condition_test in ('is_member', 'is_not_member'))
+    branch = next(entry for entry in branches(spec) if entry.condition_test in ('is_instance', 'is_not_instance'))
     assert branch.condition_test == test
-    assert branch.condition_member is not None
-    identifier, name = branch.condition_member
-    assert name == 'ZERO_DENOMINATOR'
-    assert get_object_loader().load_object(identifier) is DivisionErrors
+    assert branch.condition_type is not None
+    assert get_object_loader().load_object(branch.condition_type) is ZeroDenominator
     assert GraphIR.from_dict(json.loads(json.dumps(spec.to_dict()))).to_dict() == spec.to_dict()
 
 
@@ -379,12 +339,11 @@ def test_matched_condition_in_ir(declaration: t.Any, test: str) -> None:
     'declaration, match',
     [
         pytest.param(results.matched_equality, 'an expression operand may be absent', id='equality-test'),
-        pytest.param(results.matched_unknown_member, 'not a known enum member', id='unknown-member'),
-        pytest.param(results.matched_member_typo, 'not a member of its enum', id='member-typo'),
+        pytest.param(results.matched_unknown_failure_type, 'Failure type', id='unknown-failure-type'),
     ],
 )
 def test_matched_condition_rejected(declaration: t.Any, match: str) -> None:
-    """Only `is` tests against declared enum members lower to member branches."""
+    """Invalid graph conditions fail before execution."""
     with pytest.raises(GraphLanguageError, match=match):
         declaration.build()
 
@@ -392,7 +351,7 @@ def test_matched_condition_rejected(declaration: t.Any, match: str) -> None:
 @pytest.mark.parametrize(
     ('declaration', 'match'),
     [
-        pytest.param(results.catch_without_declared_failures, 'task with declared failures', id='infallible'),
+        pytest.param(results.catch_without_declared_failures, 'task or graph with declared failures', id='infallible'),
         pytest.param(results.catch_with_extra_arguments, 'at most two positional arguments', id='extra-positional'),
         pytest.param(results.catch_with_conversion, 'requires a literal boolean', id='conversion'),
         pytest.param(results.catch_with_integer, 'requires a literal boolean', id='integer'),
@@ -405,12 +364,36 @@ def test_invalid_catch_modifier(declaration: GraphHandle, match: str) -> None:
         declaration.build()
 
 
+@pytest.mark.parametrize(
+    'declaration, error',
+    [
+        (results.return_failure_as_data, 'cannot return a caught failure'),
+        (results.pass_failure_as_data, 'not as a process input'),
+    ],
+)
+def test_outcome_metadata_is_not_port_data(declaration: GraphHandle, error: str) -> None:
+    with pytest.raises(GraphTypeCheckError, match=error):
+        declaration.build()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'declaration, expected', [(results.recover_subgraph, 2.0), (results.recover_by_failure_presence, 4.0)]
+)
+@pytest.mark.parametrize('denominator', [0.0, 1.0])
+def test_recover_from_process_metadata(declaration: GraphHandle, expected: float, denominator: float) -> None:
+    outputs, node = run_get_node(declaration, numerator=4.0, denominator=denominator)
+    assert node.is_finished_ok
+    assert outputs['result'].value == (expected if denominator else 0.0)
+
+
 def test_catch_can_be_combined_with_alias() -> None:
     spec = results.ratio_fallback.build()
     call = spec.step('signed_ratio')
     assert isinstance(call, ProcessTask)
     assert call.catch
-    assert [name for name, _ in call.output_declaration.fields] == ['value', 'error']
+    assert [name for name, _ in call.output_declaration.fields] == ['value']
+    assert [name for name, _ in call.result_declaration.fields] == ['value', 'failure']
     assert GraphIR.from_dict(spec.to_dict()) == spec
 
 
@@ -431,28 +414,20 @@ def test_uncaught_result_exposes_only_success(declaration: GraphHandle) -> None:
     assert failure.is_failed
     assert outputs == {}
     (child,) = failure.called
-    assert child.exit_status == DivisionErrors.ZERO_DENOMINATOR.value.status
-
-
-def test_legacy_task_ir_without_exit_codes() -> None:
-    """Task declarations stored before exit codes default to no declared failures."""
-    divide = results.ratio_signed.build().step('divide_signed')
-    assert isinstance(divide, ProcessTask)
-    data = divide.spec.to_dict()
-    data.pop('exit_codes')
-    assert TaskIR.from_dict(data).exit_codes == {}
+    assert child.exit_status == 200
+    assert isinstance(child.failure, ZeroDenominator)
+    assert failure.failure == child.failure
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 @pytest.mark.parametrize(
-    'declaration, inputs, expected, task_status, task_arm, branch_child',
+    'declaration, inputs, expected, task_status, branch_child',
     [
         pytest.param(
             results.quotient_ratio,
             {'numerator': 1.0, 'denominator': 0.0},
             0.0,
-            410,
-            'error',
+            200,
             'recover_zero',
             id='quotient-zero-denominator',
         ),
@@ -461,7 +436,6 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             {'numerator': 1.0, 'denominator': 2.0},
             0.5,
             0,
-            'value',
             'read_quotient',
             id='quotient-ok',
         ),
@@ -469,8 +443,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             results.ratio_signed,
             {'numerator': 1.0, 'denominator': 0.0},
             0.0,
-            410,
-            'error',
+            200,
             'recover_zero',
             id='ratio-zero-denominator',
         ),
@@ -478,20 +451,16 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             results.ratio_signed,
             {'numerator': -1.0, 'denominator': 2.0},
             1.0,
-            411,
-            'error',
+            200,
             'recover_negative',
             id='ratio-negative-numerator',
         ),
-        pytest.param(
-            results.ratio_signed, {'numerator': 1.0, 'denominator': 2.0}, 0.5, 0, 'value', None, id='ratio-ok'
-        ),
+        pytest.param(results.ratio_signed, {'numerator': 1.0, 'denominator': 2.0}, 0.5, 0, None, id='ratio-ok'),
         pytest.param(
             results.ratio_fallback,
             {'numerator': 1.0, 'denominator': 0.0},
             0.0,
-            410,
-            'error',
+            200,
             'union_fallback',
             id='signed-zero-denominator',
         ),
@@ -499,8 +468,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             results.ratio_fallback,
             {'numerator': -1.0, 'denominator': 2.0},
             0.0,
-            411,
-            'error',
+            200,
             'union_fallback',
             id='signed-negative-numerator',
         ),
@@ -509,7 +477,6 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             {'numerator': 1.0, 'denominator': 2.0},
             0.5,
             0,
-            'value',
             None,
             id='signed-ok',
         ),
@@ -517,8 +484,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             results.matched_signed,
             {'numerator': 1.0, 'denominator': 0.0},
             0.0,
-            410,
-            'error',
+            200,
             'recover_zero',
             id='matched-zero-denominator',
         ),
@@ -526,8 +492,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             results.matched_signed,
             {'numerator': -1.0, 'denominator': 2.0},
             0.0,
-            411,
-            'error',
+            200,
             'union_fallback',
             id='matched-negative-numerator',
         ),
@@ -536,7 +501,6 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             {'numerator': 1.0, 'denominator': 2.0},
             0.5,
             0,
-            'value',
             None,
             id='matched-ok',
         ),
@@ -544,8 +508,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             results.matched_negated,
             {'numerator': 1.0, 'denominator': 0.0},
             0.0,
-            410,
-            'error',
+            200,
             'recover_zero',
             id='negated-zero-denominator',
         ),
@@ -553,8 +516,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             results.matched_negated,
             {'numerator': -1.0, 'denominator': 2.0},
             0.0,
-            411,
-            'error',
+            200,
             'union_fallback',
             id='negated-negative-numerator',
         ),
@@ -563,25 +525,22 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             {'numerator': 1.0, 'denominator': 2.0},
             0.5,
             0,
-            'value',
             None,
             id='negated-ok',
         ),
         pytest.param(
-            results.matched_distinct_enum,
+            results.matched_distinct_type,
             {'numerator': 1.0, 'denominator': 0.0},
             0.0,
-            410,
-            'error',
+            200,
             'recover_zero',
             id='distinct-zero-denominator',
         ),
         pytest.param(
-            results.matched_distinct_enum,
+            results.matched_distinct_type,
             {'numerator': 1.0, 'denominator': 2.0},
             0.5,
             0,
-            'value',
             None,
             id='distinct-ok',
         ),
@@ -592,10 +551,9 @@ def test_declared_failure_branches(
     inputs: dict[str, t.Any],
     expected: float,
     task_status: int,
-    task_arm: str,
     branch_child: str | None,
 ) -> None:
-    """A declared failure branches to recovery with exit zero; a success reads the value arm."""
+    """Check both the recovery branch and the successful result."""
     outputs, node = run_get_node(declaration, **inputs)
     assert node.is_finished_ok
     assert outputs['result'].value == expected
@@ -603,7 +561,8 @@ def test_declared_failure_branches(
     assert len(calls) == 1
     (fallible,) = calls.values()
     assert fallible.exit_status == task_status
-    assert set(fallible.outputs) == {task_arm}
+    assert set(fallible.outputs) == ({'value'} if task_status == 0 else set())
+    assert (fallible.failure is not None) == (task_status != 0)
     branches = node.base.links.get_outgoing(node_class=WorkflowNode, link_type=LinkType.CALL).nested()
     assert len(branches) == 1
     (branch,) = branches.values()
@@ -622,11 +581,12 @@ def test_ok_none_stores_no_arm() -> None:
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_formatted_error_keeps_message_on_child() -> None:
-    """A formatted `ExitCode` keeps its message on the child; the member stays canonical."""
+    """A failure keeps the same message on the child and in the graph output."""
     outputs, node = run_get_node(results.divide_reported, numerator=-2.0, denominator=4.0)
-    assert node.exit_status == 411
+    assert node.exit_status == 200
     assert node.exit_message == 'Negative numerator: -2.0'
-    assert outputs['error'].get_member() is InputErrors.NEGATIVE_NUMERATOR
+    assert not outputs
+    assert node.failure == NegativeNumerator('Negative numerator: -2.0')
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -675,25 +635,12 @@ def test_graph_returns_only_present_arm(
         assert 'result' not in outputs
 
 
-@pytest.mark.parametrize(
-    ('declaration', 'match'),
-    [
-        pytest.param(results.engine_clash_status, 'conflicts with an engine exit code', id='reserved-status'),
-        pytest.param(results.engine_clash_label, 'conflicts with an engine exit code', id='reserved-label'),
-    ],
-)
-def test_engine_exit_code_conflicts(declaration: t.Any, match: str) -> None:
-    """Error codes clashing with engine codes fail at decoration."""
-    with pytest.raises(GraphTypeCheckError, match=match):
-        task(declaration)
-
-
 @pytest.mark.usefixtures('aiida_profile_clean')
 @pytest.mark.parametrize(
     ('inputs', 'expected', 'task_status', 'handler'),
     [
         pytest.param({'numerator': 1.0, 'denominator': 2.0}, 0.5, 0, 'read_quotient', id='selected-ok'),
-        pytest.param({'numerator': 1.0, 'denominator': 0.0}, 0.0, 410, 'recover_zero', id='selected-zero-denominator'),
+        pytest.param({'numerator': 1.0, 'denominator': 0.0}, 0.0, 200, 'recover_zero', id='selected-zero-denominator'),
     ],
 )
 def test_single_name_binding_selects_arms(
@@ -741,7 +688,7 @@ def test_result_task_handle_call_raises() -> None:
 @pytest.mark.parametrize(
     'fail, expected',
     [
-        pytest.param(True, 'recovered from 410', id='mapped-failure'),
+        pytest.param(True, 'recovered from Unstable chain.', id='mapped-failure'),
         pytest.param(False, 'result:1.0', id='success'),
     ],
 )

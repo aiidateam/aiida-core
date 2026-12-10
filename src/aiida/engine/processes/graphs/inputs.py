@@ -166,6 +166,7 @@ class TaskProcessSpec(GraphProcessSpec):
 
     def __init__(self) -> None:
         super().__init__()
+        self.returns_exit_code = False
         self._input_contracts: dict[str, PortDeclaration] = {}
         self._output_contracts: dict[str, PortDeclaration] = {}
 

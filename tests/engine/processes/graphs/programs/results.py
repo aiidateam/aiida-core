@@ -13,61 +13,55 @@ import typing as t
 import pydantic
 
 from aiida.engine import PortModel
-from aiida.engine.processes.exit_code import ExitCode, ExitCodeEnum
+from aiida.engine.processes.exit_code import ExitCode
 from aiida.engine.processes.graphs.lowering import graph, task
-from aiida.engine.processes.graphs.results import Err, Ok, Result
+from aiida.engine.processes.graphs.results import Err, Failure, Ok, Result
 from tests.engine.processes.graphs.programs.structured_outputs import Quotient, read_quotient
 
 
-class DivisionErrors(ExitCodeEnum):
-    """Declared failures of the `divide` task."""
-
-    ZERO_DENOMINATOR = ExitCode(410, 'The denominator is zero.', invalidates_cache=True)
+class ZeroDenominator(Failure): ...
 
 
-class InputErrors(ExitCodeEnum):
-    """A second error enum for union contracts."""
-
-    NEGATIVE_NUMERATOR = ExitCode(411, 'Negative numerator: {value}')
+class NegativeNumerator(Failure): ...
 
 
 @task
-def divide(numerator: float, denominator: float) -> Result[float, DivisionErrors]:
+def divide(numerator: float, denominator: float) -> Result[float, ZeroDenominator]:
     """Divide, declaring the zero-denominator failure instead of raising it."""
     if denominator == 0:
-        return Err(DivisionErrors.ZERO_DENOMINATOR)
+        return Err(ZeroDenominator('The denominator is zero.', invalidates_cache=True))
     return Ok(numerator / denominator)
 
 
 @task
-def recover_zero(error: DivisionErrors) -> float:
+def recover_zero() -> float:
     """Recover from a zero denominator with a neutral fallback."""
     return 0.0
 
 
 @task
-def recover_negative(numerator: float, error: InputErrors) -> float:
+def recover_negative(numerator: float) -> float:
     """Recover from a negative numerator with its absolute value."""
     return abs(numerator)
 
 
 @task
-def divide_signed(numerator: float, denominator: float) -> Result[float, DivisionErrors | InputErrors]:
-    """Divide, declaring failures from two error enums."""
+def divide_signed(numerator: float, denominator: float) -> Result[float, ZeroDenominator | NegativeNumerator]:
+    """Divide, declaring failures from two failure types."""
     if denominator == 0:
-        return Err(DivisionErrors.ZERO_DENOMINATOR)
+        return Err(ZeroDenominator('The denominator is zero.', invalidates_cache=True))
     if numerator < 0:
-        return Err(InputErrors.NEGATIVE_NUMERATOR)
+        return Err(NegativeNumerator('Negative numerator.'))
     return Ok(numerator / denominator)
 
 
 @task
-def union_fallback(error: DivisionErrors | InputErrors) -> float:
-    """Recover from a failure declared by either error enum."""
+def union_fallback() -> float:
+    """Recover from a failure declared by either failure type."""
     return 0.0
 
 
-# rejected at runtime: task exit codes must be declared in a Result return annotation.
+# rejected at runtime: Ok cannot be stored as an ordinary task output.
 @task
 def stray_ok(value: int) -> int:
     """Return `Ok` without a `Result` annotation."""
@@ -75,21 +69,40 @@ def stray_ok(value: int) -> int:
 
 
 @task
-def legacy_exit(value: int) -> ExitCode:
-    """Return a bare `ExitCode`, preserved from before `Result` existed."""
-    return ExitCode(500, 'Legacy failure.')
+def report_exit_code(value: int) -> ExitCode:
+    """Publish a status for the graph to use even when the task fails."""
+    return ExitCode(value, 'Reported status', invalidates_cache=True)
 
 
-# rejected at runtime: task errors must come from the declared exit-code enum.
 @task
-def undeclared_error(value: int) -> Result[int, DivisionErrors]:
-    """Return an exit code outside the declared enum."""
-    return Err(ExitCode(999, 'Not declared'))  # type: ignore[arg-type] - misuse: code outside the enum
+def report_exit_code_result(value: int) -> Result[ExitCode, ZeroDenominator]:
+    """Return an exit code as a successful Result payload."""
+    return Ok(ExitCode(value))
+
+
+@task
+def increment_status(status: int | None) -> int:
+    """Consume the status produced by an earlier task."""
+    assert status is not None
+    return status + 1
+
+
+@graph
+def reported_status(value: int) -> int:
+    code = report_exit_code.bind(catch=False)(value=value)
+    return increment_status(status=code.status)
+
+
+# rejected at runtime: the failure type must be declared in the Result annotation.
+@task
+def undeclared_error(value: int) -> Result[int, ZeroDenominator]:
+    """Return an undeclared failure type."""
+    return Err(NegativeNumerator('Not declared'))  # type: ignore[arg-type] - misuse: undeclared type
 
 
 # rejected at runtime: Result tasks return Ok outputs or Err errors.
 @task
-def missing_result_wrapper(value: int) -> Result[int, DivisionErrors]:
+def missing_result_wrapper(value: int) -> Result[int, ZeroDenominator]:
     """Return bare outputs where a `Result` wrapper is required."""
     return value  # type: ignore[return-value] - misuse: bare Result return
 
@@ -97,23 +110,26 @@ def missing_result_wrapper(value: int) -> Result[int, DivisionErrors]:
 @graph
 def ratio_signed(numerator: float, denominator: float) -> float:
     """Divide, routing each declared failure to its own handler."""
-    value, error = divide_signed.bind(catch=True)(numerator=numerator, denominator=denominator)
-    if error is None:
-        selected = value
-    elif error is DivisionErrors.ZERO_DENOMINATOR:
-        selected = recover_zero(error=error)
+    value, failure = divide_signed.bind(catch=True)(numerator=numerator, denominator=denominator)
+    if isinstance(failure, ZeroDenominator):
+        if value is None:
+            selected = recover_zero()
+        else:
+            selected = value
+    elif value is None:
+        selected = recover_negative(numerator=numerator)
     else:
-        selected = recover_negative(numerator=numerator, error=error)
+        selected = value
     return selected
 
 
 @graph
 def ratio_fallback(numerator: float, denominator: float) -> float:
-    """Divide, recovering failures from either error enum."""
+    """Divide, recovering failures from either failure type."""
     configured = partial(divide_signed, denominator=denominator).bind('signed_ratio', True)  # noqa: F821
-    value, error = configured(numerator=numerator)
-    if error is not None:
-        selected = union_fallback(error=error)
+    value, failure = configured(numerator=numerator)
+    if isinstance(failure, Failure):
+        selected = union_fallback()
     else:
         selected = value
     return selected
@@ -132,8 +148,44 @@ def uncaught_ratio(numerator: float, denominator: float) -> float:
 
 
 @graph
+def recover_subgraph(numerator: float, denominator: float) -> float:
+    """Catch the failure propagated to a called graph's process node."""
+    value, failure = bare_ratio.bind(catch=True)(numerator=numerator, denominator=denominator)
+    if isinstance(failure, ZeroDenominator):
+        selected = recover_zero()
+    else:
+        selected = value
+    return selected
+
+
+@graph
+def recover_by_failure_presence(numerator: float, denominator: float) -> float:
+    """Check whether the call produced a failure."""
+    value, failure = divide.bind(catch=True)(numerator=numerator, denominator=denominator)
+    if failure is None:
+        selected = value
+    else:
+        selected = recover_zero()
+    return selected
+
+
+@graph
+def return_failure_as_data(value: float) -> Failure | None:
+    """Reject using process outcome metadata as a provenance output."""
+    attempt = divide.bind(catch=True)(numerator=value, denominator=0)
+    return attempt.failure
+
+
+@graph
+def pass_failure_as_data(value: float) -> int:
+    """Reject wiring process outcome metadata to a process input."""
+    attempt = divide.bind(catch=True)(numerator=value, denominator=0)
+    return increment_status(status=attempt.failure)
+
+
+@graph
 def catch_without_declared_failures(value: int) -> ExitCode:
-    return legacy_exit.bind(catch=True)(value=value)
+    return report_exit_code.bind(catch=True)(value=value)
 
 
 @graph
@@ -169,96 +221,90 @@ def caller_reassignment(value: float) -> float | None:
 
 @graph
 def matched_signed(numerator: float, denominator: float) -> float:
-    """Branch on one declared member; a union handler takes the rest."""
-    value, error = divide_signed.bind(catch=True)(numerator=numerator, denominator=denominator)
-    if error is None:
-        selected = value
-    elif error is DivisionErrors.ZERO_DENOMINATOR:
-        selected = recover_zero(error=error)
+    """Recover from a zero denominator and use a fallback for other failures."""
+    value, failure = divide_signed.bind(catch=True)(numerator=numerator, denominator=denominator)
+    if isinstance(failure, ZeroDenominator):
+        if value is None:
+            selected = recover_zero()
+        else:
+            selected = value
+    elif value is None:
+        selected = union_fallback()
     else:
-        selected = union_fallback(error=error)
+        selected = value
     return selected
 
 
 @graph
 def matched_negated(numerator: float, denominator: float) -> float:
-    """Branch away from one declared member; a union handler takes the rest."""
-    value, error = divide_signed.bind(catch=True)(numerator=numerator, denominator=denominator)
-    if error is None:
-        selected = value
-    elif error is not DivisionErrors.ZERO_DENOMINATOR:
-        selected = union_fallback(error=error)
+    """Use a negated type check to select recovery."""
+    value, failure = divide_signed.bind(catch=True)(numerator=numerator, denominator=denominator)
+    if not isinstance(failure, ZeroDenominator):
+        if value is None:
+            selected = union_fallback()
+        else:
+            selected = value
+    elif value is None:
+        selected = recover_zero()
     else:
-        selected = recover_zero(error=error)
+        selected = value
     return selected
 
 
-class AliasErrors(ExitCodeEnum):
-    """A distinct enum reusing the zero-denominator status."""
-
-    ALSO_ZERO = ExitCode(410, 'Same status, different enum.')
+class AlsoZero(Failure): ...
 
 
 @task
-def recover_alias(error: AliasErrors) -> float:
-    """Recover from the alias enum's same-status failure."""
+def recover_other_type() -> float:
+    """Return a distinct value if the other failure type matches."""
     return -1.0
 
 
 @graph
-def matched_distinct_enum(numerator: float, denominator: float) -> float:
-    """Branch against a same-valued member of another enum; the identity test selects the arm."""
-    value, error = divide.bind(catch=True)(numerator=numerator, denominator=denominator)
-    if error is None:
-        selected = value
-    elif error is AliasErrors.ALSO_ZERO:
-        selected = recover_alias(error=error)
+def matched_distinct_type(numerator: float, denominator: float) -> float:
+    """Check that a different failure class does not match."""
+    value, failure = divide.bind(catch=True)(numerator=numerator, denominator=denominator)
+    if isinstance(failure, AlsoZero):
+        if value is None:
+            selected = recover_other_type()
+        else:
+            selected = value
+    elif value is None:
+        selected = recover_zero()
     else:
-        selected = recover_zero(error=error)
+        selected = value
     return selected
 
 
-# rejected at lowering: conditions test enum members with is, not ==.
+# rejected at lowering: failure metadata is not a scalar operand.
 @graph
 def matched_equality(value: float) -> float:
-    """Compare an error arm for equality; only `is` tests members."""
-    outcome, error = divide.bind(catch=True)(numerator=value, denominator=0.0)
-    if error == 1:
-        selected = recover_zero(error=error)
+    """Compare failure metadata as a number."""
+    success, failure = divide.bind(catch=True)(numerator=value, denominator=0.0)
+    if failure == 1:
+        selected = recover_zero()
     else:
-        selected = outcome
+        selected = success
     return selected
 
 
-# rejected at lowering: conditions compare against declared enum members.
+# rejected at lowering: a failure type test needs a resolvable Failure subclass.
 @graph
-def matched_unknown_member(value: float) -> float:
-    """Test an unknown name; the compared member must exist."""
-    outcome, error = divide.bind(catch=True)(numerator=value, denominator=0.0)
-    if error is MISSING:  # noqa: F821 - the unknown member is rejected
-        selected = recover_zero(error=error)
+def matched_unknown_failure_type(value: float) -> float:
+    """Test against a failure type that does not exist."""
+    success, failure = divide.bind(catch=True)(numerator=value, denominator=0.0)
+    if isinstance(failure, UnknownFailure):  # noqa: F821
+        selected = recover_zero()
     else:
-        selected = outcome
-    return selected
-
-
-# rejected at lowering: compared members must exist on the enum.
-@graph
-def matched_member_typo(value: float) -> float:
-    """Test a misspelled member of a known enum; the member must exist."""
-    outcome, error = divide.bind(catch=True)(numerator=value, denominator=0.0)
-    if error is DivisionErrors.ZERO_DENOMINATORR:
-        selected = recover_zero(error=error)
-    else:
-        selected = outcome
+        selected = success
     return selected
 
 
 @task
-def divide_quotient(numerator: float, denominator: float) -> Result[Quotient, DivisionErrors]:
+def divide_quotient(numerator: float, denominator: float) -> Result[Quotient, ZeroDenominator]:
     """Divide, declaring a structured success instead of a leaf."""
     if denominator == 0:
-        return Err(DivisionErrors.ZERO_DENOMINATOR)
+        return Err(ZeroDenominator('The denominator is zero.', invalidates_cache=True))
     return Ok(Quotient(ratio=numerator / denominator))
 
 
@@ -266,10 +312,10 @@ def divide_quotient(numerator: float, denominator: float) -> Result[Quotient, Di
 def selected_ratio(numerator: float, denominator: float) -> float:
     """Bind the whole result, then select arms and fields from it."""
     outcome = divide_quotient.bind(catch=True)(numerator=numerator, denominator=denominator)
-    if outcome.error is None:
+    if outcome.failure is None:
         selected = read_quotient(value=outcome.value)
     else:
-        selected = recover_zero(error=outcome.error)
+        selected = recover_zero()
     return selected
 
 
@@ -286,13 +332,13 @@ class TupleQuotient(t.NamedTuple):
 
 
 @task
-def divide_model(numerator: float, denominator: float) -> Result[ModelQuotient, DivisionErrors]:
+def divide_model(numerator: float, denominator: float) -> Result[ModelQuotient, ZeroDenominator]:
     """Divide, declaring a pydantic success."""
     return Ok(ModelQuotient(ratio=numerator / denominator))
 
 
 @task
-def divide_tuple(numerator: float, denominator: float) -> Result[TupleQuotient, DivisionErrors]:
+def divide_tuple(numerator: float, denominator: float) -> Result[TupleQuotient, ZeroDenominator]:
     """Divide, declaring a named-tuple success."""
     return Ok(TupleQuotient(ratio=numerator / denominator))
 
@@ -301,22 +347,22 @@ def divide_tuple(numerator: float, denominator: float) -> Result[TupleQuotient, 
 def field_ratio(numerator: float, denominator: float) -> float:
     """Select a structured field without a call on one arm; recover on the other."""
     outcome = divide_quotient.bind(catch=True)(numerator=numerator, denominator=denominator)
-    if outcome.error is None:
+    if outcome.failure is None:
         selected = outcome.value.ratio
     else:
-        selected = recover_zero(error=outcome.error)
+        selected = recover_zero()
     return selected
 
 
 @task
-def noop() -> Result[None, DivisionErrors]:
+def noop() -> Result[None, ZeroDenominator]:
     """Validate without producing a value; the success arm stays empty."""
     return Ok(None)
 
 
 # rejected at runtime: structured successes reject undeclared fields.
 @task
-def extra_field(value: float) -> Result[Quotient, DivisionErrors]:
+def extra_field(value: float) -> Result[Quotient, ZeroDenominator]:
     """Return a structured success with an undeclared field."""
     return Ok({'ratio': value, 'typo': value})  # type: ignore[arg-type] - misuse: field outside Quotient
 
@@ -324,19 +370,19 @@ def extra_field(value: float) -> Result[Quotient, DivisionErrors]:
 @graph
 def quotient_ratio(numerator: float, denominator: float) -> float:
     """Divide, recovering with zero on any declared failure."""
-    value, error = divide_quotient.bind(catch=True)(numerator=numerator, denominator=denominator)
-    if error is not None:
-        selected = recover_zero(error=error)
+    value, failure = divide_quotient.bind(catch=True)(numerator=numerator, denominator=denominator)
+    if isinstance(failure, Failure):
+        selected = recover_zero()
     else:
         selected = read_quotient(value=value)
     return selected
 
 
 @task
-def divide_reported(numerator: float, denominator: float) -> Result[float, InputErrors]:
+def divide_reported(numerator: float, denominator: float) -> Result[float, NegativeNumerator]:
     """Divide, formatting the declared message with the offending input."""
     if numerator < 0:
-        return Err(InputErrors.NEGATIVE_NUMERATOR.value.format(value=str(numerator)))
+        return Err(NegativeNumerator(f'Negative numerator: {numerator}'))
     return Ok(numerator / denominator)
 
 
@@ -347,10 +393,10 @@ class MaybeQuotient(PortModel):
 
 
 @task
-def divide_maybe(numerator: float, denominator: float) -> Result[MaybeQuotient, DivisionErrors]:
+def divide_maybe(numerator: float, denominator: float) -> Result[MaybeQuotient, ZeroDenominator]:
     """Divide, leaving the ratio empty when there is nothing to report."""
     if denominator == 0:
-        return Err(DivisionErrors.ZERO_DENOMINATOR)
+        return Err(ZeroDenominator('The denominator is zero.', invalidates_cache=True))
     if numerator == 0:
         return Ok(MaybeQuotient(ratio=None))
     return Ok(MaybeQuotient(ratio=numerator / denominator))
@@ -359,14 +405,14 @@ def divide_maybe(numerator: float, denominator: float) -> Result[MaybeQuotient, 
 @graph
 def direct_arm(numerator: float, denominator: float) -> float:
     """Return the success arm itself; the graph output is absent on failure."""
-    value, _error = divide.bind(catch=True)(numerator=numerator, denominator=denominator)
+    value, _ = divide.bind(catch=True)(numerator=numerator, denominator=denominator)
     return value
 
 
 @graph
 def direct_field(numerator: float, denominator: float) -> float:
     """Return a field of the structured success; the graph output is absent on failure."""
-    value, _error = divide_quotient.bind(catch=True)(numerator=numerator, denominator=denominator)
+    value, _ = divide_quotient.bind(catch=True)(numerator=numerator, denominator=denominator)
     return value.ratio
 
 
@@ -377,41 +423,17 @@ def bare_result(value: int) -> Result:
 
 
 # rejected at decoration: task results do not nest.
-def nested_result(value: int) -> Result[Result[int, DivisionErrors], DivisionErrors]:
+def nested_result(value: int) -> Result[Result[int, ZeroDenominator], ZeroDenominator]:
     """Reject a nested `Result` success type at decoration."""
     return Ok(Ok(value))
 
 
-def structured_success(value: int) -> Result[Quotient, DivisionErrors]:
+def structured_success(value: int) -> Result[Quotient, ZeroDenominator]:
     """Accept a structured success type at decoration."""
     return Ok(Quotient(ratio=value))
 
 
 # rejected at decoration: name multiple task outputs instead of a tuple.
-def tuple_success(value: int) -> Result[tuple[int, int], DivisionErrors]:
+def tuple_success(value: int) -> Result[tuple[int, int], ZeroDenominator]:
     """Reject a tuple success type at decoration."""
     return Ok((value, value))
-
-
-class ClashStatus(ExitCodeEnum):
-    """An error enum reusing a reserved engine status."""
-
-    CUSTOM = ExitCode(1, 'reserved status')
-
-
-class ClashLabel(ExitCodeEnum):
-    """An error enum reusing a reserved engine label."""
-
-    ERROR_UNSPECIFIED = ExitCode(410, 'reserved label')
-
-
-# rejected at decoration: error codes must not clash with engine codes.
-def engine_clash_status() -> Result[int, ClashStatus]:
-    """Reject a declared status that collides with an engine exit status."""
-    raise AssertionError('building must not execute the body')
-
-
-# rejected at decoration: error codes must not clash with engine codes.
-def engine_clash_label() -> Result[int, ClashLabel]:
-    """Reject a declared label that collides with an engine exit code."""
-    raise AssertionError('building must not execute the body')

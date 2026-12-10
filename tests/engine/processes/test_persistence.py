@@ -154,21 +154,30 @@ def test_process_function_records_the_wrapped_function():
     }
 
 
-@pytest.mark.parametrize('nested', [False, True])
-def test_local_or_nested_class_records_loadable_bytes(nested: bool):
-    """A class no loader identifies still round-trips through bytes under its qualname."""
+def test_local_class_records_loadable_bytes():
+    """A function-local class no loader identifies still round-trips through bytes under its qualname."""
 
     class Local(CheckpointSerializable):
         """A class without a module-level loader identifier."""
 
-    cls: type[CheckpointSerializable] = NestedHolder.Nested if nested else Local
     with pytest.raises(ImportError):
-        loaders.get_object_loader().identify_object(obj=cls)
-    saved = cls().save()
+        loaders.get_object_loader().identify_object(obj=Local)
+    saved = Local().save()
     metadata: dict[str, t.Any] = saved[META]
     assert set(metadata) == {META__CLASS_NAME, META__CLASS_BYTES}
-    assert metadata[META__CLASS_NAME] == f'{__name__}:{cls.__qualname__}'
-    assert callables.loads(payload=metadata[META__CLASS_BYTES]) is cls
+    assert metadata[META__CLASS_NAME] == f'{__name__}:{Local.__qualname__}'
+    assert callables.loads(payload=metadata[META__CLASS_BYTES]) is Local
+
+
+def test_nested_class_records_loadable_name():
+    """A module-reachable nested class is identified by its qualified name, without bytes."""
+    cls = NestedHolder.Nested
+    identifier = loaders.get_object_loader().identify_object(obj=cls)
+    assert identifier == f'{__name__}:{cls.__qualname__}'
+    saved = cls().save()
+    metadata: dict[str, t.Any] = saved[META]
+    assert set(metadata) == {META__CLASS_NAME}
+    assert metadata[META__CLASS_NAME] == identifier
 
 
 @pytest.mark.parametrize('bound', [pytest.param(False, id='unbound'), pytest.param(True, id='bound-in-kernel')])

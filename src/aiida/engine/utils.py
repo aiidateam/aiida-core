@@ -282,7 +282,14 @@ async def exponential_backoff_retry(
                 logger.warning('maximum attempts %d of calling %s, exceeded', max_attempts, coro_name)
                 raise
             else:
-                logger.exception('iteration %d of %s excepted, retrying after %d seconds', count, coro_name, interval)
+                logger.warning(
+                    'iteration %d of %s excepted (%s: %s), retrying after %d seconds',
+                    count,
+                    coro_name,
+                    type(exception).__name__,
+                    exception,
+                    interval,
+                )
                 await asyncio.sleep(interval)
                 interval *= 2
 

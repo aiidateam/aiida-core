@@ -130,6 +130,8 @@ Without `flock` support, only `verdi storage maintain --full` deletes checkpoint
 
 A failed first checkpoint of a new process now raises to the caller of `run()` or `submit()` and seals the node as excepted, instead of leaving it unsealed in `CREATED`.
 
+Intermediate exceptions in `exponential_backoff_retry` are now logged as warnings with their type and message, without a traceback. The final failed attempt still includes a traceback.
+
 ### Deprecations
 
 ## v2.9.1 - 2026-08-27

@@ -31,6 +31,9 @@ Supported syntax
    * - Identity tests
      - ``is`` and ``is not`` as boolean expressions, comparing with ``None`` or testing a present enum value against a declared member.
        An ``EnumData`` node is compared by its enum and member, not by node identity.
+   * - Failure type tests
+     - ``isinstance(failure, ZeroDenominator)`` and its negation in a graph condition.
+       The second argument names a ``Failure`` subclass such as ``ZeroDenominator`` in :ref:`topics:workflows:graphs:declared_failures`.
    * - Membership
      - ``in`` and ``not in`` for compatible scalar values in typed lists, string keys in typed mappings, substrings in strings, and integers in ranges.
        A boolean does not compare equal to an integer in a membership test.
@@ -46,6 +49,12 @@ Supported syntax
    * - Collection displays
      - Non-empty list and string-keyed dict displays, such as ``[x, x + 1]`` and ``{'count': x + 1}``.
        The element type is inferred from the values; nested collections must have matching element contracts.
+       Tuple displays such as ``(x, 'label')`` keep the type of each position.
+   * - Tuple unpacking
+     - Assign a fixed-length tuple to plain names, such as ``value, label = pair``.
+       The number of names must match the tuple length.
+       Use ``_`` to discard a position.
+       Nested unpacking and starred targets are not supported.
    * - Comprehensions
      - List and dict comprehensions with one synchronous iteration clause and optional boolean filters.
        Iterate over a typed list, the keys or ``items()`` of a typed mapping, or a ``range()``.
@@ -99,7 +108,7 @@ Builtin calls are resolved by identity: a user-defined function named ``len`` is
        ``startswith()`` and ``endswith()`` take the same bounds and accept a string or a typed string tuple, such as the result of ``partition()``.
    * - String splitting and joining
      - ``split()``, ``rsplit()``, and ``splitlines()`` produce a typed ``list[str]``.
-       ``partition()`` and ``rpartition()`` produce string tuples that can be passed to another supported member, but cannot be indexed or unpacked in a graph body.
+       ``partition()`` and ``rpartition()`` produce three-element string tuples that can be unpacked or passed to another supported member.
        ``join()`` accepts a string, typed list or tuple of strings, or mapping with string keys.
    * - Other string methods
      - ``center()``, ``expandtabs()``, ``ljust()``, ``lstrip()``, ``removeprefix()``, ``removesuffix()``, ``replace()``, ``rjust()``, ``rstrip()``, ``strip()``, and ``zfill()``.
@@ -107,7 +116,7 @@ Builtin calls are resolved by identity: a user-defined function named ``len`` is
        ``format()``, ``format_map()``, ``maketrans()``, and ``translate()`` are not supported; use a restricted f-string or compute the result in a task.
    * - Integer methods
      - ``as_integer_ratio()``, ``bit_count()``, ``bit_length()``, ``conjugate()``, and ``is_integer()`` (Python 3.12 or later).
-       The tuple returned by ``as_integer_ratio()`` cannot be indexed or unpacked in a graph body.
+       ``as_integer_ratio()`` produces a two-element integer tuple that can be unpacked.
    * - Integer byte conversions
      - ``value.to_bytes(length=1, byteorder='big', signed=False)`` and ``int.from_bytes(data, byteorder='big', signed=False)``.
        The input to ``int.from_bytes()`` must be ``bytes``, a typed ``list[int]``, or a ``range()`` result.

@@ -26,6 +26,7 @@ from aiida.engine.processes.graphs.ir import (
     Source,
     _input_ports_at,
     _port_at,
+    control_bodies,
     input_declarations_at,
     output_binding_at,
 )
@@ -76,6 +77,12 @@ def validate_graph(graph: GraphIR) -> None:
             except GraphTypeCheckError as exception:
                 msg = f'step `{step.name}` declares ports the spec cannot represent.'
                 raise GraphTypeCheckError(msg) from exception
+        for body in control_bodies(step):
+            for source in body.enclosing_failure_steps:
+                producer = _step_at(graph, source, 'captured failure')
+                if not isinstance(producer, ProcessCall) or not producer.catch:
+                    msg = f'region `{step.name}` captures failure metadata from a step that does not catch failures.'
+                    raise GraphTypeCheckError(msg)
         if isinstance(step, BranchControl):
             _validate_predicate(graph, boundary, step)
         if isinstance(step, LoopControl):
@@ -124,6 +131,9 @@ def _validate_edge(graph: GraphIR, edge: Dependency) -> None:
     assert edge.source is not Source.GRAPH_INPUT
     source = _step_at(graph, edge.source, 'dependency')
     target = _step_at(graph, edge.target, 'dependency')
+    if isinstance(source, ProcessCall) and source.is_failure_path(edge.source_port):
+        msg = 'a caught failure is only available to graph conditions, not as a process input.'
+        raise GraphTypeCheckError(msg)
     if isinstance(source, ProcessCall) and isinstance(target, ProcessCall):
         origin = _port_at(source.output_ports(), edge.source_port)
         if origin is None:
@@ -316,6 +326,12 @@ def _check_value_types(
             msg = f'{context} has unexpected fields {sorted(children)}.'
             raise GraphTypeCheckError(msg)
         return
+    if target.items is not None:
+        if source.items is None or len(source.items) != len(target.items):
+            msg = f'{context} has incompatible tuple arity.'
+            raise GraphTypeCheckError(msg)
+        for index, (item, expected) in enumerate(zip(source.items, target.items, strict=True)):
+            _check_value_types(item, expected, f'{context} position {index}', allow_orm_conversion=False)
     if target.element is not None:
         if source.element is not None:
             _check_value_types(

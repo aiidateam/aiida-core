@@ -8,17 +8,13 @@
 ###########################################################################
 """Restart loops over declared failures, with attempts as explicit loop state."""
 
-import typing as t
-
 import pytest
 
 from aiida.common.links import LinkType
 from aiida.engine.launch import run_get_node
 from aiida.engine.processes.graphs.ir import LoopControl
-from aiida.engine.processes.graphs.results import RestartErrors
 from aiida.orm import GraphNode, StructureData
 from tests.engine.processes.graphs.programs import restart
-from tests.engine.processes.graphs.programs.restart import CalculationFailure, StepErrors
 
 pytestmark = pytest.mark.presto
 
@@ -41,7 +37,7 @@ def test_restartable_recovers_within_attempts(structure: StructureData) -> None:
         iterations[name].base.links.get_outgoing(link_type=LinkType.CALL).nested()['run_step'].exit_status
         for name in sorted(iterations)
     ]
-    assert attempted == [410, 0]
+    assert attempted == [200, 0]
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -74,53 +70,34 @@ def test_discarded_arm_stays_out_of_loop_state() -> None:
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_report_unhandled_recovers_value() -> None:
     """A recovered value exits cleanly under the shared vocabulary."""
-    outputs, node = run_get_node(restart.report_unhandled, value=1.5, error=None)
+    outputs, node = run_get_node(restart.report_unhandled, value=1.5)
     assert node.is_finished_ok
     assert outputs['value'].value == 1.5
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_report_unhandled_exits_shared_status() -> None:
-    """An unrecovered failure exits with the shared `UNHANDLED_FAILURE` status."""
-    outputs, node = run_get_node(restart.report_unhandled, value=None, error=StepErrors.UNSTABLE)
-    assert node.exit_status == 402
-    assert outputs['error'].get_member() is RestartErrors.UNHANDLED_FAILURE
+    """An unrecovered failure is recorded as `UnhandledFailure`."""
+    outputs, node = run_get_node(restart.report_unhandled, value=None)
+    assert node.exit_status == 200
+    assert not outputs
+    assert isinstance(node.failure, restart.UnhandledFailure)
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 @pytest.mark.parametrize(
-    'declaration, error, key, expected',
+    'attempt, expected',
     [
-        pytest.param(
-            restart.handle_walltime,
-            restart.MockScientificCodeErrors.OUT_OF_WALLTIME,
-            'restart_mode',
-            'restart',
-            id='claims-walltime',
-        ),
-        pytest.param(
-            restart.handle_diagonalization,
-            restart.MockScientificCodeErrors.COMPUTING_CHOLESKY,
-            'diagonalization',
-            'cg',
-            id='claims-diagonalization',
-        ),
-        pytest.param(
-            restart.handle_walltime,
-            restart.MockWorkflowErrors.KNOWN_UNRECOVERABLE_FAILURE,
-            'restart_mode',
-            None,
-            id='declines-unknown',
-        ),
+        pytest.param(0, {'restart_mode': 'restart'}, id='claims-walltime'),
+        pytest.param(1, {'diagonalization': 'cg', 'tried': ['cg']}, id='claims-diagonalization'),
+        pytest.param(2, {}, id='passes-through-on-success'),
     ],
 )
-def test_handlers_claim_or_decline(
-    declaration: t.Any, error: CalculationFailure, key: str, expected: str | None
-) -> None:
-    """A handler fixes its codes and passes anything else through unchanged."""
-    outputs, node = run_get_node(declaration, error=error, parameters={})
+def test_handlers_claim_or_decline(attempt: int, expected: dict) -> None:
+    """The graph selects the handler from the attempt's recorded outcome."""
+    outputs, node = run_get_node(restart.attempt_with_recovery, attempt=attempt, parameters={})
     assert node.is_finished_ok
-    assert outputs.get(key, None) == expected
+    assert outputs['parameters'].get_dict() == expected
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')

@@ -16,7 +16,7 @@ from aiida.common.exceptions import GraphValidationError
 from aiida.engine import Ok, PortModel, Result, graph, task
 from aiida.engine.launch import run_get_node
 from tests.engine.processes.graphs.programs import structured_outputs
-from tests.engine.processes.graphs.programs.results import DivisionErrors
+from tests.engine.processes.graphs.programs.results import ZeroDenominator
 from tests.engine.processes.graphs.programs.structured_outputs import DefaultedOutput
 
 
@@ -118,7 +118,7 @@ def nested_rows(value: list) -> Payload:
 
 
 @task
-def result_rows(value: list) -> Result[Rows, DivisionErrors]:
+def result_rows(value: list) -> Result[Rows, ZeroDenominator]:
     return Ok(Rows(rows=value))
 
 

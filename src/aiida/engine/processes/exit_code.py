@@ -10,31 +10,23 @@
 
 from __future__ import annotations
 
-import enum
 import typing as t
+
+from typing_extensions import Self
 
 from aiida.common.extendeddicts import AttributeDict
 
-__all__ = ('ExitCode', 'ExitCodeEnum', 'ExitCodesNamespace')
+__all__ = ('ExitCode', 'ExitCodesNamespace')
 
 
 class ExitCode(t.NamedTuple):
-    """A simple data class to define an exit code for a :class:`~aiida.engine.processes.process.Process`.
-
-    When an instance of this class is returned from a `Process._run()` call, it will be interpreted that the `Process`
-    should be terminated and that the exit status and message of the namedtuple should be set to the corresponding
-    attributes of the node.
-
-    :param status: positive integer exit status, where a non-zero value indicated the process failed, default is `0`
-    :param message: optional message with more details about the failure mode
-    :param invalidates_cache: optional flag, indicating that a process should not be used in caching
-    """
+    """Numeric exit status reported by a process, with an optional message and cache flag."""
 
     status: int = 0
     message: str | None = None
     invalidates_cache: bool = False
 
-    def format(self, **kwargs: str) -> ExitCode:
+    def format(self, **kwargs: str) -> Self:
         """Create a clone of this exit code where the template message is replaced by the keyword arguments.
 
         :param kwargs: replacement parameters for the template message
@@ -48,50 +40,7 @@ class ExitCode(t.NamedTuple):
             template = 'insufficient or incorrect format parameters `{}` for the message template `{}`.'
             raise ValueError(template.format(kwargs, self.message))
 
-        return ExitCode(self.status, message, self.invalidates_cache)
-
-
-class ExitCodeEnum(enum.Enum):
-    """An enum whose members must be `ExitCode` values.
-
-    Use this as the error type of a `Result` return annotation::
-
-        class DivisionErrors(ExitCodeEnum):
-            ZERO_DENOMINATOR = ExitCode(410, 'The denominator is zero.')
-
-    Invalid values fail when the enum class is defined, not when a task using it is registered.
-    """
-
-    def __new__(cls, *args: object) -> ExitCodeEnum:
-        """Validate one member value at class-creation time."""
-        # `Enum` unpacks tuple values into `__new__`, so an `ExitCode` arrives as three arguments.
-        code: object = ExitCode(*t.cast(t.Any, args)) if len(args) != 1 else args[0]
-        if not isinstance(code, ExitCode):
-            msg = f'`{cls.__name__}` members must be `ExitCode` values, got `{code!r}`.'
-            raise TypeError(msg)
-        status, message, invalidates_cache = t.cast(tuple[object, object, object], tuple(code))
-        if isinstance(status, bool) or not isinstance(status, int) or status <= 0:
-            msg = f'`{cls.__name__}` members must declare a positive exit status, got `{status!r}`.'
-            raise ValueError(msg)
-        if not isinstance(message, str):
-            msg = f'`{cls.__name__}` members must declare a string message, got `{message!r}`.'
-            raise ValueError(msg)
-        if not isinstance(invalidates_cache, bool):
-            msg = f'`{cls.__name__}` members must declare a boolean cache flag, got `{invalidates_cache!r}`.'
-            raise ValueError(msg)
-        obj = object.__new__(cls)
-        obj._value_ = code
-        return obj
-
-    @property
-    def exit_code(self) -> ExitCode:
-        """Return the `ExitCode` declared by this member."""
-        return self.value
-
-    @property
-    def status(self) -> int:
-        """Return the exit status declared by this member."""
-        return self.value.status
+        return self._replace(message=message)
 
 
 class ExitCodesNamespace(AttributeDict):

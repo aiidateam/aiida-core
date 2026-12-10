@@ -48,6 +48,7 @@ class LeafType:
 
     types: tuple[type, ...] | None = None
     element: ValueType | None = None
+    items: tuple[ValueType, ...] | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -82,6 +83,7 @@ class LeafPortDeclaration(_PortDeclarationFields):
 
     types: tuple[type, ...] | None = None
     element: PortDeclaration | None = None
+    items: tuple[PortDeclaration, ...] | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -113,7 +115,8 @@ def join_declarations(first: PortDeclaration, second: PortDeclaration, *, contex
             if first.element is not None and second.element is not None
             else None
         )
-        return LeafPortDeclaration(types=types, element=element, required=required)
+        items = first.items if first.items == second.items else None
+        return LeafPortDeclaration(types=types, element=element, items=items, required=required)
     if isinstance(first, PortNamespaceDeclaration) and isinstance(second, PortNamespaceDeclaration):
         fields = dict(second.fields)
         if fields.keys() == dict(first.fields).keys():
@@ -154,6 +157,7 @@ def value_type_of(declaration: PortDeclaration) -> ValueType:
         return LeafType(
             types=declaration.types,
             element=value_type_of(declaration.element) if declaration.element is not None else None,
+            items=tuple(map(value_type_of, declaration.items)) if declaration.items is not None else None,
         )
     return NamespaceType(fields=tuple((name, value_type_of(child)) for name, child in declaration.fields))
 
@@ -164,6 +168,7 @@ def required_declaration(value_type: ValueType) -> PortDeclaration:
         return LeafPortDeclaration(
             types=value_type.types,
             element=required_declaration(value_type.element) if value_type.element is not None else None,
+            items=tuple(map(required_declaration, value_type.items)) if value_type.items is not None else None,
         )
     return PortNamespaceDeclaration(
         fields=tuple((name, required_declaration(child)) for name, child in value_type.fields)
@@ -479,6 +484,8 @@ def dump_declaration(declaration: PortDeclaration, *, defaults: bool = True) -> 
         )
         if declaration.element is not None:
             result['element'] = dump_declaration(declaration.element, defaults=defaults)
+        if declaration.items is not None:
+            result['items'] = [dump_declaration(item, defaults=defaults) for item in declaration.items]
     elif isinstance(declaration, PortNamespaceDeclaration):
         result.update(
             kind='namespace',
@@ -500,12 +507,13 @@ def load_declaration(data: Mapping[str, t.Any]) -> PortDeclaration:
     default = json_default(data['default']) if 'default' in data else UNSPECIFIED
     if data['kind'] == 'leaf':
         types = data.get('types')
-        element_data = data.get('element')
+        element_data, items = data.get('element'), data.get('items')
         return LeafPortDeclaration(
             types=None
             if types is None
             else tuple(type(None) if kind is None else get_object_loader().load_object(kind) for kind in types),
             element=load_declaration(element_data) if element_data is not None else None,
+            items=tuple(map(load_declaration, items)) if items is not None else None,
             required=required,
             help=help,
             default=default,

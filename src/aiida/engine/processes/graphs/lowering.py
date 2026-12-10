@@ -24,7 +24,6 @@ import typing as t
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from itertools import count
-from types import UnionType
 
 from aiida.common.exceptions import (
     GraphError,
@@ -35,8 +34,8 @@ from aiida.common.exceptions import (
 )
 from aiida.common.links import validate_link_label
 from aiida.common.loaders import get_object_loader
+from aiida.common.process_failure import Failure
 from aiida.engine.processes.calcjobs import CalcJob
-from aiida.engine.processes.exit_code import ExitCodeEnum
 from aiida.engine.processes.graphs.expressions import (
     INT_PROPERTIES,
     Application,
@@ -57,6 +56,7 @@ from aiida.engine.processes.graphs.expressions import (
     NotOperation,
     Reference,
     Scalar,
+    TupleItem,
     UnaryOperation,
     UnaryOperator,
     ValueExpr,
@@ -69,8 +69,10 @@ from aiida.engine.processes.graphs.expressions import (
     infer_conditional_type,
     infer_member_result,
     infer_not_type,
+    infer_tuple_item,
     infer_unary_type,
     member_receiver_type,
+    unpack_tuple,
 )
 from aiida.engine.processes.graphs.inputs import _drops_none_value, _place
 from aiida.engine.processes.graphs.ir import (
@@ -78,16 +80,19 @@ from aiida.engine.processes.graphs.ir import (
     Dependency,
     Endpoint,
     ExprStep,
+    FailureCapture,
     GraphCall,
     GraphIR,
     GraphStep,
     LoopControl,
     OrderDependency,
     OutputTree,
+    ProcessCall,
     Source,
     StepId,
     TaskCall,
     TaskIR,
+    _ConditionTest,
 )
 from aiida.engine.processes.graphs.port_declarations import (
     Forward,
@@ -107,7 +112,7 @@ from aiida.engine.processes.graphs.port_declarations import (
     stored_declaration,
     value_type_of,
 )
-from aiida.engine.processes.graphs.process import GraphProcess
+from aiida.engine.processes.graphs.process import GraphProcess, GraphSpec
 from aiida.engine.processes.graphs.python_operations import (
     IterationItemType,
     builtin_operation,
@@ -122,6 +127,7 @@ from aiida.engine.processes.graphs.tasks import (
     PortDeclarationMapping,
     WorkChainTaskHandle,
     _build_task,
+    with_process_errors,
 )
 from aiida.engine.processes.ports import _node_type
 from aiida.engine.processes.workchains.workchain import WorkChain
@@ -147,7 +153,7 @@ _VALUE_REJECTIONS: dict[tuple[type[ast.expr], ...], str] = {
     ),
     (ast.Lambda,): 'anonymous functions carry no importable declaration; write a task instead',
     (ast.Call,): 'nested calls hide a call site; put the inner call on its own line first',
-    (ast.Tuple, ast.Set): 'collections enter as declared inputs; provide collections as graph inputs instead',
+    (ast.Set,): 'collections enter as declared inputs; provide collections as graph inputs instead',
     (ast.Await, ast.Yield, ast.YieldFrom): (
         'tasks run to completion on workers; tasks cannot wait or pause; write plain steps instead'
     ),
@@ -194,6 +200,10 @@ class GraphHandle(t.Generic[P, R]):
         if self._template is None:
             self._template = _lower_graph(self.function, identifier=self.identifier, stack=(), lowered_graphs={})
         return self._template
+
+    def spec(self) -> GraphSpec:
+        """Return the input, output, and failure contracts of this graph."""
+        return GraphSpec(self.build())
 
     @property
     def process_class(self) -> type[GraphProcess]:
@@ -272,11 +282,38 @@ class _SourceDefinition:
 
 @dataclass(frozen=True)
 class _Reference:
-    """A reference to a graph input or an output of a producing step."""
+    """A typed source backed by a port or by individually addressable positions."""
 
     step: StepId | None  # None denotes a graph input.
-    port: str
+    source: str | Callable[[_LoweringState, int, str], _Reference]
     contract: PortDeclaration | LeafType
+    failure_scope: object | None = None
+
+    @property
+    def port(self) -> str:
+        """Return the address of the whole value, if it can be wired."""
+        return self.require_port('one port value')
+
+    def require_port(self, expected: str) -> str:
+        """Reject a positional-only source at a use that requires one port."""
+        if isinstance(self.source, str):
+            return self.source
+        assert isinstance(self.contract, LeafPortDeclaration) and self.contract.items is not None
+        types = []
+        for item in self.contract.items:
+            value_type = value_type_of(item)
+            description = _describe_type(value_type)
+            if not item.required and not (isinstance(value_type, LeafType) and type(None) in (value_type.types or ())):
+                description += ' | None'
+            types.append(description)
+        msg = f'expected {expected}, got tuple[{", ".join(types)}]. Unpack the result to use its elements.'
+        raise GraphTypeCheckError(msg)
+
+    def project_item(self, state: _LoweringState, index: int, *, name: str) -> _Reference:
+        """Project one position, reading the tuple only when it has a single backing port."""
+        if callable(self.source):
+            return self.source(state, index, name)
+        return _project_tuple_item(state, self, index)
 
     @property
     def value_type(self) -> ValueType:
@@ -295,6 +332,13 @@ class _ScopedReference:
 
     scope: object
     reference: _Reference
+
+
+def _describe_type(value_type: ValueType) -> str:
+    """Format the type of a graph value for a diagnostic."""
+    if isinstance(value_type, NamespaceType):
+        return '{' + ', '.join(f'{name}: {_describe_type(child)}' for name, child in value_type.fields) + '}'
+    return ' | '.join('None' if kind is type(None) else kind.__name__ for kind in value_type.types or ()) or 'Any'
 
 
 _Value: t.TypeAlias = _Reference | Literal
@@ -410,7 +454,7 @@ class _ExpressionInputs:
         state.order.previous = step_id
         result_type = step.output_type.select('result')
         assert isinstance(result_type, LeafType)
-        return _Reference(step_id, port='result', contract=result_type)
+        return _Reference(step_id, source='result', contract=result_type)
 
 
 @dataclass
@@ -472,13 +516,33 @@ class _LoweringState:
             return self.enclosing.find_caller(name)
         return None
 
+    def reference_call_result(self, call: ProcessCall) -> _Reference:
+        """Build a source for the call's result without routing unused positions."""
+        bindings = call.result_binding
+        if not isinstance(bindings, tuple):
+            return _Reference(call.id, source=bindings.path, contract=bindings.declaration)
+        scope = self._scope
+
+        def project(state: _LoweringState, index: int, name: str) -> _Reference:
+            binding = bindings[index]
+            reference = _Reference(
+                call.id,
+                source=binding.path,
+                contract=binding.declaration,
+                failure_scope=scope if call.is_failure_path(binding.path) else None,
+            )
+            return state.import_wire(_ScopedReference(scope, reference), name=name)
+
+        contract = LeafPortDeclaration(types=(tuple,), items=tuple(output.declaration for output in bindings))
+        return _Reference(call.id, source=project, contract=contract)
+
     def scoped_reference(self, reference: _Reference) -> _ScopedReference:
         """Identify a wire independently of the source name that resolved to it."""
         return _ScopedReference(self._scope, reference)
 
     def import_wire(self, wire: _ScopedReference, *, name: str | None = None) -> _Reference:
         """Route a resolved wire through each intervening region."""
-        if wire.scope is self._scope:
+        if wire.scope is self._scope or wire.reference.failure_scope is not None:
             return wire.reference
         key = (wire.scope, wire.reference.step, wire.reference.port)
         if key in self._captured_wires:
@@ -501,20 +565,41 @@ class _LoweringState:
         return name
 
     def resolve(self, name: str) -> _Reference:
-        """Find the nearest binding, then route its wire into this graph body."""
-        if name in self._names or self.enclosing is None:
-            return self._names[name]
-        owner = self.enclosing
+        """Resolve a name that must supply one wire, such as a region output."""
+        binding = self.resolve_binding(name)
+        binding.require_port('one port value')
+        return binding
+
+    def resolve_binding(self, name: str) -> _Reference:
+        """Route a single wire, or defer routing a positional result until unpacking."""
+        owner = self
         while name not in owner._names and owner.enclosing is not None:
             owner = owner.enclosing
-        return self.import_wire(owner.scoped_reference(owner._names[name]), name=name)
+        binding = owner._names[name]
+        if callable(binding.source) or owner is self:
+            return binding
+        return self.import_wire(owner.scoped_reference(binding), name=name)
+
+    def predicate(self, reference: _Reference) -> Endpoint | FailureCapture:
+        """Reference a branch value without importing failures as data ports."""
+        scope = reference.failure_scope
+        if scope is None or scope is self._scope:
+            return Endpoint(step=reference.step, port=reference.port)
+        depth = 0
+        owner = self
+        while owner._scope is not scope:
+            assert owner.enclosing is not None, 'failure must originate in an enclosing scope'
+            owner = owner.enclosing
+            depth += 1
+        assert reference.step is not None
+        return FailureCapture(step=reference.step, depth=depth)
 
     def capture(self, name: str, source: _Reference) -> _Reference:
         """Route an enclosing wire through a region input port."""
         declaration = source.boundary_declaration
         self.captures[name] = source
         self.input_declarations[name] = declaration
-        return _Reference(None, port=name, contract=declaration)
+        return _Reference(None, source=name, contract=declaration)
 
     @property
     def key(self) -> str:
@@ -541,7 +626,6 @@ def task(  # type: ignore[overload-overlap]
     *,
     inputs: PortDeclarationMapping | None = None,
     outputs: PortDeclarationMapping | None = None,
-    errors: type[ExitCodeEnum] | UnionType | None = None,
 ) -> CalcJobTaskHandle: ...
 
 
@@ -551,7 +635,6 @@ def task(  # type: ignore[overload-overlap]
     *,
     inputs: PortDeclarationMapping | None = None,
     outputs: PortDeclarationMapping | None = None,
-    errors: type[ExitCodeEnum] | UnionType | None = None,
 ) -> WorkChainTaskHandle: ...
 
 
@@ -573,7 +656,6 @@ def task(
     *,
     inputs: PortDeclarationMapping | None = None,
     outputs: PortDeclarationMapping | None = None,
-    errors: type[ExitCodeEnum] | UnionType | None = None,
 ) -> t.Any:
     """Register an importable task with static ports and fixed graph inputs.
 
@@ -585,8 +667,6 @@ def task(
     :param inputs: names and node types inside dynamic input namespaces of a process class,
         e.g. ``{'nodes': {'text': SinglefileData}}``.
     :param outputs: names and node types of the dynamic outputs of a process class.
-    :param errors: an `ExitCodeEnum` subclass, or a union of them, mapping the exit
-        statuses a `CalcJob` or `WorkChain` task may finish with onto declared failures.
     :return: a callable, launchable task handle.
     """
 
@@ -594,7 +674,7 @@ def task(
         """Validate the importable task reference and construct its process wrapper."""
         if not inspect.isclass(target):
             _function_identifier(target)
-        return _build_task(target, inputs=inputs, outputs=outputs, errors=errors)
+        return _build_task(target, inputs=inputs, outputs=outputs)
 
     if function is not None:
         return decorate(function)
@@ -746,7 +826,7 @@ def _declare_graph_inputs(state: _LoweringState, function: ast.FunctionDef) -> P
     for arg in parameters:
         declaration = boundary.select(arg.arg)
         state.input_declarations[arg.arg] = declaration
-        state.bind(arg.arg, _Reference(None, port=arg.arg, contract=declaration))
+        state.bind(arg.arg, _Reference(None, source=arg.arg, contract=declaration))
     return boundary
 
 
@@ -850,6 +930,9 @@ def _endpoint_tree(reference: _ReferenceTree) -> OutputTree:
     """
     if isinstance(reference, dict):
         return {name: _endpoint_tree(item) for name, item in reference.items()}
+    if reference.failure_scope is not None:
+        msg = 'a graph cannot return a caught failure as data.'
+        raise GraphTypeCheckError(msg)
     if isinstance(reference.contract, PortNamespaceDeclaration):
         return {name: _endpoint_tree(field) for name, field in _fields(reference).items()}
     return Endpoint(step=reference.step, port=reference.port)
@@ -860,7 +943,7 @@ def _fields(reference: _Reference) -> dict[str, _Reference]:
     assert isinstance(reference.contract, PortNamespaceDeclaration)
     prefix = f'{reference.port}.' if reference.port else ''
     return {
-        name: _Reference(reference.step, port=f'{prefix}{name}', contract=declaration)
+        name: _Reference(reference.step, source=f'{prefix}{name}', contract=declaration)
         for name, declaration in reference.contract.fields
     }
 
@@ -945,7 +1028,7 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
         caller = _bind_callable(replace(state, order=_EvaluationOrder()), value)
         state.bind_caller(names[0], caller)
         return names[0]
-    reference = _lower_value(state, value, allow_call=isinstance(value, ast.Call), place_literal=True)
+    reference = _lower_binding(state, value, allow_call=isinstance(value, ast.Call), place_literal=True)
     assert isinstance(reference, _Reference)
     for name in names:
         state.bind(name, reference)
@@ -953,7 +1036,7 @@ def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: boo
 
 
 def _lower_unpack(state: _LoweringState, statement: ast.Assign, *, rebind: bool = False) -> None:
-    """Bind each tuple element to one output of a multi-output call."""
+    """Unpack a typed tuple or bind outputs from a multi-output call."""
     target: ast.expr = statement.targets[0]
     assert isinstance(target, ast.Tuple)
     names: list[str] = [elt.id for elt in target.elts if isinstance(elt, ast.Name)]
@@ -968,32 +1051,36 @@ def _lower_unpack(state: _LoweringState, statement: ast.Assign, *, rebind: bool 
             + 'give each unpacked output a new name instead'
         )
         _reject(state, node=statement, reason=msg)
-    if not isinstance(statement.value, ast.Call):
-        msg = (
-            'only calls are recorded as work; plain values would run without leaving a trace; '
-            + 'each line must call a task or graph instead'
-        )
-        _reject(state, node=statement.value, reason=msg)
-    ref = _lower_value(state, statement.value, allow_call=True)
-    assert isinstance(ref, _Reference)
-    if not isinstance(ref.contract, PortNamespaceDeclaration):
-        if len(names) == 1:
-            state.bind(names[0], ref)
+    if state.order is None:
+        state = replace(state, order=_EvaluationOrder())
+    source = statement.value
+    result = _lower_binding(state, source, allow_call=True)
+    if isinstance(result, _Reference) and isinstance(value_type := result.value_type, LeafType):
+        if value_type.items is not None:
+            unpack_tuple(value_type, len(names))
+            for index, name in enumerate(names):
+                if name != '_':
+                    state.bind(name, result.project_item(state, index, name=name))
             return
-        msg = (
-            'a single stored value has no fields to select; '
-            + 'this task has one output; assign it to one name instead'
+    if not isinstance(source, ast.Call) or not isinstance(result, _Reference):
+        msg = 'unpacking requires a fixed-length tuple or a call with named outputs.'
+        raise GraphTypeCheckError(msg)
+    if isinstance(result.contract, PortNamespaceDeclaration):
+        references = tuple(_fields(result).values())
+    elif len(names) == 1:
+        references = (result,)
+    else:
+        _reject(
+            state, node=source, reason='a single stored value has no fields to select; assign it to one name instead'
         )
-        _reject(state, node=statement.value, reason=msg)
-    fields: tuple[tuple[str, PortDeclaration], ...] = ref.contract.fields
-    if len(names) != len(fields):
-        msg = 'leaving ports unwired would drop declared outputs; ' + f'name all {len(fields)} outputs, one name each'
+    if len(names) != len(references):
+        msg = (
+            'leaving ports unwired would drop declared outputs; ' + f'name all {len(references)} outputs, one name each'
+        )
         _reject(state, node=statement, reason=msg)
-    for name, (field_name, field_declaration) in zip(names, fields):
-        # `_` discards its arm: it never becomes a wire, so regions never route it.
+    for name, reference in zip(names, references, strict=True):
         if name != '_':
-            port = f'{ref.port}.{field_name}' if ref.port else field_name
-            state.bind(name, _Reference(ref.step, port=port, contract=field_declaration))
+            state.bind(name, reference)
 
 
 def _lower_arm(state: _LoweringState, statements: list[ast.stmt]) -> _Arm:
@@ -1036,13 +1123,16 @@ def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
     """Lower an if statement to a branch step and return a reference to its output."""
     _check_branch_syntax(state, statement=statement)
     test: ast.expr = statement.test
-    if isinstance(test, ast.Call):
-        test = _bind_call_condition(state, test=test)
-    condition_test: t.Literal['truthy', 'is_none', 'is_not_none', 'is_member', 'is_not_member'] = 'truthy'
+    condition_test: _ConditionTest = 'truthy'
     condition_member: tuple[str, str] | None = None
+    condition_type: str | None = None
+    if (failure_test := _match_failure_test(state, test)) is not None:
+        test, condition_test, condition_type = failure_test
+    elif isinstance(test, ast.Call):
+        test = _bind_call_condition(state, test=test)
     if (none_test := _match_none_test(test)) is not None:
         test, condition_test = none_test
-    elif (matched := _match_member_test(state, test)) is not None:
+    elif condition_type is None and (matched := _match_member_test(state, test)) is not None:
         test, operation, condition_member = matched
         condition_test = 'is_member' if operation is ComparisonOperator.IS else 'is_not_member'
     first = _lower_arm(state, statements=statement.body)
@@ -1065,19 +1155,18 @@ def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
     branch = BranchControl(
         id=step_id,
         name=label,
-        predicate=Endpoint(step=condition.step, port=condition.port)
-        if isinstance(condition, _Reference)
-        else condition,
+        predicate=state.predicate(condition) if isinstance(condition, _Reference) else condition,
         body=first.body,
         otherwise=second.body,
         condition_test=condition_test,
         condition_member=condition_member,
+        condition_type=condition_type,
     )
     state.steps.append(branch)
     # Namespace arms expose their fields at the branch root.
     port = '' if isinstance(first.contract, PortNamespaceDeclaration) else first.name
     contract = branch.output_declaration.select(port) if port else branch.output_declaration
-    state.bind(first.name, _Reference(step_id, port=port, contract=contract))
+    state.bind(first.name, _Reference(step_id, source=port, contract=contract))
     return first.name
 
 
@@ -1100,6 +1189,25 @@ def _attribute_path(node: ast.expr) -> tuple[ast.expr, list[str]]:
         parts.append(node.attr)
         node = node.value
     return node, parts[::-1]
+
+
+def _match_failure_test(
+    state: _LoweringState, test: ast.expr
+) -> tuple[ast.expr, t.Literal['is_instance', 'is_not_instance'], str] | None:
+    """Lower isinstance with a statically named Failure subclass in a graph condition."""
+    negate = isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not)
+    call = test.operand if isinstance(test, ast.UnaryOp) and negate else test
+    if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == 'isinstance'):
+        return None
+    if (
+        state.has_name('isinstance')
+        or state.definition.function.__globals__.get('isinstance', isinstance) is not isinstance
+    ):
+        return None
+    kind = _resolve_static_name(state, call.args[1]) if len(call.args) == 2 and not call.keywords else None
+    if not isinstance(kind, type) or not issubclass(kind, Failure):
+        _reject(state, node=call, reason='`isinstance` in graph conditions needs a value and a Failure type')
+    return call.args[0], 'is_not_instance' if negate else 'is_instance', get_object_loader().identify_object(kind)
 
 
 def _match_none_test(test: ast.expr) -> tuple[ast.expr, t.Literal['is_none', 'is_not_none']] | None:
@@ -1140,10 +1248,7 @@ def _reject_unknown_member(state: _LoweringState, left: ast.expr, right: ast.exp
     for value, other in ((left, right), (right, left)):
         reason = _unknown_member(state, other) if _compares_wire_to_name(state, value, other) else None
         if reason is not None:
-            msg = (
-                'conditions test declared error members, so the compared name must be one; '
-                + f'{ast.unparse(other)!r} {reason}; check the spelling instead'
-            )
+            msg = f'enum identity tests require an enum member: {ast.unparse(other)!r} {reason}.'
             _reject(state, node=other, reason=msg)
 
 
@@ -1184,6 +1289,14 @@ def _known_name(state: _LoweringState, node: ast.expr) -> bool:
 
 def _resolve_enum_member(state: _LoweringState, node: ast.expr) -> tuple[str, str] | None:
     """Return the enum identifier and member name behind a reference, or `None`."""
+    resolved = _resolve_static_name(state, node)
+    if isinstance(resolved, enum.Enum):
+        return get_object_loader().identify_object(type(resolved)), resolved.name
+    return None
+
+
+def _resolve_static_name(state: _LoweringState, node: ast.expr) -> object:
+    """Resolve a global name or dotted attribute chain without evaluating expressions."""
     base, parts = _attribute_path(node)
     # A local binding shadows globals, as with dotted calls.
     if (
@@ -1199,9 +1312,7 @@ def _resolve_enum_member(state: _LoweringState, node: ast.expr) -> tuple[str, st
             resolved = getattr(resolved, part)
     except (KeyError, AttributeError):
         return None
-    if isinstance(resolved, enum.Enum):
-        return get_object_loader().identify_object(type(resolved)), resolved.name
-    return None
+    return resolved
 
 
 def _check_branch_syntax(state: _LoweringState, statement: ast.If) -> None:
@@ -1302,7 +1413,7 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
     )
     state.steps.append(loop)
     for name, declaration in loop.output_declaration.fields:
-        state.bind(name, _Reference(step_id, port=name, contract=declaration))
+        state.bind(name, _Reference(step_id, source=name, contract=declaration))
 
 
 def _lower_loop_body(
@@ -1648,8 +1759,11 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
         _reject(state, node=state.deferred, reason=msg)
     caller = _bind_callable(state, source.func)
     target = caller.callee
-    if caller.catch and (not isinstance(target, TaskIR) or not target.exit_codes):
-        _reject(state, node=source, reason='`catch=True` requires a task with declared failures')
+    if caller.catch:
+        if isinstance(target, TaskIR):
+            target = with_process_errors(target)
+        if not target.failure_types:
+            _reject(state, node=source, reason='`catch=True` requires a task or graph with declared failures')
     name, alias_source = caller.alias if caller.alias is not None else (caller.name, None)
     inputs = target.input_declaration
     fixed = dict(caller.fixed_inputs)
@@ -1679,11 +1793,13 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
         )
         _reject(state, node=source, reason=msg)
     if isinstance(target, TaskIR):
-        call = TaskCall(id=step_id, name=label, inputs=given, spec=_solved_spec(target, values), catch=caller.catch)
-        state.steps.append(call)
-        return _Reference(step_id, port=call.result_port, contract=call.result_declaration)
-    state.steps.append(GraphCall(id=step_id, name=label, inputs=given, body=target))
-    return _Reference(step_id, port=target.result_port, contract=target.result_declaration)
+        call: ProcessCall = TaskCall(
+            id=step_id, name=label, inputs=given, spec=_solved_spec(target, values), catch=caller.catch
+        )
+    else:
+        call = GraphCall(id=step_id, name=label, inputs=given, body=target, catch=caller.catch)
+    state.steps.append(call)
+    return state.reference_call_result(call)
 
 
 def _bind_positional(
@@ -1848,6 +1964,9 @@ def _wire(
     if isinstance(value, Literal):
         _place(given, port, value.value)
     else:
+        if value.failure_scope is not None:
+            msg = 'a caught failure is only available to graph conditions, not as a process input.'
+            raise GraphTypeCheckError(msg)
         source = Source.GRAPH_INPUT if value.step is None else value.step
         state.dependencies.append(Dependency(source, target=step_id, source_port=value.port, target_port=port))
 
@@ -1905,13 +2024,14 @@ def _lower_input(
         assert isinstance(checked, dict)
         yield path, checked
         return
-    yield path, _lower_value(state, expression, allow_call=True)
+    yield path, _lower_value(state, expression, allow_call=True, expected=declaration)
 
 
 def _lower_operand(
     state: _LoweringState, inputs: _ExpressionInputs, expression: ast.expr, *, allow_call: bool = True
 ) -> _Operand:
-    return inputs.read(state, _lower_expression(state, inputs, expression, allow_call=allow_call))
+    value = _lower_expression(state, inputs, expression, allow_call=allow_call)
+    return inputs.read(state, value)
 
 
 _COMPARISON_SYNTAX: t.Final = {
@@ -2181,9 +2301,19 @@ def _lower_member_call(
 
 
 def _lower_value(
+    state: _LoweringState, expression: ast.expr, *, allow_call: bool = False, expected: PortDeclaration | None = None
+) -> _Value:
+    """Lower an expression consumed as a single value."""
+    binding = _lower_binding(state, expression, allow_call=allow_call)
+    if isinstance(binding, _Reference) and callable(binding.source):
+        binding.require_port(_describe_type(value_type_of(expected)) if expected is not None else 'one port value')
+    return binding
+
+
+def _lower_binding(
     state: _LoweringState, expression: ast.expr, *, allow_call: bool = False, place_literal: bool = False
 ) -> _Value:
-    """Place any steps needed by the AST expression, or return an existing value."""
+    """Place expression steps and preserve positional results until they are consumed."""
     if state.order is None:
         state = replace(state, order=_EvaluationOrder())
     inputs = _ExpressionInputs()
@@ -2289,13 +2419,13 @@ def _lower_expression_node(
                 + f'{expression.id!r} is not known here; assign it on an earlier line instead'
             )
             _reject(state, node=expression, reason=msg)
-        return state.resolve(expression.id)
+        return state.resolve_binding(expression.id)
     if isinstance(expression, ast.Attribute):
         receiver = _lower_expression(state, inputs, expression.value, allow_call=allow_call)
         return _select_field(state, inputs, receiver, expression.attr, expression)
     if isinstance(expression, ast.Subscript):
         return _lower_subscript(state, inputs, expression, allow_call=allow_call)
-    if isinstance(expression, (ast.List, ast.Dict)):
+    if isinstance(expression, (ast.List, ast.Dict, ast.Tuple)):
         return _lower_display(state, inputs, expression, allow_call=allow_call)
     if isinstance(expression, (ast.ListComp, ast.DictComp)):
         return _lower_comprehension(state, inputs, expression)
@@ -2388,11 +2518,11 @@ def _lower_comprehension(
 
 
 def _lower_display(
-    state: _LoweringState, inputs: _ExpressionInputs, source: ast.List | ast.Dict, *, allow_call: bool
+    state: _LoweringState, inputs: _ExpressionInputs, source: ast.List | ast.Dict | ast.Tuple, *, allow_call: bool
 ) -> _Operand:
     inputs.reserve(state)
-    if isinstance(source, ast.List):
-        name = 'list_display'
+    if isinstance(source, (ast.List, ast.Tuple)):
+        name = 'list_display' if isinstance(source, ast.List) else 'tuple_display'
         nodes = source.elts
     else:
         name = 'dict_display'
@@ -2407,6 +2537,17 @@ def _lower_display(
         _reject(state, node=source, reason=str(exception))
 
 
+def _project_tuple_item(state: _LoweringState, reference: _Reference, index: int) -> _Reference:
+    """Select an item without reevaluating the expression that produced the tuple."""
+    inputs = _ExpressionInputs()
+    receiver = inputs.read(state, reference)
+    operand = _Operand(
+        lambda resolve: TupleItem(operand=resolve(receiver), index=index),
+        infer_tuple_item(receiver.value_type, index),
+    )
+    return inputs.emit(state, operand, identity=inputs.reserve(state))
+
+
 def _lower_subscript(
     state: _LoweringState, inputs: _ExpressionInputs, source: ast.Subscript, *, allow_call: bool
 ) -> Literal | _Reference | _Operand:
@@ -2415,6 +2556,8 @@ def _lower_subscript(
     if not field:
         inputs.reserve(state)
     value = _lower_expression(state, inputs, source.value, allow_call=allow_call)
+    if isinstance(value, _Reference):
+        value.require_port('a stored, indexable value')
     if isinstance(selector, ast.Constant) and isinstance(selector.value, str):
         kind = LeafType(types=(type(value.value),)) if isinstance(value, Literal) else value.value_type
         if isinstance(kind, NamespaceType) or (not kind.element and not (kind.types and dict in kind.types)):
@@ -2437,7 +2580,7 @@ def _lower_subscript(
 def _select_field(
     state: _LoweringState, inputs: _ExpressionInputs, value: Literal | _Reference | _Operand, attr: str, node: ast.expr
 ) -> _Reference | _Operand:
-    port = value.port if isinstance(value, _Reference) else 'result'
+    port = value.require_port(f'a value with a {attr!r} field') if isinstance(value, _Reference) else 'result'
     value_type = LeafType(types=(type(value.value),)) if isinstance(value, Literal) else value.value_type
     if not isinstance(value_type, NamespaceType):
         if (
@@ -2479,7 +2622,7 @@ def _select_field(
             + f'{path!r} is not a declared field; check the spelling instead'
         )
         _reject(state, node=node, reason=msg)
-    return _Reference(value.step, port=path, contract=declaration)
+    return _Reference(value.step, source=path, contract=declaration)
 
 
 def _lower_graph(

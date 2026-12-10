@@ -17,6 +17,8 @@ from pathlib import Path
 from aiida.common import exceptions
 from aiida.common.lang import classproperty
 from aiida.common.links import CALL_LINK_TYPES, INPUT_LINK_TYPES, LinkType
+from aiida.common.loaders import get_object_loader
+from aiida.common.process_failure import Failure
 from aiida.common.processes import ProcessState
 from aiida.orm.nodes.caching import NodeCaching
 from aiida.orm.nodes.data.container import DataContainer
@@ -63,6 +65,10 @@ class ProcessNodeCaching(NodeCaching):
         :returns: True if this process node is valid to be used for caching, False otherwise
         """
         if not (super().is_valid_cache and self._node.is_finished and self._node.is_sealed):
+            return False
+
+        # The recorded policy applies even when the process has no cache hook.
+        if self._node.exit_invalidates_cache:
             return False
 
         from aiida.orm.nodes.process.calculation.task import TaskNode
@@ -187,6 +193,8 @@ class ProcessNode(Sealable, Node):
     EXCEPTION_KEY = 'exception'
     EXIT_MESSAGE_KEY = 'exit_message'
     EXIT_STATUS_KEY = 'exit_status'
+    EXIT_INVALIDATES_CACHE_KEY = 'exit_invalidates_cache'
+    FAILURE_TYPE_KEY = 'failure_type'
     PROCESS_PAUSED_KEY = 'paused'
     PROCESS_LABEL_KEY = 'process_label'
     PROCESS_STATE_KEY = 'process_state'
@@ -220,6 +228,8 @@ class ProcessNode(Sealable, Node):
             cls.EXCEPTION_KEY,
             cls.EXIT_MESSAGE_KEY,
             cls.EXIT_STATUS_KEY,
+            cls.EXIT_INVALIDATES_CACHE_KEY,
+            cls.FAILURE_TYPE_KEY,
             cls.PROCESS_LABEL_KEY,
             cls.PROCESS_STATE_KEY,
             cls.PROCESS_STATUS_KEY,
@@ -246,6 +256,12 @@ class ProcessNode(Sealable, Node):
             None,
             description='The process exit message',
         )
+        exit_invalidates_cache: bool | None = OrmMetadataField(
+            None,
+            description='The outcome prevents reuse from cache',
+            orm_to_model=lambda node: t.cast(ProcessNode, node).base.attributes.get('exit_invalidates_cache', None),
+        )
+        failure_type: str | None = OrmMetadataField(None, description='Importable type of a declared Python failure')
         exception: str | None = OrmMetadataField(
             None,
             description='The process exception message',
@@ -535,19 +551,45 @@ class ProcessNode(Sealable, Node):
     def exit_code(self) -> ExitCode | None:
         """Return the exit code of the process.
 
-        It is reconstituted from the ``exit_status`` and ``exit_message`` attributes if both of those are defined.
+        The exit message is optional, including for a successful process.
 
-        :returns: The exit code if defined, or ``None``.
+        :returns: The exit code if a status was recorded, otherwise ``None``.
         """
         from aiida.engine.processes.exit_code import ExitCode
 
-        exit_status = self.exit_status
-        exit_message = self.exit_message
-
-        if exit_status is None or exit_message is None:
+        if (exit_status := self.exit_status) is None:
             return None
 
-        return ExitCode(exit_status, exit_message)
+        return ExitCode(exit_status, self.exit_message, self.exit_invalidates_cache)
+
+    @property
+    def failure_type(self) -> str | None:
+        """Return the importable identifier of the recorded Python failure type, if any."""
+        return self.base.attributes.get(self.FAILURE_TYPE_KEY, None)
+
+    @property
+    def failure(self) -> Failure | None:
+        """Reconstruct a declared failure from the process node's outcome metadata."""
+        if (identifier := self.failure_type) is None:
+            return None
+        kind = get_object_loader().load_object(identifier)
+        if not isinstance(kind, type) or not issubclass(kind, Failure):
+            msg = f'Stored failure type {identifier!r} is not a Failure subclass.'
+            raise TypeError(msg)
+        return kind(message=self.exit_message, invalidates_cache=self.exit_invalidates_cache)
+
+    def set_failure_type(self, kind: type[Failure]) -> None:
+        """Record the declared failure type alongside the process exit status and message."""
+        self.base.attributes.set(self.FAILURE_TYPE_KEY, get_object_loader().identify_object(kind))
+
+    @property
+    def exit_invalidates_cache(self) -> bool:
+        """Return whether the outcome was recorded as invalidating the cache."""
+        return self.base.attributes.get(self.EXIT_INVALIDATES_CACHE_KEY, False)
+
+    def set_exit_invalidates_cache(self, *, invalidates_cache: bool) -> None:
+        """Record the cache policy reported by this outcome."""
+        self.base.attributes.set(self.EXIT_INVALIDATES_CACHE_KEY, invalidates_cache)
 
     @property
     def exit_status(self) -> int | None:

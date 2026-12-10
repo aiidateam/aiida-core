@@ -30,7 +30,7 @@ from aiida.engine.processes import states as process_states
 from aiida.engine.processes.calcjobs.importer import CalcJobImporter
 from aiida.engine.processes.calcjobs.monitors import CalcJobMonitor
 from aiida.engine.processes.calcjobs.tasks import RETRIEVE_COMMAND, UPLOAD_COMMAND, Waiting
-from aiida.engine.processes.exit_code import ExitCode
+from aiida.engine.processes.exit_code import ExitCode, ExitCodesNamespace
 from aiida.engine.processes.ports import PortNamespace
 from aiida.engine.processes.process import Process, ProcessState
 from aiida.engine.processes.process_spec import CalcJobProcessSpec
@@ -252,6 +252,12 @@ class CalcJob(Process):
             raise exceptions.InvalidOperation('cannot construct or launch a base `CalcJob` class.')
 
         super().__init__(*args, **kwargs)
+
+    @classmethod
+    @override
+    def _framework_exit_codes(cls) -> ExitCodesNamespace:
+        """Include base `CalcJob` errors, such as scheduler failures."""
+        return CalcJob.spec().exit_codes
 
     @classmethod
     def define(cls, spec: CalcJobProcessSpec) -> None:  # type: ignore[override]

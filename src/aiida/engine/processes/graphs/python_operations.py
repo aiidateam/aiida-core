@@ -239,6 +239,15 @@ def _display_type(kind: type, members: tuple[ValueType, ...]) -> LeafType:
     return LeafType(types=(kind,), element=LeafType(types=tuple(kinds), element=first.element))
 
 
+def _tuple_display_type(values: tuple[ValueType, ...]) -> LeafType:
+    """Keep the type of each position even when the tuple is heterogeneous."""
+    if any(not isinstance(value, LeafType) for value in values):
+        msg = 'tuple displays require values, not namespaces.'
+        raise GraphTypeCheckError(msg)
+    element = values[0] if values and all(value == values[0] for value in values) else None
+    return LeafType(types=(tuple,), items=values, element=element)
+
+
 def _dict_display_type(values: tuple[ValueType, ...]) -> LeafType:
     if len(values) % 2 or not all(_accepts(key, _TEXT) for key in values[::2]):
         msg = 'dict displays require string keys.'
@@ -408,6 +417,7 @@ _OPERATIONS = {
     'slice': Operation(_slice_type, _slice),
     'list_display': Operation(lambda args: _display_type(list, args), list),
     'dict_display': Operation(_dict_display_type, _dict_display),
+    'tuple_display': Operation(_tuple_display_type, tuple),
     'range': Operation(_range_type, _range, builtin=range),
     'scalar_value': Operation(_value_type, _value),
     'enum_test': Operation(_enum_test_type, _enum_test),

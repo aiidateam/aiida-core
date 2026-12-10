@@ -22,7 +22,7 @@ from aiida.engine.processes.graphs.lowering import GraphHandle
 from aiida.engine.processes.graphs.run import GraphRun
 from aiida.engine.processes.persistence import CheckpointPayload
 from tests.engine.processes.graphs.programs import calls, collection_expressions, parameters
-from tests.engine.processes.graphs.programs.results import DivisionErrors, InputErrors
+from tests.engine.processes.graphs.programs.collection_expressions import ComparisonCase
 
 pytestmark = pytest.mark.presto
 
@@ -212,8 +212,8 @@ def test_enum_member_in_expression() -> None:
     declaration = collection_expressions.enum_match
     template = declaration.build()
     assert GraphIR.from_dict(json.loads(json.dumps(template.to_dict()))) == template
-    positive, _ = run_get_node(declaration, value=orm.EnumData(member=DivisionErrors.ZERO_DENOMINATOR))
-    negative, _ = run_get_node(declaration, value=orm.EnumData(member=next(iter(InputErrors))))
+    positive, _ = run_get_node(declaration, value=orm.EnumData(member=ComparisonCase.MATCH))
+    negative, _ = run_get_node(declaration, value=orm.EnumData(member=ComparisonCase.OTHER))
     assert positive['result'].value is True
     assert negative['result'].value is False
 

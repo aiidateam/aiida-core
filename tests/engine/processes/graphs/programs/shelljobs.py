@@ -9,7 +9,7 @@
 """`ShellJob` tasks with declared dynamic ports, shared by the graph behavior suites."""
 
 from aiida.calculations.shell import ShellJob
-from aiida.engine.processes.exit_code import ExitCode, ExitCodeEnum
+from aiida.engine import Failure
 from aiida.engine.processes.graphs.lowering import graph, task
 from aiida.orm import Code, SinglefileData
 
@@ -83,24 +83,17 @@ def run_remote_from_previous_task(text: SinglefileData, code: Code, arguments: l
     return reran.stdout
 
 
-class ShellErrors(ExitCodeEnum):
-    """Mapped failures of the `fail` task."""
-
-    COMMAND_FAILED = ExitCode(400, 'The command failed.')
-
-
 fail = task(
     ShellJob,
     inputs={'nodes': {'text': SinglefileData}},
     outputs={'stdout': SinglefileData},
-    errors=ShellErrors,
 )
 
 
 @task
-def recover_shell(error: ShellErrors) -> str:
+def recover_shell() -> str:
     """Recover from a failed shell command."""
-    return f'recovered from {error.value.status}'
+    return 'recovered from command failure'
 
 
 @task
@@ -112,9 +105,9 @@ def read_stdout(content: SinglefileData) -> str:
 @graph
 def recover_failing(text: SinglefileData, code: Code, arguments: list[str]) -> str:
     """Run a command that may fail, recovering with `recover_shell` when it does."""
-    ran = fail.bind(catch=True)(code=code, arguments=arguments, nodes={'text': text})
-    if ran.error is not None:
-        selected = recover_shell(error=ran.error)
+    value, failure = fail.bind(catch=True)(code=code, arguments=arguments, nodes={'text': text})
+    if isinstance(failure, Failure):
+        selected = recover_shell()
     else:
-        selected = read_stdout(content=ran.value.stdout)
+        selected = read_stdout(content=value.stdout)
     return selected

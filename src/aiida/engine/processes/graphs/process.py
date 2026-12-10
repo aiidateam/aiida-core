@@ -13,12 +13,15 @@ from __future__ import annotations
 import functools
 import typing as t
 from collections.abc import Mapping, MutableMapping
+from dataclasses import dataclass
 
 from aiida.common.exceptions import GraphTypeCheckError, GraphValidationError
 from aiida.common.extendeddicts import AttributesFrozendict
 from aiida.common.lang import override
+from aiida.common.loaders import get_object_loader
+from aiida.common.process_failure import Failure
 from aiida.common.processes import ProcessState
-from aiida.engine.processes.exit_code import ExitCode
+from aiida.engine.processes.exit_code import ExitCode, ExitCodesNamespace
 from aiida.engine.processes.graphs.inputs import _at, _prepare_graph_inputs
 from aiida.engine.processes.graphs.ir import Dependency, GraphCall, GraphIR, Source, TaskCall, _input_ports_at
 from aiida.engine.processes.graphs.run import GraphRun, InstanceKey, _Start
@@ -35,7 +38,7 @@ from aiida.engine.processes.states import Wait
 from aiida.orm import Dict, GraphNode, Node
 from aiida.orm.utils.serialize import serialize_data
 
-__all__ = ('GraphProcess',)
+__all__ = ('GraphProcess', 'GraphSpec')
 
 
 def _store_run_nodes(data: t.Any) -> None:
@@ -85,6 +88,41 @@ def _serialize_graph_inputs(graph: GraphIR, given: Mapping[str, t.Any]) -> dict[
             if error is not None:
                 raise GraphValidationError(error)
     return serialized
+
+
+@dataclass(frozen=True)
+class GraphSpec:
+    """The declaration of one graph, independent of the shared process launch spec."""
+
+    _template: GraphIR
+
+    @property
+    def inputs(self) -> PortNamespace:
+        """Return the graph's declared input ports."""
+        return self._template.build_input_namespace()
+
+    @property
+    def outputs(self) -> PortNamespace:
+        """Return the graph's declared output ports."""
+        return self._template.build_output_namespace()
+
+    @property
+    def exit_codes(self) -> ExitCodesNamespace:
+        """Return the numeric exit codes of the graph process."""
+        return ExitCodesNamespace(dict(GraphProcess.spec().exit_codes))
+
+    @property
+    def errors(self) -> tuple[type[Failure], ...]:
+        """Return the failure classes that can propagate out of this graph."""
+        loader = get_object_loader()
+        failures: list[type[Failure]] = []
+        for identifier in self._template.failure_types:
+            kind = loader.load_object(identifier)
+            if not isinstance(kind, type) or not issubclass(kind, Failure):
+                msg = f'graph failure type {identifier!r} is not a Failure subclass.'
+                raise GraphTypeCheckError(msg)
+            failures.append(kind)
+        return tuple(failures)
 
 
 class GraphProcess(Process):
@@ -141,6 +179,9 @@ class GraphProcess(Process):
         cls, body: GraphIR, inputs: dict[str, t.Any], runtime_config: Mapping[str, t.Any] | None = None
     ) -> dict[str, t.Any]:
         """Fill workflow arguments and snapshot execution configuration before process setup."""
+        if body.failure_captures:
+            msg = 'cannot launch a graph body with unbound failure captures.'
+            raise GraphTypeCheckError(msg)
         prepared = _prepare_graph_inputs(body.build_input_namespace(), inputs, body.identifier)
         return {
             cls._GRAPH: Dict(dict=body.to_dict()),
@@ -204,9 +245,9 @@ class GraphProcess(Process):
     @override
     async def run(self) -> t.Any:
         """Dispatch one scheduling step; the engine re-enters `_do_step` until no steps pend."""
-        return self._do_step()
+        return await self._do_step()
 
-    def _do_step(self) -> t.Any:
+    async def _do_step(self) -> t.Any:
         """Dispatch the ready steps, then wait for them or finish the graph."""
         step = self._run_state.step()
         for start in step.starts:
@@ -221,12 +262,15 @@ class GraphProcess(Process):
         configured = self.inputs.get(self._RUNTIME_CONFIG, {})
         if start.body is not None:
             process_class = GraphProcess
+            body = start.body
             if isinstance(start.step, GraphCall):
                 configured = configured.get(start.step.name, {})
             else:
-                configured = subconfig_for_body(start.body, configured)
-            inputs = self._launch_inputs(start.body, start.inputs, runtime_config=configured)
-            inputs[self._GRAPH] = self._stored_body(start.body, inputs[self._GRAPH])
+                configured = subconfig_for_body(body, configured)
+                body = self._run_state.bind_failure_captures(body)
+            inputs = self._launch_inputs(body, start.inputs, runtime_config=configured)
+            if body is start.body:
+                inputs[self._GRAPH] = self._stored_body(body, inputs[self._GRAPH])
         elif isinstance(start.step, TaskCall):
             process_class, inputs = start.step.spec.process_class, start.inputs
             if bindings := configured.get(start.step.name):
@@ -284,10 +328,23 @@ class GraphProcess(Process):
                 self.report(f'step `{label}` finished without its declared outputs {missing}')
             for message in state.mistyped_outputs(failed):
                 self.report(f'step `{label}` {message}')
-            return self.exit_codes.ERROR_TASK_FAILED.format(task=label)
-        for name, value in state.outputs().items():
-            self.out(name, value)
+            code = self.exit_codes.ERROR_TASK_FAILED.format(task=label)
+            if (failure := state.failure(failed)) is not None:
+                self.report(code.message)
+                self.node.set_failure_type(type(failure))
+                return ExitCode(code.status, failure.message, failure.invalidates_cache)
+            return code
+        self._emit_graph_outputs(state.outputs())
         return None
+
+    def _emit_graph_outputs(self, outputs: Mapping[str, t.Any], prefix: str = '') -> None:
+        """Return existing data nodes from the graph."""
+        for name, value in outputs.items():
+            path = f'{prefix}.{name}' if prefix else name
+            if isinstance(value, Mapping):
+                self._emit_graph_outputs(value, path)
+            else:
+                self.out(path, value)
 
     @override
     def _build_process_label(self) -> str:

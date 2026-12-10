@@ -359,6 +359,10 @@ Task outputs are fixed by the return annotation:
 * A single-value annotation, such as ``-> int`` or ``-> list[int]``, declares one output named ``result``.
 * A ``PortModel`` annotation declares one named output per field, with namespaces for nested models.
 * ``-> None`` declares no outputs, for tasks run for their side effects.
+* ``-> ExitCode`` declares named outputs ``status``, ``message``, and ``invalidates_cache``.
+  The task also records the code as its own exit status.
+  A nonzero code marks the task as failed, but the graph continues and can read ``code.status`` after ``code = report_code(...)``.
+  To signal a failure that the graph must propagate or explicitly catch, return ``Err`` from a task annotated with ``Result``.
 
 Returning a stored ORM node records a ``RETURN`` link without copying it or changing its creator or ownership.
 The node does not have to be a declared input: a task can, for example, load it with ``orm.load_node()``.
@@ -397,56 +401,50 @@ When all arguments for ports annotated with ``T`` share one type, the output tak
 Declared task failures
 ----------------------
 
-A task that can fail declares it with a ``Result[Success, Errors]`` return annotation.
-``Errors`` is an ``ExitCodeEnum`` subclass holding the ``ExitCode`` values the task may return.
-The body returns ``Ok`` with the outputs, or ``Err`` with the declared member:
+To let a graph handle specific task failures, annotate the task with ``Result[Success, Errors]``.
+``Errors`` is a ``Failure`` subclass or a union of subclasses.
+Use ``task_handle.spec().errors`` to inspect the declared classes, and ``graph_handle.spec().errors`` to inspect the classes that can propagate out of a particular graph.
+These types are separate from the numeric entries in ``spec().exit_codes``.
+The body returns ``Ok`` with the outputs or ``Err`` with a failure instance:
 
 .. code:: python
 
-    from aiida.engine import Err, ExitCode, ExitCodeEnum, Ok, PortModel, Result, graph, task
+    from aiida.engine import Err, Failure, Ok, PortModel, Result, graph, task
 
-    class DivisionErrors(ExitCodeEnum):
-        ZERO_DENOMINATOR = ExitCode(410, 'The denominator is zero.')
-
-    class InputErrors(ExitCodeEnum):
-        NEGATIVE_NUMERATOR = ExitCode(411, 'Negative numerator: {value}')
+    class ZeroDenominator(Failure): ...
 
     @task
-    def divide_signed(numerator: float, denominator: float) -> Result[float, DivisionErrors | InputErrors]:
+    def divide(numerator: float, denominator: float) -> Result[float, ZeroDenominator]:
         if denominator == 0:
-            return Err(DivisionErrors.ZERO_DENOMINATOR)
-        if numerator < 0:
-            return Err(InputErrors.NEGATIVE_NUMERATOR.exit_code.format(value=str(numerator)))
+            return Err(ZeroDenominator('The denominator is zero.'))
         return Ok(numerator / denominator)
 
     @task
-    def recover_zero(error: DivisionErrors) -> float:
-        return 0.0  # neutral fallback
-
-    @task
-    def recover_negative(numerator: float, error: InputErrors) -> float:
-        return abs(numerator)  # fall back to the magnitude
+    def recover_zero() -> float:
+        return 0.0
 
     @graph
-    def ratio_signed(numerator: float, denominator: float) -> float:
-        value, error = divide_signed.bind(catch=True)(numerator=numerator, denominator=denominator)
-        if error is None:
-            selected = value
-        elif error is DivisionErrors.ZERO_DENOMINATOR:
-            selected = recover_zero(error=error)
+    def ratio(numerator: float, denominator: float) -> float:
+        value, failure = divide.bind(catch=True)(numerator=numerator, denominator=denominator)
+        if isinstance(failure, ZeroDenominator):
+            selected = recover_zero()
         else:
-            selected = recover_negative(numerator=numerator, error=error)
+            selected = value
         return selected
 
-Use ``target.bind(catch=True)(...)`` to explicitly capture a task's declared failures.
+Use ``target.bind(catch=True)(...)`` to catch a task's declared failures or typed failures propagated by a called graph.
 The ``catch`` option accepts only the boolean literals ``True`` and ``False``.
-Omit it or use ``catch=False`` to get only the success value; a failed task then fails the graph instead of producing an error value.
-You can combine it with a call-site name in the same modifier: ``target.bind(alias='attempt', catch=True)(...)`` or ``target.bind('attempt', True)(...)``.
-Use ``catch=True`` as a keyword when you want to capture failures without naming the call site.
-With ``catch=True``, a call exposes a ``(value, error)`` pair that you can unpack.
-On success the error arm is absent; on a declared failure the value arm is absent.
-The success arm passes the value through, and each declared member routes to its own handler task.
-Only the present arm creates data nodes; the absent arm reaches downstream inputs as ``None``.
+Omit it or use ``catch=False`` to get only the success value.
+A declared failure then fails the graph.
+You can combine catching with a call-site name: ``target.bind(alias='attempt', catch=True)(...)``.
+
+A caught call returns a positional pair, not a record with named fields.
+You can unpack it directly with ``value, failure = target.bind(catch=True)(...)`` or bind the pair to a name and unpack it later.
+Use ``_`` in either position to discard that element.
+On success, ``failure`` is ``None``.
+On a declared failure, ``value`` is ``None`` and ``failure`` is an instance of the declared ``Failure`` subclass.
+For a task with no success data, use ``Result[None, Errors]`` and return ``Ok(None)``.
+
 The success type may be structured: a ``PortModel``, a pydantic model, or a named tuple declares a ``value`` namespace, stored field by field, and consuming tasks take the model as their input type:
 
 .. code:: python
@@ -455,51 +453,48 @@ The success type may be structured: a ``PortModel``, a pydantic model, or a name
         ratio: float
 
     @task
-    def divide_quotient(numerator: float, denominator: float) -> Result[Quotient, DivisionErrors]:
+    def divide_quotient(numerator: float, denominator: float) -> Result[Quotient, ZeroDenominator]:
         if denominator == 0:
-            return Err(DivisionErrors.ZERO_DENOMINATOR)
+            return Err(ZeroDenominator('The denominator is zero.'))
         return Ok(Quotient(ratio=numerator / denominator))
 
     @task
     def read_quotient(value: Quotient) -> float:
         return value.ratio
 
-Only static namespaces are supported; dynamic outputs stay out of graph tasks.
-Error inputs arrive as the enum member itself, typed by the annotation, so handlers match on members directly.
-Branches test the arms with ``is None`` and ``is not None``, or match one declared member with ``is`` and ``is not``, such as ``if error is DivisionErrors.ZERO_DENOMINATOR``.
-An unknown compared name fails when the graph is built.
-A branch nests inside an error arm, so each declared member routes to its own handler task with the dispatch visible in the body.
+Only static namespaces are supported for function tasks.
+Use ``isinstance(failure, ZeroDenominator)`` to match a declared failure or ``failure is None`` to check for success.
+The failure can be tested in the graph that made the call, but it cannot be passed to another process or returned as graph output.
 
-A caught failure still sets the child's exit status, but dependent steps can run and read the error value.
-Uncaught failures, undeclared failures, exceptions, and missing required outputs prevent dependent steps from starting and cause the graph to fail.
-A task without ``Result`` keeps its behavior too: returning an ``ExitCode`` exits the child with that status.
-``Err`` accepts a member or its ``ExitCode`` value, formatted to fill a message template; anything else fails the task itself, as do bare returns from a ``Result`` task.
+Python failures do not define numeric statuses.
+The engine records a generic nonzero status and the failure type on the child process node.
+The message and cache flag are stored there too, just as for numeric exit codes.
+Use ``node.failure`` to inspect the typed failure, including on a graph node when an uncaught typed failure propagates to it.
+Set ``invalidates_cache=True`` on the failure to prevent reuse of that run from cache.
+Uncaught failures, exceptions, and missing required outputs fail the graph.
 
-Error enums need unique positive statuses with string messages; statuses must not clash with the engine exit codes.
-
-Process classes cannot annotate their returns, so a ``CalcJob`` or ``WorkChain`` task declares its failures with ``errors``.
-The enum maps exit statuses to declared members.
-When you use ``bind(catch=True)`` on a mapped task, a single success output becomes ``value``; multiple outputs keep their names under ``value``.
-The mapped failure is exposed as ``error``:
+For a wrapped ``CalcJob`` or ``WorkChain``, ``bind(catch=True)`` uses the exit codes already declared in the process spec.
+The process class exposes a generated failure type for each process-specific nonzero exit code under ``ExitCodes``, such as ``MultiplyAddWorkChain.ExitCodes.ERROR_NEGATIVE_NUMBER``.
+Use ``spec().exit_codes`` for the numeric codes themselves.
+Built-in engine codes are excluded.
+The graph matches the child's numeric status to a failure type and exposes an instance with the child's recorded message.
+A single success output becomes ``value``, and multiple success outputs keep their names under ``value``:
 
 .. code:: python
 
     from aiida.calculations.shell import ShellJob
+    from aiida.engine import Failure, graph, task
     from aiida.orm import Code, SinglefileData
-
-    class ShellErrors(ExitCodeEnum):
-        COMMAND_FAILED = ExitCode(400, 'The command failed.')
 
     fail = task(
         ShellJob,
         inputs={'nodes': {'text': SinglefileData}},
         outputs={'stdout': SinglefileData},
-        errors=ShellErrors,
     )
 
     @task
-    def recover_shell(error: ShellErrors) -> str:
-        return f'recovered from {error.status}'
+    def recover_shell() -> str:
+        return 'The command failed.'
 
     @task
     def read_stdout(content: SinglefileData) -> str:
@@ -507,56 +502,53 @@ The mapped failure is exposed as ``error``:
 
     @graph
     def recover_failing(text: SinglefileData, code: Code, arguments: list[str]) -> str:
-        ran = fail.bind(catch=True)(code=code, arguments=arguments, nodes={'text': text})
-        if ran.error is not None:
-            selected = recover_shell(error=ran.error)
+        value, failure = fail.bind(catch=True)(code=code, arguments=arguments, nodes={'text': text})
+        if isinstance(failure, Failure):
+            selected = recover_shell()
         else:
-            selected = read_stdout(content=ran.value.stdout)
+            selected = read_stdout(content=value.stdout)
         return selected
 
 A caught child finishing with a mapped status counts as completed, with its success outputs absent.
-``errors`` takes one enum or a union of them, and a process class that already declares an ``error`` output cannot take it.
 
 .. _topics:workflows:graphs:retries:
 
 Retrying declared failures
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-A ``while`` loop retries a fallible task: its body unpacks the ``Result`` on every iteration, and the condition reads the latest error arm.
+A ``while`` loop can retry a fallible task.
+Here success always produces a value, so the retry check uses the absence of that value and does not need the failure object.
 
 .. code:: python
 
-    from aiida.engine import RestartErrors
+    from aiida.engine import Err, Failure, Ok, Result, graph, task
     from aiida.orm import StructureData
 
-    class StepErrors(ExitCodeEnum):
-        UNSTABLE = ExitCode(410, 'Unstable step.')
+    class UnstableStep(Failure): ...
 
     @task
-    def run_step(structure: StructureData, attempt: int) -> Result[float, StepErrors]:
+    def run_step(structure: StructureData, attempt: int) -> Result[float, UnstableStep]:
         if attempt < 2:
-            return Err(StepErrors.UNSTABLE)
+            return Err(UnstableStep('Unstable step.'))
         return Ok(1.5)
 
     @task
-    def should_restart(error: StepErrors | None, attempt: int, max_attempts: int) -> bool:
-        return error is not None and attempt < max_attempts
+    def should_restart(value: float | None, attempt: int, max_attempts: int) -> bool:
+        return value is None and attempt < max_attempts
 
     @graph
     def restartable(structure: StructureData, max_attempts: int) -> float:
         attempt = zero()
-        value, error = run_step.bind(catch=True)(structure=structure, attempt=attempt)
-        retry = should_restart(error=error, attempt=attempt, max_attempts=max_attempts)
+        value, _ = run_step.bind(catch=True)(structure=structure, attempt=attempt)
+        retry = should_restart(value=value, attempt=attempt, max_attempts=max_attempts)
         while retry:
             attempt = step(attempt=attempt)
-            value, error = run_step.bind(catch=True)(structure=structure, attempt=attempt)
-            retry = should_restart(error=error, attempt=attempt, max_attempts=max_attempts)
-        return ensure(value=value, error=error)
+            value, _ = run_step.bind(catch=True)(structure=structure, attempt=attempt)
+            retry = should_restart(value=value, attempt=attempt, max_attempts=max_attempts)
+        return ensure(value=value)
 
 Here ``zero`` seeds the counter, ``step`` increments it, and ``ensure`` returns the value or fails when no attempt succeeded.
-Each iteration rebinds every unpacked name, so an arm the latest attempt left absent reads as ``None``.
-``_`` discards an arm without carrying it into the next iteration.
-``RestartErrors`` names the failures of the restart machinery itself, with the statuses ``BaseRestartWorkChain`` uses (301, 302, 401, 402), so a task that gives up after the last attempt can return ``Err(RestartErrors.UNHANDLED_FAILURE)``.
+``_`` discards the failure element so only the success value is carried into the next iteration.
 
 .. _topics:workflows:graphs:control_flow:
 

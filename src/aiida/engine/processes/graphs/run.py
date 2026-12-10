@@ -12,19 +12,20 @@ from __future__ import annotations
 
 import typing as t
 from collections.abc import Collection, Mapping, Set
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from aiida.common.exceptions import GraphMaxIterationsError, GraphRuntimeError
 from aiida.common.links import LinkType
 from aiida.common.loaders import get_object_loader
-from aiida.engine.processes.exit_code import ExitCode
+from aiida.common.process_failure import Failure
 from aiida.engine.processes.generic.ports import UNSPECIFIED
-from aiida.engine.processes.graphs.expressions import evaluate_expression
-from aiida.engine.processes.graphs.inputs import _at, _drops_none_value, _place
+from aiida.engine.processes.graphs.expressions import Literal, evaluate_expression
+from aiida.engine.processes.graphs.inputs import TaskProcessSpec, _at, _drops_none_value, _place
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
     Endpoint,
     ExprStep,
+    FailureCapture,
     GraphCall,
     GraphIR,
     GraphStep,
@@ -45,8 +46,9 @@ from aiida.engine.processes.graphs.port_declarations import (
     value_type_at,
 )
 from aiida.engine.processes.ports import PORT_NAMESPACE_SEPARATOR, _runtime_value
-from aiida.orm import EnumData, Node, from_aiida_type, load_node, to_aiida_type
+from aiida.orm import EnumData, Node, from_aiida_type, load_node
 from aiida.orm.nodes.data.bool import Bool
+from aiida.orm.nodes.data.int import Int
 
 __all__ = ('GraphRun', 'InstanceKey')
 
@@ -152,13 +154,33 @@ def _holds_member(graph_step: BranchControl, condition: t.Any) -> bool:
     return actual is expected
 
 
-def _error_member(task: TaskCall, node: Node) -> t.Any:
-    """Return the declared member matching a failed process task's exit status."""
-    for identifier in task.spec.error_enums:
-        kind = get_object_loader().load_object(identifier)
-        for member in kind:
-            if member.value.status == node.exit_status:
-                return to_aiida_type(member)
+def _matches_predicate(branch: BranchControl, condition: object) -> bool:
+    """Apply the branch's declared test to the resolved predicate."""
+    if branch.condition_test == 'is_none':
+        return condition is None
+    if branch.condition_test == 'is_not_none':
+        return condition is not None
+    if branch.condition_test in ('is_member', 'is_not_member'):
+        matched = _holds_member(branch, condition)
+        return matched if branch.condition_test == 'is_member' else not matched
+    if branch.condition_test in ('is_instance', 'is_not_instance'):
+        assert branch.condition_type is not None
+        matched = isinstance(condition, get_object_loader().load_object(branch.condition_type))
+        return matched if branch.condition_test == 'is_instance' else not matched
+    return _holds(condition)
+
+
+def _caught_failure(task: ProcessCall, node: Node) -> Failure:
+    """Read a caught failure from the child's outcome metadata."""
+    if (failure := node.failure) is not None:
+        return failure
+    for identifier, status in task.failure_types.items():
+        if isinstance(task, TaskCall) and status is not None and status == node.exit_status:
+            kind = get_object_loader().load_object(identifier)
+            code = task.spec.process_class.spec().exit_codes(status)
+            return kind(
+                message=node.exit_message, invalidates_cache=node.exit_invalidates_cache or code.invalidates_cache
+            )
     msg = f'task `{task.name}` failed with an unmapped exit status {node.exit_status}.'
     raise GraphRuntimeError(msg)
 
@@ -255,8 +277,8 @@ class GraphRun:
     def succeeded(self) -> set[StepId]:
         """Return the finished steps whose outputs all completed successfully.
 
-        A declared `Result` failure counts as completed: the error arm carries the
-        declared outcome, so dependents still run and branch on it.
+        A caught failure counts as completed, so dependents can branch on the
+        child's recorded outcome even though its success outputs are absent.
         """
         return {
             name
@@ -270,26 +292,30 @@ class GraphRun:
         }
 
     def _has_result(self, name: StepId, pk: int) -> bool:
-        """Return whether a finished step produced its result or a caught failure.
+        """Return whether a finished step produced a usable graph result.
 
-        Function tasks store the declared member on an `error` output. For wrapped
-        processes the declared member is synthesized from the child exit status.
+        A function task may publish its exit code as data. For caught failures,
+        Python tasks record a failure type and wrapped processes map their status to one.
         """
         node = load_node(pk)
         if node.is_finished_ok:
             return True
         task = self.graph.step(name)
-        if not isinstance(task, TaskCall) or not task.catch or not node.is_failed:
+        if not isinstance(task, ProcessCall) or not node.is_failed:
             return False
-        if 'error' not in node.outputs:
-            return bool(task.spec.error_enums) and node.exit_status in {
-                code.status for code in task.spec.exit_codes.values()
-            }
-        error = node.outputs['error']
-        if not isinstance(error, EnumData):
-            return False
-        value: ExitCode = error.get_member().value
-        return value in task.spec.exit_codes.values() and value.status == node.exit_status
+        if not task.catch:
+            if not isinstance(task, TaskCall):
+                return False
+            spec = task.spec.process_class.spec()
+            if not isinstance(spec, TaskProcessSpec) or not spec.returns_exit_code:
+                return False
+            # An engine failure alone is not an exit code returned by the task.
+            outputs = node.outputs
+            status = outputs['status'] if 'status' in outputs else None
+            return isinstance(status, Int) and status.value == node.exit_status
+        if (identifier := node.failure_type) is not None:
+            return identifier in task.failure_types
+        return node.exit_status in (status for status in task.failure_types.values() if status is not None)
 
     def _is_mapped_failure(self, name: StepId) -> bool:
         """Return whether the latest instance of a finished task failed with a declared error mapping.
@@ -299,13 +325,13 @@ class GraphRun:
         """
         node = self._produced_by(name)
         assert node.pk is not None
-        return node.is_failed and self._has_result(name, node.pk)
+        task = self.graph.step(name)
+        return isinstance(task, ProcessCall) and task.catch and node.is_failed and self._has_result(name, node.pk)
 
     def missing_outputs(self, name: StepId) -> list[str]:
         """Return the declared outputs the latest instance of a finished task did not produce.
 
-        A mapped failure carries its outcome on the `error` arm; its absent
-        success arms are not missing outputs.
+        A caught failure may legitimately produce no success outputs.
         """
         task = self.graph.step(name)
         if not isinstance(task, TaskCall) or not task.spec.declared_outputs.fields:
@@ -313,6 +339,10 @@ class GraphRun:
         if self._is_mapped_failure(name):
             return []
         return _missing_declared_outputs(task.spec.declared_outputs, self._produced_by(name))
+
+    def failure(self, name: StepId) -> Failure | None:
+        """Return the typed failure recorded by a completed step, if any."""
+        return self._produced_by(name).failure
 
     def mistyped_outputs(self, name: StepId) -> list[str]:
         """Return a message per declared output the latest instance of a finished task produced with another type."""
@@ -352,6 +382,41 @@ class GraphRun:
     def completed(self, instance: InstanceKey, pk: int) -> None:
         """Record the node produced by one step instance."""
         self.done[instance] = pk
+
+    def bind_failure_captures(self, body: GraphIR) -> GraphIR:
+        """Bind enclosing failure tests in the dispatched template, not in its input ports.
+
+        The chosen booleans become part of the stored template, so they survive
+        checkpoints and participate in its cache identity.
+        """
+
+        def bind(region: GraphIR, depth: int) -> GraphIR:
+            if not any(capture.depth == depth for capture in region.failure_captures):
+                return region
+            return replace(region, steps=tuple(bind_step(step, depth) for step in region.steps))
+
+        def bind_step(step: GraphStep, depth: int) -> GraphStep:
+            if isinstance(step, LoopControl):
+                return replace(step, body=bind(step.body, depth + 1))
+            if not isinstance(step, BranchControl):
+                return step
+            body, otherwise = bind(step.body, depth + 1), bind(step.otherwise, depth + 1)
+            predicate = step.predicate
+            if not isinstance(predicate, FailureCapture) or predicate.depth != depth:
+                return replace(step, body=body, otherwise=otherwise)
+            producer = self.graph.step(predicate.step)
+            assert isinstance(producer, ProcessCall) and producer.failure_output is not None
+            failure = self._produced_value(predicate.step, producer.failure_output.path)
+            return replace(
+                step,
+                body=body,
+                otherwise=otherwise,
+                predicate=Literal(value=_matches_predicate(step, failure)),
+                condition_test='truthy',
+                condition_type=None,
+            )
+
+        return bind(body, depth=1)
 
     def outputs(self) -> dict[str, t.Any]:
         """Collect the graph outputs from passthrough inputs and step outputs."""
@@ -451,18 +516,14 @@ class GraphRun:
             if predicate.step is not None and predicate.step not in done:
                 return False
             condition = self._resolve_output_tree(predicate)
-        else:
+        elif isinstance(predicate, Literal):
             condition = predicate.value
-        if graph_step.condition_test == 'is_none':
-            selected = condition is None
-        elif graph_step.condition_test == 'is_not_none':
-            selected = condition is not None
-        elif graph_step.condition_test in ('is_member', 'is_not_member'):
-            matched = _holds_member(graph_step, condition)
-            selected = matched if graph_step.condition_test == 'is_member' else not matched
         else:
-            selected = _holds(condition)
-        taken = graph_step.body if selected else graph_step.otherwise
+            msg = f'branch `{graph_step.name}` has an unbound failure capture.'
+            raise GraphRuntimeError(msg)
+        taken = graph_step.body if _matches_predicate(graph_step, condition) else graph_step.otherwise
+        if not taken.enclosing_failure_steps <= done:
+            return False
         ports = taken.input_names
         if any(
             edge.source is not Source.GRAPH_INPUT and edge.source not in done
@@ -565,21 +626,14 @@ class GraphRun:
         """
         node = self._produced_by(name)
         step = self.graph.step(name)
-        if isinstance(step, TaskCall) and step.catch:
-            values = self._caught_outputs(step, node)
-        else:
-            outputs = node.outputs
-            values = {key: outputs[key] for key, _ in step.output_type.fields if key in outputs}
-        return _at_or_default(values, path, default=default)
-
-    def _caught_outputs(self, step: TaskCall, node: Node) -> dict[str, t.Any]:
-        """Project the child outputs onto one arm of the catch pair."""
+        if isinstance(step, ProcessCall) and step.catch:
+            if step.is_failure_path(path):
+                return _caught_failure(step, node) if self._is_mapped_failure(name) else None
+            if self._is_mapped_failure(name):
+                return default
         outputs = node.outputs
-        if self._is_mapped_failure(step.id):
-            return {'error': outputs['error'] if 'error' in outputs else _error_member(step, node)}
-        success = {key: outputs[key] for key, _ in step.success_declaration.fields if key in outputs}
-        value = _at_or_default(success, step.success_port, default=UNSPECIFIED)
-        return {} if value is UNSPECIFIED else {'value': value}
+        values = {key: outputs[key] for key, _ in step.output_type.fields if key in outputs}
+        return _at_or_default(values, path, default=default)
 
     def _produced_by(self, name: StepId) -> Node:
         """Return the node produced by the latest instance of one step."""

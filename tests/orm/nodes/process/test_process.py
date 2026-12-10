@@ -22,7 +22,7 @@ def test_exit_code():
     assert node.exit_code is None
 
     node.set_exit_status(418)
-    assert node.exit_code is None
+    assert node.exit_code == ExitCode(418)
 
     node.set_exit_message('I am a teapot')
     assert node.exit_code == ExitCode(418, 'I am a teapot')

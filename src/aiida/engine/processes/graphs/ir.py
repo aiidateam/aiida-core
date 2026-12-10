@@ -25,7 +25,6 @@ from aiida.common import _callables as callables
 from aiida.common.exceptions import GraphTypeCheckError
 from aiida.common.lang import override
 from aiida.common.loaders import get_object_loader
-from aiida.engine.processes.exit_code import ExitCode
 from aiida.engine.processes.graphs.expressions import (
     Literal,
     ValueExpr,
@@ -59,6 +58,7 @@ __all__ = (
     'Dependency',
     'Endpoint',
     'ExprStep',
+    'FailureCapture',
     'GraphCall',
     'GraphIR',
     'GraphStep',
@@ -281,6 +281,10 @@ def output_binding_at(step: GraphStep, path: str) -> PortDeclaration | ValueType
     """Read a result's declaration, or just its type if it has no port."""
     if isinstance(step, ExprStep):
         return value_type_at(step.output_type, path)
+    if isinstance(step, ProcessCall) and step.is_failure_path(path):
+        failure = step.failure_output
+        assert failure is not None
+        return failure.declaration
     assert isinstance(step, (ProcessCall, BranchControl, LoopControl))
     return declaration_at(step.output_declaration, path)
 
@@ -348,14 +352,13 @@ class TaskIR:
     declared_outputs: PortNamespaceDeclaration = field(default_factory=PortNamespaceDeclaration)
     typevar_inputs: TypevarPositions = field(default_factory=dict, compare=False)
     typevar_output: t.Any = field(default=None, compare=False)
-    exit_codes: dict[str, ExitCode] = field(default_factory=dict)
-    error_enums: tuple[str, ...] = field(default_factory=tuple)
+    failure_types: dict[str, int | None] = field(default_factory=dict)
+    """Importable failure types mapped to the process status, or None for Python failures."""
     version: str = _TASK_IR_VERSION
 
     def __post_init__(self) -> None:
         """Normalize containers so copies compare equal on this frozen dataclass."""
-        object.__setattr__(self, 'exit_codes', dict(self.exit_codes))
-        object.__setattr__(self, 'error_enums', tuple(self.error_enums))
+        object.__setattr__(self, 'failure_types', dict(self.failure_types))
 
     @classmethod
     def from_process(
@@ -366,8 +369,6 @@ class TaskIR:
         declared_outputs: PortNamespaceDeclaration | None = None,
         typevar_inputs: TypevarPositions | None = None,
         typevar_output: t.Any | None = None,
-        exit_codes: Mapping[str, ExitCode] | None = None,
-        error_enums: tuple[str, ...] | None = None,
     ) -> TaskIR:
         """Reference a decorated task function, a `CalcJob` subclass, or a `WorkChain` subclass.
 
@@ -386,7 +387,11 @@ class TaskIR:
         inputs: PortNamespaceDeclaration = declared_inputs or PortNamespaceDeclaration()
         outputs: PortNamespaceDeclaration = declared_outputs or PortNamespaceDeclaration()
         payload: str | None = None
+        failure_types: dict[str, int | None] = {}
         if process_class is not None:
+            if isinstance(spec := process_class.spec(), TaskProcessSpec):
+                loader = get_object_loader()
+                failure_types = dict.fromkeys(loader.identify_object(kind) for kind in spec.errors)
             _static_inputs(process_class, inputs)
             _static_outputs(process_class, outputs)
             import cloudpickle
@@ -408,8 +413,7 @@ class TaskIR:
             declared_outputs=outputs,
             typevar_inputs=typevar_inputs or {},
             typevar_output=typevar_output,
-            exit_codes=dict(exit_codes or {}),
-            error_enums=tuple(error_enums or ()),
+            failure_types=failure_types,
         )
 
     @cached_property
@@ -424,18 +428,8 @@ class TaskIR:
 
     @property
     def outputs(self) -> PortNamespace:
-        """Return the static output ports of the task process.
-
-        Process classes declaring error enums expose a synthetic `error` arm,
-        so failed children branch the same way `Result` tasks do. The arm
-        carries no process port; it only names the declared failure.
-        """
-        ports = _static_outputs(self.process_class, self.declared_outputs)
-        if self.exit_codes and 'error' not in ports:
-            ports = _with_error_arm(ports)
-        if self.error_enums:
-            ports = _optional_success_arms(ports)
-        return ports
+        """Return the static output ports of the task process."""
+        return _static_outputs(self.process_class, self.declared_outputs)
 
     @property
     def result_port(self) -> str:
@@ -501,10 +495,8 @@ class TaskIR:
             data['declared_inputs'] = dump_declaration(self.declared_inputs)
         if self.declared_outputs.fields:
             data['declared_outputs'] = dump_declaration(self.declared_outputs)
-        if self.exit_codes:
-            data['exit_codes'] = {label: code._asdict() for label, code in self.exit_codes.items()}
-        if self.error_enums:
-            data['error_enums'] = list(self.error_enums)
+        if self.failure_types:
+            data['failure_types'] = self.failure_types.copy()
         return {**data, 'version': self.version}
 
     @classmethod
@@ -515,8 +507,7 @@ class TaskIR:
             executor=ExecutorReference.from_dict(data['executor']),
             declared_inputs=_load_declared(data.get('declared_inputs')),
             declared_outputs=_load_declared(data.get('declared_outputs')),
-            exit_codes={label: ExitCode(**code) for label, code in data.get('exit_codes', {}).items()},
-            error_enums=tuple(data.get('error_enums', ())),
+            failure_types=data.get('failure_types', {}),
             version=_require_version(data.get('version'), _TASK_IR_VERSION, 'task'),
         )
 
@@ -540,38 +531,14 @@ def _load_output_tree(data: Mapping[str, t.Any]) -> OutputTree:
     return Endpoint.from_dict(data)
 
 
-def _with_error_arm(ports: PortNamespace) -> PortNamespace:
-    """Return a copy of ``ports`` with a synthetic `error` arm for declared failures."""
-    from aiida.orm import EnumData
-
-    fresh = PortNamespace(ports.name, help=ports.help, required=ports.required)
-    for name, child in ports.items():
-        fresh[name] = child
-    fresh['error'] = OutputPort('error', valid_type=EnumData, required=False)
-    return fresh
-
-
-def _optional_success_arms(ports: PortNamespace) -> PortNamespace:
-    """Return a copy of ``ports`` with every success arm optional for mapped failures.
-
-    A mapped failure leaves its success arms absent; like `Result` arms they travel
-    as `None`. Presence on the success path stays enforced by the runtime
-    missing-output check for declared outputs, not by the port contract.
-    """
-    optional = PortNamespace(ports.name, help=ports.help, required=ports.required)
-    for name, child in ports.items():
-        if name == 'error' or not child.required:
-            optional[name] = child
-            continue
-        relaxed = copy(child)
-        relaxed.required = False
-        optional[name] = relaxed
-    return optional
+_ConditionTest = t.Literal[
+    'truthy', 'is_none', 'is_not_none', 'is_member', 'is_not_member', 'is_instance', 'is_not_instance'
+]
 
 
 def _branch_condition(
     data: Mapping[str, t.Any],
-) -> tuple[t.Literal['truthy', 'is_none', 'is_not_none', 'is_member', 'is_not_member'], tuple[str, str] | None]:
+) -> tuple[_ConditionTest, tuple[str, str] | None]:
     """Return the stored branch condition, defaulting to the pre-test truthiness check."""
     stored_member = data.get('condition_member')
     member = tuple(stored_member) if stored_member is not None else None
@@ -633,6 +600,24 @@ class Endpoint:
         except KeyError as exception:
             msg = f'malformed endpoint declaration; missing key {exception}.'
             raise GraphTypeCheckError(msg) from exception
+
+
+@dataclass(frozen=True, kw_only=True)
+class FailureCapture:
+    """A predicate-only reference to a caught call in an enclosing region."""
+
+    step: StepId
+    depth: int
+
+    def __post_init__(self) -> None:
+        _decode_step_id(self.step)
+        if type(self.depth) is not int or self.depth < 1:
+            msg = 'a captured failure must name an enclosing region depth.'
+            raise GraphTypeCheckError(msg)
+
+    def to_dict(self) -> dict[str, int]:
+        """Serialize the source and lexical depth, not the result of its test."""
+        return {'failure_step': self.step, 'depth': self.depth}
 
 
 @dataclass(frozen=True)
@@ -743,11 +728,11 @@ class GraphStep(abc.ABC):
         try:
             common = {'id': _decode_step_id(data['id']), 'name': data['name'], 'inputs': data.get('inputs', {})}
             kind = data.get('kind')
+            catch = data.get('catch', False)
+            if kind in ('process', 'graph') and not isinstance(catch, bool):
+                msg = 'a process call requires a boolean catch flag.'
+                raise GraphTypeCheckError(msg)
             if kind == 'process':
-                catch = data.get('catch', False)
-                if not isinstance(catch, bool):
-                    msg = 'a task call requires a boolean catch flag.'
-                    raise GraphTypeCheckError(msg)
                 return TaskCall(spec=TaskIR.from_dict(data['spec']), catch=catch, **common)
             if kind == 'expression':
                 input_declaration = load_declaration(data['input_type'])
@@ -764,20 +749,24 @@ class GraphStep(abc.ABC):
                 if body is None:
                     msg = 'malformed graph step declaration; missing body.'
                     raise GraphTypeCheckError(msg)
-                return GraphCall(body=body, **common)
+                return GraphCall(body=body, catch=catch, **common)
             if kind == 'branch':
                 if body is None:
                     msg = 'malformed graph step declaration; missing body.'
                     raise GraphTypeCheckError(msg)
                 condition_test, condition_member = _branch_condition(data)
                 predicate = data['predicate']
-                condition = (
-                    Endpoint.from_dict(predicate)
-                    if isinstance(predicate, Mapping) and 'task' in predicate
-                    else load_expression(predicate)
-                )
-                if not isinstance(condition, (Endpoint, Literal)):
-                    msg = 'a branch predicate must be an endpoint or a literal.'
+                condition: ValueExpr | Endpoint | FailureCapture
+                if isinstance(predicate, Mapping) and 'failure_step' in predicate:
+                    condition = FailureCapture(
+                        step=_decode_step_id(predicate['failure_step']), depth=predicate['depth']
+                    )
+                elif isinstance(predicate, Mapping) and 'task' in predicate:
+                    condition = Endpoint.from_dict(predicate)
+                else:
+                    condition = load_expression(predicate)
+                if not isinstance(condition, (Endpoint, FailureCapture, Literal)):
+                    msg = 'a branch predicate must be an endpoint, captured failure, or literal.'
                     raise GraphTypeCheckError(msg)
                 return BranchControl(
                     body=body,
@@ -785,6 +774,7 @@ class GraphStep(abc.ABC):
                     predicate=condition,
                     condition_test=condition_test,
                     condition_member=condition_member,
+                    condition_type=data.get('condition_type'),
                     **common,
                 )
             if kind == 'loop':
@@ -809,8 +799,43 @@ class GraphStep(abc.ABC):
         raise GraphTypeCheckError(msg)
 
 
+@dataclass(frozen=True)
+class CallOutputBinding:
+    """A typed logical result of a call, addressed independently of assignment names."""
+
+    path: str
+    declaration: PortDeclaration
+
+
+# Metadata bindings use an address that cannot be a provenance link label.
+_FAILURE_OUTPUT_PATH = '@failure'
+
+
+@dataclass(frozen=True, kw_only=True)
 class ProcessCall(GraphStep):
     """An explicit call across a process boundary."""
+
+    catch: bool = False
+
+    def __post_init__(self) -> None:
+        if self.catch and not self.failure_types:
+            msg = 'a process call may only catch declared failures.'
+            raise GraphTypeCheckError(msg)
+
+    @property
+    @abc.abstractmethod
+    def failure_types(self) -> Mapping[str, int | None]:
+        """Map declared failure identifiers to process exit statuses, if any."""
+
+    @property
+    @abc.abstractmethod
+    def success_declaration(self) -> PortNamespaceDeclaration:
+        """Describe the child's successful outputs at their original paths."""
+
+    @property
+    @abc.abstractmethod
+    def success_port(self) -> str:
+        """Return the original port for the success value, or the whole namespace."""
 
     @abc.abstractmethod
     def input_ports(self) -> tuple[PortNamespace, ...]:
@@ -828,10 +853,41 @@ class ProcessCall(GraphStep):
 
     @property
     def output_declaration(self) -> PortNamespaceDeclaration:
-        """Describe results available from the declared process outputs."""
-        declaration = _declaration_from_port(self.output_ports())
-        assert isinstance(declaration, PortNamespaceDeclaration)
-        return declaration
+        """Expose only success data, which may be absent when catching."""
+        success = self.success_declaration
+        return replace(success, required=False) if self.catch else success
+
+    @cached_property
+    def result_binding(self) -> CallOutputBinding | tuple[CallOutputBinding, CallOutputBinding]:
+        """Describe a single data result or the two ordered results of a caught call."""
+        path = self.success_port
+        declaration = declaration_at(self.output_declaration, path)
+        assert declaration is not None
+        success = CallOutputBinding(path, declaration)
+        return (success, failure) if (failure := self.failure_output) is not None else success
+
+    @cached_property
+    def failure_output(self) -> CallOutputBinding | None:
+        """Declare a predicate-only result backed by the child's failure metadata."""
+        if not self.catch:
+            return None
+        loader = get_object_loader()
+        declaration = LeafPortDeclaration(
+            types=tuple(loader.load_object(identifier) for identifier in self.failure_types), required=False
+        )
+        return CallOutputBinding(_FAILURE_OUTPUT_PATH, declaration)
+
+    def is_failure_path(self, path: str) -> bool:
+        """Return whether a path reads the caught failure rather than output data."""
+        return self.catch and path == _FAILURE_OUTPUT_PATH
+
+    @override
+    def to_dict(self) -> dict[str, t.Any]:
+        """Return the call and its failure policy."""
+        data = super().to_dict()
+        if self.catch:
+            data['catch'] = True
+        return data
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -854,14 +910,28 @@ class GraphCall(ProcessCall):
 
     @override
     def output_ports(self) -> PortNamespace:
-        """Return the called graph's process outputs."""
-        return self.body.build_output_namespace()
+        """Return the called graph's outputs, accounting for caught failures."""
+        ports = _output_port('outputs', self.output_declaration)
+        assert isinstance(ports, PortNamespace)
+        return ports
 
     @property
     @override
-    def output_declaration(self) -> PortNamespaceDeclaration:
+    def success_declaration(self) -> PortNamespaceDeclaration:
         """Describe the results of the called graph."""
         return self.body.output_declaration
+
+    @property
+    @override
+    def success_port(self) -> str:
+        """Return the called graph's original success path."""
+        return self.body.result_port
+
+    @property
+    @override
+    def failure_types(self) -> Mapping[str, int | None]:
+        """Return the typed failures that can propagate out of the body."""
+        return self.body.failure_types
 
     @override
     def to_dict(self) -> dict[str, t.Any]:
@@ -874,26 +944,38 @@ class BranchControl(GraphStep):
     """A condition dispatching exactly one of two nested templates.
 
     The predicate is independent of either arm's inputs. ``condition_test`` selects
-    a side by truthiness, a presence test against `None`, or an identity
-    test against one declared error member, named by ``condition_member`` as an
-    enum identifier and member name pair.
+    a side by truthiness, a presence test against `None`, an enum identity test,
+    or a failure type test. ``condition_member`` stores an enum identifier and
+    member name. ``condition_type`` stores a failure type identifier.
     """
 
     KIND: t.ClassVar[_StepKind] = 'branch'
     body: GraphIR
     otherwise: GraphIR
-    predicate: Endpoint | Literal
-    condition_test: t.Literal['truthy', 'is_none', 'is_not_none', 'is_member', 'is_not_member'] = 'truthy'
+    predicate: Endpoint | FailureCapture | Literal
+    condition_test: _ConditionTest = 'truthy'
     condition_member: tuple[str, str] | None = None
+    condition_type: str | None = None
     output_declaration: PortNamespaceDeclaration = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Validate the predicate and join the bindings of both arms."""
-        if self.condition_test not in ('truthy', 'is_none', 'is_not_none', 'is_member', 'is_not_member'):
+        if self.condition_test not in t.get_args(_ConditionTest):
             msg = f'unsupported branch condition test `{self.condition_test}`.'
             raise GraphTypeCheckError(msg)
+        if isinstance(self.predicate, FailureCapture) and self.condition_test not in (
+            'is_none',
+            'is_not_none',
+            'is_instance',
+            'is_not_instance',
+        ):
+            msg = 'a captured failure predicate requires a presence or type test.'
+            raise GraphTypeCheckError(msg)
         if (self.condition_test in ('is_member', 'is_not_member')) != (self.condition_member is not None):
-            msg = 'member tests need exactly one declared error member.'
+            msg = 'member tests need exactly one enum member.'
+            raise GraphTypeCheckError(msg)
+        if (self.condition_test in ('is_instance', 'is_not_instance')) != (self.condition_type is not None):
+            msg = 'a failure test needs exactly one failure type.'
             raise GraphTypeCheckError(msg)
         msg = f'both branches of `{self.name}` must return the same outputs (matching names and namespace structure).'
         joined = join_declarations(self.body.output_declaration, self.otherwise.output_declaration, context=msg)
@@ -924,10 +1006,11 @@ class BranchControl(GraphStep):
             **super().to_dict(),
             'body': self.body.to_dict(),
             'predicate': self.predicate.to_dict()
-            if isinstance(self.predicate, Endpoint)
+            if isinstance(self.predicate, (Endpoint, FailureCapture))
             else dump_expression(self.predicate),
             'condition_test': self.condition_test,
             'condition_member': list(self.condition_member) if self.condition_member is not None else None,
+            **({'condition_type': self.condition_type} if self.condition_type is not None else {}),
             'otherwise': self.otherwise.to_dict(),
         }
 
@@ -978,6 +1061,15 @@ class LoopControl(GraphStep):
         }
 
 
+def control_bodies(step: GraphStep) -> tuple[GraphIR, ...]:
+    """Return lexical regions, excluding separately declared graph calls."""
+    if isinstance(step, BranchControl):
+        return step.branches
+    if isinstance(step, LoopControl):
+        return (step.body,)
+    return ()
+
+
 @dataclass(frozen=True, kw_only=True)
 class ExprStep(GraphStep):
     """An expression the scheduler evaluates without launching a child process."""
@@ -1017,12 +1109,12 @@ class TaskCall(ProcessCall):
 
     KIND: t.ClassVar[_StepKind] = 'process'
     spec: TaskIR
-    catch: bool = False
 
-    def __post_init__(self) -> None:
-        if self.catch and not self.spec.exit_codes:
-            msg = 'a task call may only catch declared failures.'
-            raise GraphTypeCheckError(msg)
+    @property
+    @override
+    def failure_types(self) -> Mapping[str, int | None]:
+        """Return the failures declared by the task or inferred from its process spec."""
+        return self.spec.failure_types
 
     @property
     @override
@@ -1038,65 +1130,38 @@ class TaskCall(ProcessCall):
     @override
     def output_ports(self) -> PortNamespace:
         """Return the outputs visible to callers of this step."""
-        if not self.spec.exit_codes:
+        if not self.failure_types:
             return self.spec.outputs
         ports = _output_port('outputs', self.output_declaration)
         assert isinstance(ports, PortNamespace)
         return ports
 
     @cached_property
+    @override
     def success_declaration(self) -> PortNamespaceDeclaration:
         """Describe the child's successful outputs at their original paths."""
-        if not self.spec.exit_codes:
-            return self.spec.output_declaration
         spec = self.spec.process_class.spec()
-        if isinstance(spec, TaskProcessSpec):
+        if self.spec.failure_types and isinstance(spec, TaskProcessSpec):
             value = self.spec.output_declaration.select('value')
             required = spec.output_contract.select('value').required
             return PortNamespaceDeclaration(fields=(('value', replace(value, required=required)),))
-        ports = _static_outputs(self.spec.process_class, self.spec.declared_outputs)
-        declaration = _declaration_from_port(ports)
-        assert isinstance(declaration, PortNamespaceDeclaration)
-        return declaration
+        return self.spec.output_declaration
 
     @property
+    @override
     def success_port(self) -> str:
         """Return the original port for the success value, or the whole namespace."""
-        if self.spec.exit_codes and isinstance(self.spec.process_class.spec(), TaskProcessSpec):
+        if self.spec.failure_types and isinstance(self.spec.process_class.spec(), TaskProcessSpec):
             return 'value'
         fields = self.success_declaration.fields
         if len(fields) == 1 and isinstance(fields[0][1], LeafPortDeclaration):
             return fields[0][0]
         return ''
 
-    @property
-    @override
-    def output_declaration(self) -> PortNamespaceDeclaration:
-        """Expose the success outputs, or the optional value/error pair when catching."""
-        success = self.success_declaration
-        if not self.catch:
-            return success
-        value = success.select(self.success_port) if self.success_port else success
-        error = self.spec.output_declaration.select('error')
-        return PortNamespaceDeclaration(fields=(('value', replace(value, required=False)), ('error', error)))
-
-    @property
-    def result_port(self) -> str:
-        """Return the call's value path, or the whole pair for a caught call."""
-        return '' if self.catch else self.success_port
-
-    @property
-    def result_declaration(self) -> PortDeclaration:
-        """Describe the value bound by invoking the task."""
-        return self.output_declaration.select(self.result_port) if self.result_port else self.output_declaration
-
     @override
     def to_dict(self) -> dict[str, t.Any]:
         """Return the step with its task declaration and failure policy."""
-        data = {**super().to_dict(), 'spec': self.spec.to_dict()}
-        if self.catch:
-            data['catch'] = True
-        return data
+        return {**super().to_dict(), 'spec': self.spec.to_dict()}
 
 
 OutputTree: t.TypeAlias = 'Endpoint | dict[str, OutputTree]'
@@ -1143,6 +1208,35 @@ class GraphIR:
         internal = (edge for edge in self.dependencies if edge.source is not Source.GRAPH_INPUT)
         object.__setattr__(self, 'dependencies', (*boundary, *internal))
         validate_graph(self)
+
+    @cached_property
+    def failure_types(self) -> Mapping[str, None]:
+        """Collect typed failures that can propagate to this graph's caller."""
+        failures: dict[str, None] = {}
+        for step in self.steps:
+            if isinstance(step, ProcessCall) and not step.catch:
+                failures.update(dict.fromkeys(kind for kind, status in step.failure_types.items() if status is None))
+            elif isinstance(step, BranchControl):
+                failures.update(step.body.failure_types)
+                failures.update(step.otherwise.failure_types)
+            elif isinstance(step, LoopControl):
+                failures.update(step.body.failure_types)
+        return failures
+
+    @cached_property
+    def failure_captures(self) -> frozenset[FailureCapture]:
+        """Collect the failures this body and its lexical children read from outside it."""
+        captures = set()
+        for step in self.steps:
+            if isinstance(step, BranchControl) and isinstance(step.predicate, FailureCapture):
+                captures.add(step.predicate)
+            captures.update(
+                replace(capture, depth=capture.depth - 1)
+                for body in control_bodies(step)
+                for capture in body.failure_captures
+                if capture.depth > 1
+            )
+        return frozenset(captures)
 
     @property
     def input_names(self) -> tuple[str, ...]:
@@ -1216,6 +1310,9 @@ class GraphIR:
             except KeyError as exception:
                 msg = f'graph output `{path}` refers to unknown step `{source.step}`.'
                 raise GraphTypeCheckError(msg) from exception
+            if isinstance(step, ProcessCall) and step.is_failure_path(source.port):
+                msg = f'graph output `{path}` cannot return a caught failure as data.'
+                raise GraphTypeCheckError(msg)
             origin = output_binding_at(step, source.port)
         if not isinstance(origin, (LeafPortDeclaration, LeafType)):
             msg = f'graph output `{path}` must reference a declared leaf.'
@@ -1238,6 +1335,11 @@ class GraphIR:
             element = required_declaration(element)
         return LeafPortDeclaration(types=types or (Data,), required=required, element=element)
 
+    @cached_property
+    def enclosing_failure_steps(self) -> frozenset[StepId]:
+        """Return the steps this body needs from its immediate parent."""
+        return frozenset(capture.step for capture in self.failure_captures if capture.depth == 1)
+
     def incoming(self, step_id: StepId, *, inputs: Collection[str] | None = None) -> Iterator[Dependency]:
         """Iterate over incoming value bindings, optionally filtering by top-level input name."""
         for edge in self.dependencies:
@@ -1259,6 +1361,8 @@ class GraphIR:
             if edge.target == step_id and edge.source is not Source.GRAPH_INPUT
         }
         step = self.step(step_id)
+        for body in control_bodies(step):
+            steps.update(body.enclosing_failure_steps)
         if isinstance(step, BranchControl) and isinstance(step.predicate, Endpoint) and step.predicate.step is not None:
             steps.add(step.predicate.step)
         return steps

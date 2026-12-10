@@ -189,6 +189,22 @@ def test_integer_ratio_retains_tuple_in_checkpoint() -> None:
     assert restored.passed == {template.step('expression').id: {'result': (-5, 1)}}
 
 
+@pytest.mark.parametrize(
+    'declaration, expected', [(expressions.unpack_tuple_display, 8), (expressions.unpack_member_result, 6)]
+)
+def test_unpack_expression_tuple(declaration: GraphHandle, expected: int) -> None:
+    template = declaration.build()
+    assert GraphIR.from_dict(json.loads(json.dumps(template.to_dict()))) == template
+    outputs, node = run_get_node(declaration, value=orm.Int(5))
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+
+
+def test_unpack_expression_tuple_checks_arity() -> None:
+    with pytest.raises(GraphTypeCheckError, match='cannot unpack a 2-element tuple into 3 names'):
+        expressions.unpack_wrong_arity.build()
+
+
 def test_is_integer_follows_python_version() -> None:
     """Reject is_integer before Python 3.12 instead of inventing an older signature."""
     if not hasattr(int, 'is_integer'):

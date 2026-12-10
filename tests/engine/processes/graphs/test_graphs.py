@@ -1617,15 +1617,17 @@ def test_shelljob_task_missing_declared_output_fails_task(shell_code, text_file)
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 @pytest.mark.parametrize(
-    'command, arguments, expected, status',
+    'command, arguments, expected, child_status',
     [
-        pytest.param('false', [], 'recovered from 400', 0, id='mapped-failure'),
+        pytest.param('false', [], 'recovered from command failure', 400, id='command-failure'),
         pytest.param('cat', ['{text}'], 'one two three\n', 0, id='success'),
-        pytest.param('sh', ['-c', 'echo boom 1>&2'], None, 400, id='unmapped-failure'),
+        pytest.param('sh', ['-c', 'echo boom 1>&2'], 'recovered from command failure', 410, id='stderr-failure'),
     ],
 )
-def test_shelljob_task_declared_failure_branches(shell_code, text_file, command, arguments, expected, status) -> None:
-    """A mapped calculation failure recovers; an unmapped one fails the graph."""
+def test_shelljob_task_declared_failure_branches(
+    shell_code, text_file, command, arguments, expected, child_status
+) -> None:
+    """The graph recovers spec-defined failures without changing the child's exit status."""
     outputs, node = run_get_node(
         shelljobs.recover_failing,
         text=text_file,
@@ -1633,13 +1635,10 @@ def test_shelljob_task_declared_failure_branches(shell_code, text_file, command,
         arguments=arguments,
         runtime_config={'fail': {'metadata': {'options': {}}}},
     )
-    assert node.exit_status == status
-    if expected is None:
-        assert outputs == {}
-        assert node.base.links.get_outgoing(link_type=LinkType.CALL).all_link_labels() == ['fail']
-    else:
-        assert node.is_finished_ok
-        assert outputs['result'].value == expected
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+    child = node.base.links.get_outgoing(link_type=LinkType.CALL).nested()['fail']
+    assert child.exit_status == child_status
 
 
 def test_shelljob_task_declarations_round_trip() -> None:

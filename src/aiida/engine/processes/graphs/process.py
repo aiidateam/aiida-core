@@ -141,6 +141,9 @@ class GraphProcess(Process):
         cls, body: GraphIR, inputs: dict[str, t.Any], runtime_config: Mapping[str, t.Any] | None = None
     ) -> dict[str, t.Any]:
         """Fill workflow arguments and snapshot execution configuration before process setup."""
+        if body.failure_captures:
+            msg = 'cannot launch a graph body with unbound failure captures.'
+            raise GraphTypeCheckError(msg)
         prepared = _prepare_graph_inputs(body.build_input_namespace(), inputs, body.identifier)
         return {
             cls._GRAPH: Dict(dict=body.to_dict()),
@@ -221,12 +224,15 @@ class GraphProcess(Process):
         configured = self.inputs.get(self._RUNTIME_CONFIG, {})
         if start.body is not None:
             process_class = GraphProcess
+            body = start.body
             if isinstance(start.step, GraphCall):
                 configured = configured.get(start.step.name, {})
             else:
-                configured = subconfig_for_body(start.body, configured)
-            inputs = self._launch_inputs(start.body, start.inputs, runtime_config=configured)
-            inputs[self._GRAPH] = self._stored_body(start.body, inputs[self._GRAPH])
+                configured = subconfig_for_body(body, configured)
+                body = self._run_state.bind_failure_captures(body)
+            inputs = self._launch_inputs(body, start.inputs, runtime_config=configured)
+            if body is start.body:
+                inputs[self._GRAPH] = self._stored_body(body, inputs[self._GRAPH])
         elif isinstance(start.step, TaskCall):
             process_class, inputs = start.step.spec.process_class, start.inputs
             if bindings := configured.get(start.step.name):

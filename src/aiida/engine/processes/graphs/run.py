@@ -12,19 +12,20 @@ from __future__ import annotations
 
 import typing as t
 from collections.abc import Collection, Mapping, Set
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from aiida.common.exceptions import GraphMaxIterationsError, GraphRuntimeError
 from aiida.common.links import LinkType
 from aiida.common.loaders import get_object_loader
 from aiida.common.process_failure import Failure
 from aiida.engine.processes.generic.ports import UNSPECIFIED
-from aiida.engine.processes.graphs.expressions import evaluate_expression
+from aiida.engine.processes.graphs.expressions import Literal, evaluate_expression
 from aiida.engine.processes.graphs.inputs import TaskProcessSpec, _at, _drops_none_value, _place
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
     Endpoint,
     ExprStep,
+    FailureCapture,
     GraphCall,
     GraphIR,
     GraphStep,
@@ -151,6 +152,22 @@ def _holds_member(graph_step: BranchControl, condition: t.Any) -> bool:
     expected = get_object_loader().load_object(identifier).__members__[name]
     actual = from_aiida_type(condition) if isinstance(condition, EnumData) else condition
     return actual is expected
+
+
+def _matches_predicate(branch: BranchControl, condition: object) -> bool:
+    """Apply the branch's declared test to the resolved predicate."""
+    if branch.condition_test == 'is_none':
+        return condition is None
+    if branch.condition_test == 'is_not_none':
+        return condition is not None
+    if branch.condition_test in ('is_member', 'is_not_member'):
+        matched = _holds_member(branch, condition)
+        return matched if branch.condition_test == 'is_member' else not matched
+    if branch.condition_test in ('is_instance', 'is_not_instance'):
+        assert branch.condition_type is not None
+        matched = isinstance(condition, get_object_loader().load_object(branch.condition_type))
+        return matched if branch.condition_test == 'is_instance' else not matched
+    return _holds(condition)
 
 
 def _caught_failure(task: ProcessCall, node: Node) -> Failure:
@@ -366,6 +383,41 @@ class GraphRun:
         """Record the node produced by one step instance."""
         self.done[instance] = pk
 
+    def bind_failure_captures(self, body: GraphIR) -> GraphIR:
+        """Bind enclosing failure tests in the dispatched template, not in its input ports.
+
+        The chosen booleans become part of the stored template, so they survive
+        checkpoints and participate in its cache identity.
+        """
+
+        def bind(region: GraphIR, depth: int) -> GraphIR:
+            if not any(capture.depth == depth for capture in region.failure_captures):
+                return region
+            return replace(region, steps=tuple(bind_step(step, depth) for step in region.steps))
+
+        def bind_step(step: GraphStep, depth: int) -> GraphStep:
+            if isinstance(step, LoopControl):
+                return replace(step, body=bind(step.body, depth + 1))
+            if not isinstance(step, BranchControl):
+                return step
+            body, otherwise = bind(step.body, depth + 1), bind(step.otherwise, depth + 1)
+            predicate = step.predicate
+            if not isinstance(predicate, FailureCapture) or predicate.depth != depth:
+                return replace(step, body=body, otherwise=otherwise)
+            producer = self.graph.step(predicate.step)
+            assert isinstance(producer, ProcessCall) and producer.failure_output is not None
+            failure = self._produced_value(predicate.step, producer.failure_output.path)
+            return replace(
+                step,
+                body=body,
+                otherwise=otherwise,
+                predicate=Literal(value=_matches_predicate(step, failure)),
+                condition_test='truthy',
+                condition_type=None,
+            )
+
+        return bind(body, depth=1)
+
     def outputs(self) -> dict[str, t.Any]:
         """Collect the graph outputs from passthrough inputs and step outputs."""
         return self._resolve_output_tree(self.graph.outputs)
@@ -464,23 +516,14 @@ class GraphRun:
             if predicate.step is not None and predicate.step not in done:
                 return False
             condition = self._resolve_output_tree(predicate)
-        else:
+        elif isinstance(predicate, Literal):
             condition = predicate.value
-        if graph_step.condition_test == 'is_none':
-            selected = condition is None
-        elif graph_step.condition_test == 'is_not_none':
-            selected = condition is not None
-        elif graph_step.condition_test in ('is_member', 'is_not_member'):
-            matched = _holds_member(graph_step, condition)
-            selected = matched if graph_step.condition_test == 'is_member' else not matched
-        elif graph_step.condition_test in ('is_instance', 'is_not_instance'):
-            assert graph_step.condition_type is not None
-            kind = get_object_loader().load_object(graph_step.condition_type)
-            matched = isinstance(condition, kind)
-            selected = matched if graph_step.condition_test == 'is_instance' else not matched
         else:
-            selected = _holds(condition)
-        taken = graph_step.body if selected else graph_step.otherwise
+            msg = f'branch `{graph_step.name}` has an unbound failure capture.'
+            raise GraphRuntimeError(msg)
+        taken = graph_step.body if _matches_predicate(graph_step, condition) else graph_step.otherwise
+        if not taken.enclosing_failure_steps <= done:
+            return False
         ports = taken.input_names
         if any(
             edge.source is not Source.GRAPH_INPUT and edge.source not in done

@@ -80,6 +80,7 @@ from aiida.engine.processes.graphs.ir import (
     Dependency,
     Endpoint,
     ExprStep,
+    FailureCapture,
     GraphCall,
     GraphIR,
     GraphStep,
@@ -282,6 +283,7 @@ class _Reference:
     step: StepId | None  # None denotes a graph input.
     source: str | Callable[[_LoweringState, int, str], _Reference]
     contract: PortDeclaration | LeafType
+    failure_scope: object | None = None
 
     @property
     def port(self) -> str:
@@ -519,7 +521,12 @@ class _LoweringState:
 
         def project(state: _LoweringState, index: int, name: str) -> _Reference:
             binding = bindings[index]
-            reference = _Reference(call.id, source=binding.path, contract=binding.declaration)
+            reference = _Reference(
+                call.id,
+                source=binding.path,
+                contract=binding.declaration,
+                failure_scope=scope if call.is_failure_path(binding.path) else None,
+            )
             return state.import_wire(_ScopedReference(scope, reference), name=name)
 
         contract = LeafPortDeclaration(types=(tuple,), items=tuple(output.declaration for output in bindings))
@@ -531,7 +538,7 @@ class _LoweringState:
 
     def import_wire(self, wire: _ScopedReference, *, name: str | None = None) -> _Reference:
         """Route a resolved wire through each intervening region."""
-        if wire.scope is self._scope:
+        if wire.scope is self._scope or wire.reference.failure_scope is not None:
             return wire.reference
         key = (wire.scope, wire.reference.step, wire.reference.port)
         if key in self._captured_wires:
@@ -568,6 +575,20 @@ class _LoweringState:
         if callable(binding.source) or owner is self:
             return binding
         return self.import_wire(owner.scoped_reference(binding), name=name)
+
+    def predicate(self, reference: _Reference) -> Endpoint | FailureCapture:
+        """Reference a branch value without importing failures as data ports."""
+        scope = reference.failure_scope
+        if scope is None or scope is self._scope:
+            return Endpoint(step=reference.step, port=reference.port)
+        depth = 0
+        owner = self
+        while owner._scope is not scope:
+            assert owner.enclosing is not None, 'failure must originate in an enclosing scope'
+            owner = owner.enclosing
+            depth += 1
+        assert reference.step is not None
+        return FailureCapture(step=reference.step, depth=depth)
 
     def capture(self, name: str, source: _Reference) -> _Reference:
         """Route an enclosing wire through a region input port."""
@@ -905,6 +926,9 @@ def _endpoint_tree(reference: _ReferenceTree) -> OutputTree:
     """
     if isinstance(reference, dict):
         return {name: _endpoint_tree(item) for name, item in reference.items()}
+    if reference.failure_scope is not None:
+        msg = 'a graph cannot return a caught failure as data.'
+        raise GraphTypeCheckError(msg)
     if isinstance(reference.contract, PortNamespaceDeclaration):
         return {name: _endpoint_tree(field) for name, field in _fields(reference).items()}
     return Endpoint(step=reference.step, port=reference.port)
@@ -1127,9 +1151,7 @@ def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
     branch = BranchControl(
         id=step_id,
         name=label,
-        predicate=Endpoint(step=condition.step, port=condition.port)
-        if isinstance(condition, _Reference)
-        else condition,
+        predicate=state.predicate(condition) if isinstance(condition, _Reference) else condition,
         body=first.body,
         otherwise=second.body,
         condition_test=condition_test,
@@ -1938,6 +1960,9 @@ def _wire(
     if isinstance(value, Literal):
         _place(given, port, value.value)
     else:
+        if value.failure_scope is not None:
+            msg = 'a caught failure is only available to graph conditions, not as a process input.'
+            raise GraphTypeCheckError(msg)
         source = Source.GRAPH_INPUT if value.step is None else value.step
         state.dependencies.append(Dependency(source, target=step_id, source_port=value.port, target_port=port))
 

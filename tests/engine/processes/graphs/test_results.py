@@ -19,7 +19,7 @@ from aiida.common.links import LinkType
 from aiida.common.loaders import get_object_loader
 from aiida.engine import CalcJob, ExitCode, Failure, Result, task
 from aiida.engine.launch import run_get_node
-from aiida.engine.processes.graphs.ir import BranchControl, GraphIR, ProcessTask, TaskIR
+from aiida.engine.processes.graphs.ir import BranchControl, FailureCapture, GraphIR, ProcessTask, TaskIR
 from aiida.engine.processes.graphs.lowering import GraphHandle
 from aiida.engine.processes.graphs.results import _result_contract
 from aiida.manage.caching import enable_caching
@@ -318,6 +318,16 @@ def test_contract_in_ir(declaration: t.Any, handle: t.Any, failures: set[type[Fa
     assert GraphIR.from_dict(json.loads(json.dumps(spec.to_dict()))).to_dict() == spec.to_dict()
 
 
+def test_elif_captures_failure_without_a_port() -> None:
+    graph = results.ratio_signed.build()
+    call = graph.step('divide_signed')
+    branch = next(step for step in graph.steps if isinstance(step, BranchControl))
+    for depth in (1, 2):
+        assert 'failure' not in branch.otherwise.input_names
+        branch = next(step for step in branch.otherwise.steps if isinstance(step, BranchControl))
+        assert branch.predicate == FailureCapture(step=call.id, depth=depth)
+
+
 @pytest.mark.parametrize(
     'declaration, test',
     [
@@ -397,6 +407,7 @@ def test_caught_call_result_type_mismatch(declaration: GraphHandle, expected: st
     [
         (results.return_failure_as_data, 'cannot return a caught failure'),
         (results.pass_failure_as_data, 'not as a process input'),
+        (results.pass_nested_failure_as_data, 'not as a process input'),
     ],
 )
 def test_outcome_metadata_is_not_port_data(declaration: GraphHandle, error: str) -> None:

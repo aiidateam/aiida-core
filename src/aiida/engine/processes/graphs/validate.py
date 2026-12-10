@@ -26,6 +26,7 @@ from aiida.engine.processes.graphs.ir import (
     Source,
     _input_ports_at,
     _port_at,
+    control_bodies,
     input_declarations_at,
     output_binding_at,
 )
@@ -76,6 +77,12 @@ def validate_graph(graph: GraphIR) -> None:
             except GraphTypeCheckError as exception:
                 msg = f'step `{step.name}` declares ports the spec cannot represent.'
                 raise GraphTypeCheckError(msg) from exception
+        for body in control_bodies(step):
+            for source in body.enclosing_failure_steps:
+                producer = _step_at(graph, source, 'captured failure')
+                if not isinstance(producer, ProcessCall) or not producer.catch:
+                    msg = f'region `{step.name}` captures failure metadata from a step that does not catch failures.'
+                    raise GraphTypeCheckError(msg)
         if isinstance(step, BranchControl):
             _validate_predicate(graph, boundary, step)
         if isinstance(step, LoopControl):

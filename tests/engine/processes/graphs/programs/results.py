@@ -111,12 +111,11 @@ def missing_result_wrapper(value: int) -> Result[int, ZeroDenominator]:
 def ratio_signed(numerator: float, denominator: float) -> float:
     """Divide, routing each declared failure to its own handler."""
     value, failure = divide_signed.bind(catch=True)(numerator=numerator, denominator=denominator)
-    if isinstance(failure, ZeroDenominator):
-        if value is None:
-            selected = recover_zero()
-        else:
-            selected = value
-    elif value is None:
+    if failure is None:
+        selected = value
+    elif isinstance(failure, ZeroDenominator):
+        selected = recover_zero()
+    elif isinstance(failure, NegativeNumerator):
         selected = recover_negative(numerator=numerator)
     else:
         selected = value
@@ -210,6 +209,17 @@ def pass_failure_as_data(value: float) -> int:
     """Reject wiring a caught failure to a process input."""
     _, failure = divide.bind(catch=True)(numerator=value, denominator=0)
     return increment_status(status=failure)
+
+
+@graph
+def pass_nested_failure_as_data(value: float) -> int:
+    """Reject passing a failure from an enclosing region to a task."""
+    _, failure = divide.bind(catch=True)(numerator=value, denominator=0)
+    if failure is None:
+        result = increment_status(status=0)
+    else:
+        result = increment_status(status=failure)
+    return result
 
 
 @graph

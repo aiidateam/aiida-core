@@ -58,6 +58,7 @@ __all__ = (
     'Dependency',
     'Endpoint',
     'ExprStep',
+    'FailureCapture',
     'GraphCall',
     'GraphIR',
     'GraphStep',
@@ -598,6 +599,24 @@ class Endpoint:
             raise GraphTypeCheckError(msg) from exception
 
 
+@dataclass(frozen=True, kw_only=True)
+class FailureCapture:
+    """A predicate-only reference to a caught call in an enclosing region."""
+
+    step: StepId
+    depth: int
+
+    def __post_init__(self) -> None:
+        _decode_step_id(self.step)
+        if type(self.depth) is not int or self.depth < 1:
+            msg = 'a captured failure must name an enclosing region depth.'
+            raise GraphTypeCheckError(msg)
+
+    def to_dict(self) -> dict[str, int]:
+        """Serialize the source and lexical depth, not the result of its test."""
+        return {'failure_step': self.step, 'depth': self.depth}
+
+
 @dataclass(frozen=True)
 class Dependency:
     """A value dependency from a graph input or step output to a step input port."""
@@ -734,13 +753,17 @@ class GraphStep(abc.ABC):
                     raise GraphTypeCheckError(msg)
                 condition_test, condition_member = _branch_condition(data)
                 predicate = data['predicate']
-                condition = (
-                    Endpoint.from_dict(predicate)
-                    if isinstance(predicate, Mapping) and 'task' in predicate
-                    else load_expression(predicate)
-                )
-                if not isinstance(condition, (Endpoint, Literal)):
-                    msg = 'a branch predicate must be an endpoint or a literal.'
+                condition: ValueExpr | Endpoint | FailureCapture
+                if isinstance(predicate, Mapping) and 'failure_step' in predicate:
+                    condition = FailureCapture(
+                        step=_decode_step_id(predicate['failure_step']), depth=predicate['depth']
+                    )
+                elif isinstance(predicate, Mapping) and 'task' in predicate:
+                    condition = Endpoint.from_dict(predicate)
+                else:
+                    condition = load_expression(predicate)
+                if not isinstance(condition, (Endpoint, FailureCapture, Literal)):
+                    msg = 'a branch predicate must be an endpoint, captured failure, or literal.'
                     raise GraphTypeCheckError(msg)
                 return BranchControl(
                     body=body,
@@ -926,7 +949,7 @@ class BranchControl(GraphStep):
     KIND: t.ClassVar[_StepKind] = 'branch'
     body: GraphIR
     otherwise: GraphIR
-    predicate: Endpoint | Literal
+    predicate: Endpoint | FailureCapture | Literal
     condition_test: _ConditionTest = 'truthy'
     condition_member: tuple[str, str] | None = None
     condition_type: str | None = None
@@ -936,6 +959,14 @@ class BranchControl(GraphStep):
         """Validate the predicate and join the bindings of both arms."""
         if self.condition_test not in t.get_args(_ConditionTest):
             msg = f'unsupported branch condition test `{self.condition_test}`.'
+            raise GraphTypeCheckError(msg)
+        if isinstance(self.predicate, FailureCapture) and self.condition_test not in (
+            'is_none',
+            'is_not_none',
+            'is_instance',
+            'is_not_instance',
+        ):
+            msg = 'a captured failure predicate requires a presence or type test.'
             raise GraphTypeCheckError(msg)
         if (self.condition_test in ('is_member', 'is_not_member')) != (self.condition_member is not None):
             msg = 'member tests need exactly one enum member.'
@@ -972,7 +1003,7 @@ class BranchControl(GraphStep):
             **super().to_dict(),
             'body': self.body.to_dict(),
             'predicate': self.predicate.to_dict()
-            if isinstance(self.predicate, Endpoint)
+            if isinstance(self.predicate, (Endpoint, FailureCapture))
             else dump_expression(self.predicate),
             'condition_test': self.condition_test,
             'condition_member': list(self.condition_member) if self.condition_member is not None else None,
@@ -1025,6 +1056,15 @@ class LoopControl(GraphStep):
             'condition_port': self.condition_port,
             'max_iterations': self.max_iterations,
         }
+
+
+def control_bodies(step: GraphStep) -> tuple[GraphIR, ...]:
+    """Return lexical regions, excluding separately declared graph calls."""
+    if isinstance(step, BranchControl):
+        return step.branches
+    if isinstance(step, LoopControl):
+        return (step.body,)
+    return ()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1180,6 +1220,21 @@ class GraphIR:
                 failures.update(step.body.failure_types)
         return failures
 
+    @cached_property
+    def failure_captures(self) -> frozenset[FailureCapture]:
+        """Collect the failures this body and its lexical children read from outside it."""
+        captures = set()
+        for step in self.steps:
+            if isinstance(step, BranchControl) and isinstance(step.predicate, FailureCapture):
+                captures.add(step.predicate)
+            captures.update(
+                replace(capture, depth=capture.depth - 1)
+                for body in control_bodies(step)
+                for capture in body.failure_captures
+                if capture.depth > 1
+            )
+        return frozenset(captures)
+
     @property
     def input_names(self) -> tuple[str, ...]:
         """Return the declared graph inputs, including inputs not connected to a step."""
@@ -1277,6 +1332,11 @@ class GraphIR:
             element = required_declaration(element)
         return LeafPortDeclaration(types=types or (Data,), required=required, element=element)
 
+    @cached_property
+    def enclosing_failure_steps(self) -> frozenset[StepId]:
+        """Return the steps this body needs from its immediate parent."""
+        return frozenset(capture.step for capture in self.failure_captures if capture.depth == 1)
+
     def incoming(self, step_id: StepId, *, inputs: Collection[str] | None = None) -> Iterator[Dependency]:
         """Iterate over incoming value bindings, optionally filtering by top-level input name."""
         for edge in self.dependencies:
@@ -1298,6 +1358,8 @@ class GraphIR:
             if edge.target == step_id and edge.source is not Source.GRAPH_INPUT
         }
         step = self.step(step_id)
+        for body in control_bodies(step):
+            steps.update(body.enclosing_failure_steps)
         if isinstance(step, BranchControl) and isinstance(step.predicate, Endpoint) and step.predicate.step is not None:
             steps.add(step.predicate.step)
         return steps

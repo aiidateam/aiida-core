@@ -598,6 +598,16 @@ class TestVerdiProcess:
             r'None<.*> Running\n    ├── None<.* | call_label> Finished\n    └── None<.*> Finished\n', result.output
         )
 
+    def test_graph_report(self, run_cli_command):
+        """Display reports logged on a graph process."""
+        from aiida.orm import GraphNode
+
+        node = GraphNode().store()
+        node.logger.log(LOG_LEVEL_REPORT, 'graph report message')
+
+        result = run_cli_command(cmd_process.process_report, [str(node.pk)])
+        assert 'graph report message' in result.output
+
     def test_task_report(self, run_cli_command):
         """Display logs for a task just as for other process functions."""
         from aiida.orm import TaskNode

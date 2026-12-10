@@ -64,6 +64,25 @@ def integer_ratio(value: int) -> int:
 
 
 @graph
+def unpack_tuple_display(value: int) -> int:
+    pair = (value, 'xxx')
+    number, label = pair
+    return add(x=number, y=label.count('x'))
+
+
+@graph
+def unpack_member_result(value: int) -> int:
+    numerator, denominator = value.as_integer_ratio()
+    return add(x=numerator, y=denominator)
+
+
+@graph
+def unpack_wrong_arity(value: int) -> int:
+    number, _, _ = value.as_integer_ratio()
+    return number
+
+
+@graph
 def integer_from_bytes(value: int) -> int:
     """Recapture bytes from another expression step and use a byte literal."""
     encoded = value.to_bytes()

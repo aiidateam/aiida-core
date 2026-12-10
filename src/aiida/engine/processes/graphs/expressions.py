@@ -243,6 +243,14 @@ class MemberCall:
 
 
 @dataclass(frozen=True, kw_only=True)
+class TupleItem:
+    """Select one position from a fixed-length expression tuple."""
+
+    operand: ValueExpr
+    index: int
+
+
+@dataclass(frozen=True, kw_only=True)
 class MemberAccess:
     """Read an integer property during expression evaluation."""
 
@@ -275,6 +283,7 @@ ValueExpr: t.TypeAlias = (
     | FormatValue
     | MemberCall
     | MemberAccess
+    | TupleItem
 )
 
 
@@ -318,7 +327,9 @@ def _str_encode(value: str, /, encoding: str = 'utf-8', errors: str = 'strict') 
 
 
 _INT_MEMBERS = {
-    'as_integer_ratio': _MemberSpec(implementation=int.as_integer_ratio, result_type=tuple),
+    'as_integer_ratio': _MemberSpec(
+        implementation=int.as_integer_ratio, result_type=LeafType(types=(tuple,), items=(LeafType(types=(int,)),) * 2)
+    ),
     'bit_count': _MemberSpec(implementation=int.bit_count, result_type=int),
     'bit_length': _MemberSpec(implementation=int.bit_length, result_type=int),
     'conjugate': _MemberSpec(implementation=int.conjugate, result_type=int),
@@ -346,7 +357,7 @@ _NULLABLE_INT = LeafType(types=(int, type(None)))
 _NULLABLE_STR = LeafType(types=(str, type(None)))
 _STR_TYPE = LeafType(types=(str,))
 _STR_LIST = LeafType(types=(list,), element=_STR_TYPE)
-_STR_TUPLE = LeafType(types=(tuple,), element=_STR_TYPE)
+_STR_TUPLE = LeafType(types=(tuple,), element=_STR_TYPE, items=(_STR_TYPE,) * 3)
 _STR_OR_TUPLE = LeafType(types=(str, tuple), element=_STR_TYPE)
 
 
@@ -798,6 +809,31 @@ def comprehension_result(value: ValueType, key: ValueType | None) -> LeafType:
     return LeafType(types=(list if key is None else dict,), element=value)
 
 
+def unpack_tuple(value: ValueType, size: int) -> tuple[ValueType, ...]:
+    """Check assignment arity and return the types at each position."""
+    if not isinstance(value, LeafType) or value.types != (tuple,) or value.items is None:
+        msg = 'unpacking an expression requires a fixed-length tuple.'
+        raise GraphTypeCheckError(msg)
+    if len(value.items) != size:
+        msg = f'cannot unpack a {len(value.items)}-element tuple into {size} names.'
+        raise GraphTypeCheckError(msg)
+    return value.items
+
+
+def infer_tuple_item(operand: ValueType, index: int) -> LeafType:
+    """Type a positional projection that produces one expression value."""
+    if (
+        isinstance(operand, LeafType)
+        and operand.types == (tuple,)
+        and operand.items is not None
+        and 0 <= index < len(operand.items)
+        and isinstance(value := operand.items[index], LeafType)
+    ):
+        return value
+    msg = f'tuple position {index} does not select a value in a fixed-length expression tuple.'
+    raise GraphTypeCheckError(msg)
+
+
 def infer_expression(expression: ValueExpr, scope: NamespaceType) -> LeafType:
     """Infer the type of the present value produced by a successful evaluation."""
     if isinstance(expression, Literal):
@@ -876,6 +912,8 @@ def infer_expression(expression: ValueExpr, scope: NamespaceType) -> LeafType:
         return operation_spec(expression.name).infer(
             tuple(infer_expression(item, scope) for item in expression.operands)
         )
+    if isinstance(expression, TupleItem):
+        return infer_tuple_item(infer_expression(expression.operand, scope), expression.index)
     if isinstance(expression, FormatValue):
         check_format_type(expression.spec, infer_expression(expression.operand, scope))
         return expression.value_type
@@ -960,6 +998,8 @@ def dump_expression(expression: ValueExpr) -> dict[str, object]:
             'name': expression.name,
             'operands': [dump_expression(item) for item in expression.operands],
         }
+    if isinstance(expression, TupleItem):
+        return {'kind': 'tuple_item', 'operand': dump_expression(expression.operand), 'index': expression.index}
     if isinstance(expression, FormatValue):
         return {'kind': 'format', 'operand': dump_expression(expression.operand), 'spec': expression.spec}
     if isinstance(expression, MemberAccess):
@@ -1077,6 +1117,8 @@ def load_expression(data: object) -> ValueExpr:
         ):
             operation_spec(application)
             return Application(name=application, operands=tuple(load_expression(item) for item in arguments))
+        if data.get('kind') == 'tuple_item' and type(index := data.get('index')) is int and 'operand' in data:
+            return TupleItem(operand=load_expression(data['operand']), index=index)
         if data.get('kind') == 'format' and isinstance(spec := data.get('spec'), str) and 'operand' in data:
             return FormatValue(operand=load_expression(data['operand']), spec=spec)
         if data.get('kind') == 'int_property' and 'receiver' in data:
@@ -1184,6 +1226,12 @@ def evaluate_expression(expression: ValueExpr, scope: Mapping[str, object]) -> o
         return execute_operation(
             expression.name, tuple(evaluate_expression(item, scope) for item in expression.operands)
         )
+    if isinstance(expression, TupleItem):
+        value = evaluate_expression(expression.operand, scope)
+        if not isinstance(value, tuple) or not 0 <= expression.index < len(value):
+            msg = f'tuple result has no value at position {expression.index}.'
+            raise GraphRuntimeError(msg)
+        return value[expression.index]
     if isinstance(expression, FormatValue):
         value = evaluate_expression(expression.operand, scope)
         kind = _SCALAR_TYPES.get(type(value), type(value))

@@ -319,6 +319,12 @@ def _check_value_types(
             msg = f'{context} has unexpected fields {sorted(children)}.'
             raise GraphTypeCheckError(msg)
         return
+    if target.items is not None:
+        if source.items is None or len(source.items) != len(target.items):
+            msg = f'{context} has incompatible tuple arity.'
+            raise GraphTypeCheckError(msg)
+        for index, (item, expected) in enumerate(zip(source.items, target.items, strict=True)):
+            _check_value_types(item, expected, f'{context} position {index}', allow_orm_conversion=False)
     if target.element is not None:
         if source.element is not None:
             _check_value_types(

@@ -56,6 +56,7 @@ from aiida.engine.processes.graphs.expressions import (
     NotOperation,
     Reference,
     Scalar,
+    TupleItem,
     UnaryOperation,
     UnaryOperator,
     ValueExpr,
@@ -68,8 +69,10 @@ from aiida.engine.processes.graphs.expressions import (
     infer_conditional_type,
     infer_member_result,
     infer_not_type,
+    infer_tuple_item,
     infer_unary_type,
     member_receiver_type,
+    unpack_tuple,
 )
 from aiida.engine.processes.graphs.inputs import _drops_none_value, _place
 from aiida.engine.processes.graphs.ir import (
@@ -149,7 +152,7 @@ _VALUE_REJECTIONS: dict[tuple[type[ast.expr], ...], str] = {
     ),
     (ast.Lambda,): 'anonymous functions carry no importable declaration; write a task instead',
     (ast.Call,): 'nested calls hide a call site; put the inner call on its own line first',
-    (ast.Tuple, ast.Set): 'collections enter as declared inputs; provide collections as graph inputs instead',
+    (ast.Set,): 'collections enter as declared inputs; provide collections as graph inputs instead',
     (ast.Await, ast.Yield, ast.YieldFrom): (
         'tasks run to completion on workers; tasks cannot wait or pause; write plain steps instead'
     ),
@@ -971,14 +974,23 @@ def _lower_unpack(state: _LoweringState, statement: ast.Assign, *, rebind: bool 
             + 'give each unpacked output a new name instead'
         )
         _reject(state, node=statement, reason=msg)
-    if not isinstance(statement.value, ast.Call):
-        msg = (
-            'only calls are recorded as work; plain values would run without leaving a trace; '
-            + 'each line must call a task or graph instead'
-        )
-        _reject(state, node=statement.value, reason=msg)
-    ref = _lower_value(state, statement.value, allow_call=True)
-    assert isinstance(ref, _Reference)
+    if state.order is None:
+        state = replace(state, order=_EvaluationOrder())
+    source = statement.value
+    ref = _lower_value(state, source, allow_call=True)
+    if (
+        isinstance(ref, _Reference)
+        and isinstance(value_type := ref.value_type, LeafType)
+        and value_type.items is not None
+    ):
+        unpack_tuple(value_type, len(names))
+        for index, name in enumerate(names):
+            if name != '_':
+                state.bind(name, _project_tuple_item(state, ref, index))
+        return
+    if not isinstance(source, ast.Call) or not isinstance(ref, _Reference):
+        msg = 'unpacking requires a fixed-length tuple or a call with named outputs.'
+        raise GraphTypeCheckError(msg)
     if not isinstance(ref.contract, PortNamespaceDeclaration):
         if len(names) == 1:
             state.bind(names[0], ref)
@@ -2329,7 +2341,7 @@ def _lower_expression_node(
         return _select_field(state, inputs, receiver, expression.attr, expression)
     if isinstance(expression, ast.Subscript):
         return _lower_subscript(state, inputs, expression, allow_call=allow_call)
-    if isinstance(expression, (ast.List, ast.Dict)):
+    if isinstance(expression, (ast.List, ast.Dict, ast.Tuple)):
         return _lower_display(state, inputs, expression, allow_call=allow_call)
     if isinstance(expression, (ast.ListComp, ast.DictComp)):
         return _lower_comprehension(state, inputs, expression)
@@ -2422,11 +2434,11 @@ def _lower_comprehension(
 
 
 def _lower_display(
-    state: _LoweringState, inputs: _ExpressionInputs, source: ast.List | ast.Dict, *, allow_call: bool
+    state: _LoweringState, inputs: _ExpressionInputs, source: ast.List | ast.Dict | ast.Tuple, *, allow_call: bool
 ) -> _Operand:
     inputs.reserve(state)
-    if isinstance(source, ast.List):
-        name = 'list_display'
+    if isinstance(source, (ast.List, ast.Tuple)):
+        name = 'list_display' if isinstance(source, ast.List) else 'tuple_display'
         nodes = source.elts
     else:
         name = 'dict_display'
@@ -2439,6 +2451,17 @@ def _lower_display(
         return _application(name, tuple(_lower_operand(state, inputs, item, allow_call=allow_call) for item in nodes))
     except GraphTypeCheckError as exception:
         _reject(state, node=source, reason=str(exception))
+
+
+def _project_tuple_item(state: _LoweringState, reference: _Reference, index: int) -> _Reference:
+    """Select an item without reevaluating the expression that produced the tuple."""
+    inputs = _ExpressionInputs()
+    receiver = inputs.read(state, reference)
+    operand = _Operand(
+        lambda resolve: TupleItem(operand=resolve(receiver), index=index),
+        infer_tuple_item(receiver.value_type, index),
+    )
+    return inputs.emit(state, operand, identity=inputs.reserve(state))
 
 
 def _lower_subscript(

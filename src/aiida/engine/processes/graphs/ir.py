@@ -369,7 +369,6 @@ class TaskIR:
         declared_outputs: PortNamespaceDeclaration | None = None,
         typevar_inputs: TypevarPositions | None = None,
         typevar_output: t.Any | None = None,
-        failure_types: Mapping[str, int | None] | None = None,
     ) -> TaskIR:
         """Reference a decorated task function, a `CalcJob` subclass, or a `WorkChain` subclass.
 
@@ -388,7 +387,11 @@ class TaskIR:
         inputs: PortNamespaceDeclaration = declared_inputs or PortNamespaceDeclaration()
         outputs: PortNamespaceDeclaration = declared_outputs or PortNamespaceDeclaration()
         payload: str | None = None
+        failure_types: dict[str, int | None] = {}
         if process_class is not None:
+            if isinstance(spec := process_class.spec(), TaskProcessSpec):
+                loader = get_object_loader()
+                failure_types = dict.fromkeys(loader.identify_object(kind) for kind in spec.errors)
             _static_inputs(process_class, inputs)
             _static_outputs(process_class, outputs)
             import cloudpickle
@@ -410,7 +413,7 @@ class TaskIR:
             declared_outputs=outputs,
             typevar_inputs=typevar_inputs or {},
             typevar_output=typevar_output,
-            failure_types=dict(failure_types or {}),
+            failure_types=failure_types,
         )
 
     @cached_property

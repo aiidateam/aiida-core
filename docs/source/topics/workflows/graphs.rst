@@ -403,6 +403,8 @@ Declared task failures
 
 To let a graph handle specific task failures, annotate the task with ``Result[Success, Errors]``.
 ``Errors`` is a ``Failure`` subclass or a union of subclasses.
+Use ``task_handle.spec().errors`` to inspect the declared classes, and ``graph_handle.spec().errors`` to inspect the classes that can propagate out of a particular graph.
+These types are separate from the numeric entries in ``spec().exit_codes``.
 The body returns ``Ok`` with the outputs or ``Err`` with a failure instance:
 
 .. code:: python

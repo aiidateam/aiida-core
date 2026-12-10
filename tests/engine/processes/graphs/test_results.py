@@ -153,7 +153,26 @@ def test_result_task_declares_only_success_output(declaration: t.Any, failures: 
     spec = declaration.spec()
     assert set(spec.outputs) == {'value'}
     assert not spec.outputs['value'].required
-    assert set(declaration._task_spec.failure_types) == {get_object_loader().identify_object(kind) for kind in failures}
+    assert set(spec.errors) == failures
+    assert declaration._task_spec.failure_types == {
+        get_object_loader().identify_object(kind): None for kind in failures
+    }
+
+
+@pytest.mark.parametrize(
+    'declaration, failures',
+    [(results.bare_ratio, (ZeroDenominator,)), (results.recover_subgraph, ())],
+    ids=['propagates-failure', 'catches-failure'],
+)
+def test_graph_spec_describes_its_own_contract(declaration: GraphHandle, failures: tuple[type[Failure], ...]) -> None:
+    spec = declaration.spec()
+    assert spec.errors == failures
+    assert set(spec.inputs) == {'numerator', 'denominator'}
+    assert set(spec.outputs) == {'result'}
+    assert spec.exit_codes.ERROR_TASK_FAILED.status == 400
+
+    restored = GraphHandle(GraphIR.from_dict(declaration.build().to_dict()))
+    assert restored.spec().errors == failures
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -258,6 +277,7 @@ def test_ordinary_task_rejects_unsupported_return_type() -> None:
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_exit_code_as_task_output() -> None:
     """The returned status and message are recorded on the task and published as outputs."""
+    assert results.report_exit_code.spec().errors == ()
     outputs, node = run_get_node(results.report_exit_code, value=500)
     assert node.is_failed
     assert node.exit_status == 500

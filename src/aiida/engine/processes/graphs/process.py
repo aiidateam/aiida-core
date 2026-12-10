@@ -13,12 +13,15 @@ from __future__ import annotations
 import functools
 import typing as t
 from collections.abc import Mapping, MutableMapping
+from dataclasses import dataclass
 
 from aiida.common.exceptions import GraphTypeCheckError, GraphValidationError
 from aiida.common.extendeddicts import AttributesFrozendict
 from aiida.common.lang import override
+from aiida.common.loaders import get_object_loader
+from aiida.common.process_failure import Failure
 from aiida.common.processes import ProcessState
-from aiida.engine.processes.exit_code import ExitCode
+from aiida.engine.processes.exit_code import ExitCode, ExitCodesNamespace
 from aiida.engine.processes.graphs.inputs import _at, _prepare_graph_inputs
 from aiida.engine.processes.graphs.ir import Dependency, GraphCall, GraphIR, Source, TaskCall, _input_ports_at
 from aiida.engine.processes.graphs.run import GraphRun, InstanceKey, _Start
@@ -35,7 +38,7 @@ from aiida.engine.processes.states import Wait
 from aiida.orm import Dict, GraphNode, Node
 from aiida.orm.utils.serialize import serialize_data
 
-__all__ = ('GraphProcess',)
+__all__ = ('GraphProcess', 'GraphSpec')
 
 
 def _store_run_nodes(data: t.Any) -> None:
@@ -85,6 +88,41 @@ def _serialize_graph_inputs(graph: GraphIR, given: Mapping[str, t.Any]) -> dict[
             if error is not None:
                 raise GraphValidationError(error)
     return serialized
+
+
+@dataclass(frozen=True)
+class GraphSpec:
+    """The declaration of one graph, independent of the shared process launch spec."""
+
+    _template: GraphIR
+
+    @property
+    def inputs(self) -> PortNamespace:
+        """Return the graph's declared input ports."""
+        return self._template.build_input_namespace()
+
+    @property
+    def outputs(self) -> PortNamespace:
+        """Return the graph's declared output ports."""
+        return self._template.build_output_namespace()
+
+    @property
+    def exit_codes(self) -> ExitCodesNamespace:
+        """Return the numeric exit codes of the graph process."""
+        return ExitCodesNamespace(dict(GraphProcess.spec().exit_codes))
+
+    @property
+    def errors(self) -> tuple[type[Failure], ...]:
+        """Return the failure classes that can propagate out of this graph."""
+        loader = get_object_loader()
+        failures: list[type[Failure]] = []
+        for identifier in self._template.failure_types:
+            kind = loader.load_object(identifier)
+            if not isinstance(kind, type) or not issubclass(kind, Failure):
+                msg = f'graph failure type {identifier!r} is not a Failure subclass.'
+                raise GraphTypeCheckError(msg)
+            failures.append(kind)
+        return tuple(failures)
 
 
 class GraphProcess(Process):

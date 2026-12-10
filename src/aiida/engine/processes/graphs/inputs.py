@@ -16,6 +16,7 @@ from dataclasses import replace
 from functools import partial
 
 from aiida.common.exceptions import GraphValidationError, MissingGraphInput, MissingRequiredInputsError
+from aiida.common.process_failure import Failure
 from aiida.engine.processes.generic.ports import UNSPECIFIED, Port
 from aiida.engine.processes.graphs.port_declarations import (
     LeafPortDeclaration,
@@ -169,6 +170,7 @@ class TaskProcessSpec(GraphProcessSpec):
         self.returns_exit_code = False
         self._input_contracts: dict[str, PortDeclaration] = {}
         self._output_contracts: dict[str, PortDeclaration] = {}
+        self._errors: tuple[type[Failure], ...] = ()
 
     def bind_input(self, name: str, declaration: PortDeclaration) -> None:
         """Record the input contract and configure its port validation."""
@@ -184,6 +186,15 @@ class TaskProcessSpec(GraphProcessSpec):
             assert isinstance(declaration, PortNamespaceDeclaration)
             _bind_port_validation(self.outputs, declaration)
             self._output_contracts.update(declaration.fields)
+
+    def bind_errors(self, errors: tuple[type[Failure], ...]) -> None:
+        """Record the typed errors in the task's return annotation."""
+        self._errors = errors
+
+    @property
+    def errors(self) -> tuple[type[Failure], ...]:
+        """Return the failure classes declared by the task."""
+        return self._errors
 
     @property
     def input_contract(self) -> PortNamespaceDeclaration:

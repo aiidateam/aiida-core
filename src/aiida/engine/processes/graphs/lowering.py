@@ -112,7 +112,7 @@ from aiida.engine.processes.graphs.port_declarations import (
     stored_declaration,
     value_type_of,
 )
-from aiida.engine.processes.graphs.process import GraphProcess
+from aiida.engine.processes.graphs.process import GraphProcess, GraphSpec
 from aiida.engine.processes.graphs.python_operations import (
     IterationItemType,
     builtin_operation,
@@ -200,6 +200,10 @@ class GraphHandle(t.Generic[P, R]):
         if self._template is None:
             self._template = _lower_graph(self.function, identifier=self.identifier, stack=(), lowered_graphs={})
         return self._template
+
+    def spec(self) -> GraphSpec:
+        """Return the input, output, and failure contracts of this graph."""
+        return GraphSpec(self.build())
 
     @property
     def process_class(self) -> type[GraphProcess]:

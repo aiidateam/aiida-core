@@ -162,6 +162,14 @@ class TaskProcess(FunctionProcessBase):
 
     @classmethod
     @override
+    def spec(cls) -> TaskProcessSpec:
+        """Return the concrete task's result and port contracts."""
+        spec = super().spec()
+        assert isinstance(spec, TaskProcessSpec)
+        return spec
+
+    @classmethod
+    @override
     def _declare_input(
         cls,
         spec: ProcessSpec,
@@ -191,6 +199,7 @@ class TaskProcess(FunctionProcessBase):
         return_annotation = annotations.get('return')
         annotation, failures = _result_contract(return_annotation)
         if failures:
+            spec.bind_errors(failures)
             spec.exit_code(200, 'ERROR_DECLARED_FAILURE', 'The task returned a declared failure.')
             success = _as_port_model(annotation)
             if _is_structured(success):
@@ -219,27 +228,26 @@ class TaskProcess(FunctionProcessBase):
 
     @override
     def _prepare_result(self, result: t.Any) -> t.Any:
-        annotation = t.get_type_hints(self._func, include_extras=True).get('return')
-        success, failures = _result_contract(annotation)
-        if not failures:
+        spec = self.spec()
+        if not spec.errors:
             if isinstance(result, ExitCode):
                 # Keep the code available to the graph as well as setting the child's process status.
                 self._out_result(result)
                 return result
             return super()._prepare_result(result)
         if isinstance(result, Ok):
-            return self._prepare_ok(result, success)
+            return self._prepare_ok(result, required=spec.output_contract.select('value').required)
         if isinstance(result, Err):
-            return self._prepare_error(result, failures)
+            return self._prepare_error(result, spec.errors)
         msg = 'a task annotated with Result must return `Ok` outputs or `Err` error.'
         raise GraphValidationError(msg)
 
-    def _prepare_ok(self, result: Ok[t.Any, t.Any], success: object) -> ExitCode:
+    def _prepare_ok(self, result: Ok[t.Any, t.Any], *, required: bool) -> ExitCode:
         """Store successful outputs and exit cleanly."""
         if isinstance(result.value, Result):
             msg = 'Ok must contain task outputs, not another Result.'
             raise GraphValidationError(msg)
-        if result.value is None and success is not type(None) and type(None) not in t.get_args(success):
+        if result.value is None and required:
             msg = 'the successful Result type does not allow None.'
             raise GraphValidationError(msg)
         if result.value is None:
@@ -353,14 +361,12 @@ class FunctionTaskHandle(t.Generic[P, R]):
         *,
         typevar_inputs: TypevarPositions | None = None,
         typevar_output: t.Any | None = None,
-        failure_types: Mapping[str, int | None] | None = None,
     ) -> None:
         self._function: ProcessFunctionType[P, R, TaskNode] = function
         self._task_spec: TaskIR = TaskIR.from_process(
             function,
             typevar_inputs=typevar_inputs,
             typevar_output=typevar_output,
-            failure_types=failure_types,
         )
         # Copy name and docstring, not the function state: the handle owns its task spec.
         functools.update_wrapper(self, function, updated=())
@@ -397,7 +403,7 @@ class FunctionTaskHandle(t.Generic[P, R]):
         """Validate the task inputs through the decorated function."""
         return self._function.get_launch_inputs(**inputs)
 
-    def spec(self) -> ProcessSpec:
+    def spec(self) -> TaskProcessSpec:
         """Return the process spec of the task process class."""
         return self.process_class.spec()
 
@@ -597,12 +603,4 @@ def _build_task(
     assert not inspect.isclass(function)
     decorated = process_function(node_class=TaskNode, base_class=TaskProcess)(function)
     typevar_inputs, typevar_output = _typevar_positions(function)
-    returned = t.get_type_hints(function, include_extras=True).get('return')
-    _, failures = _result_contract(returned)
-    loader = get_object_loader()
-    return FunctionTaskHandle(
-        decorated,
-        typevar_inputs=typevar_inputs,
-        typevar_output=typevar_output,
-        failure_types={loader.identify_object(kind): None for kind in failures},
-    )
+    return FunctionTaskHandle(decorated, typevar_inputs=typevar_inputs, typevar_output=typevar_output)

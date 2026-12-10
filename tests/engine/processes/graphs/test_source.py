@@ -393,6 +393,12 @@ def test_call_validates_effective_options() -> None:
         pytest.param(loops.fanout, 'for loops are not supported', id='fanout'),
         pytest.param(loops.list_comprehension, 'speculatively dispatch a child process', id='listcomp'),
         pytest.param(loops.fresh_name_in_loop, 'before the loop instead', id='loop-fresh-name'),
+        pytest.param(
+            loops.chained_fresh_name_in_loop,
+            'loop state comes from enclosing names, so unknown names have nothing to start from; '
+            "set 'fresh' before the loop instead",
+            id='loop-chained-fresh-name',
+        ),
         pytest.param(branches.loop_arm_two_names, 'exposes one wire', id='loop-arm-names'),
         pytest.param(parameters.variadic_parameters, 'list each input separately', id='variadic'),
         pytest.param(parameters.infinite_default, 'finite JSON', id='infinite-default'),

@@ -1237,15 +1237,23 @@ def _check_arms_agree(state: _LoweringState, statement: ast.If, first: _Arm, sec
         raise GraphTypeCheckError(msg)
 
 
+def _target_state_names(target: ast.expr) -> set[str]:
+    """Return the state names one assignment target binds."""
+    if isinstance(target, ast.Name):
+        return {target.id}
+    if isinstance(target, ast.Tuple):
+        # A `_` element discards its arm, so it never carries across iterations.
+        return {elt.id for elt in target.elts if isinstance(elt, ast.Name) and elt.id != '_'}
+    return set()
+
+
 def _body_state_names(body: list[ast.stmt]) -> set[str]:
     """Return the state names a loop body assigns, at any nesting depth."""
     assigned: set[str] = set()
     for node in body:
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            assigned.add(node.targets[0].id)
-        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Tuple):
-            # A `_` element discards its arm, so it never carries across iterations.
-            assigned.update(elt.id for elt in node.targets[0].elts if isinstance(elt, ast.Name) and elt.id != '_')
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                assigned.update(_target_state_names(target))
         elif isinstance(node, ast.If):
             assigned.update(_body_state_names([*node.body, *node.orelse]))
         elif isinstance(node, ast.While):

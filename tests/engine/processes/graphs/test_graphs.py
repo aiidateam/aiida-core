@@ -213,6 +213,14 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
         pytest.param(loops.countdown_call, {'value': 3}, {'result': 0}, id='loop-call'),
         pytest.param(loops.countdown_call, {'value': -2}, {'result': -2}, id='loop-call-zero'),
         pytest.param(loops.namespaced_loop, {'value': 3}, {'result': 0}, id='loop-namespaced'),
+        pytest.param(loops.chained_countdown, {'value': 3}, {'value': 0, 'previous': 0}, id='loop-chained'),
+        pytest.param(loops.chained_countdown, {'value': -2}, {'value': -2, 'previous': -1}, id='loop-chained-skipped'),
+        pytest.param(
+            loops.chained_condition_countdown,
+            {'value': 3, 'running': True},
+            {'value': 0, 'checked': False},
+            id='loop-chained-condition',
+        ),
         pytest.param(branches.field_select_arm, {'value': 2, 'flag': True}, {'result': 5}, id='branch-field-true'),
         pytest.param(branches.field_select_arm, {'value': 2, 'flag': False}, {'result': 6}, id='branch-field-false'),
         pytest.param(

@@ -24,6 +24,7 @@ from aiida.engine.processes.graphs.ir import Dependency, GraphCall, GraphIR, Sou
 from aiida.engine.processes.graphs.run import GraphRun, InstanceKey, _Start
 from aiida.engine.processes.graphs.runtime_config import bind_runtime_config, copy_config, merge_runtime_inputs
 from aiida.engine.processes.graphs.tasks import TaskProcess
+from aiida.engine.processes.graphs.validate import validate_process_boundary
 from aiida.engine.processes.ports import PortNamespace
 from aiida.engine.processes.process import Process
 from aiida.engine.processes.process_spec import GraphProcessSpec, ProcessSpec
@@ -48,7 +49,8 @@ def _store_run_nodes(data: t.Any) -> None:
 
 
 def _serialize_graph_inputs(graph: GraphIR, given: Mapping[str, t.Any]) -> dict[str, t.Any]:
-    """Validate the graph's launch inputs and inputs routed directly to process calls."""
+    """Validate the process boundary and inputs routed directly to process calls."""
+    validate_process_boundary(graph)
     namespace = graph.build_input_namespace()
     prepared = _prepare_graph_inputs(namespace, given, graph.identifier)
     serialized = namespace.serialize(prepared)

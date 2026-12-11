@@ -81,7 +81,7 @@ def validate_graph(graph: GraphIR) -> None:
             _validate_predicate(graph, boundary, step)
         if isinstance(step, LoopControl):
             _validate_loop(graph, step)
-    _validate_outputs(graph)
+    _validate_outputs(graph, graph.region_output_declaration)
     _validate_acyclic(graph)
 
 
@@ -199,26 +199,15 @@ def _validate_loop(graph: GraphIR, step: LoopControl) -> None:
         allow_orm_conversion=False,
     )
     incoming = {edge.target_port: edge for edge in graph.incoming(step.id)}
-    feedback = step.body.output_declaration
+    feedback = step.body.region_output_declaration
     for name, _ in step.output_declaration.fields:
         edge = incoming.get(name)
         header = declaration_at(step.body.input_declaration, name, use_input_defaults=True)
         if edge is None or header is None:
             msg = f'loop `{step.name}` output `{name}` has no initial binding.'
             raise GraphTypeCheckError(msg)
-        context = f'loop `{step.name}` state `{name}`'
-        if edge.source is Source.GRAPH_INPUT:
-            declaration = declaration_at(graph.input_declaration, edge.source_port)
-            assert declaration is not None
-            origin = stored_declaration(declaration)
-        else:
-            binding = output_binding_at(graph.step(edge.source), edge.source_port)
-            assert binding is not None
-            origin = required_declaration(binding) if isinstance(binding, (LeafType, NamespaceType)) else binding
-        initial = step.initial_state.select(name)
-        _check_value_types(
-            origin, initial, context, allow_orm_conversion=False, require_static_port_type_compatibility=True
-        )
+        context: str = f'loop `{step.name}` state `{name}`'
+        _validate_loop_entry(graph, edge, step.initial_state.select(name), context)
         _check_value_types(
             feedback.select(name),
             header,
@@ -228,9 +217,60 @@ def _validate_loop(graph: GraphIR, step: LoopControl) -> None:
         )
 
 
-def _validate_outputs(graph: GraphIR) -> None:
-    """Check that each graph output matches its source binding."""
-    for name, target in graph.output_declaration.fields:
+def _validate_loop_entry(graph: GraphIR, edge: Dependency, initial: PortDeclaration, context: str) -> None:
+    """Check that the binding entering a loop feeds its declared initial state.
+
+    A root graph declares its inputs as native values while its loops carry the stored input nodes; a region declares
+    the contract it captured. A graph input may therefore also enter as its stored projection, but a stored capture
+    never enters as a native value.
+    """
+    origin: PortDeclaration
+    if edge.source is Source.GRAPH_INPUT:
+        declaration = declaration_at(graph.input_declaration, edge.source_port)
+        assert declaration is not None
+        origin = declaration
+    else:
+        binding = output_binding_at(graph.step(edge.source), edge.source_port)
+        assert binding is not None
+        origin = required_declaration(binding) if isinstance(binding, (LeafType, NamespaceType)) else binding
+    try:
+        _check_value_types(
+            origin, initial, context, allow_orm_conversion=False, require_static_port_type_compatibility=True
+        )
+    except GraphTypeCheckError:
+        stored: PortDeclaration = stored_declaration(origin)
+        if edge.source is not Source.GRAPH_INPUT or stored == origin:
+            raise
+        _check_value_types(
+            stored, initial, context, allow_orm_conversion=False, require_static_port_type_compatibility=True
+        )
+
+
+def validate_process_boundary(graph: GraphIR) -> None:
+    """Check serialized root inputs and node-backed outputs at a process boundary."""
+    _validate_outputs(graph, graph.output_declaration)
+    for step in graph.steps:
+        if not isinstance(step, LoopControl):
+            continue
+        incoming = {edge.target_port: edge for edge in graph.incoming(step.id)}
+        for name, initial in step.initial_state.fields:
+            edge = incoming[name]
+            if edge.source is not Source.GRAPH_INPUT:
+                continue
+            declaration = declaration_at(graph.input_declaration, edge.source_port)
+            assert declaration is not None
+            _check_value_types(
+                stored_declaration(declaration),
+                initial,
+                f'loop `{step.name}` state `{name}`',
+                allow_orm_conversion=False,
+                require_static_port_type_compatibility=True,
+            )
+
+
+def _validate_outputs(graph: GraphIR, declaration: PortNamespaceDeclaration) -> None:
+    """Check that each output matches its source binding."""
+    for name, target in declaration.fields:
         _validate_output_tree(graph, graph.outputs[name], target, f'graph output `{name}`')
 
 

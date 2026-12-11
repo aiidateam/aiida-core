@@ -23,6 +23,7 @@ from tests.engine.processes.graphs.programs.tasks import (
     is_positive,
     mismatched_alpha,
     mismatched_beta,
+    read_answer,
     read_sum,
 )
 
@@ -476,6 +477,41 @@ def loop_arm_namespace(value: int, flag: bool) -> int:
         while is_positive(value=pair.product):
             pair = arithmetic_pair(x=pair.product, y=0)
     return pair.sum
+
+
+@graph
+def expression_arm(value: int, flag: bool) -> int:
+    """Rebind a name to an expression result in a branch arm."""
+    if flag:
+        value = value + 1
+    return add(x=value, y=0)
+
+
+@graph
+def expression_arm_output(value: int, flag: bool) -> int:
+    """Return a value that a branch arm may bind to an expression result."""
+    if flag:
+        value = value + 1
+    return value
+
+
+@graph
+def captured_input_member(value: int, flag: bool) -> int:
+    """Read a captured graph input natively as a collection member in a branch arm."""
+    total = add(x=0, y=0)
+    if flag:
+        total = read_answer(values={'answer': value})
+    return total
+
+
+@graph
+def expression_state_loop_arm(value: int, flag: bool) -> int:
+    """Carry a native expression result into a loop nested inside a branch arm."""
+    remaining = value - 1
+    if flag:
+        while is_positive(value=remaining):
+            remaining = remaining - 1
+    return add(x=remaining, y=0)
 
 
 @graph

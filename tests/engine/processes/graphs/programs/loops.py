@@ -250,6 +250,44 @@ def consume_native_initial_state(value: int, condition: bool) -> int:
     return add(x=state, y=2)
 
 
+@graph
+def plain_state(remaining: int, running: bool) -> int:
+    """Carry an expression result as loop state, starting from a stored graph input."""
+    while running:
+        remaining = remaining - 1
+        running = is_positive(value=remaining)
+    return add(x=remaining, y=0)
+
+
+@graph
+def plain_condition(value: int) -> int:
+    """Recompute the loop condition with an expression in every iteration."""
+    running = value > 0
+    while running:
+        value = decrement(value=value)
+        running = value > 0
+    return value
+
+
+@graph
+def plain_state_output(remaining: int, running: bool) -> int:
+    """Return loop state that may hold an expression result."""
+    while running:
+        remaining = remaining - 1
+        running = is_positive(value=remaining)
+    return remaining
+
+
+@graph
+def plain_state_reread(remaining: int, running: bool) -> int:
+    """Read the plain state of a finished loop in two consecutive tasks."""
+    while running:
+        remaining = remaining - 2
+        running = is_positive(value=remaining)
+    total = add(x=remaining, y=10)
+    return add(x=total, y=remaining)
+
+
 @task
 def increment_union(value: str | int) -> int:
     return int(value) + 1

@@ -911,7 +911,9 @@ class BranchControl(GraphStep):
             msg = 'member tests need exactly one declared error member.'
             raise GraphTypeCheckError(msg)
         msg = f'both branches of `{self.name}` must return the same outputs (matching names and namespace structure).'
-        joined = join_declarations(self.body.output_declaration, self.otherwise.output_declaration, context=msg)
+        joined = join_declarations(
+            self.body.region_output_declaration, self.otherwise.region_output_declaration, context=msg
+        )
         assert isinstance(joined, PortNamespaceDeclaration)
         object.__setattr__(self, 'output_declaration', joined)
 
@@ -977,7 +979,7 @@ class LoopControl(GraphStep):
     def output_declaration(self) -> PortNamespaceDeclaration:
         """Combine the skipped path and the final iteration's bindings."""
         msg = f'loop `{self.name}` must preserve the shape of its carried state.'
-        joined = join_declarations(self.initial_state, self.body.output_declaration, context=msg)
+        joined = join_declarations(self.initial_state, self.body.region_output_declaration, context=msg)
         assert isinstance(joined, PortNamespaceDeclaration)
         return joined
 
@@ -1290,14 +1292,24 @@ class GraphIR:
         return declaration.select(self.result_port) if self.result_port else declaration
 
     @property
-    def output_declaration(self) -> PortNamespaceDeclaration:
-        """Describe the bindings exposed by this graph without constructing process ports."""
+    def region_output_declaration(self) -> PortNamespaceDeclaration:
+        """Describe carried bindings, preserving native values and stored nodes."""
         return PortNamespaceDeclaration(
             fields=tuple((name, self._output_binding(tree, name)) for name, tree in self.outputs.items())
         )
 
+    @property
+    def output_declaration(self) -> PortNamespaceDeclaration:
+        """Describe the stored nodes exposed at a graph process boundary."""
+        return PortNamespaceDeclaration(
+            fields=tuple((name, self._process_output_binding(tree, name)) for name, tree in self.outputs.items())
+        )
+
     def build_output_namespace(self) -> PortNamespace:
-        """Adapt the graph's stored output bindings to the process boundary."""
+        """Validate and adapt stored output bindings to the process boundary."""
+        from aiida.engine.processes.graphs.validate import validate_process_boundary
+
+        validate_process_boundary(self)
         namespace = _output_port('outputs', self.output_declaration)
         assert isinstance(namespace, PortNamespace)
         return namespace
@@ -1321,29 +1333,51 @@ class GraphIR:
         if not isinstance(origin, (LeafPortDeclaration, LeafType)):
             msg = f'graph output `{path}` must reference a declared leaf.'
             raise GraphTypeCheckError(msg)
+        types: tuple[type, ...] | None = origin.types
+        present: bool = isinstance(origin, LeafType) or origin.required
+        required: bool = present and (step is not None if types is None else type(None) not in types)
+        element = origin.element
+        if isinstance(element, (LeafType, NamespaceType)):
+            element = required_declaration(element)
+        return LeafPortDeclaration(types=types, required=required, element=element)
+
+    def _process_output_binding(self, source: OutputTree, path: str) -> PortDeclaration:
+        if isinstance(source, dict):
+            return PortNamespaceDeclaration(
+                fields=tuple(
+                    (name, self._process_output_binding(child, f'{path}.{name}')) for name, child in source.items()
+                )
+            )
+        origin: PortDeclaration = self._output_binding(source, path)
+        assert isinstance(origin, LeafPortDeclaration)
+        types: tuple[type, ...] | None = origin.types
+        step: GraphStep | None = self.step(source.step) if source.step is not None else None
         if isinstance(step, HelperCall):
             msg = (
                 f'graph output `{path}` holds the plain Python result of helper `{step.name}`, which has no node; '
                 'pass it to a task to store it, or drop `helper=True` from the helper.'
             )
             raise GraphTypeCheckError(msg)
-        types = origin.types
-        if isinstance(step, (ExprStep, LoopControl)) and (
+        if isinstance(step, (ExprStep, BranchControl, LoopControl)) and (
             not types or not all(issubclass(kind, Data) or kind is type(None) for kind in types)
         ):
-            msg = f'graph output `{path}` cannot return a plain Python value; return a stored node from a task.'
+            if isinstance(step, ExprStep):
+                msg = (
+                    f'graph output `{path}` is computed by an expression, which has no stored node; '
+                    'pass it to a task to store it.'
+                )
+            else:
+                msg = (
+                    f'graph output `{path}` cannot return a plain Python value from {step.kind} `{step.name}`; '
+                    'return a stored node from a task.'
+                )
             raise GraphTypeCheckError(msg)
-        present = isinstance(origin, LeafType) or origin.required
-        required = present and (step is not None if types is None else type(None) not in types)
-        top = path.split('.', maxsplit=1)[0]
+        top: str = path.split('.', maxsplit=1)[0]
         if hint := self.output_typehints.get(top):
             types = tuple(kind for declared in hint for kind in _infer_node_types(declared))
         elif step is None:
             types = tuple(kind for declared in types or () for kind in _infer_node_types(declared))
-        element = origin.element
-        if isinstance(element, (LeafType, NamespaceType)):
-            element = required_declaration(element)
-        return LeafPortDeclaration(types=types or (Data,), required=required, element=element)
+        return replace(origin, types=types or (Data,))
 
     def incoming(self, step_id: StepId, *, inputs: Collection[str] | None = None) -> Iterator[Dependency]:
         """Iterate over incoming value bindings, optionally filtering by top-level input name."""

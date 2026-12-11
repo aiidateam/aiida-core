@@ -126,6 +126,7 @@ from aiida.engine.processes.graphs.tasks import (
     WorkChainTaskHandle,
     _build_task,
 )
+from aiida.engine.processes.graphs.validate import validate_process_boundary
 from aiida.engine.processes.ports import _NATIVE_TYPES, _node_type
 from aiida.engine.processes.workchains.workchain import WorkChain
 from aiida.orm import Data
@@ -166,6 +167,7 @@ class GraphHandle(t.Generic[P, R]):
         self._defaults = copy_config(defaults) if defaults is not None else {}
         self._template: GraphIR | None = None
         if isinstance(function, GraphIR):
+            validate_process_boundary(function)
             self._identifier = function.identifier or '<stored graph>'
             self._template = function
         else:
@@ -196,7 +198,9 @@ class GraphHandle(t.Generic[P, R]):
     def build(self) -> GraphIR:
         """Return the stored template or lower the source declaration once and cache it."""
         if self._template is None:
-            self._template = _lower_graph(self.function, identifier=self.identifier, stack=(), lowered_graphs={})
+            template: GraphIR = _lower_graph(self.function, identifier=self.identifier, stack=(), lowered_graphs={})
+            validate_process_boundary(template)
+            self._template = template
         return self._template
 
     @property
@@ -281,10 +285,16 @@ class _Reference:
     step: StepId | None  # None denotes a graph input.
     port: str
     contract: PortDeclaration | LeafType
+    # A root input has two views: its stored contract feeds aliases and process
+    # outputs, and expressions read its native type. A branch arm or loop body
+    # carries both, so a captured input keeps its native type for expressions.
+    expression_type: ValueType | None = None
 
     @property
     def value_type(self) -> ValueType:
-        """Ignore boundary policies when typing a read of this value."""
+        """Return the native expression-read type, or project the stored contract."""
+        if self.expression_type is not None:
+            return self.expression_type
         return self.contract if isinstance(self.contract, LeafType) else value_type_of(self.contract)
 
     @property
@@ -552,7 +562,7 @@ class _LoweringState:
         declaration = source.boundary_declaration
         self.captures[name] = source
         self.input_declarations[name] = declaration
-        return _Reference(None, port=name, contract=declaration)
+        return _Reference(None, port=name, contract=declaration, expression_type=source.value_type)
 
     @property
     def key(self) -> str:
@@ -812,7 +822,12 @@ def _declare_graph_inputs(state: _LoweringState, function: ast.FunctionDef) -> P
     for arg in parameters:
         declaration = boundary.select(arg.arg)
         state.input_declarations[arg.arg] = declaration
-        state.bind(arg.arg, _Reference(None, port=arg.arg, contract=declaration))
+        state.bind(
+            arg.arg,
+            _Reference(
+                None, port=arg.arg, contract=stored_declaration(declaration), expression_type=value_type_of(declaration)
+            ),
+        )
     return boundary
 
 
@@ -1469,7 +1484,7 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
         source = state.resolve(name)
         declaration = source.boundary_declaration
         header[name] = source
-        initial.append((name, stored_declaration(declaration) if source.step is None else declaration))
+        initial.append((name, declaration))
     if condition not in assigned:
         msg = 'without an update the loop never ends; ' + 'update the check inside the loop body instead'
         _reject(state, node=statement, reason=msg)

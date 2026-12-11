@@ -59,7 +59,8 @@ Finish with one ``return``; use a dictionary with literal string keys to name mu
 
 For simple transformations, you can use an inline expression instead of writing another task.
 For example, ``return add(x=1 + add(x=x, y=2) * 3, y=0)`` uses the inner task's result in the outer task's argument.
-An inline expression can supply a task input, but a graph can only return existing nodes.
+An inline expression can supply a task input or bind a name, including in branch arms and loop bodies, but a graph can only return existing nodes.
+A name bound to an expression result holds a plain Python value; pass it to a task to return it.
 See :ref:`reference:graph_python` for the supported operators, builtins, methods, and operand types.
 If you need an unsupported operation, put it in a task.
 
@@ -640,7 +641,7 @@ When choosing between two namespaces, use namespaces with the same fields.
 Do not use the reserved name ``condition`` inside a branch.
 
 A ``while`` tests a bound name or a task call before every iteration.
-The body rebinds names bound before the loop, with task calls, ``if`` branches, or nested ``while`` loops.
+The body rebinds names bound before the loop, with task calls, inline expressions, ``if`` branches, or nested ``while`` loops.
 A tested name must be rebound in the body; a tested call runs again after every iteration:
 
 .. code:: python
@@ -663,6 +664,19 @@ A tested name must be rebound in the body; a tested call runs again after every 
 ``while`` takes no ``else``.
 If the loop never runs, its variables keep their initial values.
 A loop still running after 1000 iterations fails the graph process.
+
+A loop can carry a plain Python value, such as a counter that an inline expression updates:
+
+.. code:: python
+
+    @graph
+    def count_down(x: int, steps: int) -> int:
+        keep_going = steps > 0
+        while keep_going:
+            x = subtract(x=x)
+            steps = steps - 1
+            keep_going = steps > 0
+        return x
 
 Provenance
 ----------

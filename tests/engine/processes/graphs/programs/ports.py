@@ -105,6 +105,12 @@ def literal_dictionary() -> int:
 
 
 @graph
+def alias_and_computed(value: int) -> dict[str, int]:
+    """Return the same input as an alias and as a computed collection member."""
+    return {'alias': value, 'computed': read_answer(values={'answer': value})}
+
+
+@graph
 def orm_passthrough(value: Int) -> int:
     """Pass an ORM node through a task."""
     return read_orm_node(value=value)

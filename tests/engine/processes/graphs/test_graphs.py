@@ -10,6 +10,7 @@
 
 import json
 import typing as t
+from dataclasses import replace
 
 import pytest
 
@@ -27,8 +28,9 @@ from aiida.common.exceptions import (
 from aiida.common.links import LinkType
 from aiida.engine import Forward, task
 from aiida.engine.launch import run_get_node
-from aiida.engine.processes.graphs.ir import GraphIR
+from aiida.engine.processes.graphs.ir import BranchControl, Endpoint, GraphCall, GraphIR, LoopControl, StepId
 from aiida.engine.processes.graphs.lowering import GraphHandle
+from aiida.engine.processes.graphs.port_declarations import LeafPortDeclaration, PortNamespaceDeclaration
 from aiida.engine.processes.graphs.process import GraphProcess
 from aiida.engine.processes.graphs.run import GraphRun
 from aiida.engine.processes.graphs.tasks import FunctionTaskHandle
@@ -1091,6 +1093,16 @@ def test_dictionary_leaf_is_a_single_node() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
+def test_input_reference_feeds_alias_and_computed_collection() -> None:
+    """One root input keeps its stored alias and its native expression member type."""
+    value = Int(2).store()
+    outputs, node = run_get_node(ports.alias_and_computed, value=value)
+    assert node.is_finished_ok
+    assert outputs['alias'].uuid == value.uuid
+    assert outputs['computed'].value == 2
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
 def test_missing_inputs_are_aggregated() -> None:
     with pytest.raises(MissingRequiredInputsError) as caught:
         ports.whole.get_launch_inputs(config={'settings': {}})
@@ -1930,9 +1942,196 @@ def test_branch_with_optional_arm_cannot_feed_expression(declaration: GraphHandl
         declaration.build()
 
 
+@pytest.mark.parametrize(
+    'declaration, inputs, expected',
+    [
+        pytest.param(loops.plain_state, {'remaining': 3, 'running': True}, 0, id='plain-state'),
+        pytest.param(loops.plain_state, {'remaining': 3, 'running': False}, 3, id='skipped-state'),
+        pytest.param(loops.plain_condition, {'value': 3}, 0, id='plain-condition'),
+        pytest.param(branches.expression_arm, {'value': 2, 'flag': True}, 3, id='expression-arm'),
+        pytest.param(branches.expression_arm, {'value': 2, 'flag': False}, 2, id='skipped-arm'),
+        pytest.param(branches.captured_input_member, {'value': 7, 'flag': True}, 7, id='captured-member'),
+    ],
+)
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_regions_carry_plain_values(
+    declaration: GraphHandle[t.Any, t.Any], inputs: dict[str, t.Any], expected: int
+) -> None:
+    """Expressions can update region bindings consumed by a subsequent task."""
+    template: GraphIR = _roundtrip(declaration=declaration)
+    outputs, node = run_get_node(GraphHandle(template), **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+
+
+@pytest.mark.parametrize(
+    ('declaration', 'producer'),
+    [
+        pytest.param(loops.plain_state_output, 'loop `loop_1`', id='loop-state'),
+        pytest.param(branches.expression_arm_output, 'branch `branch_1`', id='branch-state'),
+    ],
+)
+def test_region_plain_values_cannot_be_graph_outputs(declaration: GraphHandle[t.Any, t.Any], producer: str) -> None:
+    """A process boundary still requires a stored node after a region completes."""
+    with pytest.raises(GraphTypeCheckError) as caught:
+        declaration.build()
+    assert str(caught.value) == (
+        f'graph output `result` cannot return a plain Python value from {producer}; return a stored node from a task.'
+    )
+
+
+@pytest.mark.parametrize(
+    ('flag', 'expected'), [pytest.param(True, 0, id='entered'), pytest.param(False, 2, id='skipped')]
+)
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_nested_loop_preserves_native_region_state(flag: bool, expected: int) -> None:
+    """A loop header captured from a branch arm keeps its expression result native."""
+    template: GraphIR = _roundtrip(declaration=branches.expression_state_loop_arm)
+    branch = template.step('branch_1')
+    assert isinstance(branch, BranchControl)
+    loop = next(step for step in branch.body.steps if isinstance(step, LoopControl))
+    assert isinstance(loop, LoopControl)
+    assert loop.initial_state.select('remaining') == LeafPortDeclaration(types=(int,))
+    outputs, node = run_get_node(GraphHandle(template), value=3, flag=flag)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+
+
+def test_nested_loop_keeps_stored_task_capture() -> None:
+    """A task-produced namespace keeps its node types through branch and loop regions."""
+    template: GraphIR = _roundtrip(declaration=branches.loop_arm_namespace)
+    branch = template.step('branch_1')
+    assert isinstance(branch, BranchControl)
+    loop = next(step for step in branch.body.steps if isinstance(step, LoopControl))
+    assert isinstance(loop, LoopControl)
+    captured = branch.body.input_declaration.select('pair')
+    assert isinstance(captured, PortNamespaceDeclaration)
+    assert captured.select('product') == LeafPortDeclaration(types=(Int,))
+    assert loop.initial_state.select('pair') == captured
+
+
+def test_nested_loop_rejects_native_retyping_of_stored_capture() -> None:
+    """A node-backed region input cannot be retyped as a native loop binding."""
+    template: GraphIR = branches.loop_arm_namespace.build()
+    branch = template.step('branch_1')
+    assert isinstance(branch, BranchControl)
+    loop = next(step for step in branch.body.steps if isinstance(step, LoopControl))
+    assert isinstance(loop, LoopControl)
+    captured = loop.initial_state.select('pair')
+    assert isinstance(captured, PortNamespaceDeclaration)
+    native = PortNamespaceDeclaration(
+        fields=tuple((name, LeafPortDeclaration(types=(int,))) for name, _ in captured.fields)
+    )
+    initial = PortNamespaceDeclaration(
+        fields=tuple(
+            (name, native if name == 'pair' else declaration) for name, declaration in loop.initial_state.fields
+        )
+    )
+    with pytest.raises(GraphTypeCheckError, match=r'loop `loop_2` state `pair`.*`Int` cannot feed `int`'):
+        GraphIR.from_dict(
+            replace(
+                branch.body,
+                steps=tuple(
+                    replace(loop, initial_state=initial) if step is loop else step for step in branch.body.steps
+                ),
+            ).to_dict()
+        )
+
+
+def test_nested_loop_rejects_incompatible_native_capture() -> None:
+    """A captured native string cannot masquerade as an integer loop input."""
+    template: GraphIR = branches.expression_state_loop_arm.build()
+    branch = template.step('branch_1')
+    assert isinstance(branch, BranchControl)
+    with pytest.raises(GraphTypeCheckError, match=r'`Str` cannot feed `Int`'):
+        replace(
+            branch.body,
+            input_declaration=PortNamespaceDeclaration(fields=(('remaining', LeafPortDeclaration(types=(str,))),)),
+        )
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_serialized_root_loop_rejects_native_initial_state() -> None:
+    """Only the process boundary checks that root inputs enter loop state as stored nodes."""
+    template: GraphIR = loops.plain_state.build()
+    loop = template.step('loop_1')
+    assert isinstance(loop, LoopControl)
+    assert template.steps[0] == loop
+    initial = PortNamespaceDeclaration(
+        fields=tuple(
+            (name, LeafPortDeclaration(types=(int,)) if name == 'remaining' else declaration)
+            for name, declaration in loop.initial_state.fields
+        )
+    )
+    invalid: GraphIR = GraphIR.from_dict(
+        replace(template, steps=(replace(loop, initial_state=initial), *template.steps[1:])).to_dict()
+    )
+    with pytest.raises(GraphTypeCheckError, match=r'loop `loop_1` state `remaining`.*`Int` cannot feed `int`'):
+        GraphProcess(inputs={'graph': Dict(dict=invalid.to_dict()), 'graph_inputs': {'remaining': 3, 'running': True}})
+
+
+@pytest.fixture
+def plain_output_template() -> GraphIR:
+    """A generic region template whose carried expression is exposed as a result."""
+    template: GraphIR = loops.plain_state.build()
+    region: GraphIR = replace(
+        template,
+        outputs={'result': Endpoint(step=template.step('loop_1').id, port='remaining')},
+        output_typehints={},
+    )
+    return GraphIR.from_dict(region.to_dict())
+
+
+def test_stored_graph_rejects_plain_outputs(plain_output_template: GraphIR) -> None:
+    """A stored declaration must satisfy the process output contract when built."""
+    with pytest.raises(GraphTypeCheckError) as caught:
+        GraphHandle(plain_output_template)
+    assert str(caught.value) == (
+        'graph output `result` cannot return a plain Python value from loop `loop_1`; return a stored node from a task.'
+    )
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_graph_process_rejects_plain_outputs(plain_output_template: GraphIR) -> None:
+    """Direct process launch validates the output boundary of serialized templates."""
+    with pytest.raises(GraphTypeCheckError) as caught:
+        GraphProcess(
+            inputs={
+                'graph': Dict(dict=plain_output_template.to_dict()),
+                'graph_inputs': {'remaining': 3, 'running': True},
+            }
+        )
+    assert str(caught.value) == (
+        'graph output `result` cannot return a plain Python value from loop `loop_1`; return a stored node from a task.'
+    )
+
+
+def test_graph_call_in_region_rejects_plain_outputs(plain_output_template: GraphIR) -> None:
+    """Deserializing a region still validates process boundaries of its graph calls."""
+    branch = branches.expression_arm.build().step('branch_1')
+    assert isinstance(branch, BranchControl)
+    call: GraphCall = GraphCall(id=StepId(999), name='plain_output', body=plain_output_template)
+    stored: dict[str, t.Any] = branch.body.to_dict()
+    stored['tasks'].append(call.to_dict())
+    with pytest.raises(GraphTypeCheckError, match=r'step `plain_output` declares ports the spec cannot represent'):
+        GraphIR.from_dict(stored)
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_region_alias_preserves_input_node() -> None:
+    """An untouched region binding returns the original stored graph input."""
+    value: Int = Int(2).store()
+    outputs, node = run_get_node(branches.alias_inputs, value=value, other=10, flag=True)
+    assert node.is_finished_ok
+    assert outputs['result'].uuid == value.uuid
+
+
 def test_skipped_loop_cannot_return_native_value_as_node() -> None:
-    with pytest.raises(GraphTypeCheckError, match=r'graph output `result` cannot return a plain Python value'):
+    with pytest.raises(GraphTypeCheckError) as caught:
         loops.native_initial_state.build()
+    assert str(caught.value) == (
+        'graph output `result` cannot return a plain Python value from loop `loop_2`; return a stored node from a task.'
+    )
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')

@@ -187,6 +187,7 @@ def field_select_arm(value: int, flag: bool) -> int:
     return selected
 
 
+# rejected at lowering: each assignment binds one name.
 @graph
 def chained_field_select_arm(value: int, flag: bool) -> int:
     """Merge a field assigned to two names with a task output."""

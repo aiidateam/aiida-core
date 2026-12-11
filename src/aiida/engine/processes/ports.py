@@ -604,6 +604,17 @@ def _node_type(annotation: t.Any) -> t.Any | None:
     return _VALID_TYPE_MAP.get(annotation)
 
 
+_NATIVE_TYPES: t.Final[Mapping[type[Data], type]] = {
+    Bool: bool,
+    Int: int,
+    Float: float,
+    Str: str,
+    List: list,
+    Dict: dict,
+}
+"""Stored node types whose values `from_aiida_type` converts to plain Python values, with those value types."""
+
+
 def _runtime_type(annotation: t.Any) -> t.Any | None:
     """Return the runtime type for one annotation, or None when it declares none."""
     annotation = _unwrap_annotated(annotation)

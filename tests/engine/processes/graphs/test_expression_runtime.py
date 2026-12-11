@@ -273,8 +273,11 @@ def test_evaluation_checks_finite_results() -> None:
 
 def test_lowering_cannot_return_plain_evaluation() -> None:
     """A computed Python value is not a provenance node the graph can return."""
-    with pytest.raises(GraphTypeCheckError, match='cannot return a plain Python value'):
+    with pytest.raises(GraphTypeCheckError) as caught:
         expressions.plain_output.build()
+    assert str(caught.value) == (
+        'graph output `result` is computed by an expression, which has no stored node; pass it to a task to store it.'
+    )
 
 
 def _alias_graph() -> GraphIR:
@@ -392,12 +395,15 @@ def test_expression_edge_checks_native_types() -> None:
 @pytest.mark.parametrize('value', [5, b'abc'])
 def test_plain_expression_cannot_be_graph_output(value: int | bytes) -> None:
     """A graph can return an existing node but cannot create one from an expression result."""
-    with pytest.raises(GraphTypeCheckError, match='cannot return a plain Python value'):
+    with pytest.raises(GraphTypeCheckError) as caught:
         GraphIR(
             steps=(ExprStep(id=_PRODUCER_ID, name='five', expression=Literal(value=value)),),
             outputs={'result': Endpoint(step=_PRODUCER_ID, port='result')},
             input_declaration=PortNamespaceDeclaration(),
-        )
+        ).build_output_namespace()
+    assert str(caught.value) == (
+        'graph output `result` is computed by an expression, which has no stored node; pass it to a task to store it.'
+    )
 
 
 def test_expression_distinguishes_none_from_absence() -> None:
@@ -573,10 +579,10 @@ def test_splitting_at_a_task_call_preserves_deferred_operand() -> None:
     assert start.inputs == {'x': 6, 'y': 1}
 
 
-def test_independent_nested_tasks_can_start_together() -> None:
+def test_independent_nested_tasks_start_in_source_order() -> None:
     template = expressions.independent_nested_calls.build()
     run = GraphRun(template, given={'value': 6})
-    assert [start.inputs for start in run.step().starts] == [{'x': 6, 'y': 1}, {'x': 6, 'y': 2}]
+    assert [start.inputs for start in run.step().starts] == [{'x': 6, 'y': 1}]
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')

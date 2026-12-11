@@ -52,14 +52,15 @@ Use keyword arguments for clarity, especially when calling a task with several i
 Positional arguments follow the declared input order.
 You can also call graphs and tasks imported from another module.
 
-Select a named output with ``pair.sum`` or ``pair['sum']``, or unpack all outputs in declaration order with ``a, b = task(...)`` outside branches.
+Select a named output with ``pair.sum`` or ``pair['sum']``, or unpack all outputs in declaration order with ``a, b = task(...)``.
 To pass the fields of a namespace as separate arguments, see :ref:`topics:workflows:graphs:spreading`.
 Bind each name once outside :ref:`branches and loops <topics:workflows:graphs:control_flow>`, and assign even a call without a result to a name.
 Finish with one ``return``; use a dictionary with literal string keys to name multiple outputs.
 
 For simple transformations, you can use an inline expression instead of writing another task.
 For example, ``return add(x=1 + add(x=x, y=2) * 3, y=0)`` uses the inner task's result in the outer task's argument.
-An inline expression can supply a task input, but a graph can only return existing nodes.
+An inline expression can supply a task input or bind a name, including in branch arms and loop bodies, but a graph can only return existing nodes.
+A name bound to an expression result holds a plain Python value; pass it to a task to return it.
 See :ref:`reference:graph_python` for the supported operators, builtins, methods, and operand types.
 If you need an unsupported operation, put it in a task.
 
@@ -124,7 +125,7 @@ Task kinds
 
 The ``task`` decorator accepts three kinds of objects:
 
-* **Function**, ``@task``: runs its Python body and records a ``TaskNode``.
+* **Function**, ``@task``: runs its Python body and records a ``TaskNode``. With ``@task(helper=True)``, the graph calls it without a process, see :ref:`topics:workflows:graphs:helpers`.
 * **CalcJob**, ``add_calc = task(MyCalcJob)``: places a ``CalcJob`` subclass in the graph.
 * **WorkChain**, ``add_chain = task(MyWorkChain)``: places a ``WorkChain`` subclass in the graph.
 
@@ -132,6 +133,39 @@ Each call site places a task step in the graph with its own input bindings and a
 When the call site executes, it runs the task as a child process of the graph.
 A work chain keeps its own outline and child processes, so it appears in the provenance as a workflow nested under the graph.
 Task and graph names become link labels in the provenance graph, so they must consist of alphanumerics and underscores and must not start or end with an underscore.
+
+.. _topics:workflows:graphs:helpers:
+
+Helper tasks
+^^^^^^^^^^^^
+
+Mark a task function with ``@task(helper=True)`` for a small computation the graph body cannot express, such as a conversion between two tasks:
+
+.. code:: python
+
+    @task(helper=True)
+    def to_kelvin(celsius: float) -> float:
+        return celsius + 273.15
+
+    @graph
+    def heat(celsius: float) -> float:
+        return simulate(temperature=to_kelvin(celsius=celsius))
+
+The graph calls a helper as a plain Python function within its own step, also inside a ``dataflow()`` block.
+A helper creates no process, no node, and no call link, and the graph writes no checkpoint for it.
+The provenance graph therefore holds no record of the helper's computation: a task that receives a helper result records it as an input node without a creator.
+A helper result is a plain Python value.
+The return annotation must declare one value without ``Data`` types, also inside collections; named outputs, a ``Result``, and ``None`` are rejected.
+A helper that declares ``Any``, a bare ``list``, or a bare ``dict`` fails the graph when it returns a ``Data`` node.
+A helper parameter follows its annotation, so a parameter annotated with ``StructureData`` receives the node.
+A parameter annotated with a ``TypeVar`` receives a plain Python value: the graph converts a ``Bool``, ``Int``, ``Float``, ``Str``, ``List``, or ``Dict`` node to its value before the call, and solves the ``TypeVar`` against the plain type.
+Building the graph fails when another node type, such as ``StructureData``, is bound to a ``TypeVar`` parameter; annotate the parameter with the node type, or drop ``helper=True``.
+A graph cannot return a helper result directly; pass it to a task to store it.
+The graph holds helper results until its next checkpoint, so a graph that resumes from an earlier checkpoint calls its helpers again.
+Write helpers as pure, deterministic functions that return the same result for the same inputs and have no side effects.
+An exception in a helper fails the graph.
+``helper=True`` is part of the declaration because it changes the result type and the provenance of the call site; ``runtime_config`` rejects a helper call site.
+Only task functions can be helpers; ``CalcJob``, ``WorkChain``, and ``@graph`` call sites always run as processes.
 
 Naming call sites
 ^^^^^^^^^^^^^^^^^
@@ -573,19 +607,23 @@ Call one graph from another to reuse a workflow:
         return add(x=inner, y=x)
 
 Use ``if`` to choose which tasks run.
-With an ``else``, assign to the same name in both branches:
+Each arm holds a sequence of assignments, ``if`` branches, ``while`` loops, and ``dataflow()`` blocks.
+A name assigned in every arm is available after the branch, with the value of the arm that ran:
 
 .. code:: python
 
     @graph
-    def choose(x: int, flag: bool) -> int:
-        if flag:
-            chosen = add(x=x, y=1)
+    def choose(x: int, refine: bool) -> int:
+        if refine:
+            coarse = add(x=x, y=1)
+            chosen = add(x=coarse, y=10)
         else:
             chosen = add(x=x, y=2)
         return chosen
 
-Without an ``else``, the arm rebinds a name bound before the ``if``; when the test fails, the prior value is kept:
+Only one arm assigns ``coarse``, so ``coarse`` stays inside that arm.
+A name that only some arms assign must be bound before the ``if``; an arm that does not assign it keeps the prior value.
+Without an ``else``, the test failing keeps the prior value:
 
 .. code:: python
 
@@ -596,12 +634,14 @@ Without an ``else``, the arm rebinds a name bound before the ``if``; when the te
             total = add(x=total, y=10)
         return total
 
-Each branch contains one statement: an assignment, a ``while`` loop, or another ``if``.
+The same rule applies across all arms of an ``elif`` chain.
+Building the graph fails if code after the branch reads a name that some arm leaves unassigned without a prior binding; the error names that arm.
+If the arms assign values of different types to a name, the name accepts either type after the branch.
 When choosing between two namespaces, use namespaces with the same fields.
 Do not use the reserved name ``condition`` inside a branch.
 
 A ``while`` tests a bound name or a task call before every iteration.
-The body rebinds names bound before the loop, with task calls, ``if`` branches, or nested ``while`` loops.
+The body rebinds names bound before the loop, with task calls, inline expressions, ``if`` branches, or nested ``while`` loops.
 A tested name must be rebound in the body; a tested call runs again after every iteration:
 
 .. code:: python
@@ -625,6 +665,19 @@ A tested name must be rebound in the body; a tested call runs again after every 
 If the loop never runs, its variables keep their initial values.
 A loop still running after 1000 iterations fails the graph process.
 
+A loop can carry a plain Python value, such as a counter that an inline expression updates:
+
+.. code:: python
+
+    @graph
+    def count_down(x: int, steps: int) -> int:
+        keep_going = steps > 0
+        while keep_going:
+            x = subtract(x=x)
+            steps = steps - 1
+            keep_going = steps > 0
+        return x
+
 Provenance
 ----------
 
@@ -632,6 +685,8 @@ AiiDA records the graph run, the task runs, and their data:
 
 * The graph run is a process node.
 * Each task run is a child process node, with a call link named after its call site in the graph.
+* A task in a branch arm or loop iteration is called by the graph run itself. Its call-link label identifies the selected arm (``branch_1__if__add`` or ``branch_1__else__add``) or iteration (``loop_2_iteration_1__add``). Branches number independently of other call sites. An ``elif`` is a nested ``if`` in the ``else`` arm, so its call-link label follows both arms, as in ``branch_1__else__branch_1__if__add``.
+* A nested graph call is a child graph process node with its own task runs.
 * Each annotated task input and output is a data node linked to the task node.
 
 AiiDA stores plain Python inputs and outputs as nodes automatically; passing an existing node reuses it.
@@ -641,7 +696,7 @@ For a ``PortModel`` input, each field is converted and stored as its own node.
 Literal values in the graph body, such as the ``1`` in ``add(x=x, y=1)``, are stored only when their task runs, so an ``if`` arm that is not taken creates no nodes.
 
 Task functions receive the types their annotations declare: Python values for Python annotations, nodes for ORM annotations.
-Values a task computes but does not return leave no trace in the provenance graph.
+Values a task computes but does not return leave no trace in the provenance graph, and neither does the computation of a helper task.
 
 .. _topics:workflows:graphs:inspecting:
 

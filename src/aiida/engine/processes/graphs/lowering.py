@@ -22,8 +22,9 @@ import inspect
 import textwrap
 import typing as t
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
-from itertools import count
+from itertools import count, pairwise
 from types import UnionType
 
 from aiida.common.exceptions import (
@@ -81,9 +82,11 @@ from aiida.engine.processes.graphs.ir import (
     GraphCall,
     GraphIR,
     GraphStep,
+    HelperCall,
     LoopControl,
     OrderDependency,
     OutputTree,
+    ProcessCall,
     Source,
     StepId,
     TaskCall,
@@ -123,10 +126,12 @@ from aiida.engine.processes.graphs.tasks import (
     WorkChainTaskHandle,
     _build_task,
 )
-from aiida.engine.processes.ports import _node_type
+from aiida.engine.processes.graphs.validate import validate_process_boundary
+from aiida.engine.processes.ports import _NATIVE_TYPES, _node_type
 from aiida.engine.processes.workchains.workchain import WorkChain
+from aiida.orm import Data
 
-__all__ = ('Forward', 'GraphHandle', 'graph', 'task')
+__all__ = ('Forward', 'GraphHandle', 'dataflow', 'graph', 'task')
 
 P = t.ParamSpec('P')
 R = t.TypeVar('R')
@@ -162,6 +167,7 @@ class GraphHandle(t.Generic[P, R]):
         self._defaults = copy_config(defaults) if defaults is not None else {}
         self._template: GraphIR | None = None
         if isinstance(function, GraphIR):
+            validate_process_boundary(function)
             self._identifier = function.identifier or '<stored graph>'
             self._template = function
         else:
@@ -192,7 +198,9 @@ class GraphHandle(t.Generic[P, R]):
     def build(self) -> GraphIR:
         """Return the stored template or lower the source declaration once and cache it."""
         if self._template is None:
-            self._template = _lower_graph(self.function, identifier=self.identifier, stack=(), lowered_graphs={})
+            template: GraphIR = _lower_graph(self.function, identifier=self.identifier, stack=(), lowered_graphs={})
+            validate_process_boundary(template)
+            self._template = template
         return self._template
 
     @property
@@ -277,10 +285,16 @@ class _Reference:
     step: StepId | None  # None denotes a graph input.
     port: str
     contract: PortDeclaration | LeafType
+    # A root input has two views: its stored contract feeds aliases and process
+    # outputs, and expressions read its native type. A branch arm or loop body
+    # carries both, so a captured input keeps its native type for expressions.
+    expression_type: ValueType | None = None
 
     @property
     def value_type(self) -> ValueType:
-        """Ignore boundary policies when typing a read of this value."""
+        """Return the native expression-read type, or project the stored contract."""
+        if self.expression_type is not None:
+            return self.expression_type
         return self.contract if isinstance(self.contract, LeafType) else value_type_of(self.contract)
 
     @property
@@ -310,6 +324,7 @@ class _CallTarget:
     callee: TaskIR | GraphIR
     alias: tuple[str, ast.Call] | None = None
     catch: bool = False
+    helper: bool = False
     fixed_inputs: tuple[tuple[str, _FixedInput], ...] = ()
 
 
@@ -432,16 +447,31 @@ class _LoweringState:
     _capture_ids: Iterator[int] = field(default_factory=lambda: count(1))
     _step_ids: Iterator[int] = field(default_factory=count)
     _expression_labels: Iterator[int] = field(default_factory=lambda: count(1))
+    _branch_labels: Iterator[int] = field(default_factory=lambda: count(1))
     used_call_labels: set[str] = field(default_factory=set)
     call_label_counts: dict[str, int] = field(default_factory=dict)
+    dataflow_ends: dict[int, int] = field(default_factory=dict)
+    dataflow_block: ast.With | None = None
     order: _EvaluationOrder | None = None
     locals: Mapping[str, _Operand] = field(default_factory=dict)
     deferred: ast.expr | None = None
     enclosing: _LoweringState | None = None
+    # Names an earlier branch assigns in only some arms, each with the arm that leaves it unassigned.
+    unassigned: dict[str, str] = field(default_factory=dict)
 
     def child(self) -> _LoweringState:
-        """Start a nested region in the same compilation."""
-        return _LoweringState(self.definition, stack=self.stack, lowered_graphs=self.lowered_graphs, enclosing=self)
+        """Start a nested region in the same compilation.
+
+        The region inherits the enclosing `dataflow()` block: `dataflow()` is lexical within one
+        graph body, and the same `GraphProcess` schedules its regions.
+        """
+        return _LoweringState(
+            self.definition,
+            stack=self.stack,
+            lowered_graphs=self.lowered_graphs,
+            enclosing=self,
+            dataflow_block=self.dataflow_block,
+        )
 
     def allocate_step(self) -> StepId:
         """Return the next ID for this graph body, including across copied lowering contexts."""
@@ -452,13 +482,31 @@ class _LoweringState:
         index = next(self._expression_labels)
         return self.allocate_step(), 'expression' if index == 1 else f'expression_{index}'
 
+    def allocate_branch_name(self) -> str:
+        """Return the next branch name of this body, numbered independently of other call sites."""
+        return f'branch_{next(self._branch_labels)}'
+
     def bind(self, name: str, reference: _Reference) -> None:
         """Assign a name in the current scope without changing any enclosing scope."""
         self._names[name] = reference
+        if name in self.unassigned:
+            del self.unassigned[name]
 
     def has_name(self, name: str) -> bool:
         """Check visibility without capturing the value."""
         return name in self._names or (self.enclosing is not None and self.enclosing.has_name(name))
+
+    def binds(self, name: str) -> bool:
+        """Check whether this scope itself assigns the name, ignoring enclosing scopes."""
+        return name in self._names
+
+    def find_unassigned(self, name: str) -> str | None:
+        """Return the arm that leaves a name unassigned after an earlier branch, if one does."""
+        if name in self.unassigned:
+            return self.unassigned[name]
+        if self.enclosing is not None:
+            return self.enclosing.find_unassigned(name)
+        return None
 
     def bind_caller(self, name: str, target: _CallTarget) -> None:
         """Bind a configured caller without adding a step or a wire."""
@@ -514,7 +562,7 @@ class _LoweringState:
         declaration = source.boundary_declaration
         self.captures[name] = source
         self.input_declarations[name] = declaration
-        return _Reference(None, port=name, contract=declaration)
+        return _Reference(None, port=name, contract=declaration, expression_type=source.value_type)
 
     @property
     def key(self) -> str:
@@ -523,12 +571,15 @@ class _LoweringState:
 
 
 class _Arm(t.NamedTuple):
-    """One lowered branch arm and the contract of its exposed value."""
+    """One lowered branch arm, the names it assigns, and how to report a name it leaves unassigned."""
 
-    name: str
-    contract: PortDeclaration | LeafType
-    body: GraphIR
     state: _LoweringState
+    assigned: frozenset[str]
+    gap: str
+
+    def gap_for(self, name: str) -> str:
+        """Describe where the arm leaves a name unassigned, down to a nested branch that does."""
+        return self.state.unassigned.get(name, self.gap)
 
 
 # `type[CalcJob]`/`type[WorkChain]` intentionally precede `Callable`: classes are
@@ -556,12 +607,14 @@ def task(  # type: ignore[overload-overlap]
 
 
 @t.overload
-def task(function: Callable[P, R]) -> FunctionTaskHandle[P, R]: ...
+def task(function: Callable[P, R], *, helper: bool = False) -> FunctionTaskHandle[P, R]: ...
 
 
 @t.overload
 def task(
     function: None = None,
+    *,
+    helper: bool = False,
 ) -> Callable[
     [Callable[P, R] | type[CalcJob] | type[WorkChain]],
     FunctionTaskHandle[P, R] | CalcJobTaskHandle | WorkChainTaskHandle,
@@ -574,6 +627,7 @@ def task(
     inputs: PortDeclarationMapping | None = None,
     outputs: PortDeclarationMapping | None = None,
     errors: type[ExitCodeEnum] | UnionType | None = None,
+    helper: bool = False,
 ) -> t.Any:
     """Register an importable task with static ports and fixed graph inputs.
 
@@ -587,14 +641,30 @@ def task(
     :param outputs: names and node types of the dynamic outputs of a process class.
     :param errors: an `ExitCodeEnum` subclass, or a union of them, mapping the exit
         statuses a `CalcJob` or `WorkChain` task may finish with onto declared failures.
+    :param helper: mark a task function as a helper. A graph calls a helper as a plain Python
+        function within its own step, without a process, a node, or a checkpoint, and holds its
+        plain result in the run state. A helper must be pure and deterministic, because a graph
+        that resumes from an earlier checkpoint calls it again.
     :return: a callable, launchable task handle.
+    :raises GraphValidationError: if `helper` is not a boolean.
+    :raises GraphTypeCheckError: if `helper` is set for a process class, or for a function that returns
+        no single plain value.
     """
+    if not isinstance(t.cast(object, helper), bool):
+        msg = f'`helper` must be a boolean, not {helper!r}.'
+        raise GraphValidationError(msg)
 
     def decorate(target: Callable[..., t.Any] | type[CalcJob] | type[WorkChain]) -> t.Any:
         """Validate the importable task reference and construct its process wrapper."""
         if not inspect.isclass(target):
             _function_identifier(target)
-        return _build_task(target, inputs=inputs, outputs=outputs, errors=errors)
+        elif helper:
+            msg = (
+                f'`helper=True` applies to task functions; `{target.__name__}` is a process class, '
+                'which always runs as a process; drop `helper=True`.'
+            )
+            raise GraphTypeCheckError(msg)
+        return _build_task(target, inputs=inputs, outputs=outputs, errors=errors, helper=helper)
 
     if function is not None:
         return decorate(function)
@@ -608,7 +678,7 @@ def graph(function: Callable[P, R]) -> GraphHandle[P, R]: ...
 
 @t.overload
 def graph(function: None = None) -> Callable[[Callable[P, R]], GraphHandle[P, R]]: ...
-def graph(function: Callable[..., t.Any] | None = None) -> t.Any:
+def graph(function: Callable[..., t.Any] | None = None, *, helper: bool = False) -> t.Any:
     """Save a graph's source without executing its body.
 
     The body is never executed: its source is captured at decoration time and lowered to a declaration by
@@ -631,6 +701,12 @@ def graph(function: Callable[..., t.Any] | None = None) -> t.Any:
     :param function: The function to decorate.
     :return: A handle that can build, run, or submit the graph.
     """
+    if helper:
+        msg: str = (
+            'graphs always run as processes; use `@task(helper=True)` on a task function '
+            'for a plain helper computation, or drop `helper=True` from `@graph`.'
+        )
+        raise GraphTypeCheckError(msg)
 
     def decorate(target: Callable[..., t.Any]) -> GraphHandle[t.Any, t.Any]:
         """Wrap the graph function without executing its body."""
@@ -746,8 +822,104 @@ def _declare_graph_inputs(state: _LoweringState, function: ast.FunctionDef) -> P
     for arg in parameters:
         declaration = boundary.select(arg.arg)
         state.input_declarations[arg.arg] = declaration
-        state.bind(arg.arg, _Reference(None, port=arg.arg, contract=declaration))
+        state.bind(
+            arg.arg,
+            _Reference(
+                None, port=arg.arg, contract=stored_declaration(declaration), expression_type=value_type_of(declaration)
+            ),
+        )
     return boundary
+
+
+def dataflow() -> AbstractContextManager[None]:
+    """Declare call sites that may run concurrently inside a graph body.
+
+    Value dependencies and expression evaluation order still apply. Call sites
+    before and after the block wait for the entire adjacent stage.
+
+    The block is lexical within one graph body: branch arms and loop bodies
+    inside it, at any nesting depth, belong to the block. Loop iterations stay
+    sequential through their carried state. The body of a called `@graph`
+    declares its own `dataflow()` blocks. Lowering rejects a block opened
+    inside another block of the same graph body.
+
+    :raises GraphLanguageError: if called outside a compiled graph body.
+    """
+    msg = '`dataflow` is a graph declaration; use `with dataflow():` inside a `@graph` body.'
+    raise GraphLanguageError(msg)
+
+
+def _check_dataflow_block(state: _LoweringState, statement: ast.With) -> None:
+    """Reject a `with` statement that is not a `dataflow()` block the graph body can open here."""
+    item = statement.items[0]
+    call = item.context_expr
+    target = None
+    if isinstance(call, ast.Call):
+        if isinstance(call.func, ast.Name) and not state.has_name(call.func.id):
+            target = state.definition.function.__globals__.get(call.func.id)
+        elif isinstance(call.func, ast.Attribute) and (dotted := _split_dotted(call.func)) is not None:
+            base, parts = dotted
+            target = _resolve_dotted(state, call.func, base=base, parts=parts, label='.'.join([base, *parts]))
+    if (
+        len(statement.items) != 1
+        or item.optional_vars is not None
+        or not isinstance(call, ast.Call)
+        or call.args
+        or call.keywords
+        or target is not dataflow
+    ):
+        msg = 'only `with dataflow():` is supported here; for other context managers, move it into a task'
+        _reject(state, node=statement, reason=msg)
+    if any(isinstance(node, ast.Return) for node in ast.walk(statement)):
+        _reject(state, node=statement, reason='a `dataflow` block cannot return; move the return outside it')
+    if state.dataflow_block is not None:
+        line = state.definition.first_line + state.dataflow_block.lineno - 1
+        msg = (
+            f'already inside `dataflow()` (opened at line {line}); a nested block has no effect, '
+            + 'because the enclosing block covers its call sites; remove the inner `with dataflow():`'
+        )
+        _reject(state, node=statement, reason=msg)
+
+
+def _scoped_statements(state: _LoweringState, statements: list[ast.stmt]) -> Iterator[ast.stmt]:
+    """Flatten declaration blocks while recording their call-site spans."""
+    for statement in statements:
+        if not isinstance(statement, ast.With):
+            yield statement
+            continue
+        _check_dataflow_block(state, statement=statement)
+        start = len(state.steps)
+        state.dataflow_block = statement
+        try:
+            yield from _scoped_statements(state, statement.body)
+        finally:
+            state.dataflow_block = None
+        if len(state.steps) > start:
+            state.dataflow_ends[start] = len(state.steps)
+
+
+def _ordered_dependencies(state: _LoweringState) -> tuple[Dependency | OrderDependency, ...]:
+    """Order adjacent stages, retaining only existing dependencies inside dataflow blocks."""
+    if state.dataflow_block is not None:
+        # A region nested in a `dataflow()` block forms one stage, like the block itself.
+        return tuple(state.dependencies)
+    stages: list[list[StepId]] = []
+    start = 0
+    while start < len(state.steps):
+        end = state.dataflow_ends.get(start, start + 1)
+        stages.append([step.id for step in state.steps[start:end]])
+        start = end
+    connected = {(edge.source, edge.target) for edge in state.dependencies}
+    return (
+        *state.dependencies,
+        *(
+            OrderDependency(source=source, target=target)
+            for prior, following in pairwise(stages)
+            for source in prior
+            for target in following
+            if (source, target) not in connected
+        ),
+    )
 
 
 def _lower_function(state: _LoweringState) -> GraphIR:
@@ -770,7 +942,7 @@ def _lower_function(state: _LoweringState) -> GraphIR:
             + 'end the graph with a return declaring its outputs'
         )
         raise GraphLanguageError(msg)
-    for statement in statements[:-1]:
+    for statement in _scoped_statements(state, statements[:-1]):
         if isinstance(statement, ast.If):
             _lower_branch(state, statement=statement)
         elif isinstance(statement, ast.While):
@@ -812,7 +984,7 @@ def _lower_function(state: _LoweringState) -> GraphIR:
     outputs, output_typehints = _lower_outputs(state, result=result)
     return GraphIR(
         steps=tuple(state.steps),
-        dependencies=tuple(state.dependencies),
+        dependencies=_ordered_dependencies(state),
         outputs=outputs,
         identifier=state.key,
         output_typehints=output_typehints,
@@ -996,45 +1168,91 @@ def _lower_unpack(state: _LoweringState, statement: ast.Assign, *, rebind: bool 
             state.bind(name, _Reference(ref.step, port=port, contract=field_declaration))
 
 
-def _lower_arm(state: _LoweringState, statements: list[ast.stmt]) -> _Arm:
-    """Lower one branch arm to a named region body."""
-    child = state.child()
-    statement = statements[0]
-    if isinstance(statement, ast.While):
-        _lower_loop(child, statement=statement)
-        rebound = [name for name in _body_state_names(statement.body) if state.has_name(name)]
-        if len(rebound) != 1:
+def _lower_region_statements(state: _LoweringState, statements: list[ast.stmt]) -> None:
+    """Lower the statements of a branch arm or a loop body, which may rebind enclosing names."""
+    for node in _scoped_statements(state, statements):
+        if isinstance(node, ast.If):
+            _lower_branch(state, statement=node)
+        elif isinstance(node, ast.While):
+            _lower_loop(state, statement=node)
+        elif not isinstance(node, ast.Assign):
             msg = (
-                'a loop arm exposes one wire, so it must rebind exactly one outer name; '
-                + 'rebind one name in the loop instead'
+                'branch arms and loop bodies only record task calls, branches, and loops; '
+                + 'move anything else into a task instead'
             )
-            _reject(state, node=statement, reason=msg)
-        name = rebound[0]
-    elif isinstance(statement, ast.If):
-        name = _lower_branch(child, statement=statement)
-    else:
-        name = _lower_assignment(child, statement=statement, rebind=True)
-
-    return _expose_arm(child, name=name)
+            _reject(state, node=node, reason=msg)
+        elif len(node.targets) == 1 and isinstance(node.targets[0], ast.Tuple):
+            _lower_unpack(state, node, rebind=True)
+        else:
+            _lower_assignment(state, node, rebind=True)
 
 
-def _expose_arm(child: _LoweringState, *, name: str) -> _Arm:
-    """Expose the arm's value, capturing it if the arm forwards a prior binding."""
-    reference = child.resolve(name)
-    outputs = _fields(reference) if isinstance(reference.contract, PortNamespaceDeclaration) else {name: reference}
-    return _Arm(name, reference.contract, _lower_region_body(child, outputs), child)
+def _lower_arm(state: _LoweringState, statements: list[ast.stmt], *, gap: str) -> _Arm:
+    """Lower one branch arm to its own scope, recording the source names it assigns."""
+    child = state.child()
+    _lower_region_statements(child, statements)
+    return _Arm(child, _arm_assigned(child, statements), gap)
 
 
-def _single_assign_target(statement: ast.stmt) -> str | None:
-    """Return the assigned plain name, or `None` for other statements."""
-    if isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
-        return statement.targets[0].id
-    return None
+def _arm_assigned(child: _LoweringState, statements: list[ast.stmt]) -> frozenset[str]:
+    """Return the source names an arm binds on every path through it.
+
+    Names lowering generates, such as a bound call condition, never leave the arm.
+    """
+    targets = {
+        node.id
+        for statement in statements
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    }
+    return frozenset(name for name in targets if child.binds(name))
 
 
-def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
-    """Lower an if statement to a branch step and return a reference to its output."""
-    _check_branch_syntax(state, statement=statement)
+def _is_elif(statement: ast.If) -> bool:
+    """Tell an `elif` from an `if` nested in an `else` arm: only an `elif` shares the column of its `if`."""
+    return (
+        len(statement.orelse) == 1
+        and isinstance(statement.orelse[0], ast.If)
+        and statement.orelse[0].col_offset == statement.col_offset
+    )
+
+
+def _lower_arms(state: _LoweringState, statement: ast.If, *, keyword: t.Literal['if', 'elif']) -> tuple[_Arm, _Arm]:
+    """Lower both arms of a branch; an `elif` chain lowers as a branch nested in the `else` arm."""
+    line = state.definition.first_line + statement.lineno - 1
+    first = _lower_arm(state, statement.body, gap=f'the `{keyword}` arm at line {line} does not assign it')
+    if not statement.orelse:
+        return first, _Arm(state.child(), frozenset(), f'the `{keyword}` at line {line} has no `else` arm to assign it')
+    if not _is_elif(statement):
+        gap = f'the `else` arm of the `{keyword}` at line {line} does not assign it'
+        return first, _lower_arm(state, statement.orelse, gap=gap)
+    chained = statement.orelse[0]
+    assert isinstance(chained, ast.If)
+    child = state.child()
+    _lower_branch(child, statement=chained, keyword='elif')
+    assigned = _arm_assigned(child, statement.orelse)
+    gap = f'the `elif` arm at line {state.definition.first_line + chained.lineno - 1} does not assign it'
+    return first, _Arm(child, assigned, gap)
+
+
+def _branch_outputs(state: _LoweringState, arms: tuple[_Arm, _Arm]) -> list[str]:
+    """Return the names leaving the branch, recording each name some arm leaves unassigned.
+
+    A name leaves the branch if every arm assigns it, or if a prior binding holds it for the
+    arms that do not. Any other assigned name stays local to its arm.
+    """
+    outputs: list[str] = []
+    for name in sorted(arms[0].assigned | arms[1].assigned):
+        missing = [arm for arm in arms if name not in arm.assigned]
+        if missing and not state.has_name(name):
+            state.unassigned[name] = missing[0].gap_for(name)
+        else:
+            outputs.append(name)
+    return outputs
+
+
+def _lower_branch(state: _LoweringState, statement: ast.If, *, keyword: t.Literal['if', 'elif'] = 'if') -> None:
+    """Lower an if statement to a branch step and bind the names that leave it."""
     test: ast.expr = statement.test
     if isinstance(test, ast.Call):
         test = _bind_call_condition(state, test=test)
@@ -1045,40 +1263,30 @@ def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
     elif (matched := _match_member_test(state, test)) is not None:
         test, operation, condition_member = matched
         condition_test = 'is_member' if operation is ComparisonOperator.IS else 'is_not_member'
-    first = _lower_arm(state, statements=statement.body)
-    if statement.orelse:
-        second = _lower_arm(state, statements=statement.orelse)
-    else:
-        if not state.has_name(first.name):
-            msg = (
-                'without an `else` arm the branch keeps the prior binding, so '
-                + f'`{first.name}` must be assigned before the `if`; assign it first or add an `else` arm instead'
-            )
-            _reject(state, node=statement, reason=msg)
-        child = state.child()
-        second = _expose_arm(child, name=first.name)
-    _check_arms_agree(state, statement=statement, first=first, second=second)
+    arms = _lower_arms(state, statement, keyword=keyword)
+    names = _branch_outputs(state, arms)
+    # An arm that does not assign an output forwards the binding it captures from before the branch.
+    exposed = [{name: arm.state.resolve(name) for name in names} for arm in arms]
+    _check_arms_agree(state, exposed=exposed)
+    body, otherwise = (_lower_region_body(arm.state, outputs) for arm, outputs in zip(arms, exposed))
     step_id = state.allocate_step()
-    label = _claim_call_label(state, f'branch_{len(state.steps) + 1}')
+    label = _claim_call_label(state, state.allocate_branch_name())
     condition = _lower_value(state, test)
-    _wire_captures(state, step_id=step_id, children=(first.state, second.state))
+    _wire_captures(state, step_id=step_id, children=tuple(arm.state for arm in arms))
     branch = BranchControl(
         id=step_id,
         name=label,
         predicate=Endpoint(step=condition.step, port=condition.port)
         if isinstance(condition, _Reference)
         else condition,
-        body=first.body,
-        otherwise=second.body,
+        body=body,
+        otherwise=otherwise,
         condition_test=condition_test,
         condition_member=condition_member,
     )
     state.steps.append(branch)
-    # Namespace arms expose their fields at the branch root.
-    port = '' if isinstance(first.contract, PortNamespaceDeclaration) else first.name
-    contract = branch.output_declaration.select(port) if port else branch.output_declaration
-    state.bind(first.name, _Reference(step_id, port=port, contract=contract))
-    return first.name
+    for name in names:
+        state.bind(name, _Reference(step_id, port=name, contract=branch.output_declaration.select(name)))
 
 
 def _identity_compare(node: ast.AST) -> tuple[ast.expr, ast.expr, bool] | None:
@@ -1204,51 +1412,40 @@ def _resolve_enum_member(state: _LoweringState, node: ast.expr) -> tuple[str, st
     return None
 
 
-def _check_branch_syntax(state: _LoweringState, statement: ast.If) -> None:
-    """Reject branch statements that do not assign one name on both sides."""
-    if len(statement.body) != 1 or (statement.orelse and len(statement.orelse) != 1):
-        msg = (
-            'only one side runs, but wiring resolves beforehand against one name; '
-            + 'assign the same name on both sides instead'
-        )
-        _reject(state, node=statement, reason=msg)
-    if not statement.orelse:
-        target = _single_assign_target(statement.body[0])
-        if target is not None and not state.has_name(target):
+def _check_arms_agree(state: _LoweringState, exposed: list[dict[str, _Reference]]) -> None:
+    """Check that the arms bind the same kind of value under each name that leaves the branch."""
+    first, second = exposed
+    for name, reference in first.items():
+        if isinstance(reference.contract, PortNamespaceDeclaration) != isinstance(
+            second[name].contract, PortNamespaceDeclaration
+        ):
             msg = (
-                'without an `else` arm the branch keeps the prior binding, so '
-                + f'`{target}` must be assigned before the `if`; assign it first or add an `else` arm instead'
+                f'{state.key}: both branches must return the same outputs; '
+                + f'`{name}` cannot mix a namespace with a scalar.'
             )
-            _reject(state, node=statement, reason=msg)
+            raise GraphTypeCheckError(msg)
 
 
-def _check_arms_agree(state: _LoweringState, statement: ast.If, first: _Arm, second: _Arm) -> None:
-    """Check that both arms bind the same kind of value under one name."""
-    if statement.orelse and first.name != second.name:
-        msg = (
-            'the branch exposes one wire no matter which side runs, so it must be fresh and shared; '
-            + 'both sides must share one new name instead'
-        )
-        _reject(state, node=statement, reason=msg)
-    first_namespace = isinstance(first.contract, PortNamespaceDeclaration)
-    second_namespace = isinstance(second.contract, PortNamespaceDeclaration)
-    if first_namespace != second_namespace:
-        msg = f'{state.key}: both branches must return the same outputs; cannot mix a namespace with a scalar.'
-        raise GraphTypeCheckError(msg)
+def _target_state_names(target: ast.expr) -> set[str]:
+    """Return the state names one assignment target binds."""
+    if isinstance(target, ast.Name):
+        return {target.id}
+    if isinstance(target, ast.Tuple):
+        # A `_` element discards its arm, so it never carries across iterations.
+        return {elt.id for elt in target.elts if isinstance(elt, ast.Name) and elt.id != '_'}
+    return set()
 
 
 def _body_state_names(body: list[ast.stmt]) -> set[str]:
     """Return the state names a loop body assigns, at any nesting depth."""
     assigned: set[str] = set()
     for node in body:
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            assigned.add(node.targets[0].id)
-        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Tuple):
-            # A `_` element discards its arm, so it never carries across iterations.
-            assigned.update(elt.id for elt in node.targets[0].elts if isinstance(elt, ast.Name) and elt.id != '_')
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                assigned.update(_target_state_names(target))
         elif isinstance(node, ast.If):
             assigned.update(_body_state_names([*node.body, *node.orelse]))
-        elif isinstance(node, ast.While):
+        elif isinstance(node, (ast.While, ast.With)):
             assigned.update(_body_state_names(node.body))
     return assigned
 
@@ -1257,8 +1454,12 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
     """Lower a while statement to a resumable loop control step."""
     body: list[ast.stmt] = list(statement.body)
     test: ast.expr = statement.test
+    initial_predicate: StepId | None = None
+    explicit_alias = False
     if isinstance(test, ast.Call):
+        explicit_alias = _has_explicit_call_alias(state, test.func)
         test = _bind_call_condition(state, test=test)
+        initial_predicate = state.resolve(test.id).step
         update = ast.Assign(targets=[ast.Name(id=test.id, ctx=ast.Store())], value=copy.deepcopy(statement.test))
         ast.copy_location(update, statement.test)
         ast.copy_location(update.targets[0], statement.test)
@@ -1283,7 +1484,7 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
         source = state.resolve(name)
         declaration = source.boundary_declaration
         header[name] = source
-        initial.append((name, stored_declaration(declaration) if source.step is None else declaration))
+        initial.append((name, declaration))
     if condition not in assigned:
         msg = 'without an update the loop never ends; ' + 'update the check inside the loop body instead'
         _reject(state, node=statement, reason=msg)
@@ -1292,6 +1493,12 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
     body_spec = _lower_region_body(child, outputs={name: child.resolve(name) for name in header})
     step_id = state.allocate_step()
     label = _claim_call_label(state, f'loop_{len(state.steps) + 1}')
+    if initial_predicate is not None and not explicit_alias:
+        for index, step in enumerate(state.steps):
+            if step.id == initial_predicate and isinstance(step, ProcessCall):
+                initial_label = _claim_call_label(state, f'{label}_initial__{step.name}')
+                state.steps[index] = replace(step, name=initial_label)
+                break
     _wire_captures(state, step_id=step_id, children=(child,))
     loop = LoopControl(
         id=step_id,
@@ -1313,20 +1520,7 @@ def _lower_loop_body(
     for name, source in header.items():
         # Feedback replaces this input each iteration; imports of the initial wire must use a separate port.
         child.bind(name, child.capture(name, source))
-    for node in body:
-        if isinstance(node, ast.If):
-            _lower_branch(child, statement=node)
-            continue
-        if isinstance(node, ast.While):
-            _lower_loop(child, statement=node)
-            continue
-        if not isinstance(node, ast.Assign):
-            msg = 'loop bodies only record task calls, branches, and loops; ' + 'move anything else into a task instead'
-            _reject(state, node=node, reason=msg)
-        if len(node.targets) == 1 and isinstance(node.targets[0], ast.Tuple):
-            _lower_unpack(child, node, rebind=True)
-            continue
-        _lower_assignment(child, node, rebind=True)
+    _lower_region_statements(child, body)
     return child
 
 
@@ -1339,6 +1533,22 @@ def _wire_captures(state: _LoweringState, *, step_id: StepId, children: tuple[_L
             assert previous == value, 'shared region ports must capture the same wire'
     for name, value in captures.items():
         _wire(state, step_id, name, value, {})
+
+
+def _has_explicit_call_alias(state: _LoweringState, target: ast.expr) -> bool:
+    """Whether the predicate caller declares its own call-link name."""
+    if isinstance(target, ast.Name):
+        caller = state.find_caller(target.id)
+        return caller is not None and caller.alias is not None
+    if isinstance(target, ast.Call):
+        receiver = _call_options_receiver(state, target.func)
+        if receiver is not None:
+            if target.args or any(keyword.arg == 'alias' for keyword in target.keywords):
+                return True
+            return _has_explicit_call_alias(state, receiver)
+        if _is_partial_call(state, target) and target.args:
+            return _has_explicit_call_alias(state, target.args[0])
+    return False
 
 
 def _bind_call_condition(state: _LoweringState, test: ast.Call) -> ast.Name:
@@ -1360,7 +1570,7 @@ def _lower_region_body(state: _LoweringState, outputs: dict[str, _Reference]) ->
     endpoints: dict[str, OutputTree] = {name: _endpoint_tree(value) for name, value in outputs.items()}
     return GraphIR(
         steps=tuple(state.steps),
-        dependencies=tuple(state.dependencies),
+        dependencies=_ordered_dependencies(state),
         outputs=endpoints,
         input_declaration=PortNamespaceDeclaration(fields=tuple(state.input_declarations.items())),
     )
@@ -1459,7 +1669,9 @@ def _bind_callable(state: _LoweringState, expression: ast.expr) -> _CallTarget:
             handle.function, identifier=handle.identifier, stack=state.stack, lowered_graphs=state.lowered_graphs
         )
         return _CallTarget(name=name, callee=callee)
-    if isinstance(handle, (FunctionTaskHandle, CalcJobTaskHandle, WorkChainTaskHandle)):
+    if isinstance(handle, FunctionTaskHandle):
+        return _CallTarget(name=name, callee=handle._task_spec, helper=handle.helper)
+    if isinstance(handle, (CalcJobTaskHandle, WorkChainTaskHandle)):
         return _CallTarget(name=name, callee=handle._task_spec)
     if handle is None and label in vars(builtins):
         msg = (
@@ -1613,6 +1825,42 @@ def _wired_type(argument: _CallInput) -> type | None:
     return mapped[0] if len(mapped) == 1 else None
 
 
+def _unconvertible_node_types(value_type: ValueType, *, top: bool = True) -> tuple[type[Data], ...]:
+    """Return the node types of a value that stay nodes after `from_aiida_type` converts its top-level node."""
+    if isinstance(value_type, NamespaceType):
+        found = [kind for _, field in value_type.fields for kind in _unconvertible_node_types(field, top=False)]
+    else:
+        found = [
+            kind
+            for kind in value_type.types or ()
+            if issubclass(kind, Data) and not (top and issubclass(kind, tuple(_NATIVE_TYPES)))
+        ]
+        if value_type.element is not None:
+            found.extend(_unconvertible_node_types(value_type.element, top=False))
+    return tuple(dict.fromkeys(found))
+
+
+def _check_helper_generic_inputs(spec: TaskIR, arguments: Mapping[str, _CallInput]) -> None:
+    """Reject a node bound to a generic helper parameter when the node has no plain Python value.
+
+    A helper call converts every node bound to a `TypeVar` parameter to its plain Python value, so the
+    `TypeVar` resolves to a plain type and the helper result stays a plain value.
+    """
+    for names in spec.typevar_inputs.values():
+        for name in names:
+            argument = arguments.get(name)
+            if not isinstance(argument, _Reference):
+                continue
+            if stored := _unconvertible_node_types(argument.value_type):
+                kinds = ', '.join(f'`{kind.__name__}`' for kind in stored)
+                msg = (
+                    f'helper `{spec.identifier}` takes {kinds} for the generic parameter `{name}`, but a generic '
+                    f'helper parameter receives a plain Python value and {kinds} has no plain counterpart; '
+                    f'annotate `{name}` with {kinds}, or drop `helper=True` to run `{spec.identifier}` as a task.'
+                )
+                raise GraphTypeCheckError(msg)
+
+
 def _solved_spec(spec: TaskIR, arguments: Mapping[str, _CallInput]) -> TaskIR:
     """Solve a generic result from the types of the supplied arguments."""
     output_var = spec.typevar_output
@@ -1678,8 +1926,23 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
             + f'task {name!r} is missing required inputs: {missing}; pass them as call arguments'
         )
         _reject(state, node=source, reason=msg)
+    if caller.helper:
+        assert isinstance(target, TaskIR)
+        _check_helper_generic_inputs(target, values)
+        helper = HelperCall(id=step_id, name=label, inputs=given, spec=_solved_spec(target, values))
+        state.steps.append(helper)
+        result_type = helper.output_type.select('result')
+        assert isinstance(result_type, LeafType)
+        return _Reference(step_id, port='result', contract=result_type)
     if isinstance(target, TaskIR):
-        call = TaskCall(id=step_id, name=label, inputs=given, spec=_solved_spec(target, values), catch=caller.catch)
+        call = TaskCall(
+            id=step_id,
+            name=label,
+            inputs=given,
+            spec=_solved_spec(target, values),
+            catch=caller.catch,
+            parallel=state.dataflow_block is not None,
+        )
         state.steps.append(call)
         return _Reference(step_id, port=call.result_port, contract=call.result_declaration)
     state.steps.append(GraphCall(id=step_id, name=label, inputs=given, body=target))
@@ -2284,11 +2547,7 @@ def _lower_expression_node(
         if state.find_caller(expression.id) is not None:
             _reject(state, node=expression, reason='a configured caller is not a graph value; invoke it instead')
         if not state.has_name(expression.id):
-            msg = (
-                'names only exist after a call or an input introduces them; '
-                + f'{expression.id!r} is not known here; assign it on an earlier line instead'
-            )
-            _reject(state, node=expression, reason=msg)
+            _reject_unknown_name(state, expression)
         return state.resolve(expression.id)
     if isinstance(expression, ast.Attribute):
         receiver = _lower_expression(state, inputs, expression.value, allow_call=allow_call)
@@ -2314,6 +2573,19 @@ def _lower_expression_node(
                 )
                 _reject(state, node=expression, reason=msg)
     _reject(state, node=expression, reason=_unsupported_reason(expression))
+
+
+def _reject_unknown_name(state: _LoweringState, expression: ast.Name) -> t.NoReturn:
+    """Reject a read of a name nothing binds, naming the branch arm that leaves it unassigned."""
+    name = expression.id
+    if (gap := state.find_unassigned(name)) is not None:
+        msg = f'`{name}` has no value after the branch: {gap}; assign `{name}` before the `if` or in every arm'
+        _reject(state, node=expression, reason=msg)
+    msg = (
+        'names only exist after a call or an input introduces them; '
+        + f'{name!r} is not known here; assign it on an earlier line instead'
+    )
+    _reject(state, node=expression, reason=msg)
 
 
 def _unsupported_reason(expression: ast.expr) -> str:

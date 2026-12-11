@@ -100,7 +100,11 @@ def test_region_unknown_name_points_at_use() -> None:
 
 def test_reserved_branch_name_builds() -> None:
     """A task named like generated step names does not collide with branch controls."""
-    assert 'branch_2_2' in branches.reserved_branch_name.build().step_names
+    assert branches.reserved_branch_name.build().step_names == ('branch_2', 'branch_1')
+
+
+def test_branch_numbers_ignore_prior_task_steps() -> None:
+    assert branches.sequential_branches.build().step_names == ('add', 'branch_1', 'branch_2')
 
 
 def _prepared(spec: GraphIR, given: dict[str, t.Any]) -> dict[str, t.Any]:
@@ -393,7 +397,12 @@ def test_call_validates_effective_options() -> None:
         pytest.param(loops.fanout, 'for loops are not supported', id='fanout'),
         pytest.param(loops.list_comprehension, 'speculatively dispatch a child process', id='listcomp'),
         pytest.param(loops.fresh_name_in_loop, 'before the loop instead', id='loop-fresh-name'),
-        pytest.param(branches.loop_arm_two_names, 'exposes one wire', id='loop-arm-names'),
+        pytest.param(
+            loops.chained_fresh_name_in_loop,
+            'loop state comes from enclosing names, so unknown names have nothing to start from; '
+            "set 'fresh' before the loop instead",
+            id='loop-chained-fresh-name',
+        ),
         pytest.param(parameters.variadic_parameters, 'list each input separately', id='variadic'),
         pytest.param(parameters.infinite_default, 'finite JSON', id='infinite-default'),
         pytest.param(ports.literal_return, 'return a task output or graph input', id='literal'),
@@ -405,7 +414,7 @@ def test_call_validates_effective_options() -> None:
         pytest.param(statements.try_block, 'move it into a task', id='try'),
         pytest.param(statements.raise_statement, 'move it into a task', id='raise'),
         pytest.param(statements.assert_statement, 'move it into a task', id='assert'),
-        pytest.param(branches.early_return, 'only calls, branches, and loops belong here', id='early-return'),
+        pytest.param(branches.early_return, 'branch arms and loop bodies only record task calls', id='early-return'),
         pytest.param(branches.match_statement, 'end the graph with a return', id='match'),
         pytest.param(branches.boolean_condition, 'require non-nullable bool', id='boolop'),
         pytest.param(branches.conditional_expression, 'deferred.*speculatively', id='ifexp'),

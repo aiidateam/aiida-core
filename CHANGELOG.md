@@ -7,7 +7,19 @@
 `aiida.orm.DataList` and `aiida.orm.DataDict` store data nodes in ordered sequences and string-keyed mappings, respectively, and can be used as process inputs and outputs.
 See [Data containers](https://aiida-core.readthedocs.io/en/stable/topics/data_containers.html) for details.
 
+### Helper tasks in graphs
+
+Mark a task function with `@task(helper=True)` for a small computation that a graph body cannot express. The graph calls a helper as a plain Python function within its own step, also inside `dataflow()`, without a process, a node, a call link, or a checkpoint. A helper returns one plain Python value without `Data` types. A helper parameter annotated with a `TypeVar` receives the plain value of a `Bool`, `Int`, `Float`, `Str`, `List`, or `Dict` node, and a graph that binds another node type to it fails to build. A task that receives a helper result records an input node without a creator, and the graph cannot return it directly. A graph that resumes from a checkpoint taken before a helper ran calls the helper again, so helpers must be pure and deterministic. `runtime_config` rejects helper call sites, and only task functions can be helpers.
+
+### Several statements per branch arm in graphs
+
+A branch arm in a `@graph` body holds any sequence of assignments, branches, loops, and `dataflow()` blocks. A name assigned in every arm, or bound before the `if`, is available after the branch; its type joins the types the arms assign. Other names stay inside their arm, and building the graph fails, naming the arm that leaves it unassigned, if code after the branch reads one. `elif` chains follow the same rule across all their arms.
+
 ### Breaking changes
+
+#### Branch call links name the selected arm
+
+Branch control steps now number branches independently of preceding task calls: a first `if` previously named `branch_2` after one task is now `branch_1`. Branch task `CALL` labels previously used `branch_2__add` for either arm; they now identify the selected arm, e.g. `branch_1__if__add` or `branch_1__else__add`. An `elif` remains a nested `if` in the outer `else` region: its label is `branch_1__else__branch_1__if__add`. Update code that reads `CALL` labels; branch numbering also changes static branch identifiers.
 
 #### Function-backed tasks have a dedicated node type
 
@@ -15,6 +27,18 @@ New function-backed `@task` runs are recorded as `aiida.orm.TaskNode` instead of
 Query `TaskNode` for new task runs or `CalculationNode` to include both calculation types.
 Existing records retain their original type. `@calcfunction` runs and wrapped `CalcJob`s and `WorkChain`s are unchanged.
 Function-backed `@task` runs record `CREATE` links for unstored output nodes and `RETURN` links for stored output nodes, including nodes loaded at runtime rather than passed as inputs.
+
+#### Function tasks run in their owning graph process
+
+Function-backed graph tasks execute synchronously on their owning `GraphProcess` runner with task checkpoint persistence disabled. Their task nodes and provenance links remain unchanged. The graph yields through the engine state machine and checkpoints after each in-process scheduling batch. Nested graphs remain independently scheduled `GraphProcess`es, with their own checkpoints; `CalcJob` and `WorkChain` tasks are also submitted normally.
+
+#### Branch arms and loop iterations run in the graph that contains them
+
+A selected branch arm and each loop iteration run as steps of the containing `GraphProcess` and no longer launch a separate `GraphProcess` with its own `GraphNode`.
+Their call sites follow the usual rules: function tasks run in-process (submitted inside `dataflow()`), while `CalcJob` and `WorkChain` tasks and nested graphs are submitted.
+A branch or loop inside a `dataflow()` block belongs to the block at any nesting depth: its function tasks are submitted, and its steps wait only for their value dependencies. The body of a called graph declares its own `dataflow()` blocks. Lowering rejects a `dataflow()` block opened inside another block of the same graph body.
+The containing graph calls the body tasks directly, under call-link labels that prefix the task name with the body address, e.g. `loop_2_iteration_1__add` or `loop_2_iteration_1__branch_1__if__add`.
+The graph checkpoint keeps the progress of running bodies and only the carried state and iteration count of finished loops; its layout changes while the version stays `0.1`.
 
 `verdi quicksetup` and its Python entry point `aiida.cmdline.commands.cmd_setup.quicksetup` have been removed.
 Use `verdi presto --use-postgres` for automated PostgreSQL setup, `verdi profile setup core.psql_dos` for manual configuration, or `aiida.manage.configuration.create_profile()` to create a profile from Python.

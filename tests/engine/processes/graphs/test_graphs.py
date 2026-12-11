@@ -481,7 +481,9 @@ def test_branch_condition_rejects_non_bool() -> None:
 def test_missing_else_keeps_prior_binding(flag: bool, expected: int) -> None:
     """Only the implicit else needs the previous binding."""
     state = GraphRun(branches.overwrite_if.build(), given={'value': Int(2), 'flag': flag})
-    assert [start.call_link_label for start in state.step().starts] == (['add', 'branch_2'] if flag else ['add'])
+    assert [start.call_link_label for start in state.step().starts] == (
+        ['add', 'branch_1__if__add'] if flag else ['add']
+    )
 
     outputs, node = run_get_node(branches.overwrite_if, value=2, flag=flag)
     assert node.is_finished_ok
@@ -551,7 +553,9 @@ def test_alias_both_runs() -> None:
 def test_alias_call_runs(flag: bool, expected: int) -> None:
     """Only the alias arm waits for the upstream result; both arms expose the same output."""
     state = GraphRun(branches.alias_call.build(), given={'condition': Int(2), 'flag': flag})
-    assert [start.call_link_label for start in state.step().starts] == (['add', 'branch_2'] if flag else ['add'])
+    assert [start.call_link_label for start in state.step().starts] == (
+        ['add', 'branch_1__if__add'] if flag else ['add']
+    )
 
     outputs, node = run_get_node(branches.alias_call, condition=2, flag=flag)
     assert node.is_finished_ok
@@ -775,19 +779,42 @@ def test_downstream_task_consumes_loop_output() -> None:
     assert outputs['result'].value == 1
 
 
+def _calls(node: ProcessNode) -> dict[str, ProcessNode]:
+    """Return the processes a graph called, keyed by call link label."""
+    return {link.link_label: link.node for link in node.base.links.get_outgoing(link_type=LinkType.CALL).all()}
+
+
 @pytest.mark.usefixtures('aiida_profile_clean')
-def test_loop_iterations_share_one_body_node() -> None:
-    """Loop iterations share one stored body declaration instead of one copy each."""
-    outputs, node = run_get_node(loops.countdown, value=3, condition=True)
+def test_loop_body_calls_launch_from_graph(aiida_code_installed) -> None:
+    """Every call site kind in a loop body launches from the graph itself, once per iteration.
+
+    A nested graph stays a child graph; all its iterations share one stored declaration.
+    """
+    code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')
+    outputs, node = run_get_node(calcjobs.calls_in_loop, value=1, rounds=2, code=code)
     assert node.is_finished_ok
-    assert outputs['result'].value == 0
-    children: dict[str, ProcessNode] = node.base.links.get_outgoing(link_type=LinkType.CALL).nested()
-    assert len(children) == 3
-    pks = {
-        child.base.links.get_incoming(link_type=LinkType.INPUT).get_node_by_label('graph').pk
-        for child in children.values()
+    assert outputs['result'].value == 3
+    calls = _calls(node)
+    body = {
+        'add_calc': 'CalcJobNode',
+        'add_chain': 'WorkChainNode',
+        'chain': 'GraphNode',
+        'decrement': 'TaskNode',
+        'is_positive': 'TaskNode',
     }
-    assert len(pks) == 1
+    assert {label: type(child).__name__ for label, child in calls.items()} == {
+        'add': 'TaskNode',
+        'add_calc': 'CalcJobNode',
+        'loop_4_initial__is_positive': 'TaskNode',
+        **{f'loop_4_iteration_{index}__{name}': kind for index in range(2) for name, kind in body.items()},
+    }
+    assert all(child.is_finished_ok for child in calls.values())
+    assert [calls[f'loop_4_iteration_{index}__chain'].outputs.result.value for index in range(2)] == [2, 3]
+    declarations = {
+        calls[f'loop_4_iteration_{index}__chain'].base.links.get_incoming().get_node_by_label('graph').pk
+        for index in range(2)
+    }
+    assert len(declarations) == 1
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -812,45 +839,51 @@ def test_loop_max_iterations_validated(cap: t.Any, match: str) -> None:
         dataclasses.replace(spec, steps=tuple(patched))
 
 
-@pytest.mark.usefixtures('aiida_profile_clean')
-def test_loop_raises_after_max_iterations(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A never-clearing loop dispatches exactly `max_iterations` iterations, then raises."""
+def _capped_countdown(cap: int) -> GraphIR:
+    """Return the `countdown` graph with its loop capped at `cap` iterations."""
     import dataclasses
 
-    import aiida.engine.processes.graphs.run as run_module
     from aiida.engine.processes.graphs.ir import LoopControl
 
     spec = loops.countdown.build()
     loop = spec.steps[0]
     assert isinstance(loop, LoopControl)
-    capped = dataclasses.replace(spec, steps=(dataclasses.replace(loop, max_iterations=2),))
-    state = GraphRun(capped, given={'value': 3, 'condition': True})
-    [first] = state.step().starts
-    assert first.call_link_label == 'loop_1_iteration_0'
+    return dataclasses.replace(spec, steps=(dataclasses.replace(loop, max_iterations=cap),))
 
-    iteration = orm.GraphNode().store()
-    iteration.set_process_state('finished')
-    iteration.set_exit_status(0)
-    monkeypatch.setattr(run_module, 'load_node', lambda _pk: iteration)
-    monkeypatch.setattr(run_module, '_returned', lambda _node: {'condition': True, 'value': 3})
-    state.completed(first.key, 111)
-    # One finished iteration below the cap still dispatches: the bound is `>=`, not an early trigger.
-    [second] = state.step().starts
-    assert second.call_link_label == 'loop_1_iteration_1'
-    state.completed(second.key, 112)
-    # At the cap the scheduler raises instead of dispatching: with `>` this would start iteration 2.
-    with pytest.raises(GraphMaxIterationsError, match='exceeded 2 iterations'):
-        state.step()
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_loop_raises_after_max_iterations() -> None:
+    """A loop needing more iterations than its cap runs exactly `max_iterations` iterations, then raises."""
+    process = GraphProcess(inputs=GraphProcess._launch_inputs(_capped_countdown(2), {'value': 3, 'condition': True}))
+    try:
+        # With `>` instead of `>=` the cap would admit a third iteration and the graph would finish.
+        with pytest.raises(GraphMaxIterationsError, match='loop `loop_1` exceeded 2 iterations'):
+            process.execute()
+        assert process.node.is_excepted
+        assert sorted(_calls(process.node)) == [
+            f'loop_1_iteration_{index}__{name}' for index in range(2) for name in ('decrement', 'is_positive')
+        ]
+    finally:
+        process.close()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_loop_finishing_at_max_iterations_succeeds() -> None:
+    """A loop whose condition clears in its last allowed iteration finishes; the cap is not an early trigger."""
+    inputs = GraphProcess._launch_inputs(_capped_countdown(3), {'value': 3, 'condition': True})
+    outputs, node = run_get_node(GraphProcess, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 0
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_failed_loop_iteration_dispatches_no_next_iteration(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A failed loop iteration surfaces the loop as failed without dispatching further."""
+    """A failed body task fails the loop without dispatching further, naming the task behind its iteration."""
     import aiida.engine.processes.graphs.run as run_module
 
     state = GraphRun(loops.countdown.build(), given={'value': 3, 'condition': True})
     [start] = state.step().starts
-    assert start.call_link_label == 'loop_1_iteration_0'
+    assert start.call_link_label == 'loop_1_iteration_0__decrement'
 
     class _Failed:
         is_finished_ok = False
@@ -859,15 +892,32 @@ def test_failed_loop_iteration_dispatches_no_next_iteration(monkeypatch: pytest.
     state.completed(start.key, 111)
     assert state.step().starts == []
     assert state.failed == [state.graph.step('loop_1').id]
+    failure = state.first_failure()
+    assert failure is not None
+    run, failed = failure
+    assert run.call_link_label(failed) == 'loop_1_iteration_0__decrement'
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_failed_body_task_names_its_call_site() -> None:
+    """A task failing inside a loop body fails the graph with the task's call-link label."""
+    _, node = run_get_node(loops.failing_body, value=3, condition=True)
+    assert node.exit_status == GraphProcess.exit_codes.ERROR_TASK_FAILED.status
+    assert node.exit_message == 'The step `loop_1_iteration_0__fail_always` did not finish successfully.'
+    assert {label: child.is_excepted for label, child in _calls(node).items()} == {
+        'loop_1_iteration_0__fail_always': True
+    }
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_task_alias_can_match_loop_iteration_label() -> None:
-    """The task still runs and produces its own result after an iteration with the same label."""
+    """The task still runs and produces its own result after a loop body task with the same label."""
     outputs, node = run_get_node(loops.countdown_with_iteration_alias, value=2, condition=True)
     assert node.is_finished_ok
     assert outputs['result'].value == 1
-    calls = node.base.links.get_outgoing(link_type=LinkType.CALL, link_label_filter='loop_1_iteration_0').all()
+    calls = node.base.links.get_outgoing(
+        link_type=LinkType.CALL, link_label_filter='loop_1_iteration_0__decrement'
+    ).all()
     assert len(calls) == 2
     assert len({call.node.pk for call in calls}) == 2
 
@@ -894,23 +944,109 @@ def test_nested_graph_has_child_workflow_provenance() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-def test_branch_children_carry_step_labels() -> None:
-    """Branch control children show their step name instead of a bare class name."""
-    _, node = run_get_node(branches.external_choice, value=2, condition=True)
+@pytest.mark.parametrize(('condition', 'expected'), [(True, 3), (False, 4)], ids=['body', 'otherwise'])
+def test_branch_arm_tasks_are_called_by_graph(condition: bool, expected: int) -> None:
+    """The taken arm's task is called by the graph under the branch address; no child graph runs."""
+    _, node = run_get_node(branches.external_choice, value=2, condition=condition)
     assert node.is_finished_ok
-    calls: dict[str, ProcessNode] = node.base.links.get_outgoing(link_type=LinkType.CALL).nested()
-    assert set(calls) == {'branch_1'}
-    assert calls['branch_1'].process_label == 'branch_1'
+    arm = 'if' if condition else 'else'
+    assert {label: (type(child).__name__, child.outputs.result.value) for label, child in _calls(node).items()} == {
+        f'branch_1__{arm}__add': ('TaskNode', expected)
+    }
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-def test_loop_children_carry_step_labels() -> None:
-    """Loop iterations show their step name instead of a bare class name."""
+@pytest.mark.parametrize(
+    ('first', 'second', 'label', 'expected'),
+    [
+        pytest.param(True, False, 'branch_1__if__add', 3, id='if'),
+        pytest.param(False, True, 'branch_1__else__branch_1__if__add', 4, id='elif'),
+        pytest.param(False, False, 'branch_1__else__branch_1__else__add', 5, id='else'),
+    ],
+)
+def test_elif_arm_call_labels(first: bool, second: bool, label: str, expected: int) -> None:
+    outputs, node = run_get_node(branches.elif_choice, value=2, first=first, second=second)
+    assert outputs['result'].value == expected
+    assert {name: child.outputs.result.value for name, child in _calls(node).items()} == {label: expected}
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    ('outer', 'inner', 'label', 'expected'),
+    [
+        pytest.param(True, True, 'branch_1__if__branch_1__if__add', 3, id='nested-if'),
+        pytest.param(True, False, 'branch_1__if__branch_1__else__add', 4, id='nested-else'),
+        pytest.param(False, False, 'branch_1__else__add', 5, id='outer-else'),
+    ],
+)
+def test_nested_branch_arm_call_labels(outer: bool, inner: bool, label: str, expected: int) -> None:
+    outputs, node = run_get_node(branches.nested_choice, value=2, outer=outer, inner=inner)
+    assert outputs['result'].value == expected
+    assert {name: child.outputs.result.value for name, child in _calls(node).items()} == {label: expected}
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_loop_iteration_tasks_are_called_by_graph() -> None:
+    """Each iteration's tasks are called by the graph under the iteration address; no child graph runs."""
     _, node = run_get_node(loops.countdown, value=2, condition=True)
     assert node.is_finished_ok
-    calls: dict[str, ProcessNode] = node.base.links.get_outgoing(link_type=LinkType.CALL).nested()
-    assert set(calls) == {'loop_1_iteration_0', 'loop_1_iteration_1'}
-    assert all(label == child.process_label for label, child in calls.items())
+    assert {label: (type(child).__name__, child.outputs.result.value) for label, child in _calls(node).items()} == {
+        'loop_1_iteration_0__decrement': ('TaskNode', 1),
+        'loop_1_iteration_0__is_positive': ('TaskNode', True),
+        'loop_1_iteration_1__decrement': ('TaskNode', 0),
+        'loop_1_iteration_1__is_positive': ('TaskNode', False),
+    }
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    ('value', 'labels'),
+    [
+        pytest.param(0, ['loop_2_initial__is_positive'], id='zero-iterations'),
+        pytest.param(
+            2,
+            [
+                'loop_2_initial__is_positive',
+                'loop_2_iteration_0__decrement',
+                'loop_2_iteration_0__is_positive',
+                'loop_2_iteration_1__decrement',
+                'loop_2_iteration_1__is_positive',
+            ],
+            id='two-iterations',
+        ),
+    ],
+)
+def test_direct_loop_condition_names_initial_check(value: int, labels: list[str]) -> None:
+    outputs, node = run_get_node(loops.countdown_call, value=value)
+    assert outputs['result'].value == 0
+    assert set(_calls(node)) == set(labels)
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_explicit_loop_condition_alias_is_unchanged() -> None:
+    outputs, node = run_get_node(loops.countdown_call_with_alias, value=0)
+    assert outputs['result'].value == 0
+    assert set(_calls(node)) == {'start_check'}
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_nested_body_addresses_compose() -> None:
+    """A loop inside a branch inside a loop labels its tasks with every enclosing body address."""
+    outputs, node = run_get_node(loops.loop_in_branch_in_loop, value=2)
+    assert node.is_finished_ok
+    assert outputs['result'].value == -1
+    inner = 'loop_2_iteration_0__branch_1__if__loop_2'
+    assert {label: child.outputs.result.value for label, child in _calls(node).items()} == {
+        'loop_2_initial__is_positive': True,
+        'loop_2_iteration_0__is_positive': True,
+        'loop_2_iteration_0__branch_1__if__loop_2_initial__is_positive': True,
+        f'{inner}_iteration_0__decrement': 1,
+        f'{inner}_iteration_0__is_positive': True,
+        f'{inner}_iteration_1__decrement': 0,
+        f'{inner}_iteration_1__is_positive': False,
+        'loop_2_iteration_0__decrement': -1,
+        'loop_2_iteration_0__is_positive_2': False,
+    }
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -1349,6 +1485,29 @@ def test_nested_calcjob_graph_forwards_runtime_config(aiida_code_installed) -> N
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
+def test_loop_body_calcjob_reads_runtime_config(aiida_code_installed) -> None:
+    """A `CalcJob` in a loop body reads its config by static call-site name, with no loop level."""
+    code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')
+    outputs, node = run_get_node(
+        calcjobs.add_calc_in_loop,
+        value=1,
+        rounds=2,
+        code=code,
+        runtime_config={'add_calc': {'metadata': {'options': {'custom_scheduler_commands': '# loop'}}}},
+    )
+    assert node.is_finished_ok
+    assert outputs['result'].value == 2
+    jobs = {label: child for label, child in _calls(node).items() if isinstance(child, orm.CalcJobNode)}
+    assert {
+        label: (job.outputs.sum.value, job.get_option('custom_scheduler_commands')) for label, job in jobs.items()
+    } == {
+        'seed': (1, ''),
+        'loop_3_iteration_0__add_calc': (3, '# loop'),
+        'loop_3_iteration_1__add_calc': (2, '# loop'),
+    }
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
 def test_calcjob_task_chains_values(aiida_code_installed) -> None:
     """A downstream `CalcJob` call consumes the parsed output of another."""
     code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')
@@ -1474,14 +1633,19 @@ def test_continue_loop_missing_condition_port_names_loop(monkeypatch: pytest.Mon
     import aiida.engine.processes.graphs.run as run_module
 
     class _Finished:
+        pk = 111
         is_finished_ok = True
+        is_failed = False
+        outputs: t.ClassVar[dict[str, t.Any]] = {}
 
     monkeypatch.setattr(run_module, 'load_node', lambda _pk: _Finished())
-    monkeypatch.setattr(run_module, '_returned', lambda _node: {})
     state = GraphRun(loops.countdown.build(), given={'value': 3, 'condition': True})
-    [start] = state.step().starts
-    assert start.call_link_label == 'loop_1_iteration_0'
-    state.completed(start.key, 111)
+    [decrement] = state.step().starts
+    assert decrement.call_link_label == 'loop_1_iteration_0__decrement'
+    state.completed(decrement.key, 111)
+    [is_positive] = state.step().starts
+    assert is_positive.call_link_label == 'loop_1_iteration_0__is_positive'
+    state.completed(is_positive.key, 112)
     with pytest.raises(GraphRuntimeError, match='loop `loop_1` is missing its condition port'):
         state.step()
 

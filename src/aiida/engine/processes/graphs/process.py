@@ -22,12 +22,7 @@ from aiida.engine.processes.exit_code import ExitCode
 from aiida.engine.processes.graphs.inputs import _at, _prepare_graph_inputs
 from aiida.engine.processes.graphs.ir import Dependency, GraphCall, GraphIR, Source, TaskCall, _input_ports_at
 from aiida.engine.processes.graphs.run import GraphRun, InstanceKey, _Start
-from aiida.engine.processes.graphs.runtime_config import (
-    bind_runtime_config,
-    copy_config,
-    merge_runtime_inputs,
-    subconfig_for_body,
-)
+from aiida.engine.processes.graphs.runtime_config import bind_runtime_config, copy_config, merge_runtime_inputs
 from aiida.engine.processes.graphs.tasks import TaskProcess
 from aiida.engine.processes.ports import PortNamespace
 from aiida.engine.processes.process import Process
@@ -224,14 +219,11 @@ class GraphProcess(Process):
         """Submit one step instance as a child process with an explicit call link."""
         process_class: type[Process]
         configured = self.inputs.get(self._RUNTIME_CONFIG, {})
-        if start.body is not None:
+        if isinstance(start.step, GraphCall):
             process_class = GraphProcess
-            if isinstance(start.step, GraphCall):
-                configured = configured.get(start.step.name, {})
-            else:
-                configured = subconfig_for_body(start.body, configured)
-            inputs = self._launch_inputs(start.body, start.inputs, runtime_config=configured)
-            inputs[self._GRAPH] = self._stored_body(start.body, inputs[self._GRAPH])
+            body = start.step.body
+            inputs = self._launch_inputs(body, start.inputs, runtime_config=configured.get(start.step.name, {}))
+            inputs[self._GRAPH] = self._stored_body(body, inputs[self._GRAPH])
         elif isinstance(start.step, TaskCall):
             process_class, inputs = start.step.spec.process_class, start.inputs
             if bindings := configured.get(start.step.name):
@@ -284,11 +276,11 @@ class GraphProcess(Process):
         self._run_state.completed(start.key, node.pk)
 
     def _stored_body(self, body: GraphIR, declaration: Dict) -> Dict:
-        """Return the stored declaration node for a body, storing it on first dispatch.
+        """Return the stored declaration node for a called graph, storing it on first dispatch.
 
-        Loop iterations redispatch the same body object, so they share one node. Bodies stay
-        alive on the run graph, so `id` keys cannot be reused. A restored process resets the
-        cache and stores one extra copy at most.
+        A graph call inside a loop body redispatches the same body object every iteration,
+        so the calls share one node. Bodies stay alive on the run graph, so `id` keys cannot
+        be reused. A restored process resets the cache and stores one extra copy at most.
         """
         key: int = id(body)
         if key not in self._body_nodes:
@@ -319,25 +311,18 @@ class GraphProcess(Process):
 
     def _finish(self) -> ExitCode | None:
         """Return the step failure exit code, or expose the graph outputs."""
-        state = self._run_state
-        if failures := state.failed:
-            failed = failures[0]
-            label = state.graph.step(failed).name
-            if missing := state.missing_outputs(failed):
+        if (failure := self._run_state.first_failure()) is not None:
+            run, failed = failure
+            label = run.call_link_label(failed)
+            if missing := run.missing_outputs(failed):
                 self.report(f'step `{label}` finished without its declared outputs {missing}')
-            for message in state.mistyped_outputs(failed):
+            for message in run.mistyped_outputs(failed):
                 self.report(f'step `{label}` {message}')
             return self.exit_codes.ERROR_TASK_FAILED.format(task=label)
-        for name, value in state.outputs().items():
+        for name, value in self._run_state.outputs().items():
             self.out(name, value)
         return None
 
     @override
     def _build_process_label(self) -> str:
-        if self._graph.identifier:
-            return self._graph.identifier
-        # Control-flow children carry no identifier; they take the step name they were dispatched under.
-        label = (self.inputs.get('metadata', {}) or {}).get('call_link_label')
-        if self.get_parent_calc() is not None and isinstance(label, str) and label:
-            return label
-        return super()._build_process_label()
+        return self._graph.identifier or super()._build_process_label()

@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import typing as t
-from collections.abc import Collection, Mapping, Set
+from collections.abc import Collection, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 
 from aiida.common.exceptions import GraphMaxIterationsError, GraphRuntimeError
@@ -20,12 +20,11 @@ from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.exit_code import ExitCode
 from aiida.engine.processes.generic.ports import UNSPECIFIED
 from aiida.engine.processes.graphs.expressions import evaluate_expression
-from aiida.engine.processes.graphs.inputs import _at, _drops_none_value, _place
+from aiida.engine.processes.graphs.inputs import _at, _drops_none_value, _place, _prepare_graph_inputs
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
     Endpoint,
     ExprStep,
-    GraphCall,
     GraphIR,
     GraphStep,
     LoopControl,
@@ -51,9 +50,14 @@ from aiida.orm.nodes.data.bool import Bool
 __all__ = ('GraphRun', 'InstanceKey')
 
 _STATE_VERSION = '0.1'
+_MAX_LABEL_LENGTH = 255
 
-# An execution is identified within its parent graph run, independently of its call-link label.
-InstanceKey: t.TypeAlias = tuple[StepId, int]
+# One execution of a step within the run holding it: the step ID and the execution index.
+_Execution: t.TypeAlias = tuple[StepId, int]
+
+# A call is identified within its graph run, independently of its call-link label: by the body
+# executions enclosing it, outermost first, followed by its own execution.
+InstanceKey: t.TypeAlias = tuple[_Execution, ...]
 
 
 def _holds(condition: t.Any) -> bool:
@@ -103,36 +107,18 @@ def _mistyped_declared_outputs(declared: PortNamespaceDeclaration, node: Node) -
     return messages
 
 
-def _returned(node: Node) -> dict[str, t.Any]:
-    """Read the returned outputs of one loop iteration."""
-    links = node.base.links.get_outgoing(link_type=LinkType.RETURN, include_container_members=False)
-    return {entry.link_label: entry.node for entry in links}
+def _absent_as_none(tree: OutputTree, value: t.Any) -> t.Any:
+    """Return one body output with every absent leaf as `None`, keeping the namespace structure.
 
-
-def _regroup_returned_outputs(body: GraphIR, returned: dict[str, t.Any]) -> dict[str, t.Any]:
-    """Regroup nested loop outputs from their flat iteration link labels.
-
-    A finished iteration stores nested outputs under separator-joined
-    labels (`pair__sum`), but the next iteration receives whole namespaces.
-    Without regrouping, the carried name keeps its initial value and a
-    second iteration reuses stale namespace state.
+    A body run omits absent leaves from its outputs. Carrying the omission over
+    would let the next iteration keep a stale earlier value, so each absent leaf
+    becomes `None`, which input filling resolves per port to absent, a default,
+    or a nullable value.
     """
-    return {
-        name: _regroup_returned(tree, name, returned) for name, tree in body.outputs.items() if isinstance(tree, dict)
-    }
-
-
-def _regroup_returned(tree: dict[str, OutputTree], prefix: str, returned: dict[str, t.Any]) -> dict[str, t.Any]:
-    """Regroup one nested output from its separator-joined iteration labels.
-
-    An iteration omits absent leaves; each regroups as `None`, which input
-    filling resolves per port to absent, a default, or a nullable value.
-    """
-    regrouped = {}
-    for name, child in tree.items():
-        label = f'{prefix}{PORT_NAMESPACE_SEPARATOR}{name}'
-        regrouped[name] = _regroup_returned(child, label, returned) if isinstance(child, dict) else returned.get(label)
-    return regrouped
+    if not isinstance(tree, dict):
+        return value
+    values = value if isinstance(value, Mapping) else {}
+    return {name: _absent_as_none(child, values.get(name)) for name, child in tree.items()}
 
 
 def _at_or_default(container: t.Any, path: str, *, default: object = None) -> t.Any:
@@ -163,26 +149,19 @@ def _error_member(task: TaskCall, node: Node) -> t.Any:
     raise GraphRuntimeError(msg)
 
 
+def _instance_key(data: Iterable[Sequence[int]]) -> InstanceKey:
+    """Rebuild an instance key from its checkpointed executions."""
+    return tuple((StepId(int(step)), int(index)) for step, index in data)
+
+
 @dataclass(frozen=True)
 class _Start:
-    """A run to dispatch under an explicit provenance call-link name."""
+    """A process call to dispatch under an explicit provenance call-link name."""
 
-    step: ProcessCall | BranchControl | LoopControl
+    key: InstanceKey
+    call_link_label: str
+    step: ProcessCall
     inputs: dict[str, t.Any]
-    body: GraphIR | None = None
-    index: int = 0
-
-    @property
-    def key(self) -> InstanceKey:
-        """Return the scheduler identity of this execution."""
-        return self.step.id, self.index
-
-    @property
-    def call_link_label(self) -> str:
-        """Return the label used in provenance, not in scheduler state."""
-        if isinstance(self.step, LoopControl):
-            return f'{self.step.name}_iteration_{self.index}'
-        return self.step.name
 
 
 def _drops_none(step: GraphStep, path: str) -> bool:
@@ -197,38 +176,62 @@ class _Step:
 
     starts: list[_Start] = field(default_factory=list)
 
-    def begin(
-        self,
-        step: ProcessCall | BranchControl | LoopControl,
-        inputs: dict[str, t.Any],
-        body: GraphIR | None = None,
-        *,
-        index: int = 0,
-    ) -> None:
-        """Record one graph step instance to dispatch."""
-        self.starts.append(_Start(step=step, inputs=inputs, body=body, index=index))
+    def begin(self, key: InstanceKey, call_link_label: str, step: ProcessCall, inputs: dict[str, t.Any]) -> None:
+        """Record one process call to dispatch."""
+        self.starts.append(_Start(key=key, call_link_label=call_link_label, step=step, inputs=inputs))
 
 
-class _GraphRunState(t.TypedDict, total=False):
+class _ScopeState(t.TypedDict):
+    """The checkpointable progress of the steps of one graph or body run, keyed by step ID."""
+
+    instances: dict[str, InstanceKey]
+    passed: dict[str, dict[str, t.Any]]
+    iterations: dict[str, int]
+    bodies: dict[str, _BodyState]
+
+
+class _BodyState(_ScopeState, total=False):
+    """The checkpointable progress of one branch arm or loop iteration run.
+
+    `arm` names the taken side of a branch and is absent for a loop iteration.
+    """
+
+    given: t.Required[dict[str, t.Any]]
+    arm: t.Literal['body', 'otherwise']
+
+
+class _GraphRunState(_ScopeState):
     """The checkpointable scheduling progress of a graph run."""
 
     version: str
-    instances: dict[str, int]
-    dispatched: list[tuple[int, int, int]]
-    done: list[tuple[int, int, int]]
-    passed: dict[str, dict[str, t.Any]]
+    dispatched: list[tuple[InstanceKey, int]]
+    done: list[tuple[InstanceKey, int]]
 
 
 @dataclass
 class GraphRun:
-    """How far a graph has progressed; dispatch itself belongs to GraphProcess."""
+    """How far a graph has progressed; dispatch itself belongs to GraphProcess.
+
+    Branch arms and loop iterations run as body runs of the graph that contains them:
+    each is a `GraphRun` over the body template, keyed by its control step in `bodies`,
+    with its own `given` inputs. Its `scope` holds the body executions enclosing it,
+    which prefix the key of every call it dispatches, and its `address` prefixes their
+    call-link labels. All runs of one graph share `dispatched` and `done`, which are
+    keyed by those unique keys. A body run that finishes successfully collapses into
+    the `passed` outputs of its control step, so finished iterations leave only the
+    carried state and the iteration count.
+    """
 
     graph: GraphIR
     given: dict[str, t.Any] = field(default_factory=dict)
-    instances: dict[StepId, int] = field(default_factory=dict)
+    scope: tuple[_Execution, ...] = ()
+    address: str = ''
+    instances: dict[StepId, InstanceKey] = field(default_factory=dict)
     dispatched: dict[InstanceKey, int] = field(default_factory=dict)
     done: dict[InstanceKey, int] = field(default_factory=dict)
     passed: dict[StepId, dict[str, t.Any]] = field(default_factory=dict)
+    iterations: dict[StepId, int] = field(default_factory=dict)
+    bodies: dict[StepId, GraphRun] = field(default_factory=dict)
     _ok: dict[int, bool] = field(default_factory=dict, repr=False, compare=False)
 
     @property
@@ -237,13 +240,24 @@ class GraphRun:
         return {instance: pk for instance, pk in self.dispatched.items() if instance not in self.done}
 
     @property
+    def settled(self) -> bool:
+        """Return whether every begun call completed and every body run settled.
+
+        Scheduling begins every ready step before this is checked, so a settled run
+        cannot progress any further.
+        """
+        return all(instance in self.done for instance in self.instances.values()) and all(
+            body.settled for body in self.bodies.values()
+        )
+
+    @property
     def finished(self) -> set[StepId]:
-        """Return the steps whose instances all completed or passed state through."""
-        return {
-            name
-            for name, runs in self.instances.items()
-            if name in self.passed or all((name, index) in self.done for index in range(runs))
-        }
+        """Return the steps that completed, passed state through, or hold a settled failed body run."""
+        return (
+            {name for name, instance in self.instances.items() if instance in self.done}
+            | self.passed.keys()
+            | {name for name, body in self.bodies.items() if body.settled and body.failed}
+        )
 
     def _is_finished_ok(self, pk: int) -> bool:
         """Return whether a finished node succeeded, caching the answer per node."""
@@ -263,7 +277,8 @@ class GraphRun:
             for name in self.finished
             if name in self.passed
             or (
-                all(self._has_result(name, self.done[name, index]) for index in range(self.instances[name]))
+                name in self.instances
+                and self._has_result(name, self.done[self.instances[name]])
                 and not self.missing_outputs(name)
                 and not self.mistyped_outputs(name)
             )
@@ -292,7 +307,7 @@ class GraphRun:
         return value in task.spec.exit_codes.values() and value.status == node.exit_status
 
     def _is_mapped_failure(self, name: StepId) -> bool:
-        """Return whether the latest instance of a finished task failed with a declared error mapping.
+        """Return whether a finished task failed with a declared error mapping.
 
         The success arms of such a failure are absent by design, like the missing
         arm of a `Result` task, so they read as `None` downstream.
@@ -302,7 +317,7 @@ class GraphRun:
         return node.is_failed and self._has_result(name, node.pk)
 
     def missing_outputs(self, name: StepId) -> list[str]:
-        """Return the declared outputs the latest instance of a finished task did not produce.
+        """Return the declared outputs a finished task did not produce.
 
         A mapped failure carries its outcome on the `error` arm; its absent
         success arms are not missing outputs.
@@ -315,7 +330,7 @@ class GraphRun:
         return _missing_declared_outputs(task.spec.declared_outputs, self._produced_by(name))
 
     def mistyped_outputs(self, name: StepId) -> list[str]:
-        """Return a message per declared output the latest instance of a finished task produced with another type."""
+        """Return a message per declared output a finished task produced with another type."""
         task = self.graph.step(name)
         if not isinstance(task, TaskCall) or not task.spec.declared_outputs.fields:
             return []
@@ -327,22 +342,18 @@ class GraphRun:
         failed = self.finished - self.succeeded
         return [step.id for step in self.graph.steps if step.id in failed]
 
+    def first_failure(self) -> tuple[GraphRun, StepId] | None:
+        """Return the first failed process call and the run holding it, descending into failed body runs."""
+        for name in self.failed:
+            if name in self.bodies:
+                return self.bodies[name].first_failure()
+            return self, name
+        return None
+
     def step(self) -> _Step:
-        """Advance scheduling: continue loops, then dispatch every ready step."""
+        """Advance scheduling: begin every ready step and settle body runs, then return the dispatches."""
         step = _Step()
-        for graph_step in self.graph.steps:
-            if isinstance(graph_step, LoopControl) and graph_step.id in self.instances:
-                self._continue_loop(graph_step, step)
-        succeeded = self.succeeded
-        # Each productive pass starts at least one previously undispatched step.
-        for _ in range(len(self.graph.steps)):
-            done = succeeded | self.passed.keys()
-            advanced = False
-            for graph_step in self.graph.steps:
-                if graph_step.id not in self.instances and self._try_begin(graph_step, done, step):
-                    advanced = True
-            if not advanced:
-                break
+        self._advance(step)
         return step
 
     def started(self, instance: InstanceKey, pk: int) -> None:
@@ -352,6 +363,10 @@ class GraphRun:
     def completed(self, instance: InstanceKey, pk: int) -> None:
         """Record the node produced by one step instance."""
         self.done[instance] = pk
+
+    def call_link_label(self, name: StepId) -> str:
+        """Return the provenance call-link label of one process call of this run."""
+        return self._qualify(self.graph.step(name).name)
 
     def outputs(self) -> dict[str, t.Any]:
         """Collect the graph outputs from passthrough inputs and step outputs."""
@@ -378,14 +393,37 @@ class GraphRun:
         return self._produced_value(tree.step, tree.port)
 
     def to_dict(self) -> _GraphRunState:
-        """Return the checkpointable scheduling progress, without the graph or inputs."""
+        """Return the checkpointable scheduling progress, without the graph or its launch inputs."""
         return {
             'version': _STATE_VERSION,
-            'instances': {str(step_id): count for step_id, count in self.instances.items()},
-            'dispatched': [(step_id, index, pk) for (step_id, index), pk in self.dispatched.items()],
-            'done': [(step_id, index, pk) for (step_id, index), pk in self.done.items()],
-            'passed': {str(step_id): dict(outputs) for step_id, outputs in self.passed.items()},
+            **self._scope_dict(),
+            'dispatched': list(self.dispatched.items()),
+            'done': list(self.done.items()),
         }
+
+    def _scope_dict(self) -> _ScopeState:
+        """Return the progress of this run's own steps and of its body runs."""
+        return {
+            'instances': {str(name): instance for name, instance in self.instances.items()},
+            'passed': {str(name): dict(outputs) for name, outputs in self.passed.items()},
+            'iterations': {str(name): count for name, count in self.iterations.items()},
+            'bodies': {str(name): self._body_dict(name, body) for name, body in self.bodies.items()},
+        }
+
+    def _body_dict(self, name: StepId, body: GraphRun) -> _BodyState:
+        """Return the progress of one body run with the inputs it was entered with."""
+        scope = body._scope_dict()
+        state: _BodyState = {
+            'given': dict(body.given),
+            'instances': scope['instances'],
+            'passed': scope['passed'],
+            'iterations': scope['iterations'],
+            'bodies': scope['bodies'],
+        }
+        control = self.graph.step(name)
+        if isinstance(control, BranchControl):
+            state['arm'] = 'body' if body.graph is control.body else 'otherwise'
+        return state
 
     @classmethod
     def from_dict(
@@ -396,37 +434,149 @@ class GraphRun:
     ) -> GraphRun:
         """Rebuild the scheduling progress from a checkpoint."""
         _require_version(data.get('version'), _STATE_VERSION, 'graph run')
-
-        def step_id(key: str | int) -> StepId:
-            try:
-                return graph.step(StepId(int(key))).id
-            except (KeyError, ValueError) as exception:
-                msg = f'graph run checkpoint refers to unknown step `{key}`.'
-                raise GraphRuntimeError(msg) from exception
-
-        run = cls(graph=graph, given=given)
-        run.instances = {step_id(key): count for key, count in data.get('instances', {}).items()}
-        run.dispatched = {(step_id(key), index): pk for key, index, pk in data.get('dispatched', [])}
-        run.done = {(step_id(key), index): pk for key, index, pk in data.get('done', [])}
-        run.passed = {step_id(key): dict(outputs) for key, outputs in data.get('passed', {}).items()}
+        run = cls(
+            graph=graph,
+            given=given,
+            dispatched={_instance_key(key): pk for key, pk in data.get('dispatched', [])},
+            done={_instance_key(key): pk for key, pk in data.get('done', [])},
+        )
+        run._restore(data)
         return run
+
+    def _restore(self, data: Mapping[str, t.Any]) -> None:
+        """Restore the progress of this run's own steps and rebuild its body runs."""
+        self.instances = {
+            self._step_id(key): _instance_key(instance) for key, instance in data.get('instances', {}).items()
+        }
+        self.passed = {self._step_id(key): dict(outputs) for key, outputs in data.get('passed', {}).items()}
+        self.iterations = {self._step_id(key): count for key, count in data.get('iterations', {}).items()}
+        for key, state in data.get('bodies', {}).items():
+            control = self.graph.step(self._step_id(key))
+            if isinstance(control, LoopControl):
+                template = control.body
+            elif isinstance(control, BranchControl):
+                template = control.body if state.get('arm') == 'body' else control.otherwise
+            else:
+                msg = f'graph run checkpoint enters a body of step `{control.name}`, which holds none.'
+                raise GraphRuntimeError(msg)
+            body = self._body_run(control, template, dict(state['given']))
+            body._restore(state)
+            self.bodies[control.id] = body
+
+    def _step_id(self, key: str) -> StepId:
+        """Return the step ID a checkpoint key names, rejecting steps outside this run's graph."""
+        try:
+            return self.graph.step(StepId(int(key))).id
+        except (KeyError, ValueError) as exception:
+            msg = f'graph run checkpoint refers to unknown step `{key}`.'
+            raise GraphRuntimeError(msg) from exception
+
+    def _is_begun(self, name: StepId) -> bool:
+        """Return whether a step started a call, passed state through, or entered a body run."""
+        return name in self.instances or name in self.passed or name in self.bodies
+
+    def _advance(self, step: _Step) -> None:
+        """Begin ready steps and settle body runs until no step changes without a dispatch.
+
+        Each pass that reports progress begins a step, collapses a settled body run, or
+        enters the next loop iteration, so the loop ends once only dispatched calls remain.
+        """
+        advanced = True
+        while advanced:
+            advanced = False
+            ready = self.succeeded | self.passed.keys()
+            for graph_step in self.graph.steps:
+                if graph_step.id in self.bodies:
+                    assert isinstance(graph_step, (BranchControl, LoopControl))
+                    advanced |= self._advance_body(graph_step, step)
+                elif not self._is_begun(graph_step.id) and self._try_begin(graph_step, ready, step):
+                    advanced = True
+
+    def _advance_body(self, graph_step: BranchControl | LoopControl, step: _Step) -> bool:
+        """Advance one body run and collapse it once it settles successfully.
+
+        A settled failed body run stays in `bodies`, which marks its control step failed.
+        """
+        body = self.bodies[graph_step.id]
+        body._advance(step)
+        if not body.settled or body.failed:
+            return False
+        outputs = body.outputs()
+        body._forget()
+        del self.bodies[graph_step.id]
+        if isinstance(graph_step, LoopControl):
+            self._continue_loop(graph_step, outputs)
+        else:
+            self.passed[graph_step.id] = outputs
+        return True
+
+    def _forget(self) -> None:
+        """Drop the call records of this run and its body runs from the shared progress."""
+        for instance in self.instances.values():
+            self.dispatched.pop(instance, None)
+            self.done.pop(instance, None)
+        for body in self.bodies.values():
+            body._forget()
+
+    def _qualify(self, name: str) -> str:
+        """Return a name behind this run's address, as a valid call-link label."""
+        label = f'{self.address}{PORT_NAMESPACE_SEPARATOR}{name}' if self.address else name
+        if len(label) > _MAX_LABEL_LENGTH:
+            msg = (
+                f'call site `{label}` exceeds {_MAX_LABEL_LENGTH} characters as a call-link label; '
+                'nest fewer branches and loops or shorten their task names.'
+            )
+            raise GraphRuntimeError(msg)
+        return label
+
+    def _body_address(self, control: BranchControl | LoopControl, template: GraphIR) -> str:
+        """Return the address of a loop iteration or the selected branch arm."""
+        if isinstance(control, LoopControl):
+            return self._qualify(f'{control.name}_iteration_{self.iterations[control.id] - 1}')
+        arm = 'if' if template is control.body else 'else'
+        return self._qualify(f'{control.name}{PORT_NAMESPACE_SEPARATOR}{arm}')
+
+    def _body_run(self, control: BranchControl | LoopControl, template: GraphIR, inputs: dict[str, t.Any]) -> GraphRun:
+        """Return a body run sharing this run's call records, entered with the given body inputs.
+
+        A branch arm is the single execution of its branch; a loop iteration is the execution its index numbers.
+        """
+        index = self.iterations[control.id] - 1 if isinstance(control, LoopControl) else 0
+        return GraphRun(
+            graph=template,
+            given=inputs,
+            scope=(*self.scope, (control.id, index)),
+            address=self._body_address(control, template),
+            dispatched=self.dispatched,
+            done=self.done,
+        )
+
+    def _enter_body(self, control: BranchControl | LoopControl, template: GraphIR, inputs: dict[str, t.Any]) -> None:
+        """Enter a body run, filling its declared inputs like a graph boundary does."""
+        given = _prepare_graph_inputs(
+            template.build_input_namespace(),
+            {name: value for name, value in inputs.items() if name in template.input_names},
+            template.identifier,
+        )
+        self.bodies[control.id] = self._body_run(control, template, given)
 
     def _try_begin(self, graph_step: GraphStep, done: Set[StepId], step: _Step) -> bool:
         """Advance one step if the upstream values it needs are ready."""
         if isinstance(graph_step, BranchControl):
-            return self._try_begin_branch(graph_step, done, step)
+            return self._try_begin_branch(graph_step, done)
         step_id = graph_step.id
         if not self.graph.predecessors(step_id) <= done:
             return False
         inputs = self._bindings_for(graph_step)
         if isinstance(graph_step, LoopControl):
-            self._begin_loop(graph_step, inputs, step)
+            self._begin_loop(graph_step, inputs)
         elif isinstance(graph_step, ExprStep):
             self._evaluate_expression(graph_step, inputs)
         else:
             assert isinstance(graph_step, ProcessCall)
-            self.instances[step_id] = 1
-            step.begin(graph_step, inputs, graph_step.body if isinstance(graph_step, GraphCall) else None)
+            key = (*self.scope, (step_id, 0))
+            self.instances[step_id] = key
+            step.begin(key, self.call_link_label(step_id), graph_step, inputs)
         return True
 
     def _evaluate_expression(self, step: ExprStep, inputs: dict[str, t.Any]) -> None:
@@ -439,10 +589,9 @@ class GraphRun:
             expected = ', '.join(kind.__name__ for kind in types)
             msg = f'expression step `{step.name}` expected {expected}, got {type(value).__name__}.'
             raise GraphRuntimeError(msg)
-        self.instances[step.id] = 0
         self.passed[step.id] = {'result': value}
 
-    def _try_begin_branch(self, graph_step: BranchControl, done: Set[StepId], step: _Step) -> bool:
+    def _try_begin_branch(self, graph_step: BranchControl, done: Set[StepId]) -> bool:
         """Wait for the predicate, then for inputs of the chosen arm only."""
         if not self.graph.ordering_predecessors(graph_step.id) <= done:
             return False
@@ -469,12 +618,10 @@ class GraphRun:
             for edge in self.graph.incoming(graph_step.id, inputs=ports)
         ):
             return False
-        inputs = self._bindings_for(graph_step, ports=ports)
-        self.instances[graph_step.id] = 1
-        step.begin(graph_step, inputs, taken)
+        self._enter_body(graph_step, taken, self._bindings_for(graph_step, ports=ports))
         return True
 
-    def _begin_loop(self, graph_step: LoopControl, inputs: dict[str, t.Any], step: _Step) -> None:
+    def _begin_loop(self, graph_step: LoopControl, inputs: dict[str, t.Any]) -> None:
         """Start iterating a loop, or pass through never-entered initial state."""
         if graph_step.condition_port not in inputs:
             msg = f'loop `{graph_step.name}` is missing its condition port `{graph_step.condition_port}`.'
@@ -482,51 +629,34 @@ class GraphRun:
         if not _holds(inputs[graph_step.condition_port]):
             self._pass_initial_state(graph_step, inputs)
             return
-        self.instances[graph_step.id] = 0
-        self._begin_iteration(graph_step, inputs, step)
+        self.iterations[graph_step.id] = 0
+        self._begin_iteration(graph_step, inputs)
 
     def _pass_initial_state(self, graph_step: LoopControl, inputs: dict[str, t.Any]) -> None:
         """Complete a never-entered loop with its initial state, like Python would."""
-        self.instances[graph_step.id] = 0
         self.passed[graph_step.id] = {name: inputs[name] for name in graph_step.body.outputs if name in inputs}
 
-    def _continue_loop(self, graph_step: LoopControl, step: _Step) -> None:
-        """Dispatch the next iteration once the previous one finished successfully."""
-        count = self.instances[graph_step.id]
-        last_pk = self.done.get((graph_step.id, count - 1))
-        if last_pk is None or not self._is_finished_ok(last_pk):
-            return
-        last = load_node(last_pk)
-        outputs = _returned(last)
+    def _continue_loop(self, graph_step: LoopControl, outputs: dict[str, t.Any]) -> None:
+        """Enter the next iteration with the carried state, or complete the loop with it."""
         if graph_step.condition_port not in outputs:
             msg = f'loop `{graph_step.name}` is missing its condition port `{graph_step.condition_port}`.'
             raise GraphRuntimeError(msg)
         if not _holds(outputs[graph_step.condition_port]):
+            self.passed[graph_step.id] = outputs
             return
-        if count >= graph_step.max_iterations:
+        if self.iterations[graph_step.id] >= graph_step.max_iterations:
             msg = (
                 f'loop `{graph_step.name}` exceeded {graph_step.max_iterations} iterations; '
                 'check that its condition terminates.'
             )
             raise GraphMaxIterationsError(msg)
-        # An iteration stores only the arms it produces; rebind every other body output
-        # to `None` so the next iteration cannot read stale state from before the loop,
-        # and regroup nested outputs from their flat iteration labels.
-        carried = _regroup_returned_outputs(graph_step.body, outputs)
-        absent = {name: None for name in graph_step.body.outputs if name not in outputs and name not in carried}
-        inputs = self._bindings_for(graph_step)
-        self._begin_iteration(graph_step, {**inputs, **absent, **outputs, **carried}, step)
+        carried = {name: _absent_as_none(tree, outputs.get(name)) for name, tree in graph_step.body.outputs.items()}
+        self._begin_iteration(graph_step, {**self._bindings_for(graph_step), **carried})
 
-    def _begin_iteration(self, graph_step: LoopControl, inputs: dict[str, t.Any], step: _Step) -> None:
-        """Dispatch one numbered loop iteration over the loop body."""
-        index = self.instances[graph_step.id]
-        self.instances[graph_step.id] += 1
-        step.begin(
-            graph_step,
-            {name: value for name, value in inputs.items() if name in graph_step.body.input_names},
-            graph_step.body,
-            index=index,
-        )
+    def _begin_iteration(self, graph_step: LoopControl, inputs: dict[str, t.Any]) -> None:
+        """Enter the next numbered loop iteration as a body run."""
+        self.iterations[graph_step.id] += 1
+        self._enter_body(graph_step, graph_step.body, inputs)
 
     def _bindings_for(self, graph_step: GraphStep, *, ports: Collection[str] | None = None) -> dict[str, t.Any]:
         """Resolve the requested step inputs from their dependencies."""
@@ -582,5 +712,5 @@ class GraphRun:
         return {} if value is UNSPECIFIED else {'value': value}
 
     def _produced_by(self, name: StepId) -> Node:
-        """Return the node produced by the latest instance of one step."""
-        return load_node(self.done[name, self.instances[name] - 1])
+        """Return the node produced by one step."""
+        return load_node(self.done[self.instances[name]])

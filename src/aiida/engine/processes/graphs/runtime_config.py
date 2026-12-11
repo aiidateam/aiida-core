@@ -24,7 +24,7 @@ from aiida.engine.processes.graphs.ir import (
 )
 from aiida.engine.processes.ports import PortNamespace
 
-__all__ = ('bind_runtime_config', 'copy_config', 'merge_runtime_inputs', 'subconfig_for_body')
+__all__ = ('bind_runtime_config', 'copy_config', 'merge_runtime_inputs')
 
 
 def copy_config(value: t.Any) -> t.Any:
@@ -72,19 +72,6 @@ def _literal_paths(ports: PortNamespace, values: Mapping[str, t.Any], prefix: st
 def _fail(placement: str, path: str, reason: str) -> t.NoReturn:
     msg = f'runtime_config placement `{placement}`, input `{path}`: {reason}'
     raise GraphValidationError(msg)
-
-
-def subconfig_for_body(body: GraphIR, configured: Mapping[str, t.Any]) -> dict[str, t.Any]:
-    """Select the config to pass to a branch or loop body at dispatch.
-
-    Control-flow bodies share the enclosing placement scope and have no config key of their own.
-
-    :param body: Control-flow body to dispatch as a child graph.
-    :param configured: Runtime config for the enclosing graph.
-    :return: A new mapping containing only entries for placements in the body, with values unchanged.
-    """
-    names = {address[0] for address, _, _ in _runtime_placements(body)}
-    return {name: value for name, value in configured.items() if name in names}
 
 
 def merge_runtime_inputs(

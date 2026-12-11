@@ -84,6 +84,7 @@ from aiida.engine.processes.graphs.ir import (
     LoopControl,
     OrderDependency,
     OutputTree,
+    ProcessCall,
     Source,
     StepId,
     TaskCall,
@@ -432,6 +433,7 @@ class _LoweringState:
     _capture_ids: Iterator[int] = field(default_factory=lambda: count(1))
     _step_ids: Iterator[int] = field(default_factory=count)
     _expression_labels: Iterator[int] = field(default_factory=lambda: count(1))
+    _branch_labels: Iterator[int] = field(default_factory=lambda: count(1))
     used_call_labels: set[str] = field(default_factory=set)
     call_label_counts: dict[str, int] = field(default_factory=dict)
     order: _EvaluationOrder | None = None
@@ -451,6 +453,10 @@ class _LoweringState:
         """Allocate an ID and a descriptive label that is not used for call links."""
         index = next(self._expression_labels)
         return self.allocate_step(), 'expression' if index == 1 else f'expression_{index}'
+
+    def allocate_branch_name(self) -> str:
+        """Return the next branch name of this body, numbered independently of other call sites."""
+        return f'branch_{next(self._branch_labels)}'
 
     def bind(self, name: str, reference: _Reference) -> None:
         """Assign a name in the current scope without changing any enclosing scope."""
@@ -1059,7 +1065,7 @@ def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
         second = _expose_arm(child, name=first.name)
     _check_arms_agree(state, statement=statement, first=first, second=second)
     step_id = state.allocate_step()
-    label = _claim_call_label(state, f'branch_{len(state.steps) + 1}')
+    label = _claim_call_label(state, state.allocate_branch_name())
     condition = _lower_value(state, test)
     _wire_captures(state, step_id=step_id, children=(first.state, second.state))
     branch = BranchControl(
@@ -1265,8 +1271,12 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
     """Lower a while statement to a resumable loop control step."""
     body: list[ast.stmt] = list(statement.body)
     test: ast.expr = statement.test
+    initial_predicate: StepId | None = None
+    explicit_alias = False
     if isinstance(test, ast.Call):
+        explicit_alias = _has_explicit_call_alias(state, test.func)
         test = _bind_call_condition(state, test=test)
+        initial_predicate = state.resolve(test.id).step
         update = ast.Assign(targets=[ast.Name(id=test.id, ctx=ast.Store())], value=copy.deepcopy(statement.test))
         ast.copy_location(update, statement.test)
         ast.copy_location(update.targets[0], statement.test)
@@ -1300,6 +1310,12 @@ def _lower_loop(state: _LoweringState, statement: ast.While) -> None:
     body_spec = _lower_region_body(child, outputs={name: child.resolve(name) for name in header})
     step_id = state.allocate_step()
     label = _claim_call_label(state, f'loop_{len(state.steps) + 1}')
+    if initial_predicate is not None and not explicit_alias:
+        for index, step in enumerate(state.steps):
+            if step.id == initial_predicate and isinstance(step, ProcessCall):
+                initial_label = _claim_call_label(state, f'{label}_initial__{step.name}')
+                state.steps[index] = replace(step, name=initial_label)
+                break
     _wire_captures(state, step_id=step_id, children=(child,))
     loop = LoopControl(
         id=step_id,
@@ -1347,6 +1363,22 @@ def _wire_captures(state: _LoweringState, *, step_id: StepId, children: tuple[_L
             assert previous == value, 'shared region ports must capture the same wire'
     for name, value in captures.items():
         _wire(state, step_id, name, value, {})
+
+
+def _has_explicit_call_alias(state: _LoweringState, target: ast.expr) -> bool:
+    """Whether the predicate caller declares its own call-link name."""
+    if isinstance(target, ast.Name):
+        caller = state.find_caller(target.id)
+        return caller is not None and caller.alias is not None
+    if isinstance(target, ast.Call):
+        receiver = _call_options_receiver(state, target.func)
+        if receiver is not None:
+            if target.args or any(keyword.arg == 'alias' for keyword in target.keywords):
+                return True
+            return _has_explicit_call_alias(state, receiver)
+        if _is_partial_call(state, target) and target.args:
+            return _has_explicit_call_alias(state, target.args[0])
+    return False
 
 
 def _bind_call_condition(state: _LoweringState, test: ast.Call) -> ast.Name:

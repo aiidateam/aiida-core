@@ -107,6 +107,27 @@ def _task_calls(body: GraphIR, prefix: str = '') -> dict[str, bool]:
             id='loop-in-branch',
         ),
         pytest.param(
+            programs.arm_in_block,
+            {
+                'branch_1.if.add': True,
+                'branch_1.if.add_2': True,
+                'branch_1.else.add': True,
+                'add': True,
+                'add_2': False,
+            },
+            id='arm-in-block',
+        ),
+        pytest.param(
+            programs.block_in_arm,
+            {
+                'branch_1.if.add': True,
+                'branch_1.if.add_2': True,
+                'branch_1.if.add_3': False,
+                'branch_1.else.add': False,
+            },
+            id='block-in-arm',
+        ),
+        pytest.param(
             programs.parallel,
             {'chain.add': False, 'chain.add_2': False, 'chain_2.add': False, 'chain_2.add_2': False, 'add': False},
             id='called-graph',
@@ -155,6 +176,10 @@ def test_dataflow_loop_body_keeps_only_value_dependencies() -> None:
         (programs.loop_in_block, {'value': 2, 'count': 0, 'start': 1, 'running': True}, 11),
         (programs.loop_in_branch_in_block, {'value': 2, 'start': 1, 'flag': True}, 11),
         (programs.loop_in_branch_in_block, {'value': 2, 'start': 1, 'flag': False}, 14),
+        (programs.arm_in_block, {'value': 3, 'flag': True}, 11),
+        (programs.arm_in_block, {'value': 3, 'flag': False}, 11),
+        (programs.block_in_arm, {'value': 3, 'flag': True}, 9),
+        (programs.block_in_arm, {'value': 3, 'flag': False}, 6),
     ],
 )
 def test_dataflow_execution(declaration, inputs, expected) -> None:
@@ -175,6 +200,7 @@ def test_invalid_dataflow_blocks(declaration) -> None:
         pytest.param(programs.nested_block, 116, 9, 114, id='block'),
         pytest.param(programs.nested_block_in_loop, 125, 13, 123, id='loop-in-block'),
         pytest.param(programs.nested_block_in_loop_arm, 136, 17, 133, id='loop-in-branch-in-block'),
+        pytest.param(programs.nested_block_in_arm, 200, 13, 198, id='branch-in-block'),
     ],
 )
 def test_nested_dataflow_block_rejected(declaration: GraphHandle, line: int, column: int, opened: int) -> None:

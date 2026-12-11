@@ -52,7 +52,7 @@ Use keyword arguments for clarity, especially when calling a task with several i
 Positional arguments follow the declared input order.
 You can also call graphs and tasks imported from another module.
 
-Select a named output with ``pair.sum`` or ``pair['sum']``, or unpack all outputs in declaration order with ``a, b = task(...)`` outside branches.
+Select a named output with ``pair.sum`` or ``pair['sum']``, or unpack all outputs in declaration order with ``a, b = task(...)``.
 To pass the fields of a namespace as separate arguments, see :ref:`topics:workflows:graphs:spreading`.
 Bind each name once outside :ref:`branches and loops <topics:workflows:graphs:control_flow>`, and assign even a call without a result to a name.
 Finish with one ``return``; use a dictionary with literal string keys to name multiple outputs.
@@ -606,19 +606,23 @@ Call one graph from another to reuse a workflow:
         return add(x=inner, y=x)
 
 Use ``if`` to choose which tasks run.
-With an ``else``, assign to the same name in both branches:
+Each arm holds a sequence of assignments, ``if`` branches, ``while`` loops, and ``dataflow()`` blocks.
+A name assigned in every arm is available after the branch, with the value of the arm that ran:
 
 .. code:: python
 
     @graph
-    def choose(x: int, flag: bool) -> int:
-        if flag:
-            chosen = add(x=x, y=1)
+    def choose(x: int, refine: bool) -> int:
+        if refine:
+            coarse = add(x=x, y=1)
+            chosen = add(x=coarse, y=10)
         else:
             chosen = add(x=x, y=2)
         return chosen
 
-Without an ``else``, the arm rebinds a name bound before the ``if``; when the test fails, the prior value is kept:
+Only one arm assigns ``coarse``, so ``coarse`` stays inside that arm.
+A name that only some arms assign must be bound before the ``if``; an arm that does not assign it keeps the prior value.
+Without an ``else``, the test failing keeps the prior value:
 
 .. code:: python
 
@@ -629,7 +633,9 @@ Without an ``else``, the arm rebinds a name bound before the ``if``; when the te
             total = add(x=total, y=10)
         return total
 
-Each branch contains one statement: an assignment, a ``while`` loop, or another ``if``.
+The same rule applies across all arms of an ``elif`` chain.
+Building the graph fails if code after the branch reads a name that some arm leaves unassigned without a prior binding; the error names that arm.
+If the arms assign values of different types to a name, the name accepts either type after the branch.
 When choosing between two namespaces, use namespaces with the same fields.
 Do not use the reserved name ``condition`` inside a branch.
 

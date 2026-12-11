@@ -446,6 +446,8 @@ class _LoweringState:
     locals: Mapping[str, _Operand] = field(default_factory=dict)
     deferred: ast.expr | None = None
     enclosing: _LoweringState | None = None
+    # Names an earlier branch assigns in only some arms, each with the arm that leaves it unassigned.
+    unassigned: dict[str, str] = field(default_factory=dict)
 
     def child(self) -> _LoweringState:
         """Start a nested region in the same compilation.
@@ -477,10 +479,24 @@ class _LoweringState:
     def bind(self, name: str, reference: _Reference) -> None:
         """Assign a name in the current scope without changing any enclosing scope."""
         self._names[name] = reference
+        if name in self.unassigned:
+            del self.unassigned[name]
 
     def has_name(self, name: str) -> bool:
         """Check visibility without capturing the value."""
         return name in self._names or (self.enclosing is not None and self.enclosing.has_name(name))
+
+    def binds(self, name: str) -> bool:
+        """Check whether this scope itself assigns the name, ignoring enclosing scopes."""
+        return name in self._names
+
+    def find_unassigned(self, name: str) -> str | None:
+        """Return the arm that leaves a name unassigned after an earlier branch, if one does."""
+        if name in self.unassigned:
+            return self.unassigned[name]
+        if self.enclosing is not None:
+            return self.enclosing.find_unassigned(name)
+        return None
 
     def bind_caller(self, name: str, target: _CallTarget) -> None:
         """Bind a configured caller without adding a step or a wire."""
@@ -545,12 +561,15 @@ class _LoweringState:
 
 
 class _Arm(t.NamedTuple):
-    """One lowered branch arm and the contract of its exposed value."""
+    """One lowered branch arm, the names it assigns, and how to report a name it leaves unassigned."""
 
-    name: str
-    contract: PortDeclaration | LeafType
-    body: GraphIR
     state: _LoweringState
+    assigned: frozenset[str]
+    gap: str
+
+    def gap_for(self, name: str) -> str:
+        """Describe where the arm leaves a name unassigned, down to a nested branch that does."""
+        return self.state.unassigned.get(name, self.gap)
 
 
 # `type[CalcJob]`/`type[WorkChain]` intentionally precede `Callable`: classes are
@@ -1134,45 +1153,91 @@ def _lower_unpack(state: _LoweringState, statement: ast.Assign, *, rebind: bool 
             state.bind(name, _Reference(ref.step, port=port, contract=field_declaration))
 
 
-def _lower_arm(state: _LoweringState, statements: list[ast.stmt]) -> _Arm:
-    """Lower one branch arm to a named region body."""
-    child = state.child()
-    statement = statements[0]
-    if isinstance(statement, ast.While):
-        _lower_loop(child, statement=statement)
-        rebound = [name for name in _body_state_names(statement.body) if state.has_name(name)]
-        if len(rebound) != 1:
+def _lower_region_statements(state: _LoweringState, statements: list[ast.stmt]) -> None:
+    """Lower the statements of a branch arm or a loop body, which may rebind enclosing names."""
+    for node in _scoped_statements(state, statements):
+        if isinstance(node, ast.If):
+            _lower_branch(state, statement=node)
+        elif isinstance(node, ast.While):
+            _lower_loop(state, statement=node)
+        elif not isinstance(node, ast.Assign):
             msg = (
-                'a loop arm exposes one wire, so it must rebind exactly one outer name; '
-                + 'rebind one name in the loop instead'
+                'branch arms and loop bodies only record task calls, branches, and loops; '
+                + 'move anything else into a task instead'
             )
-            _reject(state, node=statement, reason=msg)
-        name = rebound[0]
-    elif isinstance(statement, ast.If):
-        name = _lower_branch(child, statement=statement)
-    else:
-        name = _lower_assignment(child, statement=statement, rebind=True)
-
-    return _expose_arm(child, name=name)
+            _reject(state, node=node, reason=msg)
+        elif len(node.targets) == 1 and isinstance(node.targets[0], ast.Tuple):
+            _lower_unpack(state, node, rebind=True)
+        else:
+            _lower_assignment(state, node, rebind=True)
 
 
-def _expose_arm(child: _LoweringState, *, name: str) -> _Arm:
-    """Expose the arm's value, capturing it if the arm forwards a prior binding."""
-    reference = child.resolve(name)
-    outputs = _fields(reference) if isinstance(reference.contract, PortNamespaceDeclaration) else {name: reference}
-    return _Arm(name, reference.contract, _lower_region_body(child, outputs), child)
+def _lower_arm(state: _LoweringState, statements: list[ast.stmt], *, gap: str) -> _Arm:
+    """Lower one branch arm to its own scope, recording the source names it assigns."""
+    child = state.child()
+    _lower_region_statements(child, statements)
+    return _Arm(child, _arm_assigned(child, statements), gap)
 
 
-def _single_assign_target(statement: ast.stmt) -> str | None:
-    """Return the assigned plain name, or `None` for other statements."""
-    if isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
-        return statement.targets[0].id
-    return None
+def _arm_assigned(child: _LoweringState, statements: list[ast.stmt]) -> frozenset[str]:
+    """Return the source names an arm binds on every path through it.
+
+    Names lowering generates, such as a bound call condition, never leave the arm.
+    """
+    targets = {
+        node.id
+        for statement in statements
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    }
+    return frozenset(name for name in targets if child.binds(name))
 
 
-def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
-    """Lower an if statement to a branch step and return a reference to its output."""
-    _check_branch_syntax(state, statement=statement)
+def _is_elif(statement: ast.If) -> bool:
+    """Tell an `elif` from an `if` nested in an `else` arm: only an `elif` shares the column of its `if`."""
+    return (
+        len(statement.orelse) == 1
+        and isinstance(statement.orelse[0], ast.If)
+        and statement.orelse[0].col_offset == statement.col_offset
+    )
+
+
+def _lower_arms(state: _LoweringState, statement: ast.If, *, keyword: t.Literal['if', 'elif']) -> tuple[_Arm, _Arm]:
+    """Lower both arms of a branch; an `elif` chain lowers as a branch nested in the `else` arm."""
+    line = state.definition.first_line + statement.lineno - 1
+    first = _lower_arm(state, statement.body, gap=f'the `{keyword}` arm at line {line} does not assign it')
+    if not statement.orelse:
+        return first, _Arm(state.child(), frozenset(), f'the `{keyword}` at line {line} has no `else` arm to assign it')
+    if not _is_elif(statement):
+        gap = f'the `else` arm of the `{keyword}` at line {line} does not assign it'
+        return first, _lower_arm(state, statement.orelse, gap=gap)
+    chained = statement.orelse[0]
+    assert isinstance(chained, ast.If)
+    child = state.child()
+    _lower_branch(child, statement=chained, keyword='elif')
+    assigned = _arm_assigned(child, statement.orelse)
+    gap = f'the `elif` arm at line {state.definition.first_line + chained.lineno - 1} does not assign it'
+    return first, _Arm(child, assigned, gap)
+
+
+def _branch_outputs(state: _LoweringState, arms: tuple[_Arm, _Arm]) -> list[str]:
+    """Return the names leaving the branch, recording each name some arm leaves unassigned.
+
+    A name leaves the branch if every arm assigns it, or if a prior binding holds it for the
+    arms that do not. Any other assigned name stays local to its arm.
+    """
+    outputs: list[str] = []
+    for name in sorted(arms[0].assigned | arms[1].assigned):
+        missing = [arm for arm in arms if name not in arm.assigned]
+        if missing and not state.has_name(name):
+            state.unassigned[name] = missing[0].gap_for(name)
+        else:
+            outputs.append(name)
+    return outputs
+
+
+def _lower_branch(state: _LoweringState, statement: ast.If, *, keyword: t.Literal['if', 'elif'] = 'if') -> None:
+    """Lower an if statement to a branch step and bind the names that leave it."""
     test: ast.expr = statement.test
     if isinstance(test, ast.Call):
         test = _bind_call_condition(state, test=test)
@@ -1183,40 +1248,30 @@ def _lower_branch(state: _LoweringState, statement: ast.If) -> str:
     elif (matched := _match_member_test(state, test)) is not None:
         test, operation, condition_member = matched
         condition_test = 'is_member' if operation is ComparisonOperator.IS else 'is_not_member'
-    first = _lower_arm(state, statements=statement.body)
-    if statement.orelse:
-        second = _lower_arm(state, statements=statement.orelse)
-    else:
-        if not state.has_name(first.name):
-            msg = (
-                'without an `else` arm the branch keeps the prior binding, so '
-                + f'`{first.name}` must be assigned before the `if`; assign it first or add an `else` arm instead'
-            )
-            _reject(state, node=statement, reason=msg)
-        child = state.child()
-        second = _expose_arm(child, name=first.name)
-    _check_arms_agree(state, statement=statement, first=first, second=second)
+    arms = _lower_arms(state, statement, keyword=keyword)
+    names = _branch_outputs(state, arms)
+    # An arm that does not assign an output forwards the binding it captures from before the branch.
+    exposed = [{name: arm.state.resolve(name) for name in names} for arm in arms]
+    _check_arms_agree(state, exposed=exposed)
+    body, otherwise = (_lower_region_body(arm.state, outputs) for arm, outputs in zip(arms, exposed))
     step_id = state.allocate_step()
     label = _claim_call_label(state, state.allocate_branch_name())
     condition = _lower_value(state, test)
-    _wire_captures(state, step_id=step_id, children=(first.state, second.state))
+    _wire_captures(state, step_id=step_id, children=tuple(arm.state for arm in arms))
     branch = BranchControl(
         id=step_id,
         name=label,
         predicate=Endpoint(step=condition.step, port=condition.port)
         if isinstance(condition, _Reference)
         else condition,
-        body=first.body,
-        otherwise=second.body,
+        body=body,
+        otherwise=otherwise,
         condition_test=condition_test,
         condition_member=condition_member,
     )
     state.steps.append(branch)
-    # Namespace arms expose their fields at the branch root.
-    port = '' if isinstance(first.contract, PortNamespaceDeclaration) else first.name
-    contract = branch.output_declaration.select(port) if port else branch.output_declaration
-    state.bind(first.name, _Reference(step_id, port=port, contract=contract))
-    return first.name
+    for name in names:
+        state.bind(name, _Reference(step_id, port=name, contract=branch.output_declaration.select(name)))
 
 
 def _identity_compare(node: ast.AST) -> tuple[ast.expr, ast.expr, bool] | None:
@@ -1342,37 +1397,18 @@ def _resolve_enum_member(state: _LoweringState, node: ast.expr) -> tuple[str, st
     return None
 
 
-def _check_branch_syntax(state: _LoweringState, statement: ast.If) -> None:
-    """Reject branch statements that do not assign one name on both sides."""
-    if len(statement.body) != 1 or (statement.orelse and len(statement.orelse) != 1):
-        msg = (
-            'only one side runs, but wiring resolves beforehand against one name; '
-            + 'assign the same name on both sides instead'
-        )
-        _reject(state, node=statement, reason=msg)
-    if not statement.orelse:
-        target = _single_assign_target(statement.body[0])
-        if target is not None and not state.has_name(target):
+def _check_arms_agree(state: _LoweringState, exposed: list[dict[str, _Reference]]) -> None:
+    """Check that the arms bind the same kind of value under each name that leaves the branch."""
+    first, second = exposed
+    for name, reference in first.items():
+        if isinstance(reference.contract, PortNamespaceDeclaration) != isinstance(
+            second[name].contract, PortNamespaceDeclaration
+        ):
             msg = (
-                'without an `else` arm the branch keeps the prior binding, so '
-                + f'`{target}` must be assigned before the `if`; assign it first or add an `else` arm instead'
+                f'{state.key}: both branches must return the same outputs; '
+                + f'`{name}` cannot mix a namespace with a scalar.'
             )
-            _reject(state, node=statement, reason=msg)
-
-
-def _check_arms_agree(state: _LoweringState, statement: ast.If, first: _Arm, second: _Arm) -> None:
-    """Check that both arms bind the same kind of value under one name."""
-    if statement.orelse and first.name != second.name:
-        msg = (
-            'the branch exposes one wire no matter which side runs, so it must be fresh and shared; '
-            + 'both sides must share one new name instead'
-        )
-        _reject(state, node=statement, reason=msg)
-    first_namespace = isinstance(first.contract, PortNamespaceDeclaration)
-    second_namespace = isinstance(second.contract, PortNamespaceDeclaration)
-    if first_namespace != second_namespace:
-        msg = f'{state.key}: both branches must return the same outputs; cannot mix a namespace with a scalar.'
-        raise GraphTypeCheckError(msg)
+            raise GraphTypeCheckError(msg)
 
 
 def _target_state_names(target: ast.expr) -> set[str]:
@@ -1469,20 +1505,7 @@ def _lower_loop_body(
     for name, source in header.items():
         # Feedback replaces this input each iteration; imports of the initial wire must use a separate port.
         child.bind(name, child.capture(name, source))
-    for node in _scoped_statements(child, body):
-        if isinstance(node, ast.If):
-            _lower_branch(child, statement=node)
-            continue
-        if isinstance(node, ast.While):
-            _lower_loop(child, statement=node)
-            continue
-        if not isinstance(node, ast.Assign):
-            msg = 'loop bodies only record task calls, branches, and loops; ' + 'move anything else into a task instead'
-            _reject(state, node=node, reason=msg)
-        if len(node.targets) == 1 and isinstance(node.targets[0], ast.Tuple):
-            _lower_unpack(child, node, rebind=True)
-            continue
-        _lower_assignment(child, node, rebind=True)
+    _lower_region_statements(child, body)
     return child
 
 
@@ -2509,11 +2532,7 @@ def _lower_expression_node(
         if state.find_caller(expression.id) is not None:
             _reject(state, node=expression, reason='a configured caller is not a graph value; invoke it instead')
         if not state.has_name(expression.id):
-            msg = (
-                'names only exist after a call or an input introduces them; '
-                + f'{expression.id!r} is not known here; assign it on an earlier line instead'
-            )
-            _reject(state, node=expression, reason=msg)
+            _reject_unknown_name(state, expression)
         return state.resolve(expression.id)
     if isinstance(expression, ast.Attribute):
         receiver = _lower_expression(state, inputs, expression.value, allow_call=allow_call)
@@ -2539,6 +2558,19 @@ def _lower_expression_node(
                 )
                 _reject(state, node=expression, reason=msg)
     _reject(state, node=expression, reason=_unsupported_reason(expression))
+
+
+def _reject_unknown_name(state: _LoweringState, expression: ast.Name) -> t.NoReturn:
+    """Reject a read of a name nothing binds, naming the branch arm that leaves it unassigned."""
+    name = expression.id
+    if (gap := state.find_unassigned(name)) is not None:
+        msg = f'`{name}` has no value after the branch: {gap}; assign `{name}` before the `if` or in every arm'
+        _reject(state, node=expression, reason=msg)
+    msg = (
+        'names only exist after a call or an input introduces them; '
+        + f'{name!r} is not known here; assign it on an earlier line instead'
+    )
+    _reject(state, node=expression, reason=msg)
 
 
 def _unsupported_reason(expression: ast.expr) -> str:

@@ -61,7 +61,7 @@ from aiida.engine.runners import Runner
 from aiida.manage.manager import Manager
 from aiida.orm import Code, GraphNode, Int, Log, Node, ProcessNode
 from aiida.workflows.arithmetic.multiply_add import MultiplyAddWorkChain
-from tests.engine.processes.graphs.programs import calcjobs, calls, dataflow, helpers, workchains
+from tests.engine.processes.graphs.programs import branches, calcjobs, calls, dataflow, helpers, workchains
 
 # Graph program of each scenario, as launch inputs built from an `ArithmeticAddCalculation` code, and its result.
 _SCENARIOS: dict[str, tuple[Callable[[Code], dict[str, t.Any]], int]] = {
@@ -84,11 +84,14 @@ _SCENARIOS: dict[str, tuple[Callable[[Code], dict[str, t.Any]], int]] = {
         lambda _: dataflow.loop_in_branch_in_block.get_launch_inputs(value=2, start=1, flag=True),
         11,
     ),
+    'arm-outside-dataflow': (lambda _: branches.two_statement_arms.get_launch_inputs(value=2, refine=True), 13),
+    'arm-inside-dataflow': (lambda _: dataflow.arm_in_block.get_launch_inputs(value=3, flag=True), 11),
+    'block-in-arm': (lambda _: dataflow.block_in_arm.get_launch_inputs(value=3, flag=True), 9),
 }
 
 
 def _nested_modes(mode: str) -> list[t.Any]:
-    """Return the scenarios with call sites in a branch arm or loop body inside `dataflow()`, dispatched by `mode`."""
+    """Return the scenarios with call sites in a branch arm or loop body, dispatched by `mode` inside `dataflow()`."""
     loop = {f'loop_1_iteration_{index}__{name}': mode for index in range(2) for name in ('add', 'add_2', 'is_positive')}
     nested_loop = {
         f'branch_1__if__loop_2_iteration_{index}__{name}': mode for index in range(2) for name in ('add', 'is_positive')
@@ -104,6 +107,21 @@ def _nested_modes(mode: str) -> list[t.Any]:
             'loop-in-branch-inside-dataflow',
             {'branch_1__if__loop_2_initial__is_positive': mode, **nested_loop, 'add': mode, 'add_2': 'in-process'},
             id='loop-in-branch-inside-dataflow',
+        ),
+        pytest.param(
+            'arm-outside-dataflow',
+            {'branch_1__if__add': 'in-process', 'branch_1__if__add_2': 'in-process'},
+            id='arm-outside-dataflow',
+        ),
+        pytest.param(
+            'arm-inside-dataflow',
+            {'branch_1__if__add': mode, 'branch_1__if__add_2': mode, 'add': mode, 'add_2': 'in-process'},
+            id='arm-inside-dataflow',
+        ),
+        pytest.param(
+            'block-in-arm',
+            {'branch_1__if__add': mode, 'branch_1__if__add_2': mode, 'branch_1__if__add_3': 'in-process'},
+            id='block-in-arm',
         ),
     ]
 

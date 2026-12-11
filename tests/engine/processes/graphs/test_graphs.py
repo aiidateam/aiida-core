@@ -491,20 +491,6 @@ def test_missing_else_keeps_prior_binding(flag: bool, expected: int) -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-def test_missing_else_unbound_rejected() -> None:
-    """A missing `else` arm without a prior binding fails naming the fix."""
-    with pytest.raises(GraphLanguageError, match='assign it first or add an `else` arm'):
-        branches.missing_else_unbound.build()
-
-
-@pytest.mark.usefixtures('aiida_profile_clean')
-def test_nested_missing_else_unbound_rejected() -> None:
-    """A nested branch without an outer `else` or prior binding fails naming the fix."""
-    with pytest.raises(GraphLanguageError, match='assign it first or add an `else` arm'):
-        branches.nested_missing_else_unbound.build()
-
-
-@pytest.mark.usefixtures('aiida_profile_clean')
 def test_loop_in_branch_runs() -> None:
     """A loop in one arm rebinds loop state per iteration."""
     outputs, node = run_get_node(branches.loop_in_branch, value=2, flag=True)

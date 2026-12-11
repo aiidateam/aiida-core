@@ -215,7 +215,7 @@ def _(val: Decimal, **kwargs: t.Any) -> list[bytes]:
         return [_single_digest('str', f'{val}'.encode())]
     if exponent < 0:
         return [_single_digest('float', float_to_text(val, sig=AIIDA_FLOAT_PRECISION).encode('utf-8'))]
-    return [_single_digest('int', f'{val}'.encode())]
+    return [_single_digest('int', f'{val:f}'.encode())]
 
 
 @_make_hash.register(numbers.Complex)

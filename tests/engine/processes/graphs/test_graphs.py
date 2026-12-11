@@ -874,7 +874,7 @@ def test_task_alias_can_match_loop_iteration_label() -> None:
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_nested_graph_has_child_workflow_provenance() -> None:
-    """A nested declaration executes as a child graph with its own task call_programs."""
+    """A nested declaration executes as a child graph with its own task calls."""
     outputs, node = run_get_node(call_programs.nested_multiply_add, x=2, y=3, z=4)
     assert node.is_finished_ok
     assert outputs['result'].value == 11
@@ -885,6 +885,10 @@ def test_nested_graph_has_child_workflow_provenance() -> None:
     assert child.process_label == 'tests.engine.processes.graphs.programs.calls:multiply_add'
     assert child.is_finished_ok
     assert child.outputs.result.value == 10
+    assert child.is_sealed
+    assert child.inputs.graph_inputs.x.uuid == node.inputs.graph_inputs.x.uuid
+    assert child.inputs.graph.get_dict()['identifier'] == child.process_label
+    assert calls['add'].inputs.x.uuid == child.outputs.result.uuid
     children: dict[str, ProcessNode] = child.base.links.get_outgoing(link_type=LinkType.CALL).nested()
     assert set(children) == {'multiply', 'add'}
 
@@ -1504,12 +1508,13 @@ def test_is_finished_ok_caches_per_node(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 @pytest.mark.requires_broker
-def test_generic_loop_template_runs_on_daemon(submit_and_await) -> None:
+@pytest.mark.parametrize(('flag', 'expected'), [pytest.param(True, 0, id='if'), pytest.param(False, 3, id='else')])
+def test_generic_loop_template_runs_on_daemon(submit_and_await, flag, expected) -> None:
     """Solved generics with a loop arm survive template serialization."""
     spec = call_programs.daemon_proving.build()
-    node = submit_and_await(GraphProcess, graph=Dict(dict=spec.to_dict()), graph_inputs={'x': 2, 'flag': True})
+    node = submit_and_await(GraphProcess, graph=Dict(dict=spec.to_dict()), graph_inputs={'x': 2, 'flag': flag})
     assert node.is_finished_ok
-    assert node.outputs.result.value == 0
+    assert node.outputs.result.value == expected
 
 
 @pytest.mark.requires_broker
@@ -1806,3 +1811,27 @@ def test_loop_accepts_feedback_within_declared_union(rounds: int, expected: str 
     outputs, node = run_get_node(GraphProcess, **GraphProcess._launch_inputs(spec, inputs))
     assert node.is_finished_ok
     assert outputs['result'].value == expected
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_in_process_tasks_do_not_write_checkpoints(runner, monkeypatch: pytest.MonkeyPatch) -> None:
+    from aiida.engine.persistence import AiidaCheckpointPersister
+
+    saved = []
+    save_checkpoint = AiidaCheckpointPersister.save_checkpoint
+
+    def record_checkpoint(self, process, *args, **kwargs):
+        saved.append(process)
+        return save_checkpoint(self, process, *args, **kwargs)
+
+    monkeypatch.setattr(AiidaCheckpointPersister, 'save_checkpoint', record_checkpoint)
+    monkeypatch.setattr(runner, '_persister', AiidaCheckpointPersister())
+    process = GraphProcess(inputs=call_programs.chain.get_launch_inputs(x=2, y=3), runner=runner)
+    try:
+        process.execute()
+        assert process.node.is_finished_ok
+        assert process.outputs['result'].value == 8
+        assert saved
+        assert all(checkpointed is process for checkpointed in saved)
+    finally:
+        process.close()

@@ -42,10 +42,13 @@ def test_logging_configuration(aiida_code_installed, submit_and_await):
 @pytest.mark.usefixtures('aiida_profile_clean', 'started_daemon_client')
 @pytest.mark.flaky(reruns=2)
 def test_daemon_graph_with_plain_tasks_completes(submit_and_await) -> None:
-    """A submitted graph dispatches plain `@task` children on daemon workers."""
+    """A submitted graph runs plain `@task` functions on daemon workers."""
     from aiida.engine.processes.graphs.process import GraphProcess
     from tests.engine.processes.graphs.programs import calls
 
-    node = submit_and_await(GraphProcess, **calls.multiply_add.get_launch_inputs(x=2, y=3, z=4))
+    node = submit_and_await(GraphProcess, **calls.nested_multiply_add.get_launch_inputs(x=2, y=3, z=4))
     assert node.is_finished_ok
-    assert node.outputs.result.value == 10
+    assert node.outputs.result.value == 11
+    (child,) = [child for child in node.called if isinstance(child, type(node))]
+    assert child.is_finished_ok
+    assert child.outputs.result.value == 10

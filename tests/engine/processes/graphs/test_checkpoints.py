@@ -14,7 +14,7 @@ from aiida.common.links import LinkType
 from aiida.common.processes import ProcessState
 from aiida.engine import GraphHandle
 from aiida.engine.persistence import AiidaCheckpointPersister
-from aiida.engine.processes.graphs.ir import GraphIR, LoopControl
+from aiida.engine.processes.graphs.ir import BranchControl, GraphIR, LoopControl
 from aiida.engine.processes.graphs.process import GraphProcess
 from aiida.engine.processes.graphs.run import GraphRun, InstanceKey
 from aiida.engine.processes.states import Continue
@@ -147,6 +147,36 @@ def test_branch_arm_run_roundtrips(condition: bool, arm: str) -> None:
     (control,) = template.steps
     assert restored.bodies[control.id].graph is getattr(control, arm)
     assert restored.to_dict() == saved
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_resume_mid_arm_does_not_repeat_task() -> None:
+    """A checkpoint between two call sites of one arm resumes in that arm; the first call site does not run again."""
+    process = GraphProcess(inputs=branches.two_statement_arms.get_launch_inputs(value=2, refine=True))
+    restored = None
+    try:
+        assert isinstance(process._do_step(), Continue)
+        state = process._run_state.to_dict()
+        branch = branches.two_statement_arms.build().step('branch_1')
+        assert isinstance(branch, BranchControl)
+        first = ((branch.id, 0), (branch.body.step('add').id, 0))
+        assert {key for key, _ in state['done']} == {first}
+        assert state['bodies']['0']['arm'] == 'body'
+        persister = AiidaCheckpointPersister()
+        persister.save_checkpoint(process)
+        process.close()
+        restored = persister.load_checkpoint(process.pid).decode()
+        assert restored._run_state.to_dict() == state
+        restored.execute()
+        assert restored.outputs['result'].value == 13
+        links = restored.node.base.links.get_outgoing(link_type=LinkType.CALL)
+        assert sorted(links.all_link_labels()) == ['branch_1__if__add', 'branch_1__if__add_2']
+        resumed = restored.node.base.links.get_outgoing(link_label_filter='branch_1__if__add').one().node
+        assert [pk for key, pk in state['done'] if key == first] == [resumed.pk]
+    finally:
+        if restored is not None:
+            restored.close()
+        process.close()
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')

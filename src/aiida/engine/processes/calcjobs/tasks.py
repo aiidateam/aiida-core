@@ -32,6 +32,7 @@ from aiida.engine.processes.process import ProcessState
 from aiida.engine.transports import TransportQueue
 from aiida.engine.utils import InterruptableFuture, interruptable_task
 from aiida.manage.configuration import get_config_option
+from aiida.orm import RemoteData
 from aiida.orm.nodes.process.calculation.calcjob import CalcJobNode
 
 if t.TYPE_CHECKING:
@@ -71,8 +72,11 @@ async def task_upload_job(process: CalcJob, transport_queue: TransportQueue, can
     node = process.node
 
     if node.get_state() == CalcJobState.UNSTASHING:
-        logger.warning(f'CalcJob<{node.pk}> already marked as UNSTASHING, skipping task_update_job')
-        return
+        remote_link = node.base.links.get_outgoing(RemoteData, link_label_filter='remote_folder').first()
+        if remote_link is not None:
+            process.out('remote_folder', remote_link.node)
+            logger.warning(f'CalcJob<{node.pk}> already has a `remote_folder` output, skipping task_upload_job')
+            return
 
     initial_interval = get_config_option(RETRY_INTERVAL_OPTION)
     max_attempts = get_config_option(MAX_ATTEMPTS_OPTION)

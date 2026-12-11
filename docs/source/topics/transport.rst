@@ -12,6 +12,34 @@ The ``core.local`` transport can be used to connect with the `localhost` and mak
 The ``core.ssh`` transport, which can be used for machines that can be connected to over ssh, is built by default on top of the `asyncssh <https://asyncssh.readthedocs.io/>`_ library that is installed as a required dependency of ``aiida-core``; configured with ``--backend openssh`` it calls the ``ssh`` and ``scp`` commands instead.
 Its connection details are taken from the user's ``~/.ssh/config`` file, or, for a computer migrated from AiiDA v2, from the configuration the migration wrote for it (see :ref:`how-to:ssh:migrated`).
 
+.. _topics:transport:copy_remote_to_remote:
+
+Copying between remote computers
+--------------------------------
+
+Use :py:func:`~aiida.transports.util.copy_from_remote_to_remote` to copy files or folders from one remote computer to another.
+It takes the transports of the source and destination computer as first two arguments, which can be obtained from a :py:class:`~aiida.orm.computers.Computer`:
+
+.. code-block:: python
+
+    from aiida import orm
+    from aiida.transports.util import copy_from_remote_to_remote
+
+    source = orm.load_computer('source').get_transport()
+    destination = orm.load_computer('destination').get_transport()
+
+    with source, destination:
+        copy_from_remote_to_remote(
+            source,
+            destination,
+            '/path/to/file/on/source',
+            '/path/to/folder/on/destination',
+        )
+
+The ``transportsource`` and ``transportdestination`` arguments are the transport instances connected to the source and destination computer, respectively, and ``remotesource`` and ``remotedestination`` are paths on those computers.
+The transports are context managers, so the connections are opened and closed automatically.
+Additional keyword arguments are passed on to the underlying ``get`` and ``put`` calls: ``dereference`` to the ``get`` from the source, and ``callback``, ``overwrite`` and ``ignore_nonexisting`` to the ``put`` on the destination.
+
 .. _topics:transport:develop_plugin:
 
 Developing a plugin

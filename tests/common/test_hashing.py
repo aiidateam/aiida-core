@@ -190,6 +190,7 @@ class TestMakeHashTest:
         assert make_hash(Decimal('1E+6')) == make_hash(1000000)
         assert make_hash(Decimal('-1E+2')) == make_hash(-100)
         assert make_hash(Decimal('0E+5')) == make_hash(0)
+        assert make_hash(Decimal('-0E+5')) == make_hash(0)
         assert make_hash(Decimal('1.20E+3')) == make_hash(1200)
         assert make_hash(Decimal('10E+1')) == make_hash(100)
 

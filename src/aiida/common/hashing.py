@@ -215,7 +215,24 @@ def _(val: Decimal, **kwargs: t.Any) -> list[bytes]:
         return [_single_digest('str', f'{val}'.encode())]
     if exponent < 0:
         return [_single_digest('float', float_to_text(val, sig=AIIDA_FLOAT_PRECISION).encode('utf-8'))]
-    return [_single_digest('int', f'{val:f}'.encode())]
+    if exponent > 0 and val == 0:
+        return [_single_digest('int', b'0')]
+
+    sign, digits, _ = val.as_tuple()
+    hasher = hashlib.blake2b(person=b'int', node_depth=0, **BLAKE2B_OPTIONS)
+    if sign:
+        hasher.update(b'-')
+    hasher.update(''.join(map(str, digits)).encode('ascii'))
+    if exponent:
+        chunk_size = 8192
+        full_chunks, remainder = divmod(exponent, chunk_size)
+        if full_chunks:
+            chunk = b'0' * chunk_size
+            for _ in range(full_chunks):
+                hasher.update(chunk)
+        if remainder:
+            hasher.update(b'0' * remainder)
+    return [hasher.digest()]
 
 
 @_make_hash.register(numbers.Complex)

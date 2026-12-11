@@ -38,6 +38,42 @@ def external_choice(value: int, condition: bool) -> int:
 
 
 @graph
+def elif_choice(value: int, first: bool, second: bool) -> int:
+    """Keep the nested else/if structure of an elif distinct from a final else."""
+    if first:
+        result = add(x=value, y=1)
+    elif second:
+        result = add(x=value, y=2)
+    else:
+        result = add(x=value, y=3)
+    return result
+
+
+@graph
+def sequential_branches(value: int, first: bool, second: bool) -> int:
+    """Number branches independently of the surrounding task calls."""
+    result = add(x=value, y=1)
+    if first:
+        result = add(x=result, y=1)
+    if second:
+        result = add(x=result, y=2)
+    return result
+
+
+@graph
+def nested_choice(value: int, outer: bool, inner: bool) -> int:
+    """A genuinely nested branch retains its own nested arm address."""
+    if outer:
+        if inner:
+            result = add(x=value, y=1)
+        else:
+            result = add(x=value, y=2)
+    else:
+        result = add(x=value, y=3)
+    return result
+
+
+@graph
 def namespaced_shadowed(value: int, condition: bool) -> int:
     """Call through a module name shadowed by a wire."""
     task_module = add(x=value, y=1)

@@ -11,6 +11,10 @@ See [Data containers](https://aiida-core.readthedocs.io/en/stable/topics/data_co
 
 Mark a task function with `@task(helper=True)` for a small computation that a graph body cannot express. The graph calls a helper as a plain Python function within its own step, also inside `dataflow()`, without a process, a node, a call link, or a checkpoint. A helper returns one plain Python value without `Data` types. A helper parameter annotated with a `TypeVar` receives the plain value of a `Bool`, `Int`, `Float`, `Str`, `List`, or `Dict` node, and a graph that binds another node type to it fails to build. A task that receives a helper result records an input node without a creator, and the graph cannot return it directly. A graph that resumes from a checkpoint taken before a helper ran calls the helper again, so helpers must be pure and deterministic. `runtime_config` rejects helper call sites, and only task functions can be helpers.
 
+### Several statements per branch arm in graphs
+
+A branch arm in a `@graph` body holds any sequence of assignments, branches, loops, and `dataflow()` blocks. A name assigned in every arm, or bound before the `if`, is available after the branch; its type joins the types the arms assign. Other names stay inside their arm, and building the graph fails, naming the arm that leaves it unassigned, if code after the branch reads one. `elif` chains follow the same rule across all their arms.
+
 ### Breaking changes
 
 #### Branch call links name the selected arm

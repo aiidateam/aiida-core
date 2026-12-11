@@ -19,6 +19,7 @@ from aiida.engine.processes.graphs.ir import (
     BranchControl,
     Endpoint,
     ExprStep,
+    HelperCall,
     LoopControl,
     OrderDependency,
     OutputTree,
@@ -419,7 +420,7 @@ def _validate_predicate(graph: GraphIR, boundary: PortNamespace, step: BranchCon
     if not isinstance(origin, (LeafPortDeclaration, LeafType)):
         msg = f'branch `{step.name}` predicate refers to unknown output `{source.name}.{predicate.port}`.'
         raise GraphTypeCheckError(msg)
-    if step.condition_test == 'truthy' and isinstance(source, ExprStep):
+    if step.condition_test == 'truthy' and isinstance(source, (ExprStep, HelperCall)):
         context = f'dependency `{source.name}.{predicate.port}` to branch `{step.name}` predicate'
         _check_value_types(origin, LeafType(types=(bool,)), context, allow_orm_conversion=False)
 

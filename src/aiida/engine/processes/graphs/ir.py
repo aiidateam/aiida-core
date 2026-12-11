@@ -49,7 +49,7 @@ from aiida.engine.processes.graphs.port_declarations import (
     value_type_at,
     value_type_of,
 )
-from aiida.engine.processes.ports import InputPort, OutputPort, PortNamespace, _infer_node_types
+from aiida.engine.processes.ports import _NATIVE_TYPES, InputPort, OutputPort, PortNamespace, _infer_node_types
 from aiida.engine.processes.process import Process
 from aiida.orm import Code
 from aiida.orm.nodes.data.data import Data
@@ -62,6 +62,7 @@ __all__ = (
     'GraphCall',
     'GraphIR',
     'GraphStep',
+    'HelperCall',
     'LoopControl',
     'OrderDependency',
     'OutputTree',
@@ -77,7 +78,7 @@ __all__ = (
 _GRAPH_IR_VERSION: t.Final = '0.1'
 _TASK_IR_VERSION: t.Final = '0.1'
 _CONDITION_PORT: t.Final = 'condition'
-_StepKind: t.TypeAlias = t.Literal['process', 'graph', 'branch', 'loop', 'expression']
+_StepKind: t.TypeAlias = t.Literal['process', 'graph', 'branch', 'loop', 'expression', 'helper']
 
 
 def _require_version(version: object, supported: str, what: str) -> str:
@@ -279,7 +280,7 @@ def input_declarations_at(step: GraphStep, path: str) -> tuple[PortDeclaration, 
 
 def output_binding_at(step: GraphStep, path: str) -> PortDeclaration | ValueType | None:
     """Read a result's declaration, or just its type if it has no port."""
-    if isinstance(step, ExprStep):
+    if isinstance(step, (ExprStep, HelperCall)):
         return value_type_at(step.output_type, path)
     assert isinstance(step, (ProcessCall, BranchControl, LoopControl))
     return declaration_at(step.output_declaration, path)
@@ -771,6 +772,8 @@ class GraphStep(abc.ABC):
                     input_type=value_type_of(input_declaration),
                     **common,
                 )
+            if kind == 'helper':
+                return HelperCall(spec=TaskIR.from_dict(data['spec']), **common)
             body = GraphIR.from_dict(data['body']) if kind in ('graph', 'branch', 'loop') else None
             if kind == 'graph':
                 if body is None:
@@ -1023,6 +1026,92 @@ class ExprStep(GraphStep):
         }
 
 
+def helper_result_type(spec: TaskIR) -> LeafType:
+    """Return the type of the plain value that the function of a helper task returns.
+
+    :param spec: the task declaration of the helper function.
+    :raises GraphTypeCheckError: if the declaration holds no task function, or the function returns no
+        single value or a stored node type.
+    """
+    process_spec = spec.process_class.spec()
+    if not isinstance(process_spec, TaskProcessSpec):
+        msg = f'helper `{spec.identifier}` must be a task function; `CalcJob` and `WorkChain` tasks run as processes.'
+        raise GraphTypeCheckError(msg)
+    fields = dict(process_spec.output_contract.fields)
+    result = fields.get(Process.SINGLE_OUTPUT_LINKNAME)
+    if spec.exit_codes or len(fields) != 1 or not isinstance(result, LeafPortDeclaration):
+        msg = (
+            f'helper `{spec.identifier}` must return one plain value; '
+            'return named outputs or a `Result` from a task without `helper=True`.'
+        )
+        raise GraphTypeCheckError(msg)
+    if stored := _stored_node_types(result):
+        names = ', '.join(f'`{kind.__name__}`' for kind in stored)
+        msg = (
+            f'helper `{spec.identifier}` returns the stored node type {names}, but a helper result is a plain '
+            'Python value without a node; return the native value, or drop `helper=True` to store the result '
+            'as a task output.'
+        )
+        raise GraphTypeCheckError(msg)
+    narrowed: PortDeclaration | None = declaration_at(spec.declared_outputs, Process.SINGLE_OUTPUT_LINKNAME)
+    if isinstance(narrowed, LeafPortDeclaration) and narrowed.types is not None:
+        # An open TypeVar has no declared runtime types; only infer types with an unambiguous stored counterpart.
+        native_types: tuple[type, ...] = result.types or tuple(_NATIVE_TYPES.values())
+        matching: tuple[type, ...] = tuple(
+            kind for kind in native_types if any(node in narrowed.types for node in _infer_node_types(kind))
+        )
+        if matching:
+            result = replace(result, types=matching)
+    return value_type_of(result)
+
+
+def _stored_node_types(declaration: PortDeclaration) -> tuple[type[Data], ...]:
+    """Return the `Data` subclasses a declaration admits, including those of its members and fields."""
+    if isinstance(declaration, PortNamespaceDeclaration):
+        return tuple(kind for _, child in declaration.fields for kind in _stored_node_types(child))
+    own = tuple(kind for kind in declaration.types or () if issubclass(kind, Data))
+    members = _stored_node_types(declaration.element) if declaration.element is not None else ()
+    return (*own, *members)
+
+
+@dataclass(frozen=True, kw_only=True)
+class HelperCall(GraphStep):
+    """A helper function the scheduler calls without launching a process.
+
+    Like an `ExprStep`, a helper records no node and holds its plain Python result in the run state.
+    Its function travels as the executor payload of `spec`, like the function of a task call.
+    """
+
+    KIND: t.ClassVar[_StepKind] = 'helper'
+    spec: TaskIR
+
+    def __post_init__(self) -> None:
+        """Reject a helper function without a single plain result before adding the step to a graph."""
+        _ = self._result_type
+
+    @cached_property
+    def _result_type(self) -> LeafType:
+        """Return the plain value type of the function result."""
+        return helper_result_type(self.spec)
+
+    @property
+    @override
+    def input_declarations(self) -> tuple[PortNamespaceDeclaration, ...]:
+        """Return the input contract of the helper function."""
+        return (self.spec.input_declaration,)
+
+    @property
+    @override
+    def output_type(self) -> NamespaceType:
+        """Return the plain value type of the ``result`` slot."""
+        return NamespaceType(fields=(('result', self._result_type),))
+
+    @override
+    def to_dict(self) -> dict[str, t.Any]:
+        """Return the step with the task declaration of its function."""
+        return {**super().to_dict(), 'spec': self.spec.to_dict()}
+
+
 @dataclass(frozen=True, kw_only=True)
 class TaskCall(ProcessCall):
     """A decorated task function dispatched as one child process."""
@@ -1231,6 +1320,12 @@ class GraphIR:
             origin = output_binding_at(step, source.port)
         if not isinstance(origin, (LeafPortDeclaration, LeafType)):
             msg = f'graph output `{path}` must reference a declared leaf.'
+            raise GraphTypeCheckError(msg)
+        if isinstance(step, HelperCall):
+            msg = (
+                f'graph output `{path}` holds the plain Python result of helper `{step.name}`, which has no node; '
+                'pass it to a task to store it, or drop `helper=True` from the helper.'
+            )
             raise GraphTypeCheckError(msg)
         types = origin.types
         if isinstance(step, (ExprStep, LoopControl)) and (

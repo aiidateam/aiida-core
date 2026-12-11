@@ -717,6 +717,7 @@ class GraphStep(abc.ABC):
     id: StepId
     name: str
     inputs: dict[str, t.Any] = field(default_factory=dict)
+    parallel: bool = False
 
     @property
     def kind(self) -> _StepKind:
@@ -735,13 +736,24 @@ class GraphStep(abc.ABC):
 
     def to_dict(self) -> dict[str, t.Any]:
         """Return the step without its kind-specific declaration."""
-        return {'id': self.id, 'name': self.name, 'kind': self.kind, 'inputs': deepcopy(self.inputs)}
+        return {
+            'id': self.id,
+            'name': self.name,
+            'kind': self.kind,
+            'inputs': deepcopy(self.inputs),
+            **({'parallel': True} if self.parallel else {}),
+        }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, t.Any]) -> GraphStep:
         """Rebuild the step matching the stored kind."""
         try:
             common = {'id': _decode_step_id(data['id']), 'name': data['name'], 'inputs': data.get('inputs', {})}
+            parallel = data.get('parallel', False)
+            if not isinstance(parallel, bool):
+                msg = 'graph call-site parallel flag must be a boolean.'
+                raise GraphTypeCheckError(msg)
+            common['parallel'] = parallel
             kind = data.get('kind')
             if kind == 'process':
                 catch = data.get('catch', False)

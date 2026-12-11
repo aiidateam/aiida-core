@@ -387,6 +387,12 @@ class BaseRestartWorkChain(WorkChain):
             if self.ctx.iteration >= self.inputs.max_iterations.value:
                 self.report(f'Reached the maximum number of global iterations ({self.inputs.max_iterations.value}).')
                 if not pause_on_max_iterations:
+                    if last_report.exit_code.status == 0:
+                        self.report(
+                            'The handler requested a restart, but `max_iterations` '
+                            f'({self.inputs.max_iterations.value}) has been reached so no further runs will be '
+                            'launched.'
+                        )
                     self.report(f'Aborting! Last ran: {self.ctx.process_name}<{node.pk}>')
                     return self.exit_codes.ERROR_MAXIMUM_ITERATIONS_EXCEEDED
 

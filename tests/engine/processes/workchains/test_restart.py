@@ -238,6 +238,23 @@ def test_global_max_iterations(generate_work_chain, generate_calculation_node, m
         assert result == engine.BaseRestartWorkChain.exit_codes.ERROR_MAXIMUM_ITERATIONS_EXCEEDED
 
 
+def test_global_max_iterations_handler_restart_report(generate_work_chain, generate_calculation_node):
+    """Test that aborting on `max_iterations` after a restart-requesting handler reports the contradiction clearly."""
+    process = generate_work_chain(SomeWorkChain, {'pause_on_max_iterations': False, 'max_iterations': 0})
+    process.setup()
+    process.ctx.children = [generate_calculation_node(exit_status=1)]
+    process.ctx.iteration = 1
+    result = process.inspect_process()
+
+    assert result == engine.BaseRestartWorkChain.exit_codes.ERROR_MAXIMUM_ITERATIONS_EXCEEDED
+    logs = [entry.message for entry in process.node.base.logs.all()]
+    assert any(
+        'The handler requested a restart, but `max_iterations` (0) has been reached so no further runs will be launched.'
+        in msg
+        for msg in logs
+    )
+
+
 class WorkChainWithFinishHandler(engine.BaseRestartWorkChain):
     """WorkChain with a handler that sets is_finished."""
 

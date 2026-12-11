@@ -232,13 +232,16 @@ class GraphProcess(Process):
             msg = f'unsupported step `{start.step.name}`.'
             raise GraphTypeCheckError(msg)
         metadata = {**inputs.get('metadata', {}), 'call_link_label': start.call_link_label}
-        if issubclass(process_class, TaskProcess):
+        if issubclass(process_class, TaskProcess) and not start.step.parallel:
             self._execute_in_process(start, process_class, inputs, metadata)
             return
         node = self.submit(process_class, **{**inputs, 'metadata': metadata})
         assert node.pk is not None
         self._run_state.started(start.key, node.pk)
-        self.report(f'dispatched step `{start.call_link_label}` as {node.pk}')
+        if self.runner.is_daemon_runner:
+            self.report(f'broker-dispatched step `{start.call_link_label}` as {node.pk} to a daemon worker')
+        else:
+            self.report(f"scheduled step `{start.call_link_label}` as {node.pk} on this runner's event loop")
 
     def _execute_in_process(
         self,

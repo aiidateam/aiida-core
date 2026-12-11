@@ -16,6 +16,10 @@ Query `TaskNode` for new task runs or `CalculationNode` to include both calculat
 Existing records retain their original type. `@calcfunction` runs and wrapped `CalcJob`s and `WorkChain`s are unchanged.
 Function-backed `@task` runs record `CREATE` links for unstored output nodes and `RETURN` links for stored output nodes, including nodes loaded at runtime rather than passed as inputs.
 
+#### Function tasks run in their owning graph process
+
+Function-backed graph tasks execute synchronously on their owning `GraphProcess` runner with task checkpoint persistence disabled. Their task nodes and provenance links remain unchanged. The graph yields through the engine state machine and checkpoints after each in-process scheduling batch. Nested graphs, selected branch arms, and loop iterations remain independently scheduled `GraphProcess`es, with their own checkpoints; `CalcJob` and `WorkChain` tasks are also submitted normally.
+
 `verdi quicksetup` and its Python entry point `aiida.cmdline.commands.cmd_setup.quicksetup` have been removed.
 Use `verdi presto --use-postgres` for automated PostgreSQL setup, `verdi profile setup core.psql_dos` for manual configuration, or `aiida.manage.configuration.create_profile()` to create a profile from Python.
 

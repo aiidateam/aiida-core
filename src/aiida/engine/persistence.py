@@ -108,7 +108,7 @@ class AiidaCheckpointPersister(process_persistence.CheckpointPersister):
         """
         from aiida.common.exceptions import MultipleObjectsError, NotExistent
         from aiida.manage import get_manager
-        from aiida.orm import load_node
+        from aiida.orm import ProcessNode, load_node
 
         if tag is not None:
             raise NotImplementedError('Checkpoint tags not supported yet')
@@ -118,11 +118,12 @@ class AiidaCheckpointPersister(process_persistence.CheckpointPersister):
         with store.retain_files():
             try:
                 calculation = load_node(pid)
+                assert isinstance(calculation, ProcessNode), 'expected a calculation node'
             except (MultipleObjectsError, NotExistent):
                 msg = f'Failed to load the node for process<{pid}>: {traceback.format_exc()}'
                 raise PersistenceError(msg)
 
-            checkpoint = calculation.checkpoint
+            checkpoint = calculation.checkpoints
 
             if checkpoint is None:
                 msg = f'Calculation<{calculation.pk}> does not have a saved checkpoint'
@@ -160,9 +161,11 @@ class AiidaCheckpointPersister(process_persistence.CheckpointPersister):
         :param pid: the process id of the :class:`aiida.engine.processes.generic.process.Process`
         :param tag: optional checkpoint identifier to allow retrieving a specific sub checkpoint
         """
-        from aiida.orm import load_node
+        from aiida.orm import ProcessNode, load_node
 
         calc = load_node(pid)
+        assert isinstance(calc, ProcessNode), 'expected a calculation node'
+
         # Attribute first, matching the write: a kill leaves an unreferenced file, never a dangling reference.
         calc.delete_checkpoint()
         calc.backend.checkpoint_store.discard_all(node_uuid=calc.uuid)

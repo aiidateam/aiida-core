@@ -38,6 +38,22 @@ def copy_from_remote_to_remote(transportsource, transportdestination, remotesour
         except for 'dereference' that is passed to the initial get
 
     .. note:: it uses the method transportsource.copy_from_remote_to_remote
+
+    Example::
+
+        from aiida import orm
+        from aiida.transports.util import copy_from_remote_to_remote
+
+        source = orm.load_computer('source').get_transport()
+        destination = orm.load_computer('destination').get_transport()
+
+        with source, destination:
+            copy_from_remote_to_remote(
+                source,
+                destination,
+                '/path/to/file/on/source',
+                '/path/to/folder/on/destination',
+            )
     """
     transportsource.copy_from_remote_to_remote(transportdestination, remotesource, remotedestination, **kwargs)
 

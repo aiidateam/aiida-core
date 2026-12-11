@@ -355,8 +355,10 @@ def get_calcjob_report(calcjob: orm.CalcJobNode) -> str:
     return '\n'.join(report)
 
 
-def get_process_function_report(node: orm.CalcFunctionNode | orm.TaskNode | orm.WorkFunctionNode) -> str:
-    """Return a multi line string representation of the log messages and output of a given process function node
+def get_process_function_report(
+    node: orm.CalcFunctionNode | orm.GraphNode | orm.TaskNode | orm.WorkFunctionNode,
+) -> str:
+    """Return a multi line string representation of the log messages of a process node
 
     :param node: the node
     :return: a string representation of the log messages

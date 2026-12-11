@@ -124,7 +124,7 @@ Task kinds
 
 The ``task`` decorator accepts three kinds of objects:
 
-* **Function**, ``@task``: runs its Python body and records a ``TaskNode``.
+* **Function**, ``@task``: runs its Python body and records a ``TaskNode``. With ``@task(helper=True)``, the graph calls it without a process, see :ref:`topics:workflows:graphs:helpers`.
 * **CalcJob**, ``add_calc = task(MyCalcJob)``: places a ``CalcJob`` subclass in the graph.
 * **WorkChain**, ``add_chain = task(MyWorkChain)``: places a ``WorkChain`` subclass in the graph.
 
@@ -132,6 +132,39 @@ Each call site places a task step in the graph with its own input bindings and a
 When the call site executes, it runs the task as a child process of the graph.
 A work chain keeps its own outline and child processes, so it appears in the provenance as a workflow nested under the graph.
 Task and graph names become link labels in the provenance graph, so they must consist of alphanumerics and underscores and must not start or end with an underscore.
+
+.. _topics:workflows:graphs:helpers:
+
+Helper tasks
+^^^^^^^^^^^^
+
+Mark a task function with ``@task(helper=True)`` for a small computation the graph body cannot express, such as a conversion between two tasks:
+
+.. code:: python
+
+    @task(helper=True)
+    def to_kelvin(celsius: float) -> float:
+        return celsius + 273.15
+
+    @graph
+    def heat(celsius: float) -> float:
+        return simulate(temperature=to_kelvin(celsius=celsius))
+
+The graph calls a helper as a plain Python function within its own step, also inside a ``dataflow()`` block.
+A helper creates no process, no node, and no call link, and the graph writes no checkpoint for it.
+The provenance graph therefore holds no record of the helper's computation: a task that receives a helper result records it as an input node without a creator.
+A helper result is a plain Python value.
+The return annotation must declare one value without ``Data`` types, also inside collections; named outputs, a ``Result``, and ``None`` are rejected.
+A helper that declares ``Any``, a bare ``list``, or a bare ``dict`` fails the graph when it returns a ``Data`` node.
+A helper parameter follows its annotation, so a parameter annotated with ``StructureData`` receives the node.
+A parameter annotated with a ``TypeVar`` receives a plain Python value: the graph converts a ``Bool``, ``Int``, ``Float``, ``Str``, ``List``, or ``Dict`` node to its value before the call, and solves the ``TypeVar`` against the plain type.
+Building the graph fails when another node type, such as ``StructureData``, is bound to a ``TypeVar`` parameter; annotate the parameter with the node type, or drop ``helper=True``.
+A graph cannot return a helper result directly; pass it to a task to store it.
+The graph holds helper results until its next checkpoint, so a graph that resumes from an earlier checkpoint calls its helpers again.
+Write helpers as pure, deterministic functions that return the same result for the same inputs and have no side effects.
+An exception in a helper fails the graph.
+``helper=True`` is part of the declaration because it changes the result type and the provenance of the call site; ``runtime_config`` rejects a helper call site.
+Only task functions can be helpers; ``CalcJob``, ``WorkChain``, and ``@graph`` call sites always run as processes.
 
 Naming call sites
 ^^^^^^^^^^^^^^^^^
@@ -643,7 +676,7 @@ For a ``PortModel`` input, each field is converted and stored as its own node.
 Literal values in the graph body, such as the ``1`` in ``add(x=x, y=1)``, are stored only when their task runs, so an ``if`` arm that is not taken creates no nodes.
 
 Task functions receive the types their annotations declare: Python values for Python annotations, nodes for ORM annotations.
-Values a task computes but does not return leave no trace in the provenance graph.
+Values a task computes but does not return leave no trace in the provenance graph, and neither does the computation of a helper task.
 
 .. _topics:workflows:graphs:inspecting:
 

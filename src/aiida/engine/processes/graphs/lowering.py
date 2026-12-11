@@ -82,6 +82,7 @@ from aiida.engine.processes.graphs.ir import (
     GraphCall,
     GraphIR,
     GraphStep,
+    HelperCall,
     LoopControl,
     OrderDependency,
     OutputTree,
@@ -125,8 +126,9 @@ from aiida.engine.processes.graphs.tasks import (
     WorkChainTaskHandle,
     _build_task,
 )
-from aiida.engine.processes.ports import _node_type
+from aiida.engine.processes.ports import _NATIVE_TYPES, _node_type
 from aiida.engine.processes.workchains.workchain import WorkChain
+from aiida.orm import Data
 
 __all__ = ('Forward', 'GraphHandle', 'dataflow', 'graph', 'task')
 
@@ -312,6 +314,7 @@ class _CallTarget:
     callee: TaskIR | GraphIR
     alias: tuple[str, ast.Call] | None = None
     catch: bool = False
+    helper: bool = False
     fixed_inputs: tuple[tuple[str, _FixedInput], ...] = ()
 
 
@@ -575,12 +578,14 @@ def task(  # type: ignore[overload-overlap]
 
 
 @t.overload
-def task(function: Callable[P, R]) -> FunctionTaskHandle[P, R]: ...
+def task(function: Callable[P, R], *, helper: bool = False) -> FunctionTaskHandle[P, R]: ...
 
 
 @t.overload
 def task(
     function: None = None,
+    *,
+    helper: bool = False,
 ) -> Callable[
     [Callable[P, R] | type[CalcJob] | type[WorkChain]],
     FunctionTaskHandle[P, R] | CalcJobTaskHandle | WorkChainTaskHandle,
@@ -593,6 +598,7 @@ def task(
     inputs: PortDeclarationMapping | None = None,
     outputs: PortDeclarationMapping | None = None,
     errors: type[ExitCodeEnum] | UnionType | None = None,
+    helper: bool = False,
 ) -> t.Any:
     """Register an importable task with static ports and fixed graph inputs.
 
@@ -606,14 +612,30 @@ def task(
     :param outputs: names and node types of the dynamic outputs of a process class.
     :param errors: an `ExitCodeEnum` subclass, or a union of them, mapping the exit
         statuses a `CalcJob` or `WorkChain` task may finish with onto declared failures.
+    :param helper: mark a task function as a helper. A graph calls a helper as a plain Python
+        function within its own step, without a process, a node, or a checkpoint, and holds its
+        plain result in the run state. A helper must be pure and deterministic, because a graph
+        that resumes from an earlier checkpoint calls it again.
     :return: a callable, launchable task handle.
+    :raises GraphValidationError: if `helper` is not a boolean.
+    :raises GraphTypeCheckError: if `helper` is set for a process class, or for a function that returns
+        no single plain value.
     """
+    if not isinstance(t.cast(object, helper), bool):
+        msg = f'`helper` must be a boolean, not {helper!r}.'
+        raise GraphValidationError(msg)
 
     def decorate(target: Callable[..., t.Any] | type[CalcJob] | type[WorkChain]) -> t.Any:
         """Validate the importable task reference and construct its process wrapper."""
         if not inspect.isclass(target):
             _function_identifier(target)
-        return _build_task(target, inputs=inputs, outputs=outputs, errors=errors)
+        elif helper:
+            msg = (
+                f'`helper=True` applies to task functions; `{target.__name__}` is a process class, '
+                'which always runs as a process; drop `helper=True`.'
+            )
+            raise GraphTypeCheckError(msg)
+        return _build_task(target, inputs=inputs, outputs=outputs, errors=errors, helper=helper)
 
     if function is not None:
         return decorate(function)
@@ -627,7 +649,7 @@ def graph(function: Callable[P, R]) -> GraphHandle[P, R]: ...
 
 @t.overload
 def graph(function: None = None) -> Callable[[Callable[P, R]], GraphHandle[P, R]]: ...
-def graph(function: Callable[..., t.Any] | None = None) -> t.Any:
+def graph(function: Callable[..., t.Any] | None = None, *, helper: bool = False) -> t.Any:
     """Save a graph's source without executing its body.
 
     The body is never executed: its source is captured at decoration time and lowered to a declaration by
@@ -650,6 +672,12 @@ def graph(function: Callable[..., t.Any] | None = None) -> t.Any:
     :param function: The function to decorate.
     :return: A handle that can build, run, or submit the graph.
     """
+    if helper:
+        msg: str = (
+            'graphs always run as processes; use `@task(helper=True)` on a task function '
+            'for a plain helper computation, or drop `helper=True` from `@graph`.'
+        )
+        raise GraphTypeCheckError(msg)
 
     def decorate(target: Callable[..., t.Any]) -> GraphHandle[t.Any, t.Any]:
         """Wrap the graph function without executing its body."""
@@ -1603,7 +1631,9 @@ def _bind_callable(state: _LoweringState, expression: ast.expr) -> _CallTarget:
             handle.function, identifier=handle.identifier, stack=state.stack, lowered_graphs=state.lowered_graphs
         )
         return _CallTarget(name=name, callee=callee)
-    if isinstance(handle, (FunctionTaskHandle, CalcJobTaskHandle, WorkChainTaskHandle)):
+    if isinstance(handle, FunctionTaskHandle):
+        return _CallTarget(name=name, callee=handle._task_spec, helper=handle.helper)
+    if isinstance(handle, (CalcJobTaskHandle, WorkChainTaskHandle)):
         return _CallTarget(name=name, callee=handle._task_spec)
     if handle is None and label in vars(builtins):
         msg = (
@@ -1757,6 +1787,42 @@ def _wired_type(argument: _CallInput) -> type | None:
     return mapped[0] if len(mapped) == 1 else None
 
 
+def _unconvertible_node_types(value_type: ValueType, *, top: bool = True) -> tuple[type[Data], ...]:
+    """Return the node types of a value that stay nodes after `from_aiida_type` converts its top-level node."""
+    if isinstance(value_type, NamespaceType):
+        found = [kind for _, field in value_type.fields for kind in _unconvertible_node_types(field, top=False)]
+    else:
+        found = [
+            kind
+            for kind in value_type.types or ()
+            if issubclass(kind, Data) and not (top and issubclass(kind, tuple(_NATIVE_TYPES)))
+        ]
+        if value_type.element is not None:
+            found.extend(_unconvertible_node_types(value_type.element, top=False))
+    return tuple(dict.fromkeys(found))
+
+
+def _check_helper_generic_inputs(spec: TaskIR, arguments: Mapping[str, _CallInput]) -> None:
+    """Reject a node bound to a generic helper parameter when the node has no plain Python value.
+
+    A helper call converts every node bound to a `TypeVar` parameter to its plain Python value, so the
+    `TypeVar` resolves to a plain type and the helper result stays a plain value.
+    """
+    for names in spec.typevar_inputs.values():
+        for name in names:
+            argument = arguments.get(name)
+            if not isinstance(argument, _Reference):
+                continue
+            if stored := _unconvertible_node_types(argument.value_type):
+                kinds = ', '.join(f'`{kind.__name__}`' for kind in stored)
+                msg = (
+                    f'helper `{spec.identifier}` takes {kinds} for the generic parameter `{name}`, but a generic '
+                    f'helper parameter receives a plain Python value and {kinds} has no plain counterpart; '
+                    f'annotate `{name}` with {kinds}, or drop `helper=True` to run `{spec.identifier}` as a task.'
+                )
+                raise GraphTypeCheckError(msg)
+
+
 def _solved_spec(spec: TaskIR, arguments: Mapping[str, _CallInput]) -> TaskIR:
     """Solve a generic result from the types of the supplied arguments."""
     output_var = spec.typevar_output
@@ -1822,6 +1888,14 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
             + f'task {name!r} is missing required inputs: {missing}; pass them as call arguments'
         )
         _reject(state, node=source, reason=msg)
+    if caller.helper:
+        assert isinstance(target, TaskIR)
+        _check_helper_generic_inputs(target, values)
+        helper = HelperCall(id=step_id, name=label, inputs=given, spec=_solved_spec(target, values))
+        state.steps.append(helper)
+        result_type = helper.output_type.select('result')
+        assert isinstance(result_type, LeafType)
+        return _Reference(step_id, port='result', contract=result_type)
     if isinstance(target, TaskIR):
         call = TaskCall(
             id=step_id,

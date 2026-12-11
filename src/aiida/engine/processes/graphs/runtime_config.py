@@ -19,6 +19,7 @@ from aiida.engine.processes.graphs.ir import (
     BranchControl,
     GraphCall,
     GraphIR,
+    HelperCall,
     LoopControl,
     TaskCall,
 )
@@ -44,10 +45,10 @@ def copy_config(value: t.Any) -> t.Any:
 
 def _runtime_placements(
     graph: GraphIR, prefix: tuple[str, ...] = ()
-) -> Iterator[tuple[tuple[str, ...], TaskCall, GraphIR]]:
-    """Visit static process addresses, independently of control-flow execution."""
+) -> Iterator[tuple[tuple[str, ...], TaskCall | HelperCall, GraphIR]]:
+    """Visit static task and helper addresses, independently of control-flow execution."""
     for step in graph.steps:
-        if isinstance(step, TaskCall):
+        if isinstance(step, (TaskCall, HelperCall)):
             yield (*prefix, step.name), step, graph
         elif isinstance(step, GraphCall):
             yield from _runtime_placements(step.body, (*prefix, step.name))
@@ -56,6 +57,18 @@ def _runtime_placements(
             yield from _runtime_placements(step.otherwise, prefix)
         elif isinstance(step, LoopControl):
             yield from _runtime_placements(step.body, prefix)
+
+
+def _split_call_sites(graph: GraphIR) -> tuple[list[tuple[tuple[str, ...], TaskCall, GraphIR]], set[tuple[str, ...]]]:
+    """Return the task call sites of a graph with their owning graphs, and the addresses of its helpers."""
+    placements: list[tuple[tuple[str, ...], TaskCall, GraphIR]] = []
+    helpers: set[tuple[str, ...]] = set()
+    for address, step, owner in _runtime_placements(graph):
+        if isinstance(step, HelperCall):
+            helpers.add(address)
+        else:
+            placements.append((address, step, owner))
+    return placements, helpers
 
 
 def _literal_paths(ports: PortNamespace, values: Mapping[str, t.Any], prefix: str = '') -> Iterator[str]:
@@ -123,7 +136,7 @@ def bind_runtime_config(graph: GraphIR, provided: object) -> dict[str, t.Any]:
         msg = '`runtime_config` must be a mapping keyed by placement path.'
         raise GraphValidationError(msg)
     result = copy_config(provided)
-    placements = list(_runtime_placements(graph))
+    placements, helpers = _split_call_sites(graph)
     addresses = {address for address, _, _ in placements}
 
     def check_addresses(values: Mapping[str, t.Any], prefix: tuple[str, ...] = ()) -> None:
@@ -132,12 +145,19 @@ def bind_runtime_config(graph: GraphIR, provided: object) -> dict[str, t.Any]:
                 _fail('.'.join(prefix), repr(name), 'placement names must be strings.')
             address = (*prefix, name)
             label = '.'.join(address)
+            if address in helpers:
+                _fail(
+                    label,
+                    '',
+                    'a helper call site runs without a process, so it takes no inputs or metadata at launch; '
+                    'remove it from `runtime_config`.',
+                )
             if not isinstance(value, Mapping):
                 _fail(label, '', 'expected a mapping.')
             if address in addresses:
                 if any(other[: len(address)] == address and len(other) > len(address) for other in addresses):
                     _fail(label, '', 'ambiguous process and nested graph placement.')
-            elif any(other[: len(address)] == address for other in addresses):
+            elif any(other[: len(address)] == address for other in addresses | helpers):
                 check_addresses(value, address)
             else:
                 _fail(label, '', 'unknown placement path.')

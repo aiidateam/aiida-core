@@ -7,6 +7,10 @@
 `aiida.orm.DataList` and `aiida.orm.DataDict` store data nodes in ordered sequences and string-keyed mappings, respectively, and can be used as process inputs and outputs.
 See [Data containers](https://aiida-core.readthedocs.io/en/stable/topics/data_containers.html) for details.
 
+### Helper tasks in graphs
+
+Mark a task function with `@task(helper=True)` for a small computation that a graph body cannot express. The graph calls a helper as a plain Python function within its own step, also inside `dataflow()`, without a process, a node, a call link, or a checkpoint. A helper returns one plain Python value without `Data` types. A helper parameter annotated with a `TypeVar` receives the plain value of a `Bool`, `Int`, `Float`, `Str`, `List`, or `Dict` node, and a graph that binds another node type to it fails to build. A task that receives a helper result records an input node without a creator, and the graph cannot return it directly. A graph that resumes from a checkpoint taken before a helper ran calls the helper again, so helpers must be pure and deterministic. `runtime_config` rejects helper call sites, and only task functions can be helpers.
+
 ### Breaking changes
 
 #### Branch call links name the selected arm

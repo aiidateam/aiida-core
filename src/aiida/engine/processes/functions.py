@@ -544,16 +544,21 @@ class FunctionProcessBase(Process):
         return ExitCode()
 
     def _function_arguments(self) -> tuple[list[t.Any], dict[str, t.Any]]:
-        """Return the arguments of the wrapped function, rebuilt from the inputs of the process.
+        """Return the arguments of the wrapped function, rebuilt from the inputs of the process."""
+        return self._arguments_from(self.inputs or {})
+
+    @classmethod
+    def _arguments_from(cls, process_inputs: Mapping[str, t.Any]) -> tuple[list[t.Any], dict[str, t.Any]]:
+        """Return the arguments of the wrapped function, rebuilt from the given process inputs.
 
         They were passed as they are written in the call, so all positional parameters are popped from the inputs
         and added to the positional arguments, and what is left over is passed by keyword.
         """
         args: list[t.Any] = []
         kwargs: dict[str, t.Any] = {}
-        inputs = dict(self.inputs or {})
+        inputs = dict(process_inputs)
 
-        for name, parameter in inspect.signature(self._func).parameters.items():
+        for name, parameter in inspect.signature(cls._func).parameters.items():
             if parameter.kind in [parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD]:
                 args.append(inputs.pop(name))
             elif parameter.kind is parameter.VAR_POSITIONAL:
@@ -562,7 +567,7 @@ class FunctionProcessBase(Process):
 
         # Any inputs that correspond to metadata ports were not part of the original function signature but were added
         # by the process function decorator, so these have to be removed.
-        for key in [key for key, port in self.spec().inputs.items() if port.is_metadata]:
+        for key in [key for key, port in cls.spec().inputs.items() if port.is_metadata]:
             inputs.pop(key, None)
 
         # The remaining inputs have to be keyword arguments.

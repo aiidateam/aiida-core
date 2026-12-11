@@ -167,3 +167,38 @@ def parallel_tasks(value: int) -> int:
         first = add(x=value, y=1)
         second = add(x=value, y=2)
     return add(x=first, y=second)
+
+
+@graph
+def block_in_arm(value: int, flag: bool) -> int:
+    if flag:
+        with dataflow():
+            first = add(x=value, y=1)
+            second = add(x=value, y=2)
+        result = add(x=first, y=second)
+    else:
+        result = add(x=value, y=3)
+    return result
+
+
+@graph
+def arm_in_block(value: int, flag: bool) -> int:
+    with dataflow():
+        if flag:
+            first = add(x=value, y=1)
+            result = add(x=first, y=1)
+        else:
+            result = add(x=value, y=2)
+        other = add(x=value, y=3)
+    return add(x=result, y=other)
+
+
+@graph
+def nested_block_in_arm(value: int, flag: bool) -> int:
+    with dataflow():
+        if flag:
+            with dataflow():
+                value = add(x=value, y=1)
+        else:
+            value = add(x=value, y=2)
+    return value

@@ -13,6 +13,8 @@ from functools import partial
 
 from aiida.engine import Forward
 from aiida.engine.processes.graphs.lowering import graph
+from aiida.orm import Data
+from aiida.orm.nodes.data.int import Int
 from tests.engine.processes.graphs.programs import tasks
 from tests.engine.processes.graphs.programs.port_models import AddBundle, ConfigBundle, PartialBundle
 from tests.engine.processes.graphs.programs.tasks import (
@@ -305,6 +307,19 @@ def nested_multiply_add(x: int, y: int, z: int) -> int:
     """Nest the multiply-add graph once."""
     intermediate = multiply_add(x=x, y=y, z=z)
     return add(x=intermediate, y=1)
+
+
+@graph
+def narrow_passthrough(value: Data) -> Int:
+    """Pass a broad input straight to a narrow output."""
+    return value
+
+
+@graph
+def nested_narrow_passthrough(text: Data, x: int) -> int:
+    """Consume the nested frame but return an independent valid value."""
+    _narrowed = narrow_passthrough(value=text)
+    return add(x=x, y=1)
 
 
 @graph

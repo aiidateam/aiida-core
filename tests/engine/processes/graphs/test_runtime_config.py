@@ -17,9 +17,10 @@ from aiida.common.exceptions import GraphValidationError
 from aiida.common.links import CALL_LINK_TYPES
 from aiida.engine import GraphHandle, run_get_node
 from aiida.engine.persistence import AiidaCheckpointPersister
-from aiida.engine.processes.graphs.ir import TaskIR
+from aiida.engine.processes.graphs.ir import GraphIR, TaskIR
 from aiida.engine.processes.graphs.process import GraphProcess
-from tests.engine.processes.graphs.programs import runtime
+from aiida.engine.processes.graphs.runtime_config import bind_runtime_config
+from tests.engine.processes.graphs.programs import loops, runtime
 
 
 def test_inference(aiida_profile):
@@ -58,6 +59,20 @@ def test_required_config_preflight(aiida_profile, workflow, given, path):
 def test_invalid_config(config, match, aiida_profile):
     with pytest.raises(GraphValidationError, match=match):
         run_get_node(runtime.configured, x=1, runtime_config=config)
+
+
+@pytest.mark.parametrize(
+    ('declaration', 'step_names'),
+    [
+        pytest.param(loops.countdown_call, ('loop_2_initial__is_positive', 'loop_2'), id='implicit'),
+        pytest.param(loops.countdown_call_with_alias, ('start_check', 'loop_2'), id='explicit'),
+    ],
+)
+def test_initial_loop_predicate_config_address(aiida_profile, declaration, step_names):
+    """The stored template and runtime config agree on the predicate's call-site name."""
+    restored = GraphIR.from_dict(declaration.build().to_dict())
+    assert restored.step_names == step_names
+    assert bind_runtime_config(restored, {step_names[0]: {}}) == {step_names[0]: {}}
 
 
 def test_wiring_conflict(aiida_profile, aiida_code_installed):

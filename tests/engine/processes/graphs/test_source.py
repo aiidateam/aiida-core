@@ -100,7 +100,11 @@ def test_region_unknown_name_points_at_use() -> None:
 
 def test_reserved_branch_name_builds() -> None:
     """A task named like generated step names does not collide with branch controls."""
-    assert 'branch_2_2' in branches.reserved_branch_name.build().step_names
+    assert branches.reserved_branch_name.build().step_names == ('branch_2', 'branch_1')
+
+
+def test_branch_numbers_ignore_prior_task_steps() -> None:
+    assert branches.sequential_branches.build().step_names == ('add', 'branch_1', 'branch_2')
 
 
 def _prepared(spec: GraphIR, given: dict[str, t.Any]) -> dict[str, t.Any]:

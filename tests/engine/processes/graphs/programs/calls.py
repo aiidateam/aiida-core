@@ -530,3 +530,10 @@ AddInputs = t.Annotated[t.Any, Forward(add)]
 def forwarded_alias(bundle: AddInputs) -> int:
     """Mirror a task's inputs through a module-level alias."""
     return add(**bundle)
+
+
+@graph
+def nested_then_independent(x: int, y: int) -> int:
+    """Expose an independent successor for explicit ordering tests."""
+    _ = chain(x=x, y=y)
+    return add(x=x, y=1)

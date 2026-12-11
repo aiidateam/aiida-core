@@ -10,10 +10,11 @@
 
 import typing as t
 
-from aiida.engine import Forward, WorkChain, calcfunction, task
+from aiida.engine import Forward, WorkChain, calcfunction, dataflow, task
 from aiida.engine.processes.exit_code import ExitCode, ExitCodeEnum
 from aiida.engine.processes.graphs.lowering import graph
 from aiida.orm import Bool, Dict, Float, Int
+from tests.engine.processes.graphs.programs import tasks
 from tests.engine.processes.graphs.programs.tasks import combine_model, decrement, is_positive
 
 
@@ -109,6 +110,15 @@ def add_single(x: Int, y: Int) -> int:
     """Add two numbers through a single `WorkChain` call."""
     total = add_chain(x=x, y=y)
     return total.result
+
+
+@graph
+def add_independent(x: Int, y: Int) -> int:
+    """Add two numbers through two independent `WorkChain` calls in a dataflow block."""
+    with dataflow():
+        first = add_chain(x=x, y=y)
+        second = add_chain(x=y, y=x)
+    return tasks.add(x=first.result, y=second.result)
 
 
 @graph
@@ -287,3 +297,12 @@ def read_absent_static(fail: bool) -> str:
     """Read a static success arm unconditionally; absence arrives as `None`."""
     ran = flaky_static_chain.bind(catch=True)(fail=fail)
     return ensure_result(value=ran.value, error=ran.error)
+
+
+@graph
+def independent_workchain_and_function_chain(value: int) -> int:
+    with dataflow():
+        _pending = add_chain(x=value, y=value)
+        first = decrement(value=value)
+        result = decrement(value=first)
+    return result

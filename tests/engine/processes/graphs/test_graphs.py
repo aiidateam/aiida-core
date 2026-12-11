@@ -1999,3 +1999,55 @@ def test_in_process_tasks_do_not_write_checkpoints(runner, monkeypatch: pytest.M
         assert all(checkpointed is process for checkpointed in saved)
     finally:
         process.close()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_dataflow_function_tasks_submit_with_pending_child(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Function tasks inside a dataflow block submit alongside an independent child."""
+    from aiida.engine.processes.states import Wait
+
+    process = GraphProcess(inputs=workchains.independent_workchain_and_function_chain.get_launch_inputs(value=7))
+    pending = workchains.AddWorkChain(inputs={'x': Int(7), 'y': Int(7)}, runner=process.runner)
+    monkeypatch.setattr(process, 'submit', lambda *_args, **_kwargs: pending.node)
+    try:
+        assert isinstance(process._do_step(), Wait)
+        run = process._run_state
+        assert {run.graph.step(step_id).name for [(step_id, _)] in run.pending} == {'add_chain', 'decrement'}
+        assert {run.graph.step(step_id).name for [(step_id, _)] in run.dispatched} == {'add_chain', 'decrement'}
+    finally:
+        pending.close()
+        process.close()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_nested_graph_wait_preserves_order_and_checkpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pending GraphCall blocks an order-only successor and survives checkpoint restoration."""
+    from aiida.engine.processes.graphs.ir import OrderDependency
+    from aiida.engine.processes.persistence import CheckpointPayload
+    from aiida.engine.processes.states import Wait
+
+    graph = call_programs.nested_then_independent.build()
+    child, successor = graph.steps
+    assert OrderDependency(source=child.id, target=successor.id) in graph.dependencies
+    process = GraphProcess(inputs=GraphProcess._launch_inputs(graph, {'x': 2, 'y': 3}))
+    pending = GraphProcess(inputs=call_programs.chain.get_launch_inputs(x=2, y=3), runner=process.runner)
+    monkeypatch.setattr(process, 'submit', lambda *_args, **_kwargs: pending.node)
+    watched = []
+    monkeypatch.setattr(process.runner, 'call_on_process_finish', lambda pk, _callback: watched.append(pk))
+    try:
+        assert isinstance(process._do_step(), Wait)
+        assert process._run_state.done == {}
+        assert process._run_state.pending == {((child.id, 0),): pending.node.pk}
+        bundle = CheckpointPayload.from_object(process)
+        expected = process._run_state.to_dict()
+        process.close()
+        restored = bundle.decode()
+        try:
+            assert restored._run_state.to_dict() == expected
+            assert watched == [pending.node.pk]
+            assert restored._run_state.step().starts == []
+        finally:
+            restored.close()
+    finally:
+        pending.close()
+        process.close()

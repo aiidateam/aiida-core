@@ -27,7 +27,8 @@ Function-backed graph tasks execute synchronously on their owning `GraphProcess`
 #### Branch arms and loop iterations run in the graph that contains them
 
 A selected branch arm and each loop iteration run as steps of the containing `GraphProcess` and no longer launch a separate `GraphProcess` with its own `GraphNode`.
-Their call sites follow the usual rules: function tasks run in-process, while `CalcJob` and `WorkChain` tasks and nested graphs are submitted.
+Their call sites follow the usual rules: function tasks run in-process (submitted inside `dataflow()`), while `CalcJob` and `WorkChain` tasks and nested graphs are submitted.
+A branch or loop inside a `dataflow()` block belongs to the block at any nesting depth: its function tasks are submitted, and its steps wait only for their value dependencies. The body of a called graph declares its own `dataflow()` blocks. Lowering rejects a `dataflow()` block opened inside another block of the same graph body.
 The containing graph calls the body tasks directly, under call-link labels that prefix the task name with the body address, e.g. `loop_2_iteration_1__add` or `loop_2_iteration_1__branch_1__if__add`.
 The graph checkpoint keeps the progress of running bodies and only the carried state and iteration count of finished loops; its layout changes while the version stays `0.1`.
 

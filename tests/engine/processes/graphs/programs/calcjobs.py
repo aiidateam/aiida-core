@@ -9,6 +9,7 @@
 """`CalcJob` tasks shared by the graph behavior suites."""
 
 from aiida.calculations.arithmetic.add import ArithmeticAddCalculation
+from aiida.engine import dataflow
 from aiida.engine.processes.graphs.lowering import graph, task
 from aiida.orm import Code
 from tests.engine.processes.graphs.programs.calls import chain
@@ -29,6 +30,16 @@ def add_single(x: int, y: int, code: Code) -> int | float:
 def add_named(x: int, y: int, code: Code) -> int | float:
     """Use the explicit call-site name for scheduler options."""
     total = add_calc.bind(alias='sum_values')(x=x, y=y, code=code)
+    return total.sum
+
+
+@graph
+def add_independent(x: int, y: int, code: Code) -> int | float:
+    """Add two numbers through two independent `CalcJob` calls in a dataflow block, then add their sums."""
+    with dataflow():
+        first = add_calc(x=x, y=y, code=code)
+        second = add_calc(x=y, y=x, code=code)
+    total = add_calc(x=first.sum, y=second.sum, code=code)
     return total.sum
 
 

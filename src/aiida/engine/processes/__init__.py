@@ -66,6 +66,7 @@ __all__ = (
     'assign_',
     'calcfunction',
     'construct_awaitable',
+    'dataflow',
     'graph',
     'if_',
     'process_handler',

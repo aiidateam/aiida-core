@@ -247,7 +247,7 @@ def test_global_max_iterations_handler_restart_report(generate_work_chain, gener
     result = process.inspect_process()
 
     assert result == engine.BaseRestartWorkChain.exit_codes.ERROR_MAXIMUM_ITERATIONS_EXCEEDED
-    logs = [entry.message for entry in process.node.base.logs.all()]
+    logs = [entry.message for entry in orm.Log.collection.get_logs_for(process.node)]
     assert any(
         'The handler requested a restart, but `max_iterations` (0) has been reached so no further runs will be launched.'
         in msg

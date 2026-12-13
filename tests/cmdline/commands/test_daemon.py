@@ -354,3 +354,15 @@ def test_daemon_status_package_state_warning(run_cli_command):
     result = run_cli_command(cmd_daemon.status)
     assert 'different package versions' in result.output
     assert 'Added packages: aiida-plugin (1.2.3)' in result.output
+
+
+@patch.object(
+    DaemonClient,
+    'get_worker_info',
+    lambda self: {'info': {12345: {'mem': 1.0, 'cpu': 0.5, 'create_time': 0.0}}},
+)
+@patch('aiida.cmdline.utils.common.format_local_time', format_local_time)
+def test_daemon_status_worker_slots(run_cli_command):
+    """Test ``verdi daemon status`` reports available daemon worker slots usage."""
+    result = run_cli_command(cmd_daemon.status)
+    assert 'Using 0% of the available daemon worker slots.' in result.output

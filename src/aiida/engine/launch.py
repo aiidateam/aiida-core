@@ -16,6 +16,7 @@ import typing as t
 from aiida.common import InvalidOperation
 from aiida.common.lang import type_check
 from aiida.common.log import AIIDA_LOGGER
+from aiida.engine._process_creation import check_process_creation
 from aiida.engine.processes.builder import ProcessBuilder
 from aiida.engine.processes.functions import FunctionProcess
 from aiida.engine.processes.process import Process
@@ -104,6 +105,7 @@ def submit(
     """
     from aiida.common.docs import URL_NO_BROKER
 
+    check_process_creation()
     inputs = prepare_inputs(inputs, **kwargs)
 
     # Submitting from within another process requires ``self.submit``, unless the current process is a legacy

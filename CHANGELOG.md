@@ -7,6 +7,10 @@
 `aiida.orm.DataList` and `aiida.orm.DataDict` store data nodes in ordered sequences and string-keyed mappings, respectively, and can be used as process inputs and outputs.
 See [Data containers](https://aiida-core.readthedocs.io/en/stable/topics/data_containers.html) for details.
 
+### Several statements per branch arm in graphs
+
+A branch arm in a `@graph` body holds any sequence of assignments, branches, and loops. A name assigned in every arm, or bound before the `if`, is available after the branch; its type joins the types the arms assign. Other names stay inside their arm, and building the graph fails, naming the arm that leaves it unassigned, if code after the branch reads one. `elif` chains follow the same rule across all their arms.
+
 ### Breaking changes
 
 #### Function-backed tasks have a dedicated node type

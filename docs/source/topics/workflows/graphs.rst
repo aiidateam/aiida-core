@@ -1061,3 +1061,53 @@ Blocking helpers remain unsafe for responsiveness. A concurrent runner heartbeat
 probe measured about 0.2 seconds without a heartbeat while a block called
 ``time.sleep(0.2)``. No blocking-code isolation was added, and successful worker
 execution does not imply daemon safety for arbitrary ordinary Python helpers.
+
+The paused-recipient failure also reproduces without the Python-block compiler:
+submit the existing ``tests.utils.processes.WaitProcess`` to an isolated ZeroMQ
+daemon, wait for ``WAITING``, pause it, restart workers with
+``daemon_client.restart_daemon(wait=True)``, then request
+``controller.get_status(node.pk)``. The request reports
+``Recipient not found: <pk>``. The diagnostic used the normal daemon fixtures,
+revived/killed only its own test process, and let the fixture stop its daemon.
+This is baseline lifecycle behavior, not evidence that a new block was replayed
+or that checkpoint data was corrupt. The correctness impact is liveness: the
+paused process remains stuck until explicitly reconstructed. No broker lifecycle
+code was changed by this experiment.
+
+Provenance-independent persistence: design gate
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The requested target remains durable worker/checkpoint reconstruction **without
+scientific provenance**. It is not implemented by this series. In this base:
+
+* Both top-level and runner submission reject ``store_provenance=False``.
+* ``Process._create_and_setup_db_record`` disables persistence in that mode.
+* Process restoration binds ``CALC_ID`` through ``orm.load_node``.
+* ``AiidaCheckpointPersister`` locates checkpoint bytes through a stored process
+  node's UUID and checkpoint reference; checkpoint deletion uses that node too.
+* Graph scheduling stores child process PKs, and graph output ports expose stored
+  data nodes. A native final result is not a workflow ``RETURN`` of fresh data.
+
+Read-only inspection of the local ``feature/graphs/checkpoint-decoupling``
+(``a0494fc70``) and ``feature/graphs/checkpoint-only-ports`` (``c276e4cff``) work
+found reusable checkpoint-boundary and checkpoint-only value transport work,
+but neither provides provenance-free process identity: both still disable
+persistence without stored provenance. No changes were made to those branches.
+
+Before another implementation gate, assess alternatives for durable execution
+identity and discovery independently of scientific nodes, including reuse of
+the existing checkpoint file store. Specify publication/lookup, parent/child
+continuation references, restoration/import requirements, termination/kill/error
+cleanup, orphan retention, and archive/profile-backup behavior. This assessment
+must decide whether an existing storage abstraction suffices; a new schema or
+backend is **not** presumed necessary. Fresh recorded graph-output creation
+semantics remain a separate policy decision with Gio. No flags were silently
+changed and no workflow creation links were introduced.
+
+The smallest separate verification gate is one scalar graph plus one child,
+launched with recording disabled: save/exit, reconstruct in a fresh interpreter,
+and complete on a worker with the same durable execution identities and native
+result, no scientific process/data/link records, no repeated saved helper effect,
+and deterministic checkpoint cleanup on completion and kill. That design needs
+approval before implementation. It must not be represented by deleting the
+submission guard alone.

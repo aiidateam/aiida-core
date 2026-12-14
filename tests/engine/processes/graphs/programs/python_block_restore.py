@@ -24,9 +24,12 @@ import sys
 from pathlib import Path
 
 from aiida import load_profile
+from aiida.common.lang import override
 from aiida.common.links import LinkType
+from aiida.engine import Process
 from aiida.engine.persistence import AiidaCheckpointPersister
 from aiida.engine.processes.graphs.process import GraphProcess
+from aiida.engine.processes.persistence import CheckpointPayload
 from aiida.manage import get_manager
 from aiida.orm import GraphNode, TaskNode, load_node
 from tests.engine.processes.graphs.programs.python_blocks import durable_parent
@@ -45,43 +48,42 @@ def _tasks(children):
 
 
 def _save(folder: Path, position: str) -> None:
-    persister = AiidaCheckpointPersister()
     runner = get_manager().get_runner()
     effects_path = folder / 'effects.txt'
-    process = runner.instantiate_process(durable_parent, value=1, path=str(effects_path))
-    save_checkpoint = persister.save_checkpoint
+    root_process = runner.instantiate_process(durable_parent, value=1, path=str(effects_path))
 
-    def save(current, *args, **kwargs):
-        payload = save_checkpoint(current, *args, **kwargs)
-        if not isinstance(current, GraphProcess):
+    class CheckpointObserver(AiidaCheckpointPersister):
+        @override
+        def save_checkpoint(self, process: Process, tag: str | None = None) -> CheckpointPayload:
+            payload = super().save_checkpoint(process, tag)
+            if not isinstance(process, GraphProcess):
+                return payload
+            effects = effects_path.read_text().splitlines() if effects_path.exists() else []
+            child = process.node.pk != root_process.node.pk
+            state = process._run_state.to_dict()
+            reached = {
+                'block': child and len(state['passed']) == 1 and not state['done'],
+                'task': child and bool(state['done']),
+                'child': not child and effects == ['child-start', 'child-end'],
+                'iteration': not child and effects == ['child-start', 'child-end', 'iteration-end'],
+            }[position]
+            if reached:
+                children = _children(root_process.node)
+                manifest = {
+                    'root': root_process.pid,
+                    'children': [entry.pk for entry in children],
+                    'tasks': _tasks(children),
+                    'effects': effects,
+                    'position': position,
+                }
+                (folder / 'manifest.json').write_text(json.dumps(manifest))
+                print(f'SAVED {manifest}', flush=True)
+                os._exit(0)
             return payload
-        effects = effects_path.read_text().splitlines() if effects_path.exists() else []
-        child = current.node.pk != process.node.pk
-        state = current._run_state.to_dict()
-        reached = {
-            'block': child and len(state['passed']) == 1 and not state['done'],
-            'task': child and bool(state['done']),
-            'child': not child and effects == ['child-start', 'child-end'],
-            'iteration': not child and effects == ['child-start', 'child-end', 'iteration-end'],
-        }[position]
-        if reached:
-            children = _children(process.node)
-            manifest = {
-                'root': process.pid,
-                'children': [entry.pk for entry in children],
-                'tasks': _tasks(children),
-                'effects': effects,
-                'position': position,
-            }
-            (folder / 'manifest.json').write_text(json.dumps(manifest))
-            print(f'SAVED {manifest}', flush=True)
-            os._exit(0)
-        return payload
 
     # Observe the real engine persistence path; dispatch and stepping are unchanged.
-    runner._persister = persister
-    persister.save_checkpoint = save
-    process.execute()
+    runner._persister = CheckpointObserver()
+    root_process.execute()
     raise RuntimeError('requested checkpoint position was not reached')
 
 
@@ -90,10 +92,13 @@ def _restore(folder: Path) -> None:
     runner = get_manager().get_runner()
     manifest = json.loads((folder / 'manifest.json').read_text())
     root = load_node(manifest['root'])
+    assert root.pk is not None
     for pk in [*manifest['children'], manifest['root']]:
         node = load_node(pk)
         if not node.is_terminated:
-            runner.schedule(persister.load_checkpoint(pk).decode())
+            restored = persister.load_checkpoint(pk).decode()
+            assert isinstance(restored, GraphProcess)
+            runner.schedule(restored)
     runner.run_until_complete(runner.get_process_future(root.pk))
     assert root.is_finished_ok
     assert root.outputs.result.value == 7

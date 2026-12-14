@@ -536,7 +536,7 @@ def test_blocking_helper_stalls_runner_heartbeat():
                 await heartbeat_task
 
     try:
-        runner.run_until_complete(probe())
+        runner.run_until_complete(runner.loop.create_task(probe()))
     finally:
         process.close()
         runner.close()

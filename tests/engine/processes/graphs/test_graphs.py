@@ -213,11 +213,10 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
         pytest.param(loops.countdown_call, {'value': 3}, {'result': 0}, id='loop-call'),
         pytest.param(loops.countdown_call, {'value': -2}, {'result': -2}, id='loop-call-zero'),
         pytest.param(loops.namespaced_loop, {'value': 3}, {'result': 0}, id='loop-namespaced'),
+        pytest.param(loops.aliased_countdown, {'value': 3}, {'value': 0, 'previous': 1}, id='loop-aliased'),
+        pytest.param(loops.aliased_countdown, {'value': -2}, {'value': -2, 'previous': -1}, id='loop-aliased-skipped'),
         pytest.param(branches.field_select_arm, {'value': 2, 'flag': True}, {'result': 5}, id='branch-field-true'),
         pytest.param(branches.field_select_arm, {'value': 2, 'flag': False}, {'result': 6}, id='branch-field-false'),
-        pytest.param(
-            branches.chained_field_select_arm, {'value': 2, 'flag': True}, {'result': 5}, id='branch-chained-field'
-        ),
         pytest.param(branches.forward_pair, {'value': 2}, {'result': 11}, id='branch-namespace-forward'),
         pytest.param(
             branches.alias_namespace_single,
@@ -264,7 +263,7 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
             id='loop-namespace-nullable',
         ),
         pytest.param(assignments.tuple_assignment, {'x': 2, 'y': 3}, {'result': 1}, id='tuple-unpacking'),
-        pytest.param(assignments.chained_assignment, {'value': 2}, {'result': 6}, id='chained-assignment'),
+        pytest.param(assignments.aliased_assignment, {'value': 2}, {'result': 6}, id='aliased-assignment'),
         pytest.param(parameters.signed_literals, {}, {'result': -2}, id='signed-literals'),
         pytest.param(parameters.optional_collection, {'values': [1, 2]}, {'result': 3}, id='optional-list'),
         pytest.param(parameters.optional_collection, {'values': None}, {'result': 0}, id='optional-none'),

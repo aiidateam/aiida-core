@@ -139,6 +139,15 @@ class VerdiCommandGroup(click.Group):
 
             parser = self.make_parser(ctx)
             opts, _, _ = parser.parse_args(list(args))
+
+            # Apply `--verbosity` / `-v` even when passed after a subcommand, before loading the profile.
+            verbosity = self._extract_verbosity_from_args(args) or opts.get('verbosity')
+            if verbosity is not None:
+                log_level = verbosity.upper()
+                if log_level in log.LOG_LEVELS:
+                    log.CLI_LOG_LEVEL = log_level
+                    log.configure_logging()
+
             # Use the canonical parameter name of the top-level `verdi --profile` option. The option itself only
             # resolves the requested profile; actual loading is centralized here so eager Click exit paths behave the
             # same as normal command execution.
@@ -152,6 +161,27 @@ class VerdiCommandGroup(click.Group):
                     raise
 
         return super().parse_args(ctx, args)
+
+    @staticmethod
+    def _extract_verbosity_from_args(args: list[str]) -> str | None:
+        """Extract the ``-v``/``--verbosity`` value from raw CLI arguments, if present."""
+        verbosity = None
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg == '--':
+                break
+            if arg in ('-v', '--verbosity'):
+                if i + 1 < len(args):
+                    verbosity = args[i + 1]
+                    i += 2
+                    continue
+            elif arg.startswith('--verbosity='):
+                verbosity = arg.split('=', 1)[1]
+            elif arg.startswith('-v') and len(arg) > 2:
+                verbosity = arg[2:]
+            i += 1
+        return verbosity
 
     @staticmethod
     def add_verbosity_option(cmd: click.Command) -> click.Command:

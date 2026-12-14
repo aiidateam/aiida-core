@@ -6,7 +6,7 @@
 # For further information on the license, see the LICENSE.txt file        #
 # For further information please visit http://www.aiida.net               #
 ###########################################################################
-"""Opt-in, straight-line Python-block experiment; not the default graph compiler."""
+"""Opt-in Python-block experiment; not the default graph compiler."""
 
 from __future__ import annotations
 
@@ -21,22 +21,30 @@ from collections.abc import Callable, Sequence
 from aiida.common.exceptions import GraphLanguageError, GraphTypeCheckError
 from aiida.common.lang import override
 from aiida.engine.processes.graphs.ir import (
+    BranchControl,
     Dependency,
     Endpoint,
     GraphIR,
     GraphStep,
+    LoopControl,
     OrderDependency,
     PythonBlock,
     Source,
     StepId,
     TaskCall,
     TaskIR,
+    output_binding_at,
 )
 from aiida.engine.processes.graphs.lowering import GraphHandle
 from aiida.engine.processes.graphs.port_declarations import (
+    LeafPortDeclaration,
+    LeafType,
+    NamespaceType,
     PortDeclaration,
     PortNamespaceDeclaration,
     declaration_for_annotation,
+    required_declaration,
+    stored_declaration,
 )
 from aiida.engine.processes.graphs.tasks import FunctionTaskHandle
 
@@ -99,6 +107,7 @@ class PythonBlockGraphHandle(GraphHandle[P, R]):
                 '--disallow-untyped-calls',
                 '--disallow-any-expr',
                 '--no-incremental',
+                '--cache-dir=/dev/null',
                 filename,
             ]
         )
@@ -109,7 +118,7 @@ class PythonBlockGraphHandle(GraphHandle[P, R]):
 
 
 def python_block_graph(function: Callable[P, R]) -> PythonBlockGraphHandle[P, R]:
-    """Opt into the provisional straight-line block compiler.
+    """Opt into the provisional block compiler.
 
     :param function: module-level, fully annotated graph declaration.
     :return: a launchable handle; decoration never runs the body.
@@ -128,6 +137,9 @@ class _BlockCompiler:
         self.types: dict[str, type] = {}
         self.steps: list[GraphStep] = []
         self.edges: list[Dependency | OrderDependency] = []
+        self.inputs = PortNamespaceDeclaration()
+        self.locals: set[str] = set()
+        self.condition_index: int = 0
 
     def append(self, step: GraphStep) -> None:
         if self.steps:
@@ -153,6 +165,10 @@ class _BlockCompiler:
         step_id = StepId(len(self.steps))
         source = ast.unparse(ast.Module(body=body, type_ignores=[]))
         symbols = symtable.symtable(source, '<python-block>', 'exec').get_symbols()
+        required = {symbol.get_name() for symbol in symbols if symbol.is_referenced() and not symbol.is_assigned()}
+        missing = (required & self.locals) - self.bindings.keys()
+        if missing:
+            _reject(f'local `{sorted(missing)[0]}` is not bound on every preceding path.')
         reads = _names(body, ast.Load) & self.bindings.keys()
         writes = {symbol.get_name() for symbol in symbols if symbol.is_assigned()} & _names(future, ast.Load)
         self.types.update(_scalar_annotations(body))
@@ -197,9 +213,111 @@ class _BlockCompiler:
         self.bindings[target.id] = Endpoint(step.result_port, step_id)
         self.types[target.id] = result_type
 
+    def declaration(self, name: str) -> PortDeclaration:
+        endpoint = self.bindings[name]
+        if endpoint.step is None:
+            return self.inputs.select(endpoint.port)
+        declaration = output_binding_at(self.steps[endpoint.step], endpoint.port)
+        if isinstance(declaration, (LeafType, NamespaceType)):
+            declaration = required_declaration(declaration)
+        assert isinstance(declaration, (PortNamespaceDeclaration, LeafPortDeclaration))
+        return declaration
+
+    def region(self, body: list[ast.stmt], outputs: set[str]) -> GraphIR:
+        child = _BlockCompiler(self.function)
+        child.types = self.types.copy()
+        child.locals = self.locals.copy()
+        child.inputs = PortNamespaceDeclaration(
+            fields=tuple((name, self.declaration(name)) for name in sorted(self.bindings))
+        )
+        child.bindings = {name: Endpoint(name) for name in self.bindings}
+        future = [ast.Expr(value=ast.Name(id=name, ctx=ast.Load())) for name in sorted(outputs)]
+        _compile_body(child, body, future)
+        missing = outputs - child.bindings.keys()
+        if missing:
+            _reject(f'local `{sorted(missing)[0]}` is not bound on every preceding path.')
+        for name in outputs:
+            self.types[name] = child.types[name]
+        return GraphIR(
+            steps=tuple(child.steps),
+            input_declaration=child.inputs,
+            dependencies=tuple(child.edges),
+            outputs={name: child.bindings[name] for name in sorted(outputs)},
+        )
+
+    def condition(self, test: ast.expr, future: Sequence[ast.stmt]) -> tuple[str, ast.AnnAssign]:
+        name = f'python_block_condition_{self.condition_index}'
+        while name in self.locals:
+            self.condition_index += 1
+            name = f'python_block_condition_{self.condition_index}'
+        self.condition_index += 1
+        self.locals.add(name)
+        assignment = ast.AnnAssign(
+            target=ast.Name(id=name, ctx=ast.Store()),
+            annotation=ast.Name(id='bool', ctx=ast.Load()),
+            value=ast.UnaryOp(op=ast.Not(), operand=ast.UnaryOp(op=ast.Not(), operand=test)),
+            simple=1,
+        )
+        _ = ast.fix_missing_locations(assignment)
+        use = ast.Expr(value=ast.Name(id=name, ctx=ast.Load()))
+        self.block([assignment], [*future, use])
+        return name, assignment
+
+    def control(self, statement: ast.If | ast.While, future: Sequence[ast.stmt]) -> None:
+        _validate_statement(ast.Expr(value=statement.test), None, self.function.__globals__)
+        condition, update = self.condition(statement.test, [statement, *future])
+        assigned = _names([statement], ast.Store)
+        if isinstance(statement, ast.If):
+            outputs = assigned & _names(future, ast.Load)
+            body = self.region(statement.body, outputs)
+            otherwise = self.region(statement.orelse, outputs)
+            step_id = StepId(len(self.steps))
+            step: BranchControl | LoopControl = BranchControl(
+                id=step_id,
+                name=f'branch_{step_id}',
+                body=body,
+                otherwise=otherwise,
+                predicate=self.bindings[condition],
+            )
+        else:
+            if statement.orelse:
+                _reject('boundary-crossing while/else is not supported.')
+            outputs = (self.bindings.keys() & (_names([statement], ast.Load) | _names(future, ast.Load))) | {condition}
+            missing = (assigned & _names(future, ast.Load)) - self.bindings.keys()
+            if missing:
+                _reject(f'loop-carried local `{sorted(missing)[0]}` needs a binding before the loop (zero iterations).')
+            initial = PortNamespaceDeclaration(fields=tuple((name, self.declaration(name)) for name in sorted(outputs)))
+            body = self.region([*statement.body, update], outputs)
+            step_id = StepId(len(self.steps))
+            step = LoopControl(
+                id=step_id,
+                name=f'loop_{step_id}',
+                body=body,
+                initial_state=initial,
+                condition_port=condition,
+            )
+        for name, _ in body.input_declaration.fields:
+            self.wire(name, step_id, name)
+        self.append(step)
+        for name in outputs:
+            self.bindings[name] = Endpoint(name, step_id)
+
+
+def _block_local_jumps(statement: ast.stmt) -> set[ast.Break | ast.Continue]:
+    return {
+        jump
+        for loop in ast.walk(statement)
+        if isinstance(loop, (ast.For, ast.While))
+        for jump in ast.walk(loop)
+        if isinstance(jump, (ast.Break, ast.Continue))
+    }
+
 
 def _validate_statement(statement: ast.stmt, boundary: ast.expr | None, namespace: dict[str, t.Any]) -> None:
+    local_jumps = _block_local_jumps(statement)
     for node in ast.walk(statement):
+        if isinstance(node, (ast.Break, ast.Continue)) and node not in local_jumps:
+            _reject(f'unsupported statement `{type(node).__name__}` across a boundary.')
         if type(node).__name__ == 'TryStar':
             _reject('exception groups and try/finally are not supported in this slice.')
         if isinstance(
@@ -223,9 +341,9 @@ def _validate_statement(statement: ast.stmt, boundary: ast.expr | None, namespac
         ):
             _reject(
                 f'unsupported statement `{type(node).__name__}`; '
-                'only atomic plain blocks and straight-line tasks are supported.'
+                'abrupt control and exception handling across boundaries are not supported.'
             )
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        if isinstance(node, ast.Call):
             _validate_call(node, boundary, namespace)
 
 
@@ -261,7 +379,8 @@ def _task_result_type(handle: FunctionTaskHandle[..., t.Any]) -> type:
 
 
 def _validate_call(node: ast.Call, boundary: ast.expr | None, namespace: dict[str, t.Any]) -> None:
-    assert isinstance(node.func, ast.Name)
+    if not isinstance(node.func, ast.Name):
+        return
     if node.func.id in ('locals', 'globals', 'eval', 'exec'):
         _reject('dynamic scope inspection/evaluation is not supported inside blocks.')
     callee = namespace.get(node.func.id)
@@ -283,7 +402,8 @@ def _graph_inputs(compiler: _BlockCompiler) -> PortNamespaceDeclaration:
         compiler.types[name] = compiler.hints[name]
     if compiler.hints.get('return') not in _SCALARS:
         _reject('the graph return boundary requires a scalar annotation.')
-    return PortNamespaceDeclaration(fields=tuple(fields))
+    compiler.inputs = PortNamespaceDeclaration(fields=tuple(fields))
+    return compiler.inputs
 
 
 def _task_boundary(
@@ -300,19 +420,34 @@ def _task_boundary(
     return call, handle
 
 
-def _compile_body(compiler: _BlockCompiler, body: list[ast.stmt]) -> None:
+def _contains_tracked(statement: ast.stmt, namespace: dict[str, t.Any]) -> bool:
+    return any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and isinstance(namespace.get(node.func.id), (FunctionTaskHandle, GraphHandle))
+        for node in ast.walk(statement)
+    )
+
+
+def _compile_body(compiler: _BlockCompiler, body: list[ast.stmt], future: Sequence[ast.stmt]) -> None:
     pending: list[ast.stmt] = []
-    for index, statement in enumerate(body[:-1]):
+    for index, statement in enumerate(body):
+        remaining = [*body[index + 1 :], *future]
+        if isinstance(statement, (ast.If, ast.While)) and _contains_tracked(statement, compiler.function.__globals__):
+            compiler.block(pending, [statement, *remaining])
+            pending = []
+            compiler.control(statement, remaining)
+            continue
         boundary = _task_boundary(statement, compiler.function.__globals__)
         _validate_statement(statement, boundary[0] if boundary is not None else None, compiler.function.__globals__)
         if boundary is None:
             pending.append(statement)
             continue
-        compiler.block(pending, body[index:])
+        compiler.block(pending, [statement, *remaining])
         pending = []
         assert isinstance(statement, (ast.Assign, ast.AnnAssign))
         compiler.task(statement, boundary[0], boundary[1])
-    compiler.block(pending, body[-1:])
+    compiler.block(pending, future)
 
 
 def _compile_blocks(function: Callable[..., t.Any]) -> GraphIR:
@@ -329,9 +464,12 @@ def _compile_blocks(function: Callable[..., t.Any]) -> GraphIR:
         _reject('local bindings cannot shadow module-level task or graph handles.')
     if not isinstance(body[-1], ast.Return) or not isinstance(body[-1].value, ast.Name):
         _reject('end with `return name` naming an existing task output.')
-    _compile_body(compiler, body)
+    compiler.locals = set(locals_)
+    # Region captures describe the actual serialized inputs, not their source annotations.
+    compiler.inputs = t.cast(PortNamespaceDeclaration, stored_declaration(inputs))
+    _compile_body(compiler, body[:-1], body[-1:])
     endpoint = compiler.bindings.get(body[-1].value.id)
-    if endpoint is None or endpoint.step is None or not isinstance(compiler.steps[endpoint.step], TaskCall):
+    if endpoint is None or endpoint.step is None or isinstance(compiler.steps[endpoint.step], PythonBlock):
         _reject('return an existing task-created node, not a newly computed plain value.')
     return GraphIR(
         steps=tuple(compiler.steps),

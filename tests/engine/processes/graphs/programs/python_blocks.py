@@ -184,3 +184,43 @@ def mutable_alias(value: int) -> int:
     prepared: int = sum(alias)
     result = increment(value=prepared)
     return result
+
+
+def check(value: int, limit: int) -> bool:
+    EVENTS.append(f'check:{value}:{limit}')
+    return value < limit
+
+
+@python_block_graph
+def mixed(value: int, limit: int) -> int:
+    while check(value, limit):
+        if value % 2:
+            value = increment(value=value)
+        else:
+            inner: int = 0
+            while inner < 2:
+                value = increment(value=value)
+                inner += 1
+        EVENTS.append(f'iteration:{value}')
+    result = increment(value=value)
+    return result
+
+
+@python_block_graph
+def two_arms(value: int) -> int:
+    if value > 0:
+        prepared: int = value * 2
+        result = increment(value=prepared)
+    else:
+        result = increment(value=value)
+    return result
+
+
+@python_block_graph
+def one_arm(value: int) -> int:
+    if value > 0:
+        value = increment(value=value)
+    else:
+        value += 2
+    result = increment(value=value)
+    return result

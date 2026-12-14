@@ -6,12 +6,15 @@
 
 The provisional `aiida.engine.processes.graphs.python_blocks.python_block_graph`
 entry point evaluates a durable-orchestration mechanism, not the complete
-independent opt-in capability model. It compiles straight-line orchestration as atomic ordinary-Python
-blocks between explicit function-task calls. It reuses recorded graph/task
+independent opt-in capability model. It compiles orchestration as atomic ordinary-Python blocks between explicit
+function-task calls, including nested task-containing `if`/`else` and `while`
+regions using the existing control scheduler. It reuses recorded graph/task
 processes and checkpoints live scalar state, not Python frames or code objects.
 `validate()` invokes installed mypy on the source module without executing the
-graph body. Tracked calls inside control flow, nested graphs, and arbitrary
-live-object transport are not supported. The existing `@graph` is unchanged.
+graph body. Tracked calls inside `for`/exception handling, nested graphs, and arbitrary
+live-object transport are not supported. Cross-boundary abrupt exits and
+`while/else` reject at build time; saved nested loop/branch state restores
+without replaying completed blocks and tasks. The existing `@graph` is unchanged.
 See the experimental section of the graph workflow documentation for a
 save/restore example and the exact recovery, execution, and provenance limits.
 

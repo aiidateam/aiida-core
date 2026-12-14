@@ -745,8 +745,8 @@ These follow from how graphs work and are expected to stay:
 
 .. _topics:workflows:graphs:python_blocks:
 
-Experimental Python blocks (straight-line PoC)
-----------------------------------------------
+Experimental Python blocks
+--------------------------
 
 .. warning::
 
@@ -771,7 +771,7 @@ individual operations inside a block. Importing its defining module still runs
 module-level code and decorators; the guarantee is no graph-body execution
 during building or validation, not that no Python code ever executes.
 
-The first slice deliberately supports only:
+The experiment deliberately supports only:
 
 * Importable, module-level synchronous graph functions without closures.
   Source and module references reconstruct blocks; blocks do not serialize raw
@@ -796,8 +796,8 @@ The first slice deliberately supports only:
 * A final ``return name`` referencing an existing task output. A recorded graph
   cannot return a fresh plain value; use a final tracked task to create it.
 
-Tracked calls nested in expressions, ``if``/``while``/``for`` or exception
-handling, subgraph calls, helper tasks, nested definitions, ``with``, suspension,
+Tracked calls nested in expressions, ``for`` or exception handling, subgraph
+calls, helper tasks, nested definitions, ``with``, suspension,
 ``global``/``nonlocal``, deletion, and dynamic scope inspection/evaluation are
 unsupported. Local bindings cannot shadow module-level task/graph handles.
 Plain helpers can have their own internal implementation, but must not hide
@@ -981,24 +981,40 @@ checkpoint has already been committed. A low-level, hand-composed branch IR
 regression checks that propagation and restoration without enabling branch
 source compilation.
 
-The next source-compilation gates are:
+Task-containing ``if``/``else`` and ``while`` statements now lower to the existing
+``BranchControl`` and ``LoopControl`` regions, recursively. Each condition is
+an ordinary Python block: evaluated once on branch entry, and once before the
+first loop iteration and after each completed iteration. Both-arm and one-arm
+task branches, nested branches in loops, loops in branches, and nested loops
+use the same scheduler and checkpoint propagation. Branch outputs must be bound
+on both paths or before entry. Loop-carried outputs need initial bindings for
+the zero-iteration path. Scalar task outputs and native block results can feed
+the next block/task; a final tracked task is required when the selected value
+could be native. Loops retain the scheduler's 1000-iteration limit.
 
-#. Lower an ``if`` containing tasks using the existing ``BranchControl`` where
-   its contracts fit, with a task in each arm or just one arm. Only the chosen
-   arm executes, and its bound result survives checkpoint restoration.
-#. Lower a ``while`` containing a task using ``LoopControl`` with explicit
-   loop-carried bindings and a condition block. Restoring after an iteration
-   must preserve values, not repeat completed tasks/blocks, and evaluate the
-   next condition correctly.
-#. Compile a nested graph as an explicit ``GraphCall`` boundary, preserving
-   child-process identity and restoration of the enclosing continuation.
-#. Continue to reject ``break``/``continue``/early ``return`` and exception
-   handling across boundaries until their continuation/cleanup semantics have
-   an explicit design. Ordinary block-local loop control remains Python.
+For example (with the ``increment`` task above)::
 
-Region compilation must replace the conservative straight-line liveness scan
-with branch joins and loop-carried contracts; scalar-only live transport will
-still exclude mutable aliasing. These gates must not be inferred from the
-straight-line example. Global declaration-time annotation errors for ``@task``
-are also a separate policy change: this slice checks task annotations when a
-new-mode graph builds its boundary and leaves the existing decorator unchanged.
+    @python_block_graph
+    def nested(value: int, limit: int) -> int:
+        while value < limit:
+            if value % 2:
+                value = increment(value=value)
+            else:
+                inner: int = 0
+                while inner < 2:
+                    value = increment(value=value)
+                    inner += 1
+        result = increment(value=value)
+        return result
+
+The regression suite saves/loads through ``AiidaCheckpointPersister`` at every
+one of 13 successive scheduling transitions in a mixed example, including inner
+loop state and completed tasks. Saved helper events are not replayed and saved
+task identities are retained. This is recovery from committed checkpoints,
+not exactly-once effects in crash-before-save windows or daemon restart proof.
+
+Cross-boundary ``break``/``continue``/early ``return``, ``while/else``, and
+exception handling fail at build time. Ordinary block-local loop control remains
+Python. Subgraph source compilation is the next gate. Mutable live state and
+aliasing remain excluded, and declaration-time annotation requirements on the
+existing ``@task`` decorator are unchanged.

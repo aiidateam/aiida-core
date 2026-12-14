@@ -41,7 +41,7 @@ def test_build_without_execution():
     assert 'for index' in first.source
 
 
-@pytest.mark.parametrize('name', ['nested', 'crossing_loop'])
+@pytest.mark.parametrize('name', ['nested'])
 def test_unsupported_tracked_shapes(name):
     with pytest.raises(GraphLanguageError, match='top-level assignments'):
         getattr(programs, name).build()
@@ -222,7 +222,6 @@ def test_plain_control_flow_between_two_tasks():
         ('missing_local_annotation', 'live local `prepared` needs an explicit'),
         ('fresh_return', 'return an existing task-created node'),
         ('expression_argument', 'task arguments must be explicit keyword live names'),
-        ('crossing_if', 'tracked calls must be top-level'),
         ('crossing_for', 'tracked calls must be top-level'),
         ('crossing_try', 'unsupported statement `Try`'),
         ('parallel_block', 'unsupported statement `With`'),
@@ -289,3 +288,100 @@ def test_block_checkpoint_request_propagates_without_collapsing_region(saved_aft
         if restored is not None:
             restored.close()
         process.close()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'name,value,limit,expected,events',
+    [
+        (
+            'mixed',
+            0,
+            5,
+            7,
+            ['check:0:5', 'iteration:2', 'check:2:5', 'iteration:4', 'check:4:5', 'iteration:6', 'check:6:5'],
+        ),
+        ('mixed', 1, 3, 5, ['check:1:3', 'iteration:2', 'check:2:3', 'iteration:4', 'check:4:3']),
+        ('mixed', 5, 5, 6, ['check:5:5']),
+        ('two_arms', 2, None, 5, []),
+        ('two_arms', -2, None, -1, []),
+        ('one_arm', 2, None, 4, []),
+        ('one_arm', -2, None, 1, []),
+    ],
+)
+def test_nested_control_execution(name, value, limit, expected, events):
+    programs.EVENTS.clear()
+    arguments = {'value': value}
+    if limit is not None:
+        arguments['limit'] = limit
+    handle = getattr(programs, name)
+    graph = handle.build()
+    assert GraphIR.from_dict(graph.to_dict()).to_dict() == graph.to_dict()
+    assert programs.EVENTS == []
+    process = t.cast(GraphProcess, GraphProcess(inputs=handle.get_launch_inputs(**arguments)))
+    try:
+        process.execute()
+        assert process.node.is_finished_ok
+        assert process.outputs['result'].value == expected
+        assert programs.EVENTS == events
+    finally:
+        process.close()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize('saved_after', range(1, 14))
+def test_restore_nested_control_at_each_transition(saved_after):
+    programs.EVENTS.clear()
+    process = t.cast(GraphProcess, GraphProcess(inputs=programs.mixed.get_launch_inputs(value=1, limit=3)))
+    restored = None
+    try:
+        for _ in range(saved_after):
+            assert isinstance(process._do_step(), Continue)
+        state = process._run_state.to_dict()
+        calls = process.node.base.links.get_outgoing(link_type=LinkType.CALL).all()
+        saved_tasks = {entry.node.pk for entry in calls}
+        saved_events = programs.EVENTS.copy()
+        persister = AiidaCheckpointPersister()
+        persister.save_checkpoint(process)
+        process.close()
+        restored = t.cast(GraphProcess, persister.load_checkpoint(process.pid).decode())
+        assert restored._run_state.to_dict() == state
+        assert programs.EVENTS == saved_events
+        restored.execute()
+        assert restored.node.is_finished_ok
+        assert restored.outputs['result'].value == 5
+        assert programs.EVENTS == ['check:1:3', 'iteration:2', 'check:2:3', 'iteration:4', 'check:4:3']
+        calls = restored.node.base.links.get_outgoing(link_type=LinkType.CALL).all()
+        assert len(calls) == 4
+        assert saved_tasks <= {entry.node.pk for entry in calls}
+    finally:
+        if restored is not None:
+            restored.close()
+        process.close()
+
+
+@pytest.mark.parametrize(
+    'body,message',
+    [
+        ('if value > 0:\n    result = increment(value=value)\nreturn result', 'not bound on every preceding path'),
+        ('while value > 0:\n    result = increment(value=value)\n    value -= 1\nreturn result', 'zero iterations'),
+        (
+            'while value > 0:\n    value = increment(value=value)\n    break\nreturn value',
+            'unsupported statement `Break`',
+        ),
+        (
+            'while value > 0:\n    value = increment(value=value)\n    continue\nreturn value',
+            'unsupported statement `Continue`',
+        ),
+        (
+            'if value > 0:\n    value = increment(value=value)\n    return value\nreturn value',
+            'unsupported statement `Return`',
+        ),
+        ('while value > 0:\n    value = increment(value=value)\nelse:\n    value += 1\nreturn value', 'while/else'),
+        ('while increment(value=value):\n    value += 1\nreturn value', 'top-level assignments'),
+    ],
+)
+def test_control_scoping_and_abrupt_exit_rejected(tmp_path, monkeypatch, body, message):
+    handle = _validation_graph(tmp_path, monkeypatch, f'unsupported_control_{abs(hash(body))}', body=body)
+    with pytest.raises(GraphLanguageError, match=message):
+        handle.build()

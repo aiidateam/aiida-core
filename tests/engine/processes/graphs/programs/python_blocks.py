@@ -348,3 +348,20 @@ def blocks_event_loop(value: int) -> int:
     prepared: int = blocking_helper(value)
     result = increment(value=prepared)
     return result
+
+
+@task
+def less_than(value: int, limit: int) -> bool:
+    return value < limit
+
+
+@python_block_graph
+def condition_from_task(value: int, limit: int) -> int:
+    condition = less_than(value=value, limit=limit)
+    while condition:
+        value = increment(value=value)
+        if value % 2:
+            value += 1
+        condition = less_than(value=value, limit=limit)
+    result = increment(value=value)
+    return result

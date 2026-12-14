@@ -540,3 +540,56 @@ def test_blocking_helper_stalls_runner_heartbeat():
     finally:
         process.close()
         runner.close()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_block_local_cannot_fall_back_to_shadowed_module_global(tmp_path, monkeypatch):
+    handle = _validation_graph(
+        tmp_path,
+        monkeypatch,
+        'shadowed_global',
+        body='prepared: int = shadowed\nshadowed: int = value\nresult = increment(value=prepared)\nreturn result',
+    )
+    handle.function.__globals__['shadowed'] = 99
+    process = t.cast(GraphProcess, GraphProcess(inputs=handle.get_launch_inputs(value=1)))
+    try:
+        with pytest.raises(UnboundLocalError):
+            process._do_step()
+    finally:
+        process.close()
+
+
+def test_lambda_cannot_read_unbound_local_through_module_global(tmp_path, monkeypatch):
+    handle = _validation_graph(
+        tmp_path,
+        monkeypatch,
+        'lambda_shadowed_global',
+        body='temporary = lambda: shadowed\nprepared: int = temporary()\n'
+        'result = increment(value=prepared)\nshadowed: int = value\nreturn result',
+    )
+    handle.function.__globals__['shadowed'] = 99
+    with pytest.raises(GraphLanguageError, match='local `shadowed` is not bound'):
+        handle.build()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'name,value,limit,expected',
+    [
+        ('crossing_if', 1, None, 2),
+        ('crossing_if', 6, None, 6),
+        ('crossing_loop', 1, None, 5),
+        ('crossing_loop', 6, None, 6),
+        ('condition_from_task', 0, 3, 5),
+        ('condition_from_task', 4, 3, 5),
+    ],
+)
+def test_skipped_controls_and_task_updated_condition(name, value, limit, expected):
+    from aiida.engine.launch import run_get_node
+
+    inputs = {'value': value}
+    if limit is not None:
+        inputs['limit'] = limit
+    outputs, node = run_get_node(getattr(programs, name), **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected

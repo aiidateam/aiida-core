@@ -25,6 +25,9 @@ save/restore examples and the exact recovery, execution, and provenance limits.
 Isolated real ZeroMQ workers now exercise nested recorded graphs and graceful
 paused-state recovery after worker restart with explicit process revival.
 Automatic redelivery and blocking-helper isolation are not established.
+Blocks use ordinary function scope so reads before local assignment cannot
+silently fall back to same-named module globals; unbound cross-block closure
+reads reject at build time.
 
 ### Data containers
 

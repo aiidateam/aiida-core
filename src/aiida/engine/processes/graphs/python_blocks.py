@@ -77,6 +77,24 @@ def _names(nodes: Sequence[ast.stmt], context: type[ast.expr_context]) -> set[st
     return names
 
 
+def _global_reads(table: symtable.SymbolTable) -> set[str]:
+    names = {symbol.get_name() for symbol in table.get_symbols() if symbol.is_global() and symbol.is_referenced()}
+    for child in table.get_children():
+        names.update(_global_reads(child))
+    return names
+
+
+def _function_block_source(body: str, *, name: str, reads: set[str], writes: set[str]) -> str:
+    # A function scope preserves unbound-local errors and block-local closures;
+    # module-level exec would silently read shadowed values from module globals.
+    parameters = ', '.join(sorted(reads))
+    results = ', '.join(sorted(writes))
+    returned = f'({results},)' if writes else '()'
+    invocation = f'{name}({parameters})'
+    assignment = f'{returned} = {invocation}' if writes else invocation
+    return f'def {name}({parameters}):\n{textwrap.indent(body, "    ")}\n    return {returned}\n{assignment}'
+
+
 @t.final
 class PythonBlockGraphHandle(GraphHandle[P, R]):
     """Provisional graph handle compiling ordinary Python between explicit calls.
@@ -178,8 +196,10 @@ class _BlockCompiler:
             return
         step_id = StepId(len(self.steps))
         source = ast.unparse(ast.Module(body=body, type_ignores=[]))
-        symbols = symtable.symtable(source, '<python-block>', 'exec').get_symbols()
-        required = {symbol.get_name() for symbol in symbols if symbol.is_referenced() and not symbol.is_assigned()}
+        table = symtable.symtable(source, '<python-block>', 'exec')
+        symbols = table.get_symbols()
+        assigned = {symbol.get_name() for symbol in symbols if symbol.is_assigned() or symbol.is_imported()}
+        required = _global_reads(table) - assigned
         missing = (required & self.locals) - self.bindings.keys()
         if missing:
             _reject(f'local `{sorted(missing)[0]}` is not bound on every preceding path.')
@@ -195,6 +215,10 @@ class _BlockCompiler:
         outputs = PortNamespaceDeclaration(
             fields=tuple((name, declaration_for_annotation(self.types[name])) for name in sorted(writes))
         )
+        name = f'python_block_impl_{step_id}'
+        while name in self.locals or name in self.function.__globals__:
+            name += '_scope'
+        source = _function_block_source(source, name=name, reads=reads, writes=writes)
         _ = compile(source, '<python-block>', 'exec')
         for name in sorted(reads):
             self.wire(name, step_id, name)

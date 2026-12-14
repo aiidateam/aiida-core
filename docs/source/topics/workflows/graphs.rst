@@ -768,7 +768,9 @@ plain helpers and use normal Python computations, comprehensions, and local
 ``if``/``while``/``for`` control flow. There is no expression DSL or builtin
 signature registry in this mode. The scheduler sees blocks and tasks, not
 individual operations inside a block. Importing its defining module still runs
-module-level code and decorators; the guarantee is no graph-body execution
+module-level code and decorators. Generated block functions preserve local
+scoping and closures without retaining Python frames; a local read before
+assignment cannot fall back to a module global. The guarantee is no graph-body execution
 during building or validation, not that no Python code ever executes.
 
 The experiment deliberately supports only:

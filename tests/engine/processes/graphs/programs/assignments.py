@@ -20,6 +20,15 @@ def tuple_assignment(x: int, y: int) -> int:
 
 
 @graph
+def aliased_assignment(value: int) -> int:
+    """Alias one call result under a second name on its own line."""
+    first = add(x=value, y=1)
+    second = first
+    return add(x=first, y=second)
+
+
+# rejected at lowering: each assignment binds one name.
+@graph
 def chained_assignment(value: int) -> int:
     """Assign two names in one statement to one call result."""
     first = second = add(x=value, y=1)

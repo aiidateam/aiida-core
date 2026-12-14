@@ -60,6 +60,16 @@ def countdown_call(value: int) -> int:
 
 
 @graph
+def aliased_countdown(value: int) -> dict[str, int]:
+    """Alias loop state under a second name on its own line."""
+    previous = add(x=value, y=1)
+    while is_positive(value=value):
+        previous = value
+        value = decrement(value=value)
+    return {'value': value, 'previous': previous}
+
+
+@graph
 def nested_branch_in_loop(value: int) -> int:
     """Branch inside a loop; arms rebind loop state like assignments do."""
     total = add(x=value, y=1)
@@ -116,6 +126,16 @@ def fresh_name_in_loop(value: int) -> int:
         fresh = add(x=total, y=1)
         total = add(x=fresh, y=1)
     return total
+
+
+# rejected at lowering: each assignment binds one name.
+@graph
+def chained_countdown(value: int) -> int:
+    """Bind two names in one loop body assignment."""
+    previous = add(x=value, y=1)
+    while is_positive(value=value):
+        value = previous = decrement(value=value)
+    return add(x=value, y=previous)
 
 
 # rejected at lowering: a branch or loop body only sees names defined around it.

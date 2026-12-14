@@ -55,6 +55,7 @@ You can also call graphs and tasks imported from another module.
 Select a named output with ``pair.sum`` or ``pair['sum']``, or unpack all outputs in declaration order with ``a, b = task(...)`` outside branches.
 To pass the fields of a namespace as separate arguments, see :ref:`topics:workflows:graphs:spreading`.
 Bind each name once outside :ref:`branches and loops <topics:workflows:graphs:control_flow>`, and assign even a call without a result to a name.
+Each assignment binds one name; to give a value a second name, write ``second = first`` on its own line.
 Finish with one ``return``; use a dictionary with literal string keys to name multiple outputs.
 
 For simple transformations, you can use an inline expression instead of writing another task.

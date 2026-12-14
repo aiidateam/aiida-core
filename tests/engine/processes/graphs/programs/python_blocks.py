@@ -286,3 +286,24 @@ def durable_parent(value: int, path: str) -> int:
         index += 1
         emit(path, 'iteration-end')
     return value
+
+
+@task
+def add_default(value: int, amount: int = 3) -> int:
+    return value + amount
+
+
+def argument(value: int, name: str) -> int:
+    EVENTS.append(name)
+    return value
+
+
+@python_block_graph
+def call_arguments(value: int) -> int:
+    first = add_default(argument(value, 'first'), amount=argument(2, 'second'))
+    second = add_default(first)
+    if second > 0:
+        result = child(second + 1)
+    else:
+        result = increment(second - 1)
+    return result

@@ -779,8 +779,12 @@ The experiment deliberately supports only:
   unchanged between saving and restoring.
 * Fully annotated graph and task boundaries using ``bool``, ``int``, ``float``,
   or ``str``. Graph parameters cannot have defaults or be variadic.
-* Explicit ``name = task(argument=live_name)`` assignments, using a module-level
-  task name and keyword arguments. Compute arguments in a preceding block.
+* Explicit ``name = task(...)`` or nested experimental-graph assignments, using
+  a module-level handle. Positional and keyword arguments bind against the
+  function signature; omitted task defaults remain task defaults. Argument
+  expressions run in a preceding Python block in Python evaluation order.
+  Starred arguments and assignment expressions in arguments reject at build
+  time; graph parameter defaults and variadic boundaries remain unsupported.
   Calls remain sequential, including calls without value dependencies.
   ``dataflow()`` is explicitly rejected: a multi-statement block coarsens
   scheduling to the whole block, and read/write names alone cannot prove
@@ -791,7 +795,9 @@ The experiment deliberately supports only:
   request annotations for values that later code overwrites. Block temporaries
   need not serialize. Runtime checks reject incorrectly typed live outputs.
   Mutable containers and their aliases cannot cross as local state in this
-  slice; arbitrary object identity across checkpoint restoration is unverified.
+  slice: this gate intentionally retains only scalar **value** transport.
+  Neither mutable aliasing nor Python object identity is promised through
+  task adapters/checkpoints. Containers remain usable entirely within a block.
   Module-global aliases and mutations are outside the checkpoint contract.
 * A final ``return name`` referencing an existing task output. A recorded graph
   cannot return a fresh plain value; use a final tracked task to create it.

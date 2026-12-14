@@ -222,7 +222,6 @@ def test_plain_control_flow_between_two_tasks():
     [
         ('missing_local_annotation', 'live local `prepared` needs an explicit'),
         ('fresh_return', 'return an existing task-created node'),
-        ('expression_argument', 'task arguments must be explicit keyword live names'),
         ('crossing_for', 'tracked calls must be top-level'),
         ('crossing_try', 'unsupported statement `Try`'),
         ('parallel_block', 'unsupported statement `With`'),
@@ -445,3 +444,56 @@ def test_fresh_interpreter_restores_graph_tree(aiida_profile, tmp_path, position
     assert restored.returncode == 0, restored.stdout + restored.stderr
     assert 'RESTORED result=7' in restored.stdout
     print(saved.stdout + restored.stdout)
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'value,expected,events', [(1, 15, ['first', 'second', 'child:7']), (-10, -5, ['first', 'second'])]
+)
+def test_boundary_argument_order_defaults_and_positional_calls(value, expected, events):
+    from aiida.engine.launch import run_get_node
+
+    programs.EVENTS.clear()
+    programs.call_arguments.build()
+    assert programs.EVENTS == []
+    outputs, node = run_get_node(programs.call_arguments, value=value)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+    assert programs.EVENTS == events
+
+
+@pytest.mark.parametrize(
+    'body,message',
+    [
+        ('result = increment()\nreturn result', 'invalid arguments.*missing'),
+        ('result = increment(value, value=value)\nreturn result', 'invalid arguments.*multiple'),
+        ('result = increment(*[value])\nreturn result', 'starred'),
+        ('result = increment(value=(value := 2))\nreturn result', 'assignment expressions'),
+    ],
+)
+def test_invalid_boundary_argument_shapes(tmp_path, monkeypatch, body, message):
+    handle = _validation_graph(tmp_path, monkeypatch, f'bad_arguments_{abs(hash(body))}', body=body)
+    with pytest.raises(GraphLanguageError, match=message):
+        handle.build()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_argument_expression_checkpoint_does_not_repeat_evaluation():
+    programs.EVENTS.clear()
+    process = t.cast(GraphProcess, GraphProcess(inputs=programs.call_arguments.get_launch_inputs(value=1)))
+    restored = None
+    try:
+        assert isinstance(process._do_step(), Continue)
+        assert programs.EVENTS == ['first', 'second']
+        persister = AiidaCheckpointPersister()
+        persister.save_checkpoint(process)
+        process.close()
+        restored = t.cast(GraphProcess, persister.load_checkpoint(process.pid).decode())
+        restored.execute()
+        assert restored.node.is_finished_ok
+        assert restored.outputs['result'].value == 15
+        assert programs.EVENTS == ['first', 'second', 'child:7']
+    finally:
+        if restored is not None:
+            restored.close()
+        process.close()

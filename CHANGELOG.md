@@ -14,7 +14,10 @@ processes and checkpoints live scalar state, not Python frames or code objects.
 graph body. Nested experimental graphs remain explicit `GraphCall` process boundaries;
 fresh-interpreter restoration covers unfinished children and iteration
 boundaries. Recursive calls, tracked calls inside `for`/exception handling, and
-arbitrary live-object transport are not supported. Cross-boundary abrupt exits and
+arbitrary live-object transport are not supported. Scalar task/graph arguments
+now accept positional calls and expressions evaluated as Python before dispatch;
+omitted task defaults remain defaults. Starred arguments, argument assignment
+expressions, graph defaults, and variadic boundaries still reject. Cross-boundary abrupt exits and
 `while/else` reject at build time; saved nested loop/branch state restores
 without replaying completed blocks and tasks. The existing `@graph` is unchanged.
 See the experimental section of the graph workflow documentation for a

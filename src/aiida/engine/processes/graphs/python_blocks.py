@@ -220,8 +220,8 @@ class _BlockCompiler:
         target = statement.targets[0] if isinstance(statement, ast.Assign) else statement.target
         if not isinstance(target, ast.Name) or (isinstance(statement, ast.Assign) and len(statement.targets) != 1):
             _reject('task results require a single name assignment.')
-        keywords = _task_keywords(call)
         result_type = _boundary_result_type(handle)
+        keywords = self.arguments(call, handle)
         step_id = StepId(len(self.steps))
         for port, name in keywords:
             self.wire(name, step_id, port)
@@ -237,6 +237,48 @@ class _BlockCompiler:
             step.body.result_port if isinstance(step, GraphCall) else step.result_port, step_id
         )
         self.types[target.id] = result_type
+
+    def arguments(
+        self, call: ast.Call, handle: FunctionTaskHandle[..., t.Any] | PythonBlockGraphHandle[..., t.Any]
+    ) -> list[tuple[str, str]]:
+        if any(isinstance(arg, ast.Starred) for arg in call.args) or any(kw.arg is None for kw in call.keywords):
+            _reject('starred task/graph arguments are not supported.')
+        if any(isinstance(node, ast.NamedExpr) for node in ast.walk(call)):
+            _reject('assignment expressions in task/graph arguments are not supported.')
+        try:
+            bound = inspect.signature(handle).bind(
+                *call.args, **{t.cast(str, kw.arg): kw.value for kw in call.keywords}
+            )
+        except TypeError as exception:
+            _reject(f'invalid arguments to `{ast.unparse(call.func)}`: {exception}')
+        hints = t.get_type_hints(inspect.unwrap(handle))
+        values = t.cast(dict[str, ast.expr], bound.arguments)
+        parameters = {id(value): name for name, value in values.items()}
+        names: dict[int, str] = {}
+        statements: list[ast.stmt] = []
+        for value in [*call.args, *(kw.value for kw in call.keywords)]:
+            assert isinstance(value, ast.expr)
+            if isinstance(value, ast.Name):
+                names[id(value)] = value.id
+                continue
+            name = f'python_block_argument_{len(self.locals)}'
+            while name in self.locals:
+                name += '_value'
+            self.locals.add(name)
+            names[id(value)] = name
+            statements.append(
+                ast.fix_missing_locations(
+                    ast.AnnAssign(
+                        target=ast.Name(id=name, ctx=ast.Store()),
+                        annotation=ast.Name(id=hints[parameters[id(value)]].__name__, ctx=ast.Load()),
+                        value=value,
+                        simple=1,
+                    )
+                )
+            )
+        uses = [ast.Expr(value=ast.Name(id=name, ctx=ast.Load())) for name in names.values()]
+        self.block(statements, uses)
+        return [(port, names[id(value)]) for port, value in values.items()]
 
     def declaration(self, name: str) -> PortDeclaration:
         endpoint = self.bindings[name]
@@ -383,19 +425,13 @@ def _scalar_annotations(body: Sequence[ast.stmt]) -> dict[str, type]:
     return annotations
 
 
-def _task_keywords(call: ast.Call) -> list[tuple[str, str]]:
-    if call.args:
-        _reject('task arguments must be explicit keyword live names; compute expressions in a preceding block.')
-    keywords: list[tuple[str, str]] = []
-    for keyword in call.keywords:
-        if keyword.arg is None or not isinstance(keyword.value, ast.Name):
-            _reject('task arguments must be explicit keyword live names; compute expressions in a preceding block.')
-        keywords.append((keyword.arg, keyword.value.id))
-    return keywords
-
-
 def _boundary_result_type(handle: FunctionTaskHandle[..., t.Any] | PythonBlockGraphHandle[..., t.Any]) -> type:
     hints = t.get_type_hints(inspect.unwrap(handle))
+    if any(
+        parameter.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        for parameter in inspect.signature(handle).parameters.values()
+    ):
+        _reject('variadic task/graph boundaries are not supported.')
     if any(name not in hints for name in (*inspect.signature(handle).parameters, 'return')):
         _reject('task boundaries require all parameter and return annotations.')
     if any(hint not in _SCALARS for hint in hints.values()) or (

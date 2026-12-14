@@ -390,6 +390,30 @@ def test_call_validates_effective_options() -> None:
         pytest.param(assignments.attribute_assignment, 'assign to a plain name', id='attribute'),
         pytest.param(assignments.augmented_assignment, 'move it into a task', id='aug-assign'),
         pytest.param(assignments.annotated_assignment, 'drop the annotation', id='ann-assign'),
+        pytest.param(
+            assignments.chained_assignment,
+            re.escape(
+                'chained assignment binds one value to several names; '
+                'assign one name per statement and write `second = first` on its own line instead'
+            ),
+            id='chained-assignment',
+        ),
+        pytest.param(
+            branches.chained_field_select_arm,
+            re.escape(
+                'chained assignment binds one value to several names; '
+                'assign one name per statement and write `_alias = selected` on its own line instead'
+            ),
+            id='chained-assignment-arm',
+        ),
+        pytest.param(
+            loops.chained_countdown,
+            re.escape(
+                'chained assignment binds one value to several names; '
+                'assign one name per statement and write `previous = value` on its own line instead'
+            ),
+            id='chained-assignment-loop',
+        ),
         pytest.param(loops.fanout, 'for loops are not supported', id='fanout'),
         pytest.param(loops.list_comprehension, 'speculatively dispatch a child process', id='listcomp'),
         pytest.param(loops.fresh_name_in_loop, 'before the loop instead', id='loop-fresh-name'),

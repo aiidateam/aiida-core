@@ -699,6 +699,18 @@ def _check_signature(state: _LoweringState, function: ast.FunctionDef) -> None:
         _reject(state, node=function, reason=msg)
 
 
+def _check_assignments(state: _LoweringState, function: ast.FunctionDef) -> None:
+    """Reject assignments that bind one value to several names, at any nesting depth."""
+    for node in ast.walk(function):
+        if isinstance(node, ast.Assign) and len(node.targets) > 1:
+            first, second = (ast.unparse(target) for target in node.targets[:2])
+            msg = (
+                'chained assignment binds one value to several names; '
+                + f'assign one name per statement and write `{second} = {first}` on its own line instead'
+            )
+            _reject(state, node=node, reason=msg)
+
+
 def _parameter_defaults(state: _LoweringState, function: ast.FunctionDef) -> dict[str, t.Any]:
     """Read literal parameter defaults; only finite JSON values travel, as with model defaults."""
     positional = [*function.args.posonlyargs, *function.args.args]
@@ -759,6 +771,7 @@ def _lower_function(state: _LoweringState) -> GraphIR:
         if isinstance(node, (ast.Name, ast.arg))
     )
     _check_signature(state, function=function)
+    _check_assignments(state, function=function)
     boundary = _declare_graph_inputs(state, function=function)
     statements = function.body
     if statements and isinstance(statements[0], ast.Expr) and isinstance(statements[0].value, ast.Constant):
@@ -794,11 +807,7 @@ def _lower_function(state: _LoweringState) -> GraphIR:
                 + 'define process classes at module scope and reference them with `@task` instead'
             )
             _reject(state, node=statement, reason=msg)
-        elif (
-            isinstance(statement, ast.Assign)
-            and len(statement.targets) == 1
-            and isinstance(statement.targets[0], ast.Tuple)
-        ):
+        elif isinstance(statement, ast.Assign) and isinstance(statement.targets[0], ast.Tuple):
             _lower_unpack(state, statement=statement)
         else:
             _lower_assignment(state, statement=statement)
@@ -909,47 +918,45 @@ def _lower_return_value(state: _LoweringState, expression: ast.expr) -> _Referen
 
 
 def _lower_assignment(state: _LoweringState, statement: ast.stmt, *, rebind: bool = False) -> str:
-    """Lower the assigned value and make it available under each target name."""
+    """Lower the assigned value and make it available under the target name."""
     if isinstance(statement, ast.AnnAssign):
         msg = 'drop the annotation; types come from the task or input instead'
         _reject(state, node=statement, reason=msg)
-    if not isinstance(statement, ast.Assign) or not statement.targets:
+    if not isinstance(statement, ast.Assign):
         msg = (
             'the body declares a template and never executes, so only calls, branches, and loops belong here; '
             + 'this statement is not supported here; move it into a task instead'
         )
         _reject(state, node=statement, reason=msg)
-    names: list[str] = [target.id for target in statement.targets if isinstance(target, ast.Name)]
-    if len(names) != len(statement.targets):
-        msg = 'assignment targets cannot nest or repeat; ' + 'assign to a plain name instead, one per line'
+    [target] = statement.targets
+    if not isinstance(target, ast.Name):
+        msg = 'assignment targets cannot nest; ' + 'assign to a plain name instead, one per line'
         _reject(state, node=statement, reason=msg)
-    for name in names:
-        if state.find_caller(name) is not None:
-            _reject(state, node=statement, reason=f'configured caller {name!r} cannot be reassigned')
-        if not rebind and state.has_name(name):
-            if name in state.input_declarations:
-                msg = (
-                    'graph inputs are recorded once at launch and cannot be reassigned; '
-                    + 'bind the result to a new name instead'
-                )
-                _reject(state, node=statement, reason=msg)
+    name = target.id
+    if state.find_caller(name) is not None:
+        _reject(state, node=statement, reason=f'configured caller {name!r} cannot be reassigned')
+    if not rebind and state.has_name(name):
+        if name in state.input_declarations:
             msg = (
-                'a name cannot be reassigned at the graph level; '
-                + 'assign each result a new name instead of reusing one'
+                'graph inputs are recorded once at launch and cannot be reassigned; '
+                + 'bind the result to a new name instead'
             )
             _reject(state, node=statement, reason=msg)
+        msg = (
+            'a name cannot be reassigned at the graph level; ' + 'assign each result a new name instead of reusing one'
+        )
+        _reject(state, node=statement, reason=msg)
     value = statement.value
     if isinstance(value, ast.Call) and _is_configured_call(state, value):
-        if state.enclosing is not None or len(names) != 1:
+        if state.enclosing is not None:
             _reject(state, node=statement, reason='bind a configured caller to one name at the graph body level')
         caller = _bind_callable(replace(state, order=_EvaluationOrder()), value)
-        state.bind_caller(names[0], caller)
-        return names[0]
+        state.bind_caller(name, caller)
+        return name
     reference = _lower_value(state, value, allow_call=isinstance(value, ast.Call), place_literal=True)
     assert isinstance(reference, _Reference)
-    for name in names:
-        state.bind(name, reference)
-    return names[0]
+    state.bind(name, reference)
+    return name
 
 
 def _lower_unpack(state: _LoweringState, statement: ast.Assign, *, rebind: bool = False) -> None:
@@ -1027,7 +1034,7 @@ def _expose_arm(child: _LoweringState, *, name: str) -> _Arm:
 
 def _single_assign_target(statement: ast.stmt) -> str | None:
     """Return the assigned plain name, or `None` for other statements."""
-    if isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
+    if isinstance(statement, ast.Assign) and isinstance(statement.targets[0], ast.Name):
         return statement.targets[0].id
     return None
 
@@ -1241,9 +1248,9 @@ def _body_state_names(body: list[ast.stmt]) -> set[str]:
     """Return the state names a loop body assigns, at any nesting depth."""
     assigned: set[str] = set()
     for node in body:
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
             assigned.add(node.targets[0].id)
-        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Tuple):
+        elif isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Tuple):
             # A `_` element discards its arm, so it never carries across iterations.
             assigned.update(elt.id for elt in node.targets[0].elts if isinstance(elt, ast.Name) and elt.id != '_')
         elif isinstance(node, ast.If):
@@ -1323,7 +1330,7 @@ def _lower_loop_body(
         if not isinstance(node, ast.Assign):
             msg = 'loop bodies only record task calls, branches, and loops; ' + 'move anything else into a task instead'
             _reject(state, node=node, reason=msg)
-        if len(node.targets) == 1 and isinstance(node.targets[0], ast.Tuple):
+        if isinstance(node.targets[0], ast.Tuple):
             _lower_unpack(child, node, rebind=True)
             continue
         _lower_assignment(child, node, rebind=True)

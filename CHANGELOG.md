@@ -11,8 +11,10 @@ function-task calls, including nested task-containing `if`/`else` and `while`
 regions using the existing control scheduler. It reuses recorded graph/task
 processes and checkpoints live scalar state, not Python frames or code objects.
 `validate()` invokes installed mypy on the source module without executing the
-graph body. Tracked calls inside `for`/exception handling, nested graphs, and arbitrary
-live-object transport are not supported. Cross-boundary abrupt exits and
+graph body. Nested experimental graphs remain explicit `GraphCall` process boundaries;
+fresh-interpreter restoration covers unfinished children and iteration
+boundaries. Recursive calls, tracked calls inside `for`/exception handling, and
+arbitrary live-object transport are not supported. Cross-boundary abrupt exits and
 `while/else` reject at build time; saved nested loop/branch state restores
 without replaying completed blocks and tasks. The existing `@graph` is unchanged.
 See the experimental section of the graph workflow documentation for a

@@ -796,8 +796,7 @@ The experiment deliberately supports only:
 * A final ``return name`` referencing an existing task output. A recorded graph
   cannot return a fresh plain value; use a final tracked task to create it.
 
-Tracked calls nested in expressions, ``for`` or exception handling, subgraph
-calls, helper tasks, nested definitions, ``with``, suspension,
+Tracked calls nested in expressions, ``for`` or exception handling, helper tasks, nested definitions, ``with``, suspension,
 ``global``/``nonlocal``, deletion, and dynamic scope inspection/evaluation are
 unsupported. Local bindings cannot shadow module-level task/graph handles.
 Plain helpers can have their own internal implementation, but must not hide
@@ -1015,6 +1014,16 @@ not exactly-once effects in crash-before-save windows or daemon restart proof.
 
 Cross-boundary ``break``/``continue``/early ``return``, ``while/else``, and
 exception handling fail at build time. Ordinary block-local loop control remains
-Python. Subgraph source compilation is the next gate. Mutable live state and
+Python. Nested ``python_block_graph`` calls now compile as ``GraphCall`` boundaries.
+Each child remains an independently recorded graph process, with its own
+checkpoint. Recursive calls reject at build time. The fresh-interpreter MWE
+``tests.engine.processes.graphs.programs.python_block_restore`` saves a real
+graph tree during a child block, after its task, after child completion, and
+after an iteration. A separate interpreter reloads unfinished processes through
+``AiidaCheckpointPersister`` and runs them to the same output (7), retaining
+completed task/child identities and exactly six saved/remaining file events.
+This is actual local checkpoint restoration, not mocked dispatch or daemon
+execution. Run the MWE only with a disposable, explicitly selected profile;
+the save phase deliberately exits immediately after a committed checkpoint. Mutable live state and
 aliasing remain excluded, and declaration-time annotation requirements on the
 existing ``@task`` decorator are unchanged.

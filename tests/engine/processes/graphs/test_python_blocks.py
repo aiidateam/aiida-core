@@ -97,6 +97,7 @@ def workflow({parameter}) -> {returns}:
             'int',
             'Argument 1 to "prepare" has incompatible type',
         ),
+        ('wrong_task', "result = increment(value='wrong')\nreturn result", 'int', 'Argument.*incompatible type'),
         ('wrong_return', 'result = increment(value=value)\nreturn result', 'str', 'Incompatible return value type'),
         (
             'any_leak',
@@ -385,3 +386,62 @@ def test_control_scoping_and_abrupt_exit_rejected(tmp_path, monkeypatch, body, m
     handle = _validation_graph(tmp_path, monkeypatch, f'unsupported_control_{abs(hash(body))}', body=body)
     with pytest.raises(GraphLanguageError, match=message):
         handle.build()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_nested_subgraphs_execute_and_retain_calls():
+    from aiida.engine.launch import run_get_node
+    from aiida.orm import GraphNode
+
+    programs.EVENTS.clear()
+    ir = programs.grandparent.build()
+    assert ir.steps[0].kind == 'graph'
+    assert GraphIR.from_dict(ir.to_dict()).to_dict() == ir.to_dict()
+    assert programs.EVENTS == []
+    outputs, node = run_get_node(programs.grandparent, value=1)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 7
+    assert programs.EVENTS == ['child:1', 'parent:1:3', 'child:3', 'parent:2:7']
+    calls = node.base.links.get_outgoing(link_type=LinkType.CALL).all_nodes()
+    assert len(calls) == 1
+    assert isinstance(calls[0], GraphNode)
+    inner = calls[0].base.links.get_outgoing(link_type=LinkType.CALL).all_nodes()
+    assert len(inner) == 2
+    assert all(isinstance(child, GraphNode) and child.is_finished_ok for child in inner)
+    assert outputs['result'].creator.pk == inner[-1].outputs.result.creator.pk
+
+
+def test_recursive_subgraph_rejected_and_build_guard_reset():
+    for _ in range(2):
+        with pytest.raises(GraphLanguageError, match='recursive graph calls'):
+            programs.recursive.build()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize('position', ['block', 'task', 'child', 'iteration'])
+def test_fresh_interpreter_restores_graph_tree(aiida_profile, tmp_path, position):
+    import subprocess
+    import sys
+
+    command = [sys.executable, '-m', 'tests.engine.processes.graphs.programs.python_block_restore', aiida_profile.name]
+    saved = subprocess.run(
+        [*command, 'save', str(tmp_path), position],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+        start_new_session=True,
+    )
+    assert saved.returncode == 0, saved.stdout + saved.stderr
+    assert 'SAVED' in saved.stdout
+    restored = subprocess.run(
+        [*command, 'resume', str(tmp_path), position],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+        start_new_session=True,
+    )
+    assert restored.returncode == 0, restored.stdout + restored.stderr
+    assert 'RESTORED result=7' in restored.stdout
+    print(saved.stdout + restored.stdout)

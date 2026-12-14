@@ -24,6 +24,7 @@ from aiida.engine.processes.graphs.ir import (
     BranchControl,
     Dependency,
     Endpoint,
+    GraphCall,
     GraphIR,
     GraphStep,
     LoopControl,
@@ -47,6 +48,7 @@ from aiida.engine.processes.graphs.port_declarations import (
     stored_declaration,
 )
 from aiida.engine.processes.graphs.tasks import FunctionTaskHandle
+from aiida.engine.processes.graphs.validate import validate_process_boundary
 
 P = t.ParamSpec('P')
 R = t.TypeVar('R')
@@ -83,11 +85,23 @@ class PythonBlockGraphHandle(GraphHandle[P, R]):
     importable and unchanged for restoration. No Python frame is persisted.
     """
 
+    def __init__(self, function: Callable[P, R]) -> None:
+        super().__init__(function)
+        self._compiling: bool = False
+
     @override
     def build(self) -> GraphIR:
         """Parse and compile source without evaluating the graph body."""
         if self._template is None:
-            self._template = _compile_blocks(self.function)
+            if self._compiling:
+                _reject('recursive graph calls are not supported.')
+            self._compiling = True
+            try:
+                template = _compile_blocks(self.function)
+                validate_process_boundary(template)
+                self._template = template
+            finally:
+                self._compiling = False
         return self._template
 
     def validate(self) -> None:
@@ -197,20 +211,31 @@ class _BlockCompiler:
         for name in sorted(writes):
             self.bindings[name] = Endpoint(name, step_id)
 
-    def task(
-        self, statement: ast.Assign | ast.AnnAssign, call: ast.Call, handle: FunctionTaskHandle[..., t.Any]
+    def boundary(
+        self,
+        statement: ast.Assign | ast.AnnAssign,
+        call: ast.Call,
+        handle: FunctionTaskHandle[..., t.Any] | PythonBlockGraphHandle[..., t.Any],
     ) -> None:
         target = statement.targets[0] if isinstance(statement, ast.Assign) else statement.target
         if not isinstance(target, ast.Name) or (isinstance(statement, ast.Assign) and len(statement.targets) != 1):
             _reject('task results require a single name assignment.')
         keywords = _task_keywords(call)
-        result_type = _task_result_type(handle)
+        result_type = _boundary_result_type(handle)
         step_id = StepId(len(self.steps))
         for port, name in keywords:
             self.wire(name, step_id, port)
-        step = TaskCall(id=step_id, name=f'{handle.process_class.__name__}_{step_id}', spec=TaskIR.from_process(handle))
+        step: TaskCall | GraphCall
+        if isinstance(handle, PythonBlockGraphHandle):
+            step = GraphCall(id=step_id, name=f'{handle.function.__name__}_{step_id}', body=handle.build())
+        else:
+            step = TaskCall(
+                id=step_id, name=f'{handle.process_class.__name__}_{step_id}', spec=TaskIR.from_process(handle)
+            )
         self.append(step)
-        self.bindings[target.id] = Endpoint(step.result_port, step_id)
+        self.bindings[target.id] = Endpoint(
+            step.body.result_port if isinstance(step, GraphCall) else step.result_port, step_id
+        )
         self.types[target.id] = result_type
 
     def declaration(self, name: str) -> PortDeclaration:
@@ -369,11 +394,13 @@ def _task_keywords(call: ast.Call) -> list[tuple[str, str]]:
     return keywords
 
 
-def _task_result_type(handle: FunctionTaskHandle[..., t.Any]) -> type:
+def _boundary_result_type(handle: FunctionTaskHandle[..., t.Any] | PythonBlockGraphHandle[..., t.Any]) -> type:
     hints = t.get_type_hints(inspect.unwrap(handle))
     if any(name not in hints for name in (*inspect.signature(handle).parameters, 'return')):
         _reject('task boundaries require all parameter and return annotations.')
-    if any(hint not in _SCALARS for hint in hints.values()) or handle.helper:
+    if any(hint not in _SCALARS for hint in hints.values()) or (
+        isinstance(handle, FunctionTaskHandle) and handle.helper
+    ):
         _reject('this first slice supports only scalar, non-helper function tasks.')
     return hints['return']
 
@@ -406,16 +433,16 @@ def _graph_inputs(compiler: _BlockCompiler) -> PortNamespaceDeclaration:
     return compiler.inputs
 
 
-def _task_boundary(
+def _boundary_assignment(
     statement: ast.stmt, namespace: dict[str, t.Any]
-) -> tuple[ast.Call, FunctionTaskHandle[..., t.Any]] | None:
+) -> tuple[ast.Call, FunctionTaskHandle[..., t.Any] | PythonBlockGraphHandle[..., t.Any]] | None:
     if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
         return None
     call = statement.value
     if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
         return None
     handle = namespace.get(call.func.id)
-    if not isinstance(handle, FunctionTaskHandle):
+    if not isinstance(handle, (FunctionTaskHandle, PythonBlockGraphHandle)):
         return None
     return call, handle
 
@@ -438,7 +465,7 @@ def _compile_body(compiler: _BlockCompiler, body: list[ast.stmt], future: Sequen
             pending = []
             compiler.control(statement, remaining)
             continue
-        boundary = _task_boundary(statement, compiler.function.__globals__)
+        boundary = _boundary_assignment(statement, compiler.function.__globals__)
         _validate_statement(statement, boundary[0] if boundary is not None else None, compiler.function.__globals__)
         if boundary is None:
             pending.append(statement)
@@ -446,7 +473,7 @@ def _compile_body(compiler: _BlockCompiler, body: list[ast.stmt], future: Sequen
         compiler.block(pending, [statement, *remaining])
         pending = []
         assert isinstance(statement, (ast.Assign, ast.AnnAssign))
-        compiler.task(statement, boundary[0], boundary[1])
+        compiler.boundary(statement, boundary[0], boundary[1])
     compiler.block(pending, future)
 
 

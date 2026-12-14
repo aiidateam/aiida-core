@@ -224,3 +224,65 @@ def one_arm(value: int) -> int:
         value += 2
     result = increment(value=value)
     return result
+
+
+@python_block_graph
+def child(value: int) -> int:
+    prepared: int = value * 2
+    EVENTS.append(f'child:{value}')
+    result = increment(value=prepared)
+    return result
+
+
+@python_block_graph
+def parent(value: int) -> int:
+    index: int = 0
+    while index < 2:
+        if value % 2:
+            value = child(value=value)
+        else:
+            value = increment(value=value)
+        index += 1
+        EVENTS.append(f'parent:{index}:{value}')
+    return value
+
+
+@python_block_graph
+def grandparent(value: int) -> int:
+    result = parent(value=value)
+    return result
+
+
+@python_block_graph
+def recursive(value: int) -> int:
+    result = recursive(value=value)
+    return result
+
+
+def emit(path: str, message: str) -> None:
+    from pathlib import Path
+
+    with Path(path).open('a') as stream:
+        stream.write(f'{message}\n')
+
+
+@python_block_graph
+def durable_child(value: int, path: str) -> int:
+    emit(path, 'child-start')
+    prepared: int = value * 2
+    result = increment(value=prepared)
+    emit(path, 'child-end')
+    return result
+
+
+@python_block_graph
+def durable_parent(value: int, path: str) -> int:
+    index: int = 0
+    while index < 2:
+        if value % 2:
+            value = durable_child(value=value, path=path)
+        else:
+            value = increment(value=value)
+        index += 1
+        emit(path, 'iteration-end')
+    return value

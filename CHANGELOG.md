@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Experimental Python-block graphs
+
+The provisional `aiida.engine.processes.graphs.python_blocks.python_block_graph`
+entry point evaluates a durable-orchestration mechanism, not the complete
+independent opt-in capability model. It compiles straight-line orchestration as atomic ordinary-Python
+blocks between explicit function-task calls. It reuses recorded graph/task
+processes and checkpoints live scalar state, not Python frames or code objects.
+`validate()` invokes installed mypy on the source module without executing the
+graph body. Tracked calls inside control flow, nested graphs, and arbitrary
+live-object transport are not supported. The existing `@graph` is unchanged.
+See the experimental section of the graph workflow documentation for a
+save/restore example and the exact recovery, execution, and provenance limits.
+
 ### Data containers
 
 `aiida.orm.DataList` and `aiida.orm.DataDict` store data nodes in ordered sequences and string-keyed mappings, respectively, and can be used as process inputs and outputs.

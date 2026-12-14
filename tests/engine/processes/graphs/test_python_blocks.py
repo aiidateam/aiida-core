@@ -1,0 +1,291 @@
+###########################################################################
+# Copyright (c), The AiiDA team. All rights reserved.                     #
+# This file is part of the AiiDA code.                                    #
+#                                                                         #
+# The code is hosted on GitHub at https://github.com/aiidateam/aiida-core #
+# For further information on the license, see the LICENSE.txt file        #
+# For further information please visit http://www.aiida.net               #
+###########################################################################
+"""Black-box Python compilation, process checkpoints, and hidden-launch policy."""
+
+import importlib
+import textwrap
+import typing as t
+
+import pytest
+
+from aiida.common.exceptions import GraphError, GraphLanguageError, GraphRuntimeError, GraphTypeCheckError
+from aiida.common.links import LinkType
+from aiida.engine.persistence import AiidaCheckpointPersister
+from aiida.engine.processes.graphs.expressions import Literal
+from aiida.engine.processes.graphs.ir import BranchControl, Dependency, Endpoint, GraphIR, PythonBlock, Source, StepId
+from aiida.engine.processes.graphs.process import GraphProcess
+from aiida.engine.processes.graphs.python_blocks import PythonBlockGraphHandle
+from aiida.engine.processes.states import Continue
+from aiida.orm import ProcessNode, QueryBuilder
+from tests.engine.processes.graphs.programs import python_blocks as programs
+
+pytestmark = pytest.mark.presto
+
+
+def test_build_without_execution():
+    programs.EVENTS.clear()
+    graph = programs.straight.build()
+    assert programs.EVENTS == []
+    assert [step.kind for step in graph.steps] == ['python_block', 'process', 'python_block']
+    assert GraphIR.from_dict(graph.to_dict()).to_dict() == graph.to_dict()
+    first = graph.steps[0]
+    assert isinstance(first, PythonBlock)
+    assert tuple(name for name, _ in first.output_declaration.fields) == ('prepared',)
+    assert 'lambda' in first.source
+    assert 'for index' in first.source
+
+
+@pytest.mark.parametrize('name', ['nested', 'crossing_loop'])
+def test_unsupported_tracked_shapes(name):
+    with pytest.raises(GraphLanguageError, match='top-level assignments'):
+        getattr(programs, name).build()
+
+
+def test_mypy_valid_module_without_running_body():
+    programs.EVENTS.clear()
+    programs.straight.validate()
+    assert programs.EVENTS == []
+
+
+def _validation_graph(
+    tmp_path, monkeypatch, name: str, *, body: str, returns: str = 'int', parameter: str = 'value: int'
+):
+    untyped_helper = '\n\ndef untyped_helper(value):\n    return value\n' if name == 'any_leak' else ''
+    dependency = (
+        'import typing as t\nif t.TYPE_CHECKING:\n    import missing_python_block_dependency\n'
+        if name == 'missing_import'
+        else ''
+    )
+    source = f"""{dependency}from aiida.engine import task
+from aiida.engine.processes.graphs.python_blocks import python_block_graph
+
+
+def prepare(value: int) -> int:
+    return value * 2
+
+
+{untyped_helper}
+
+@task
+def increment(value: int) -> int:
+    return value + 1
+
+
+@python_block_graph
+def workflow({parameter}) -> {returns}:
+{textwrap.indent(body, '    ')}
+"""
+    module_name = f'python_block_validation_{name}'
+    (tmp_path / f'{module_name}.py').write_text(source)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    module = importlib.import_module(module_name)
+    return t.cast(PythonBlockGraphHandle[..., object], module.workflow)
+
+
+@pytest.mark.parametrize(
+    'name,body,returns,message',
+    [
+        (
+            'wrong_call',
+            "prepared: int = prepare('wrong')\nresult = increment(value=prepared)\nreturn result",
+            'int',
+            'Argument 1 to "prepare" has incompatible type',
+        ),
+        ('wrong_return', 'result = increment(value=value)\nreturn result', 'str', 'Incompatible return value type'),
+        (
+            'any_leak',
+            'prepared: int = untyped_helper(value)\nresult = increment(value=prepared)\nreturn result',
+            'int',
+            'Call to untyped function "untyped_helper" in typed context',
+        ),
+        (
+            'missing_import',
+            'prepared: int = missing_python_block_dependency.prepare(value)\n'
+            'result = increment(value=prepared)\nreturn result',
+            'int',
+            'Cannot find implementation or library stub for module named "missing_python_block_dependency"',
+        ),
+    ],
+)
+def test_mypy_reports_graph_internal_errors(tmp_path, monkeypatch, name, body, returns, message):
+    graph = _validation_graph(tmp_path, monkeypatch, name, body=body, returns=returns)
+    with pytest.raises(GraphTypeCheckError, match=message) as exception:
+        graph.validate()
+    if name != 'missing_import':
+        assert 'Cannot find implementation' not in str(exception.value)
+    if name == 'any_leak':
+        assert 'Expression has type "Any"' in str(exception.value)
+    if name in ('wrong_call', 'wrong_return'):
+        assert str(exception.value).count('error:') == 1
+
+
+def test_graph_boundary_annotations_required(tmp_path, monkeypatch):
+    graph = _validation_graph(
+        tmp_path,
+        monkeypatch,
+        'missing_annotation',
+        parameter='value',
+        body='result = increment(value=value)\nreturn result',
+    )
+    with pytest.raises(GraphLanguageError, match='graph parameters require scalar annotations'):
+        graph.build()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize('saved_after', [1, 2, 3])
+def test_restore_does_not_repeat_completed_blocks_or_task(saved_after):
+    programs.EVENTS.clear()
+    process = t.cast(GraphProcess, GraphProcess(inputs=programs.straight.get_launch_inputs(value=4)))
+    restored = None
+    try:
+        for _ in range(saved_after):
+            assert isinstance(process._do_step(), Continue)
+        state = process._run_state.to_dict()
+        assert state['passed']['0'] == {'prepared': 16}
+        assert isinstance(state['passed']['0']['prepared'], int)
+        completed = process.node.base.links.get_outgoing(link_type=LinkType.CALL).all()
+        assert len(completed) == (0 if saved_after == 1 else 1)
+        task_pk = completed[0].node.pk if completed else None
+        expected = ['prepare'] if saved_after < 3 else ['prepare', 'final:17:16']
+        assert programs.EVENTS == expected
+        persister = AiidaCheckpointPersister()
+        persister.save_checkpoint(process)
+        process.close()
+        restored = t.cast(GraphProcess, persister.load_checkpoint(process.pid).decode())
+        assert restored._run_state.to_dict() == state
+        restored.execute()
+        assert restored.node.is_finished_ok
+        assert restored.outputs['result'].value == 17
+        calls = restored.node.base.links.get_outgoing(link_type=LinkType.CALL).all()
+        assert len(calls) == 1
+        if task_pk is not None:
+            assert calls[0].node.pk == task_pk
+        assert restored.outputs['result'].creator.pk == calls[0].node.pk
+        assert programs.EVENTS == ['prepare', 'final:17:16']
+    finally:
+        if restored is not None:
+            restored.close()
+        process.close()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize('name,kind', [('hidden_call', 'task'), ('hidden_graph_call', 'graph')])
+def test_hidden_handle_rejected(name, kind):
+    process = t.cast(GraphProcess, GraphProcess(inputs=getattr(programs, name).get_launch_inputs(value=4)))
+    try:
+        with pytest.raises(GraphError, match=f'declares a {kind}'):
+            process._do_step()
+        assert process.node.base.links.get_outgoing(link_type=LinkType.CALL).all() == []
+    finally:
+        process.close()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize('launch', ['task_run', 'engine_run', 'submit'])
+def test_hidden_launch_rejected_before_creation_and_scope_reset(launch):
+    process = t.cast(
+        GraphProcess, GraphProcess(inputs=programs.launch_in_helper.get_launch_inputs(value=1, mode=launch))
+    )
+    try:
+        before = QueryBuilder().append(ProcessNode).count()
+        with pytest.raises(GraphRuntimeError, match=r'hidden engine launch.*explicit top-level'):
+            process._do_step()
+        assert QueryBuilder().append(ProcessNode).count() == before
+        assert programs.increment.run(value=1) == 2
+    finally:
+        process.close()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_plain_control_flow_between_two_tasks():
+    programs.EVENTS.clear()
+    process = t.cast(GraphProcess, GraphProcess(inputs=programs.several_blocks.get_launch_inputs(value=4)))
+    try:
+        process.execute()
+        assert process.node.is_finished_ok
+        assert process.outputs['result'].value == 43
+        assert programs.EVENTS == ['prepare', 'second:43']
+        assert len(process.node.base.links.get_outgoing(link_type=LinkType.CALL).all()) == 2
+    finally:
+        process.close()
+
+
+@pytest.mark.parametrize(
+    'name,message',
+    [
+        ('missing_local_annotation', 'live local `prepared` needs an explicit'),
+        ('fresh_return', 'return an existing task-created node'),
+        ('expression_argument', 'task arguments must be explicit keyword live names'),
+        ('crossing_if', 'tracked calls must be top-level'),
+        ('crossing_for', 'tracked calls must be top-level'),
+        ('crossing_try', 'unsupported statement `Try`'),
+        ('parallel_block', 'unsupported statement `With`'),
+        ('mutable_alias', 'live local `alias` needs an explicit'),
+    ],
+)
+def test_boundary_restrictions(name, message):
+    with pytest.raises(GraphLanguageError, match=message):
+        getattr(programs, name).build()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_runtime_live_annotation_enforced():
+    process = t.cast(GraphProcess, GraphProcess(inputs=programs.broken_live_value.get_launch_inputs(value=4)))
+    try:
+        with pytest.raises(GraphRuntimeError, match='live value `prepared` violates its scalar annotation'):
+            process._do_step()
+        assert process.node.base.links.get_outgoing(link_type=LinkType.CALL).all() == []
+        assert programs.increment.run(value=1) == 2
+    finally:
+        process.close()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize('saved_after', [1, 3])
+def test_block_checkpoint_request_propagates_without_collapsing_region(saved_after):
+    """Exercise the existing region scheduler, not support for region source syntax."""
+    programs.EVENTS.clear()
+    body = programs.straight.build()
+    region_id = StepId(0)
+    region = BranchControl(
+        id=region_id,
+        name='region',
+        body=body,
+        otherwise=body,
+        predicate=Literal(value=True),
+    )
+    graph = GraphIR(
+        steps=(region,),
+        input_declaration=body.input_declaration,
+        dependencies=(Dependency(Source.GRAPH_INPUT, region_id, 'value', 'value'),),
+        outputs={'result': Endpoint('result', region_id)},
+    )
+    process = t.cast(GraphProcess, GraphProcess(inputs=GraphProcess._launch_inputs(graph, {'value': 4})))
+    restored = None
+    try:
+        for _ in range(saved_after):
+            assert isinstance(process._do_step(), Continue)
+        assert process._run_state.passed == {}
+        assert region_id in process._run_state.bodies
+        state = process._run_state.to_dict()
+        assert state['bodies']['0']['passed']['0'] == {'prepared': 16}
+        persister = AiidaCheckpointPersister()
+        persister.save_checkpoint(process)
+        process.close()
+        restored = t.cast(GraphProcess, persister.load_checkpoint(process.pid).decode())
+        assert restored._run_state.to_dict() == state
+        restored.execute()
+        assert restored.node.is_finished_ok
+        assert restored.outputs['result'].value == 17
+        assert programs.EVENTS == ['prepare', 'final:17:16']
+        assert len(restored.node.base.links.get_outgoing(link_type=LinkType.CALL).all()) == 1
+    finally:
+        if restored is not None:
+            restored.close()
+        process.close()

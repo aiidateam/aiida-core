@@ -742,3 +742,263 @@ These follow from how graphs work and are expected to stay:
   These declarations allow AiiDA to check the whole graph before launch.
 * **Whole-port type variables:** ports hold node types, and a ``List`` or ``Dict`` node records no element types. A ``TypeVar`` therefore annotates a whole port, such as ``a: T``; one inside another annotation, such as ``list[T]``, is rejected.
 * **Untyped adapted spreads:** a pydantic model or named tuple input is converted to a ``PortModel`` at declaration, but type checkers read the original class, so mypy reports ``Argument after ** must be a mapping`` for ``**bundle``. The graph runs regardless; declare a ``PortModel`` for a type-checked spread.
+
+.. _topics:workflows:graphs:python_blocks:
+
+Experimental Python blocks (straight-line PoC)
+----------------------------------------------
+
+.. warning::
+
+   This opt-in experiment is not the default ``@graph`` compiler or a stable API.
+   It proves checkpointable orchestration **between** atomic Python blocks, not
+   resumable arbitrary Python frames. There is no public pause-at-block API yet.
+
+The broader objective is ordinary Python as the baseline, with provenance,
+durable checkpointing, and worker execution as independent opt-in capabilities
+and strict contracts at AiiDA boundaries. This PoC evaluates one **durable
+orchestration mechanism**, not that complete capability model. Preserving the
+existing defaults for this experiment does not establish target defaults or
+final public syntax.
+
+``aiida.engine.processes.graphs.python_blocks.python_block_graph`` reads source
+without running the graph body. It groups plain statements into compiled Python
+blocks, separated by explicit function-task calls. Blocks can call arbitrary
+plain helpers and use normal Python computations, comprehensions, and local
+``if``/``while``/``for`` control flow. There is no expression DSL or builtin
+signature registry in this mode. The scheduler sees blocks and tasks, not
+individual operations inside a block. Importing its defining module still runs
+module-level code and decorators; the guarantee is no graph-body execution
+during building or validation, not that no Python code ever executes.
+
+The first slice deliberately supports only:
+
+* Importable, module-level synchronous graph functions without closures.
+  Source and module references reconstruct blocks; blocks do not serialize raw
+  code objects or Python frames. Keep referenced modules/helpers available and
+  unchanged between saving and restoring.
+* Fully annotated graph and task boundaries using ``bool``, ``int``, ``float``,
+  or ``str``. Graph parameters cannot have defaults or be variadic.
+* Explicit ``name = task(argument=live_name)`` assignments, using a module-level
+  task name and keyword arguments. Compute arguments in a preceding block.
+  Calls remain sequential, including calls without value dependencies.
+  ``dataflow()`` is explicitly rejected: a multi-statement block coarsens
+  scheduling to the whole block, and read/write names alone cannot prove
+  independence of arbitrary mutable Python operations.
+* Scalar locals crossing a boundary, with explicit builtin annotations such as
+  ``prepared: int``. Graph parameters and task results already have boundary
+  types. A conservative name-use analysis determines the live state; it can
+  request annotations for values that later code overwrites. Block temporaries
+  need not serialize. Runtime checks reject incorrectly typed live outputs.
+  Mutable containers and their aliases cannot cross as local state in this
+  slice; arbitrary object identity across checkpoint restoration is unverified.
+  Module-global aliases and mutations are outside the checkpoint contract.
+* A final ``return name`` referencing an existing task output. A recorded graph
+  cannot return a fresh plain value; use a final tracked task to create it.
+
+Tracked calls nested in expressions, ``if``/``while``/``for`` or exception
+handling, subgraph calls, helper tasks, nested definitions, ``with``, suspension,
+``global``/``nonlocal``, deletion, and dynamic scope inspection/evaluation are
+unsupported. Local bindings cannot shadow module-level task/graph handles.
+Plain helpers can have their own internal implementation, but must not hide
+tracked calls. Direct hidden task/graph calls reject; an execution-scoped guard
+rejects hidden synchronous process creation (including ``task.run()``,
+``run()`` and ``submit()``) before creating a process node, instructing callers
+to move the call to an explicit boundary. The guard resets on exceptions.
+This is cooperative policy enforcement, **not a sandbox**: threads, subprocesses,
+external services, module-global mutations, and helper side effects are not
+captured or made durable.
+
+``workflow.validate()`` invokes installed mypy on its **whole source module**,
+including helpers defined there, then builds the graph. It enables
+``--disallow-untyped-calls`` and ``--disallow-any-expr`` so an untyped helper's
+``Any`` cannot silently erase a boundary check. It checks Python internals
+without executing them; unrelated module errors also fail validation. No
+diagnostics are filtered out. Missing imports are not ignored. Imported modules
+are followed silently: their declared signatures inform checking, but this does
+not audit all imported helper bodies or prove their purity. ``build()`` does not
+run mypy; it validates the supported syntax and boundary declarations. Neither
+operation retrofits annotation requirements onto the existing API.
+
+Those whole-module strict flags are a provisional conservative approximation,
+not the target requirement to annotate every plain helper or forbid all
+internal ``Any``. The eventual boundary-focused policy must diagnose unresolved
+``Any`` where it prevents verified AiiDA contracts, while allowing ordinary
+helper implementations that do not weaken those contracts. No helper needs an
+AiiDA decorator merely because a block calls it.
+
+Recovery and execution limits
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Each completed block exposes an engine ``Continue`` boundary, as do inline
+tasks. These new block boundaries are not claimed to match the default
+compiler's expression-chain checkpoints or rerun cost. The checkpoint stores
+finished-step positions and declared live scalar values. Restoring a **completed save** after a block or task does not repeat it.
+A crash before that checkpoint is saved can repeat a block's side effects or a
+completed task. This is not exactly-once execution, a transaction with external
+systems, or resumability inside a block; use deterministic/idempotent helpers.
+
+The example uses the existing supported **recorded** process/checkpoint path.
+Provenance-independent persistence is still coupled in the engine and is not
+implemented here. The graph returns the task's existing created node, preserving
+workflow ``RETURN`` link rules. Plain blocks create no separate provenance nodes.
+Blocks run synchronously on the graph runner: blocking helpers can stall its
+event loop. There is no worker isolation or daemon-safety claim, and the example
+below does not start a daemon.
+
+Runnable save/restore example
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Save the following as ``/tmp/python_block_example.py`` (it must be importable,
+not defined in ``__main__``):
+
+.. code-block:: python
+
+    from pathlib import Path
+    import typing as t
+    from aiida.engine import task
+    from aiida.engine.processes.graphs.python_blocks import python_block_graph
+
+    LOG = Path('/tmp/python-block-mwe-events.txt')
+
+    def note(message: str) -> None:
+        with LOG.open('a') as handle:
+            handle.write(f'{message}\n')
+
+    def prepare(value: int) -> int:
+        note('prepare')
+        return sum(number * number for number in range(value))
+
+    @task
+    def increment(value: int) -> int:
+        return value + 1
+
+    @python_block_graph
+    def workflow(value: int) -> int:
+        temporary: t.Callable[[int], int] = lambda number: number * 2
+        prepared: int = prepare(value)
+        for index in range(2):
+            prepared += temporary(index)
+        result = increment(value=prepared)
+        note(f'final:{result}:{prepared}')
+        return result
+
+Save this instrumentation harness as ``/tmp/python_block_mwe.py``. The private
+``_do_step`` calls deliberately stop at the two known scheduler boundaries for
+this experiment; production code normally launches the handle with ``run``.
+
+.. code-block:: python
+
+    import json
+    import sys
+    from pathlib import Path
+    from aiida import load_profile
+    from aiida.common.links import LinkType
+    from aiida.engine.persistence import AiidaCheckpointPersister
+    from aiida.engine.processes.graphs.process import GraphProcess
+    from aiida.engine.processes.states import Continue
+    from python_block_example import LOG, workflow
+
+    load_profile('block-poc')
+    persister = AiidaCheckpointPersister()
+    checkpoint = Path('/tmp/python-block-mwe-checkpoint.json')
+    if sys.argv[1] == 'save':
+        LOG.unlink(missing_ok=True)
+        workflow.validate()
+        print('build events:', LOG.read_text().splitlines() if LOG.exists() else [])
+        print('steps:', [step.kind for step in workflow.build().steps])
+        process = GraphProcess(inputs=workflow.get_launch_inputs(value=4))
+        try:
+            assert isinstance(process._do_step(), Continue)
+            assert isinstance(process._do_step(), Continue)
+            calls = process.node.base.links.get_outgoing(link_type=LinkType.CALL).all()
+            assert len(calls) == 1
+            persister.save_checkpoint(process)
+            checkpoint.write_text(json.dumps({'pid': process.pid, 'task_pk': calls[0].node.pk}))
+            print('saved live state:', process._run_state.to_dict()['passed'])
+            print('saved task count:', len(calls))
+            print('events at save:', LOG.read_text().splitlines())
+        finally:
+            process.close()
+    else:
+        saved = json.loads(checkpoint.read_text())
+        process = persister.load_checkpoint(saved['pid']).decode()
+        try:
+            process.execute()
+            assert process.node.is_finished_ok
+            calls = process.node.base.links.get_outgoing(link_type=LinkType.CALL).all()
+            print('restored output:', process.outputs['result'].value)
+            print('task count:', len(calls))
+            print('original task reused:', len(calls) == 1 and calls[0].node.pk == saved['task_pk'])
+            print('events after restore:', LOG.read_text().splitlines())
+        finally:
+            process.close()
+
+From this worktree, use an isolated SQLite/no-broker configuration. The ``y``
+acknowledges the development-version warning for this temporary configuration:
+
+.. code-block:: console
+
+    $ export AIIDA_PATH=$(mktemp -d /tmp/python-block-aiida-XXXXXX)
+    $ printf 'y\n' | uv run verdi presto --no-broker -n --profile-name block-poc
+    $ uv run python /tmp/python_block_mwe.py save
+    $ uv run python /tmp/python_block_mwe.py restore
+
+Observed output, excluding logger/environment warnings, with the two phases
+running in separate Python interpreters:
+
+.. code-block:: text
+
+    build events: []
+    steps: ['python_block', 'process', 'python_block']
+    saved live state: {'0': {'prepared': 16}}
+    saved task count: 1
+    events at save: ['prepare']
+    restored output: 17
+    task count: 1
+    original task reused: True
+    events after restore: ['prepare', 'final:17:16']
+
+The lambda stays inside the first block; only ``prepared`` crosses its boundary.
+The focused tests additionally save/restore after the first block and after the
+final block, check runtime types, reject hidden launches without creating child
+nodes, and exercise normal block-local ``if``/``while``/``for`` execution:
+
+.. code-block:: console
+
+    $ uv run pytest -n "$(( $(nproc) / 2 ))" tests/engine/processes/graphs/test_python_blocks.py
+
+Next bounded gates (not implemented)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The continuation model stays with the existing ``GraphIR`` control nodes and
+``GraphRun`` state, not a parallel Python-stack or replay representation. A
+``PythonBlock`` has explicit input/output declarations usable by existing
+regions. Its successful completion requests a yield on the current scheduler
+tick; the request propagates through region advancement before settlement, and
+``GraphProcess`` returns ``Continue``. That request does not mean a durable
+checkpoint has already been committed. A low-level, hand-composed branch IR
+regression checks that propagation and restoration without enabling branch
+source compilation.
+
+The next source-compilation gates are:
+
+#. Lower an ``if`` containing tasks using the existing ``BranchControl`` where
+   its contracts fit, with a task in each arm or just one arm. Only the chosen
+   arm executes, and its bound result survives checkpoint restoration.
+#. Lower a ``while`` containing a task using ``LoopControl`` with explicit
+   loop-carried bindings and a condition block. Restoring after an iteration
+   must preserve values, not repeat completed tasks/blocks, and evaluate the
+   next condition correctly.
+#. Compile a nested graph as an explicit ``GraphCall`` boundary, preserving
+   child-process identity and restoration of the enclosing continuation.
+#. Continue to reject ``break``/``continue``/early ``return`` and exception
+   handling across boundaries until their continuation/cleanup semantics have
+   an explicit design. Ordinary block-local loop control remains Python.
+
+Region compilation must replace the conservative straight-line liveness scan
+with branch joins and loop-carried contracts; scalar-only live transport will
+still exclude mutable aliasing. These gates must not be inferred from the
+straight-line example. Global declaration-time annotation errors for ``@task``
+are also a separate policy change: this slice checks task annotations when a
+new-mode graph builds its boundary and leaves the existing decorator unchanged.

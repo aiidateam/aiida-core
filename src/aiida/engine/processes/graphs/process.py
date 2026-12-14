@@ -210,8 +210,8 @@ class GraphProcess(Process):
         completed = len(self._run_state.done)
         for start in step.starts:
             self._submit(start)
-        # Yield a checkpoint boundary before scheduling successors of inline tasks.
-        if len(self._run_state.done) > completed:
+        # Yield before scheduling successors of inline tasks or atomic Python blocks.
+        if len(self._run_state.done) > completed or step.checkpoint_requested:
             return Continue(self._do_step)
         if self._run_state.pending:
             return Wait(self._do_step, 'waiting for dispatched steps')

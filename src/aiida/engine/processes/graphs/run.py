@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import importlib
 import logging
 import typing as t
 from collections.abc import Collection, Iterable, Mapping, Sequence, Set
@@ -18,6 +19,7 @@ from dataclasses import dataclass, field
 from aiida.common.exceptions import GraphMaxIterationsError, GraphRuntimeError
 from aiida.common.links import LinkType
 from aiida.common.loaders import get_object_loader
+from aiida.engine._process_creation import python_block_scope
 from aiida.engine.processes.exit_code import ExitCode
 from aiida.engine.processes.generic.ports import UNSPECIFIED
 from aiida.engine.processes.graphs.expressions import evaluate_expression
@@ -32,6 +34,7 @@ from aiida.engine.processes.graphs.ir import (
     LoopControl,
     OutputTree,
     ProcessCall,
+    PythonBlock,
     Source,
     StepId,
     TaskCall,
@@ -44,6 +47,7 @@ from aiida.engine.processes.graphs.port_declarations import (
     LeafType,
     PortNamespaceDeclaration,
     value_type_at,
+    value_type_of,
 )
 from aiida.engine.processes.graphs.tasks import TaskProcess
 from aiida.engine.processes.ports import PORT_NAMESPACE_SEPARATOR, _runtime_value
@@ -197,8 +201,9 @@ def _drops_none(step: GraphStep, path: str) -> bool:
 
 @dataclass
 class _Step:
-    """The dispatches decided by one scheduling step."""
+    """Dispatches and a request to yield before advancing beyond a completed block."""
 
+    checkpoint_requested: bool = False
     starts: list[_Start] = field(default_factory=list)
 
     def begin(self, key: InstanceKey, call_link_label: str, step: ProcessCall, inputs: dict[str, t.Any]) -> None:
@@ -268,8 +273,8 @@ class GraphRun:
     def settled(self) -> bool:
         """Return whether every begun call completed and every body run settled.
 
-        Scheduling begins every ready step before this is checked, so a settled run
-        cannot progress any further.
+        Only check this after advancement without a checkpoint request: a block
+        yield can leave ready successors that the next tick must begin.
         """
         return all(instance in self.done for instance in self.instances.values()) and all(
             body.settled for body in self.bodies.values()
@@ -501,7 +506,7 @@ class GraphRun:
         return name in self.instances or name in self.passed or name in self.bodies
 
     def _advance(self, step: _Step) -> None:
-        """Begin ready steps and settle body runs until no step changes without a dispatch.
+        """Advance until blocked on dispatches or a completed block requests a yield.
 
         Each pass that reports progress begins a step, collapses a settled body run, or
         enters the next loop iteration, so the loop ends once only dispatched calls remain.
@@ -516,6 +521,8 @@ class GraphRun:
                     advanced |= self._advance_body(graph_step, step)
                 elif not self._is_begun(graph_step.id) and self._try_begin(graph_step, ready, step):
                     advanced = True
+                if step.checkpoint_requested:
+                    return
 
     def _advance_body(self, graph_step: BranchControl | LoopControl, step: _Step) -> bool:
         """Advance one body run and collapse it once it settles successfully.
@@ -524,7 +531,7 @@ class GraphRun:
         """
         body = self.bodies[graph_step.id]
         body._advance(step)
-        if not body.settled or body.failed:
+        if step.checkpoint_requested or not body.settled or body.failed:
             return False
         outputs = body.outputs()
         body._forget()
@@ -595,6 +602,9 @@ class GraphRun:
         inputs = self._bindings_for(graph_step)
         if isinstance(graph_step, LoopControl):
             self._begin_loop(graph_step, inputs)
+        elif isinstance(graph_step, PythonBlock):
+            self._execute_python_block(graph_step, inputs)
+            step.checkpoint_requested = True
         elif isinstance(graph_step, ExprStep):
             self._evaluate_expression(graph_step, inputs)
         elif isinstance(graph_step, HelperCall):
@@ -605,6 +615,22 @@ class GraphRun:
             self.instances[step_id] = key
             step.begin(key, self.call_link_label(step_id), graph_step, inputs)
         return True
+
+    def _execute_python_block(self, step: PythonBlock, inputs: dict[str, t.Any]) -> None:
+        """Run one atomic block and retain only explicitly declared live outputs."""
+        with python_block_scope(step.name):
+            namespace = dict(vars(importlib.import_module(step.module)))
+            namespace.update(inputs)
+            exec(compile(step.source, f'<{step.module}:{step.name}>', 'exec'), namespace)
+        outputs = {}
+        for name, declaration in step.output_declaration.fields:
+            assert isinstance(declaration, LeafPortDeclaration)
+            value = namespace[name]
+            if declaration.types is None or type(value) not in declaration.types:
+                msg = f'Python block `{step.name}` live value `{name}` violates its scalar annotation.'
+                raise GraphRuntimeError(msg)
+            outputs[name] = value
+        self.passed[step.id] = outputs
 
     def _evaluate_expression(self, step: ExprStep, inputs: dict[str, t.Any]) -> None:
         """Evaluate an expression without dispatching a process or storing an output node."""
@@ -726,10 +752,16 @@ class GraphRun:
                 value = _at_or_default(self.given, source, default=UNSPECIFIED)
             if value is UNSPECIFIED or (value is None and _drops_none(graph_step, target)):
                 continue
-            if isinstance(graph_step, ExprStep) and isinstance(
-                leaf := value_type_at(graph_step.input_type, target), LeafType
+            if isinstance(graph_step, (ExprStep, PythonBlock)) and isinstance(
+                leaf := value_type_at(
+                    value_type_of(graph_step.input_type)
+                    if isinstance(graph_step, PythonBlock)
+                    else graph_step.input_type,
+                    target,
+                ),
+                LeafType,
             ):
-                # Graph inputs retain stored nodes for provenance; expressions read the declared runtime type.
+                # Keep stored graph inputs for provenance; native computation reads runtime values.
                 value = _runtime_value(leaf.types, value)
             _place(inputs, target, value)
         return inputs

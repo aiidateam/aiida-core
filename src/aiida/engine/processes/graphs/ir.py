@@ -68,6 +68,7 @@ __all__ = (
     'OutputTree',
     'ProcessCall',
     'ProcessTask',
+    'PythonBlock',
     'Source',
     'StepId',
     'SubgraphTask',
@@ -78,7 +79,7 @@ __all__ = (
 _GRAPH_IR_VERSION: t.Final = '0.1'
 _TASK_IR_VERSION: t.Final = '0.1'
 _CONDITION_PORT: t.Final = 'condition'
-_StepKind: t.TypeAlias = t.Literal['process', 'graph', 'branch', 'loop', 'expression', 'helper']
+_StepKind: t.TypeAlias = t.Literal['process', 'graph', 'branch', 'loop', 'expression', 'helper', 'python_block']
 
 
 def _require_version(version: object, supported: str, what: str) -> str:
@@ -280,7 +281,7 @@ def input_declarations_at(step: GraphStep, path: str) -> tuple[PortDeclaration, 
 
 def output_binding_at(step: GraphStep, path: str) -> PortDeclaration | ValueType | None:
     """Read a result's declaration, or just its type if it has no port."""
-    if isinstance(step, (ExprStep, HelperCall)):
+    if isinstance(step, (ExprStep, HelperCall, PythonBlock)):
         return value_type_at(step.output_type, path)
     assert isinstance(step, (ProcessCall, BranchControl, LoopControl))
     return declaration_at(step.output_declaration, path)
@@ -772,6 +773,21 @@ class GraphStep(abc.ABC):
                     input_type=value_type_of(input_declaration),
                     **common,
                 )
+            if kind == 'python_block':
+                block_inputs = load_declaration(data['input_type'])
+                block_outputs = load_declaration(data['output_declaration'])
+                if not isinstance(block_inputs, PortNamespaceDeclaration) or not isinstance(
+                    block_outputs, PortNamespaceDeclaration
+                ):
+                    msg = 'a Python block requires namespaces of live inputs and outputs.'
+                    raise GraphTypeCheckError(msg)
+                return PythonBlock(
+                    source=data['source'],
+                    module=data['module'],
+                    input_type=block_inputs,
+                    output_declaration=block_outputs,
+                    **common,
+                )
             if kind == 'helper':
                 return HelperCall(spec=TaskIR.from_dict(data['spec']), **common)
             body = GraphIR.from_dict(data['body']) if kind in ('graph', 'branch', 'loop') else None
@@ -1025,6 +1041,41 @@ class ExprStep(GraphStep):
             **super().to_dict(),
             'expression': dump_expression(self.expression),
             'input_type': dump_declaration(required_declaration(self.input_type)),
+        }
+
+
+@dataclass(frozen=True, kw_only=True)
+class PythonBlock(GraphStep):
+    """Experimental atomic Python source with explicit scalar live-in/live-out state.
+
+    Code is rebuilt from source. Globals resolve from an importable module, not
+    from a pickled code object or a captured Python frame.
+    """
+
+    KIND: t.ClassVar[_StepKind] = 'python_block'
+    source: str
+    module: str
+    input_type: PortNamespaceDeclaration
+    output_declaration: PortNamespaceDeclaration
+
+    @property
+    @override
+    def input_declarations(self) -> tuple[PortNamespaceDeclaration, ...]:
+        return (self.input_type,)
+
+    @property
+    @override
+    def output_type(self) -> NamespaceType:
+        return value_type_of(self.output_declaration)
+
+    @override
+    def to_dict(self) -> dict[str, t.Any]:
+        return {
+            **super().to_dict(),
+            'source': self.source,
+            'module': self.module,
+            'input_type': dump_declaration(self.input_type),
+            'output_declaration': dump_declaration(self.output_declaration),
         }
 
 
@@ -1352,6 +1403,9 @@ class GraphIR:
         assert isinstance(origin, LeafPortDeclaration)
         types: tuple[type, ...] | None = origin.types
         step: GraphStep | None = self.step(source.step) if source.step is not None else None
+        if isinstance(step, PythonBlock):
+            msg = f'graph output `{path}` is a plain Python block value; pass it to a task to store it.'
+            raise GraphTypeCheckError(msg)
         if isinstance(step, HelperCall):
             msg = (
                 f'graph output `{path}` holds the plain Python result of helper `{step.name}`, which has no node; '

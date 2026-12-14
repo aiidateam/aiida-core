@@ -1,0 +1,186 @@
+###########################################################################
+# Copyright (c), The AiiDA team. All rights reserved.                     #
+# This file is part of the AiiDA code.                                    #
+#                                                                         #
+# The code is hosted on GitHub at https://github.com/aiidateam/aiida-core #
+# For further information on the license, see the LICENSE.txt file        #
+# For further information please visit http://www.aiida.net               #
+###########################################################################
+"""Importable Python-block examples, including deliberately unsupported declarations."""
+
+import typing as t
+
+from aiida.engine import dataflow, graph, task
+from aiida.engine.processes.graphs.python_blocks import python_block_graph
+
+EVENTS: list[str] = []
+
+
+def prepare(value: int) -> int:
+    """An arbitrary typed helper, not an expression DSL operation."""
+    EVENTS.append('prepare')
+    return sum(number * number for number in range(value))
+
+
+@task
+def increment(value: int) -> int:
+    return value + 1
+
+
+@python_block_graph
+def straight(value: int) -> int:
+    temporary: t.Callable[[int], int] = lambda number: number * 2  # noqa: E731 - deliberately unserializable block local
+    prepared: int = prepare(value)
+    for index in range(2):
+        prepared += temporary(index)
+    result = increment(value=prepared)
+    EVENTS.append(f'final:{result}:{prepared}')
+    return result
+
+
+@python_block_graph
+def nested(value: int) -> int:
+    result = increment(value=increment(value=value))
+    return result
+
+
+@python_block_graph
+def crossing_loop(value: int) -> int:
+    while value < 5:
+        value = increment(value=value)
+    return value
+
+
+def hidden(value: int) -> int:
+    return increment(value=value)
+
+
+@python_block_graph
+def hidden_call(value: int) -> int:
+    prepared: int = hidden(value)
+    result = increment(value=prepared)
+    return result
+
+
+@python_block_graph
+def several_blocks(value: int) -> int:
+    prepared: int = prepare(value)
+    first = increment(value=prepared)
+    prepared += first
+    while prepared < 40:
+        prepared += 3
+    if prepared % 2:
+        prepared += 1
+    second = increment(value=prepared)
+    EVENTS.append(f'second:{second}')
+    return second
+
+
+def hidden_launch(value: int, mode: str) -> int:
+    from aiida.engine import run, submit
+
+    if mode == 'task_run':
+        increment.run(value=value)
+    elif mode == 'engine_run':
+        run(increment, value=value)
+    else:
+        submit(increment, value=value)
+    return value
+
+
+@python_block_graph
+def launch_in_helper(value: int, mode: str) -> int:
+    prepared: int = hidden_launch(value, mode)
+    result = increment(value=prepared)
+    return result
+
+
+def broken_helper(value: int) -> int:
+    import typing as t
+
+    incorrect: object = str(value)
+    return t.cast(int, incorrect)
+
+
+@python_block_graph
+def broken_live_value(value: int) -> int:
+    prepared: int = broken_helper(value)
+    result = increment(value=prepared)
+    return result
+
+
+@python_block_graph
+def missing_local_annotation(value: int) -> int:
+    prepared = prepare(value)
+    result = increment(value=prepared)
+    return result
+
+
+@python_block_graph
+def fresh_return(value: int) -> int:
+    prepared: int = prepare(value)
+    return prepared
+
+
+@python_block_graph
+def expression_argument(value: int) -> int:
+    result = increment(value=value + 1)
+    return result
+
+
+@python_block_graph
+def crossing_if(value: int) -> int:
+    if value < 5:
+        value = increment(value=value)
+    return value
+
+
+@python_block_graph
+def crossing_for(value: int) -> int:
+    for _ in range(2):
+        value = increment(value=value)
+    return value
+
+
+@python_block_graph
+def crossing_try(value: int) -> int:
+    try:
+        value = increment(value=value)
+    finally:
+        pass
+    return value
+
+
+@graph
+def legacy(value: int) -> int:
+    result = increment(value=value)
+    return result
+
+
+def hidden_graph(value: int) -> int:
+    return legacy(value=value)
+
+
+@python_block_graph
+def hidden_graph_call(value: int) -> int:
+    prepared: int = hidden_graph(value)
+    result = increment(value=prepared)
+    return result
+
+
+@python_block_graph
+def parallel_block(value: int) -> int:
+    with dataflow():
+        result = increment(value=value)
+    return result
+
+
+@python_block_graph
+def mutable_alias(value: int) -> int:
+    values: list[int] = [value]
+    alias = values
+    first = increment(value=value)
+    values.append(first)
+    prepared: int = sum(alias)
+    result = increment(value=prepared)
+    return result

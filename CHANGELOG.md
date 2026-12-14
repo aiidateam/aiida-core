@@ -21,7 +21,10 @@ expressions, graph defaults, and variadic boundaries still reject. Cross-boundar
 `while/else` reject at build time; saved nested loop/branch state restores
 without replaying completed blocks and tasks. The existing `@graph` is unchanged.
 See the experimental section of the graph workflow documentation for a
-save/restore example and the exact recovery, execution, and provenance limits.
+save/restore examples and the exact recovery, execution, and provenance limits.
+Isolated real ZeroMQ workers now exercise nested recorded graphs and graceful
+paused-state recovery after worker restart with explicit process revival.
+Automatic redelivery and blocking-helper isolation are not established.
 
 ### Data containers
 

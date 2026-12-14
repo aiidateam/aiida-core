@@ -1033,3 +1033,29 @@ execution. Run the MWE only with a disposable, explicitly selected profile;
 the save phase deliberately exits immediately after a committed checkpoint. Mutable live state and
 aliasing remain excluded, and declaration-time annotation requirements on the
 existing ``@task`` decorator are unchanged.
+
+
+Real worker evidence and remaining limits
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``test_python_block_daemon.py`` starts only fixture-owned, isolated SQLite /
+ZeroMQ test profiles. Actual daemon workers execute nested recorded Python-block
+graphs and return 5. PID-tagged file effects distinguish worker execution from
+in-process launcher tests. A second test pauses a running loop, waits for its
+child calls to terminate, restarts daemon workers, explicitly revives the paused
+process, and plays it to output 21. Previously saved child/task identities remain
+present, and the 30 expected helper effects occur in order without duplicates.
+Different before/after worker PIDs prove reconstruction on restarted workers.
+This is a graceful paused-state recovery test, not an arbitrary-kill guarantee.
+
+**Explicit revival is necessary in the tested backend:** a graceful worker or
+full daemon stop/start left no recipient for the paused graph; simply playing it
+reported ``Recipient not found``. The test uses existing ``revive_processes``
+only after old workers have stopped, on its isolated process. It does not claim
+automatic broker redelivery or recommend blindly reviving reachable processes
+(which can duplicate execution). Full broker restart recovery is not proven.
+
+Blocking helpers remain unsafe for responsiveness. A concurrent runner heartbeat
+probe measured about 0.2 seconds without a heartbeat while a block called
+``time.sleep(0.2)``. No blocking-code isolation was added, and successful worker
+execution does not imply daemon safety for arbitrary ordinary Python helpers.

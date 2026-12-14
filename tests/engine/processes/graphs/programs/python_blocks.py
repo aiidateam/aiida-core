@@ -307,3 +307,44 @@ def call_arguments(value: int) -> int:
     else:
         result = increment(second - 1)
     return result
+
+
+def worker_event(path: str, kind: str, value: int) -> None:
+    import os
+    import time
+
+    emit(path, f'{kind}:{value}:{os.getpid()}')
+    # Deliberate cooperative test pacing, not blocking-code isolation.
+    time.sleep(0.04)
+
+
+@python_block_graph
+def worker_child(value: int, path: str) -> int:
+    result = increment(value=value)
+    worker_event(path, 'child', result)
+    return result
+
+
+@python_block_graph
+def worker_loop(value: int, limit: int, path: str) -> int:
+    while value < limit:
+        if value % 2:
+            value = worker_child(value=value, path=path)
+        else:
+            value = increment(value=value)
+        worker_event(path, 'root', value)
+    return value
+
+
+def blocking_helper(value: int) -> int:
+    import time
+
+    time.sleep(0.2)
+    return value
+
+
+@python_block_graph
+def blocks_event_loop(value: int) -> int:
+    prepared: int = blocking_helper(value)
+    result = increment(value=prepared)
+    return result

@@ -497,3 +497,46 @@ def test_argument_expression_checkpoint_does_not_repeat_evaluation():
         if restored is not None:
             restored.close()
         process.close()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_blocking_helper_stalls_runner_heartbeat():
+    import asyncio
+    import time
+
+    from aiida.engine.runners import Runner
+
+    ticks = []
+    runner = Runner(communicator=None)
+    process = t.cast(
+        GraphProcess, GraphProcess(inputs=programs.blocks_event_loop.get_launch_inputs(value=1), runner=runner)
+    )
+
+    async def heartbeat():
+        while True:
+            ticks.append(time.monotonic())
+            await asyncio.sleep(0.01)
+
+    async def probe():
+        heartbeat_task = runner.loop.create_task(heartbeat())
+        try:
+            await asyncio.sleep(0.03)
+            before = time.monotonic()
+            assert isinstance(process._do_step(), Continue)
+            after = time.monotonic()
+            await asyncio.sleep(0.03)
+            assert after - before >= 0.18
+            assert any(tick < before for tick in ticks)
+            assert any(tick > after for tick in ticks)
+            assert not any(before <= tick <= after for tick in ticks)
+            print(f'BLOCKING helper elapsed={after - before:.3f}s; no heartbeat during block')
+        finally:
+            heartbeat_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await heartbeat_task
+
+    try:
+        runner.run_until_complete(probe())
+    finally:
+        process.close()
+        runner.close()

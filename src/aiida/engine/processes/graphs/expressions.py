@@ -27,7 +27,14 @@ from typing_extensions import assert_never
 
 from aiida.common.exceptions import GraphRuntimeError, GraphTypeCheckError
 from aiida.engine.processes.graphs.inputs import _at
-from aiida.engine.processes.graphs.port_declarations import LeafType, NamespaceType, ValueType, value_type_at
+from aiida.engine.processes.graphs.port_declarations import (
+    LeafType,
+    NamespaceType,
+    ValueType,
+    declaration_for_annotation,
+    value_type_at,
+    value_type_of,
+)
 from aiida.engine.processes.graphs.python_operations import (
     execute_operation,
     iteration_item_type,
@@ -37,6 +44,7 @@ from aiida.engine.processes.graphs.python_operations import (
     snapshot_mapping_items,
 )
 from aiida.orm.nodes.data.bool import Bool
+from aiida.orm.nodes.data.data import Data
 from aiida.orm.nodes.data.dict import Dict
 from aiida.orm.nodes.data.float import Float
 from aiida.orm.nodes.data.int import Int
@@ -260,6 +268,14 @@ class MemberAccess:
         return LeafType(types=(int,))
 
 
+@dataclass(frozen=True, kw_only=True)
+class AttributeAccess:
+    """Read a declared ORM data property during expression evaluation."""
+
+    receiver: ValueExpr
+    attribute: str
+
+
 ValueExpr: t.TypeAlias = (
     Literal
     | Reference
@@ -275,6 +291,7 @@ ValueExpr: t.TypeAlias = (
     | FormatValue
     | MemberCall
     | MemberAccess
+    | AttributeAccess
 )
 
 
@@ -481,6 +498,48 @@ def member_receiver_type(value_type: ValueType) -> MemberReceiverType:
                 return receiver
     msg = 'member calls in graph expressions require a receiver with a supported builtin type.'
     raise GraphTypeCheckError(msg)
+
+
+def _data_property_getter(kind: type[Data], attribute: str) -> Callable[[Data], object]:
+    """Find a public property without executing its descriptor."""
+    member = inspect.getattr_static(kind, attribute, None)
+    if not attribute.startswith('_') and isinstance(member, property) and member.fget is not None:
+        return member.fget
+    msg = f'`{kind.__name__}.{attribute}` is not a public property.'
+    raise GraphTypeCheckError(msg)
+
+
+def data_attribute_type(receiver: ValueType, attribute: str) -> LeafType:
+    """Infer an ORM property read from the return annotation of its declared getter."""
+    if (
+        not isinstance(receiver, LeafType)
+        or not receiver.types
+        or not all(issubclass(kind, Data) for kind in receiver.types)
+    ):
+        msg = 'property access requires a non-nullable ORM Data receiver.'
+        raise GraphTypeCheckError(msg)
+
+    result: LeafType | None = None
+    for kind in receiver.types:
+        getter = _data_property_getter(kind, attribute)
+        try:
+            hints = t.get_type_hints(getter, include_extras=True)
+        except (AttributeError, NameError, SyntaxError, TypeError) as exception:
+            msg = f'cannot resolve the return annotation for `{kind.__name__}.{attribute}`: {exception}'
+            raise GraphTypeCheckError(msg) from exception
+        if 'return' not in hints:
+            msg = f'`{kind.__name__}.{attribute}` requires a return annotation for use in a graph.'
+            raise GraphTypeCheckError(msg)
+        value_type = value_type_of(declaration_for_annotation(hints['return'], include_defaults=False))
+        if not isinstance(value_type, LeafType) or not value_type.types:
+            msg = f'`{kind.__name__}.{attribute}` must declare a graph value type.'
+            raise GraphTypeCheckError(msg)
+        if result is not None and result != value_type:
+            msg = f'property `{attribute}` must have the same result type on every receiver alternative.'
+            raise GraphTypeCheckError(msg)
+        result = value_type
+    assert result is not None
+    return result
 
 
 def _member_spec(receiver_type: MemberReceiverType, member: str) -> _MemberSpec:
@@ -884,6 +943,8 @@ def infer_expression(expression: ValueExpr, scope: NamespaceType) -> LeafType:
             msg = 'integer properties in graph expressions require an int receiver.'
             raise GraphTypeCheckError(msg)
         return expression.value_type
+    if isinstance(expression, AttributeAccess):
+        return data_attribute_type(infer_expression(expression.receiver, scope), expression.attribute)
     assert_never(expression)
 
 
@@ -966,6 +1027,12 @@ def dump_expression(expression: ValueExpr) -> dict[str, object]:
         return {
             'kind': 'int_property',
             'member': expression.member,
+            'receiver': dump_expression(expression.receiver),
+        }
+    if isinstance(expression, AttributeAccess):
+        return {
+            'kind': 'attribute',
+            'attribute': expression.attribute,
             'receiver': dump_expression(expression.receiver),
         }
     assert_never(expression)
@@ -1079,6 +1146,12 @@ def load_expression(data: object) -> ValueExpr:
             return Application(name=application, operands=tuple(load_expression(item) for item in arguments))
         if data.get('kind') == 'format' and isinstance(spec := data.get('spec'), str) and 'operand' in data:
             return FormatValue(operand=load_expression(data['operand']), spec=spec)
+        if (
+            data.get('kind') == 'attribute'
+            and 'receiver' in data
+            and isinstance(attribute := data.get('attribute'), str)
+        ):
+            return AttributeAccess(receiver=load_expression(data['receiver']), attribute=attribute)
         if data.get('kind') == 'int_property' and 'receiver' in data:
             member_property = data.get('member')
             if not isinstance(member_property, str):
@@ -1203,6 +1276,17 @@ def evaluate_expression(expression: ValueExpr, scope: Mapping[str, object]) -> o
     if isinstance(expression, MemberAccess):
         receiver = _member_value(evaluate_expression(expression.receiver, scope), int)
         return getattr(receiver, expression.member)
+    if isinstance(expression, AttributeAccess):
+        receiver = evaluate_expression(expression.receiver, scope)
+        if not isinstance(receiver, Data):
+            msg = f'property access expected an ORM Data receiver, got `{type(receiver).__name__}`.'
+            raise GraphRuntimeError(msg)
+        try:
+            getter = _data_property_getter(type(receiver), expression.attribute)
+            return getter(receiver)
+        except (AttributeError, GraphTypeCheckError, ValueError) as exception:
+            msg = f'property `{type(receiver).__name__}.{expression.attribute}` failed: {exception}'
+            raise GraphRuntimeError(msg) from exception
     assert_never(expression)
 
 

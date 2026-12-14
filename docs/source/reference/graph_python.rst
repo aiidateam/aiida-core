@@ -116,7 +116,11 @@ Builtin calls are resolved by identity: a user-defined function named ``len`` is
    * - ``mapping.items()``
      - Takes no arguments on a typed mapping and produces a snapshot of key-value pairs rather than a live view.
    * - Scalar node ``.value``
-     - Reads the Python value of an ``orm.Int``, ``orm.Float``, ``orm.Bool``, or ``orm.Str`` without enabling access to arbitrary node attributes.
+     - Reads the Python value of an ``orm.Int``, ``orm.Float``, ``orm.Bool``, or ``orm.Str``.
+   * - ORM data properties
+     - Reads a public ``@property`` with a typed getter on a non-nullable ``orm.Data`` subclass, such as ``structure.cell`` or ``file.filename``.
+       The getter's return annotation determines the expression type, and the getter runs only when the expression is evaluated.
+       This reads the Python property, not a raw stored attribute, and does not enable method calls or assignment.
 
 Expression results that are still needed after a checkpoint are saved and restored without reevaluating the expression.
 A plain Python result can feed a compatible task input, but a graph output must be an existing AiiDA node.

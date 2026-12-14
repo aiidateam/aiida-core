@@ -9,6 +9,8 @@
 """Expressions declarations shared by the graph behavior suites."""
 
 from aiida.engine.processes.graphs.lowering import graph, task
+from aiida.orm import SinglefileData, StructureData
+from tests.engine.processes.graphs.programs.string_expressions import echo_text
 from tests.engine.processes.graphs.programs.tasks import add, generic_add
 
 
@@ -54,6 +56,36 @@ def encode_integer(value: int) -> int:
 def integer_properties(value: int) -> int:
     """Read scalar properties on an integer wire, a call result and a literal."""
     return add(x=value.real + add(x=value, y=1).conjugate().numerator, y=(0).imag + value.denominator)
+
+
+@graph
+def structure_cell_component(structure: StructureData) -> float:
+    """Use the nested collection type declared by the cell getter."""
+    return generic_add(a=structure.cell[0][0], b=0.0)
+
+
+@graph
+def singlefile_name(file: SinglefileData) -> str:
+    """Combine a subclass property and an inherited property in one expression."""
+    return echo_text(text=f'{file.label}:{file.filename}')
+
+
+@graph
+def untyped_data_property(structure: StructureData) -> float:
+    _sites = structure.sites
+    return generic_add(a=1.0, b=0.0)
+
+
+@graph
+def data_method_as_attribute(structure: StructureData) -> float:
+    _method = structure.get_cell_volume
+    return generic_add(a=1.0, b=0.0)
+
+
+@graph
+def nullable_data_property(structure: StructureData | None) -> float:
+    _cell = structure.cell
+    return generic_add(a=1.0, b=0.0)
 
 
 @graph

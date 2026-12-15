@@ -95,10 +95,17 @@ see immutable scalars and builtins, so no reordering can be observed. Task/graph
 process boundaries with explicit inputs and are outside the guarantee, as in A.
 `Forward` removal follows once no declaration uses it (parent-approved).
 
-## M13: `results.py` untouched
+## M13: `results.py` shared, call sites deferred
 
-`Ok`/`Err`/`Result`/`RestartErrors` and their re-exports are unchanged in this series; B never
-imports them. Retention vs. removal is follow-up work.
+`Ok`/`Err`/`Result`/`RestartErrors`, the task declaration inference, and task-run
+failure mapping are shared with A and pinned by `test_results.py` (contracts,
+declarations, task runs) and `test_restart.py` (policy tasks launched directly).
+Graph call sites (`bind`/`catch`, catch-pair unpacking, `is None`/`is` member
+branches, `partial()`, aliases) and the retry-loop graphs (`restartable`,
+`absent_arm_resets`, `discarded_arm`, `chained_retry`, which also need
+`StructureData`/`dict` ports) wait on the boundary compiler: bind/partial is item
+5 of agent3's plan and lands before this area at integration. Agent1 covers the
+wait with `parity:bind`, `parity:partial`, and `parity:restart` xfails.
 
 ## M14: `ExprStep` IR kept, execution retired
 
@@ -143,7 +150,7 @@ needs an explicit stored-format migration (not done here).
 - `Forward` export removal once unused (M12).
 - `python_block_graph` alias removal (M11).
 - `ExecutorReference.load` overwriting live task classes in the defining interpreter (M7).
-- `results.py` retention decision (M13).
+- `results.py` call-site syntax (`bind`/`catch`/`partial`) once the boundary compiler lands (M13).
 - `graphs.rst` full B-only rewrite (M9).
 - Stored `ExprStep` migration handling if the IR is ever removed (M14).
 - `UnrecordedGraphProcess._wait_for_pending` raises as unreachable; revisit if unrecorded

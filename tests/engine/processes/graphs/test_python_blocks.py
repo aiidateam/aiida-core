@@ -54,9 +54,19 @@ def test_mypy_valid_module_without_running_body():
 
 
 def _validation_graph(
-    tmp_path, monkeypatch, name: str, *, body: str, returns: str = 'int', parameter: str = 'value: int'
+    tmp_path,
+    monkeypatch,
+    name: str,
+    *,
+    body: str,
+    returns: str = 'int',
+    parameter: str = 'value: int',
+    task_parameter: str = 'value: int',
+    helper_body: str | None = None,
 ):
-    untyped_helper = '\n\ndef untyped_helper(value):\n    return value\n' if name == 'any_leak' else ''
+    untyped_helper = (
+        f'\n\ndef untyped_helper(value):\n{textwrap.indent(helper_body, "    ")}\n' if helper_body is not None else ''
+    )
     dependency = (
         'import typing as t\nif t.TYPE_CHECKING:\n    import missing_python_block_dependency\n'
         if name == 'missing_import'
@@ -73,7 +83,7 @@ def prepare(value: int) -> int:
 {untyped_helper}
 
 @task
-def increment(value: int) -> int:
+def increment({task_parameter}) -> int:
     return value + 1
 
 
@@ -100,12 +110,6 @@ def workflow({parameter}) -> {returns}:
         ('wrong_task', "result = increment(value='wrong')\nreturn result", 'int', 'Argument.*incompatible type'),
         ('wrong_return', 'result = increment(value=value)\nreturn result', 'str', 'Incompatible return value type'),
         (
-            'any_leak',
-            'prepared: int = untyped_helper(value)\nresult = increment(value=prepared)\nreturn result',
-            'int',
-            'Call to untyped function "untyped_helper" in typed context',
-        ),
-        (
             'missing_import',
             'prepared: int = missing_python_block_dependency.prepare(value)\n'
             'result = increment(value=prepared)\nreturn result',
@@ -120,8 +124,6 @@ def test_mypy_reports_graph_internal_errors(tmp_path, monkeypatch, name, body, r
         graph.validate()
     if name != 'missing_import':
         assert 'Cannot find implementation' not in str(exception.value)
-    if name == 'any_leak':
-        assert 'Expression has type "Any"' in str(exception.value)
     if name in ('wrong_call', 'wrong_return'):
         assert str(exception.value).count('error:') == 1
 
@@ -221,7 +223,6 @@ def test_plain_control_flow_between_two_tasks():
     'name,message',
     [
         ('missing_local_annotation', 'live local `prepared` needs an explicit'),
-        ('fresh_return', 'return an existing task-created node'),
         ('crossing_for', 'tracked calls must be top-level'),
         ('crossing_try', 'unsupported statement `Try`'),
         ('parallel_block', 'unsupported statement `With`'),
@@ -775,3 +776,50 @@ def test_nested_graph_uses_each_successful_declaration_cache(monkeypatch):
     assert parent.build() is template
     assert child.build() is child.validate()
     assert len(calls) == 2
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_untyped_helper_and_internal_unknowns_are_allowed(tmp_path, monkeypatch):
+    from aiida.engine import run
+
+    graph = _validation_graph(
+        tmp_path,
+        monkeypatch,
+        'untyped_allowed',
+        body='result = increment(value=untyped_helper(value))\nreturn result',
+        helper_body='unused = []\nreturn value',
+    )
+    assert graph.validate() is graph.build()
+    assert run(graph, value=2)['result'].value == 3
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_untyped_wrong_actual_value_rejects_before_task_dispatch(tmp_path, monkeypatch):
+    from aiida.engine import run
+    from aiida.orm import QueryBuilder, TaskNode
+
+    graph = _validation_graph(
+        tmp_path,
+        monkeypatch,
+        'untyped_wrong_actual',
+        body='result = increment(value=untyped_helper(value))\nreturn result',
+        helper_body='return str(value)',
+    )
+    assert graph.validate() is graph.build()
+    with pytest.raises(GraphRuntimeError, match='annotation'):
+        run(graph, value=2)
+    assert QueryBuilder().append(TaskNode).count() == 0
+
+
+@pytest.mark.parametrize('boundary', ['graph', 'task'])
+def test_missing_boundary_parameter_annotations_still_reject(tmp_path, monkeypatch, boundary):
+    graph = _validation_graph(
+        tmp_path,
+        monkeypatch,
+        f'missing_{boundary}_annotation',
+        body='result = increment(value=value)\nreturn result',
+        parameter='value' if boundary == 'graph' else 'value: int',
+        task_parameter='value' if boundary == 'task' else 'value: int',
+    )
+    with pytest.raises(GraphLanguageError, match='annotations'):
+        graph.validate()

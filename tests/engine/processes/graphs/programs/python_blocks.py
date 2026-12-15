@@ -443,3 +443,49 @@ def mutable_worker(value: int, limit: int, path: str) -> int:
     prepared: int = sum(alias)
     result = increment(value=prepared)
     return result
+
+
+@python_block_graph
+def pure_python(value: int) -> int:
+    prepared: int = value
+    values: list[int] = []
+    for index in range(3):
+        if index:
+            values.append(index)
+        else:
+            prepared += 1
+    while prepared < 5:
+        prepared += sum(values)
+    return prepared
+
+
+@python_block_graph
+def pure_invalid_runtime(value: int) -> int:
+    prepared: int = broken_helper(value)
+    return prepared
+
+
+@python_block_graph
+def pure_exception(value: int) -> int:
+    prepared: int = value
+    raise ValueError('native helper failed')
+    return prepared
+
+
+@python_block_graph
+def pure_worker(value: int, path: str) -> int:
+    worker_event(path, 'pure', value)
+    prepared: int = value + 1
+    return prepared
+
+
+@python_block_graph
+def pure_hidden_launch(value: int) -> int:
+    prepared: int = hidden_launch(value, 'engine_run')
+    return prepared
+
+
+@python_block_graph
+def pure_constant() -> int:
+    result: int = 42
+    return result

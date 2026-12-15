@@ -34,6 +34,7 @@ __all__ = (
     'CalcJobProcessSpec',
     'DaemonClient',
     'Err',
+    'ExecutionHandle',
     'ExitCode',
     'ExitCodeEnum',
     'ExitCodesNamespace',

@@ -13,12 +13,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import typing as t
-from collections.abc import Hashable, MutableMapping
+from collections.abc import Hashable, Iterator, Mapping, MutableMapping
+from contextlib import contextmanager
+from dataclasses import dataclass
 from uuid import UUID
 
 from typing_extensions import override
 
 from aiida.brokers.communicator import Communicator
+from aiida.common.exceptions import InvalidOperation
+from aiida.common.processes import ProcessState
 from aiida.engine._process_creation import check_process_creation
 from aiida.engine.persistence import ExecutionCheckpointPersister
 from aiida.engine.processes.exceptions import PersistenceError
@@ -96,3 +100,111 @@ class ExecutionProcess(Process):
     def on_playing(self) -> None:
         super().on_playing()
         self._save_execution_checkpoint()
+
+
+@t.runtime_checkable
+class ExecutionLaunchable(t.Protocol):
+    """An opt-in declaration supplying a native process and validated launch inputs."""
+
+    @property
+    def execution_process_class(self) -> type[ExecutionProcess]:
+        """Return the native process class for an unrecorded launch."""
+        ...
+
+    def get_execution_inputs(self, **inputs: t.Any) -> dict[str, object]:
+        """Validate/build the declaration and normalize this invocation's inputs."""
+        ...
+
+
+def is_execution_launch(process: object, inputs: Mapping[str, object]) -> t.TypeGuard[ExecutionLaunchable]:
+    """Select only explicit unrecorded launches of declarations supporting native execution."""
+    metadata: object = inputs.get('metadata')
+    return (
+        isinstance(process, ExecutionLaunchable)
+        and isinstance(metadata, Mapping)
+        and metadata.get('store_provenance') is False
+    )
+
+
+@dataclass(frozen=True)
+class ExecutionHandle:
+    """Provisional identity-only handle; operations explicitly bind a profile resource.
+
+    :param execution_id: stable UUID addressing the latest committed execution checkpoint.
+    :param profile_uuid: profile identity that must match the explicitly supplied persister.
+    """
+
+    execution_id: UUID
+    profile_uuid: str
+
+    def _check_profile(self, persister: ExecutionCheckpointPersister) -> None:
+        if persister.profile_uuid != self.profile_uuid:
+            msg: str = (
+                f'Execution {self.execution_id} belongs to profile {self.profile_uuid}, not {persister.profile_uuid}.'
+            )
+            raise InvalidOperation(msg)
+
+    @contextmanager
+    def _process(self, persister: ExecutionCheckpointPersister) -> Iterator[Process]:
+        self._check_profile(persister)
+        process: Process = t.cast(
+            Process,
+            persister.load_checkpoint(self.execution_id).decode(CheckpointContext(execution_persister=persister)),
+        )
+        try:
+            yield process
+        finally:
+            future = process.future()
+            if future.done() and not future.cancelled():
+                # Status/deletion inspections must not leak unobserved exception futures.
+                _ = future.exception()
+            process.close()
+
+    def status(self, *, persister: ExecutionCheckpointPersister) -> ProcessState:
+        """Return the latest committed state.
+
+        :param persister: profile-owned execution checkpoint resource.
+        :raises PersistenceError: if the checkpoint is missing, cleaned, or incompatible.
+        """
+        with self._process(persister) as process:
+            state = process.state
+            if not isinstance(state, ProcessState):
+                msg: str = f'Execution {self.execution_id} has an unsupported process state: {state!r}.'
+                raise PersistenceError(msg)
+            return state
+
+    def result(self, *, persister: ExecutionCheckpointPersister) -> dict[str, object]:
+        """Retrieve retained native results, raising if pending, failed, killed, or missing.
+
+        Retrieval does not delete the checkpoint. Failed/killed processes re-raise
+        their recorded engine exception. A cleaned result is indistinguishable
+        from an unknown execution address; no scientific tombstone is created.
+
+        :param persister: profile-owned execution checkpoint resource.
+        :raises InvalidOperation: if the execution is pending or belongs to another profile.
+        :raises PersistenceError: if the checkpoint cannot be loaded.
+        """
+        with self._process(persister) as process:
+            if not process.has_terminated():
+                msg: str = f'Execution {self.execution_id} has not terminated; native results are not ready.'
+                raise InvalidOperation(msg)
+            return dict(process.future().result())
+
+    def delete(self, *, persister: ExecutionCheckpointPersister) -> None:
+        """Release a terminated execution/result; safe to retry after success.
+
+        :param persister: profile-owned execution checkpoint resource.
+        :raises InvalidOperation: if the execution is active or belongs to another profile.
+        :raises PersistenceError: if retention defers deletion or the checkpoint cannot be read.
+        """
+        self._check_profile(persister)
+        try:
+            with self._process(persister) as process:
+                if not process.has_terminated():
+                    msg: str = f'Execution {self.execution_id} is active; terminate it before deleting its checkpoint.'
+                    raise InvalidOperation(msg)
+        except PersistenceError as exception:
+            if isinstance(exception.__cause__, FileNotFoundError):
+                return
+            raise
+        persister.delete_checkpoint(self.execution_id)

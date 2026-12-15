@@ -473,6 +473,10 @@ class Manager:
 
         if with_persistence and 'persister' not in settings:
             settings['persister'] = self.get_persister()
+        if with_persistence and 'execution_persister' not in settings:
+            from aiida.engine.persistence import ExecutionCheckpointPersister
+
+            settings['execution_persister'] = ExecutionCheckpointPersister(self.get_profile_storage())
 
         return runners.Runner(**settings)  # type: ignore[arg-type]
 
@@ -487,7 +491,6 @@ class Manager:
 
         """
         from aiida.common.loaders import get_object_loader
-        from aiida.engine.persistence import ExecutionCheckpointPersister
         from aiida.engine.processes.launcher import ProcessLauncher
         from aiida.engine.processes.persistence import CheckpointContext
 
@@ -498,9 +501,7 @@ class Manager:
         task_receiver = ProcessLauncher(
             loop=runner_loop,
             persister=self.get_persister(),
-            load_context=CheckpointContext(
-                runner=runner, execution_persister=ExecutionCheckpointPersister(self.get_profile_storage())
-            ),
+            load_context=CheckpointContext(runner=runner, execution_persister=runner.execution_persister),
             loader=get_object_loader(),
         )
 

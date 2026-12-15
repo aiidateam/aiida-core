@@ -190,6 +190,12 @@ class ExecutionCheckpointPersister(process_persistence.CheckpointPersister):
 
     def __init__(self, storage: 'StorageBackend') -> None:
         self._store: CheckpointStore = storage.checkpoint_store
+        self._profile_uuid: str = storage.profile.uuid
+
+    @property
+    def profile_uuid(self) -> str:
+        """Return the profile identity bound to this persistence resource."""
+        return self._profile_uuid
 
     @staticmethod
     def _execution_id(pid: Hashable, tag: str | None) -> UUID:

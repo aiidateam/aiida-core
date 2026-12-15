@@ -813,8 +813,10 @@ The experiment deliberately supports only:
   arguments here. Module-global aliases and mutations are outside the checkpoint
   contract. Failed blocks can mutate in-memory state before raising; restoration
   uses the last committed checkpoint, not a rollback of arbitrary Python effects.
-* A final ``return name`` referencing an existing task output. A recorded graph
-  cannot return a fresh plain value; use a final tracked task to create it.
+* A final ``return name``. A recorded graph must reference an existing task
+  output, not a fresh plain value. A pure graph explicitly launched with
+  ``metadata={'store_provenance': False}`` may return a native scalar instead;
+  see the native launch example below.
 
 Tracked calls nested in expressions, ``for`` or exception handling, helper tasks, nested definitions, ``with``, suspension,
 ``global``/``nonlocal``, deletion, and dynamic scope inspection/evaluation are
@@ -832,12 +834,15 @@ captured or made durable.
 ``submit`` share one canonical validated-build path. The first successful call
 compiles the declaration and invokes installed mypy on its **whole source
 module**, including helpers defined there, before any graph body or worker
-dispatch. It enables
-``--disallow-untyped-calls`` and ``--disallow-any-expr`` so an untyped helper's
-``Any`` cannot silently erase a boundary check. It checks Python internals
-without executing them; unrelated module errors also fail validation. No
-diagnostics are filtered out. Missing imports are not ignored. Imported modules
-are followed silently: their declared signatures inform checking, but this does
+dispatch. It checks available Python types without executing the source,
+including unannotated function bodies, and reports statically known mismatches.
+Ordinary helpers and internal temporaries need not be annotated: untyped calls
+and internal ``Any`` are allowed, and the ``var-annotated`` diagnostic for
+otherwise unknown internal variables is disabled. Unknown types are not proof
+that an AiiDA boundary is safe: actual boundary values are still validated at
+runtime before task dispatch. Unrelated statically known module errors also
+fail validation. Missing imports are not ignored. Imported modules are followed
+silently: their declared signatures inform checking, but this does
 not audit all imported helper bodies or prove their purity. Both ``build()``
 and ``validate()`` return the same cached IR. Only complete checker/build success
 is cached, so a checker failure can be retried. Each declaration handle owns its
@@ -857,12 +862,16 @@ callable signatures. Python condition truthiness is preserved, including
 non-boolean scalar conditions; static type checking does not require every
 ``if``/``while`` test to have type ``bool``.
 
-Those whole-module strict flags are a provisional conservative approximation,
-not the target requirement to annotate every plain helper or forbid all
-internal ``Any``. The eventual boundary-focused policy must diagnose unresolved
-``Any`` where it prevents verified AiiDA contracts, while allowing ordinary
-helper implementations that do not weaken those contracts. No helper needs an
-AiiDA decorator merely because a block calls it.
+Explicit type contracts remain required at task/graph boundaries. More
+annotations in ordinary Python make ``validate()`` more useful, but absent
+helper annotations do not themselves reject a graph. Tests accept an untyped
+helper passed directly to a typed task, retain static rejection of a known wrong
+call, and reject a wrong actual untyped result before creating the task node.
+No helper needs an AiiDA decorator merely because a block calls it. The separate
+PoC restriction on explicitly annotated live checkpoint locals remains: the
+compiler does not yet infer every local's transport contract from downstream
+task ports. This is a remaining implementation gap, not the target requirement
+to annotate ordinary internal state.
 
 Recovery and execution limits
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -875,10 +884,10 @@ A crash before that checkpoint is saved can repeat a block's side effects or a
 completed task. This is not exactly-once execution, a transaction with external
 systems, or resumability inside a block; use deterministic/idempotent helpers.
 
-The example uses the existing supported **recorded** process/checkpoint path.
-Provenance-independent persistence is still coupled in the engine and is not
-implemented here. The graph returns the task's existing created node, preserving
-workflow ``RETURN`` link rules. Plain blocks create no separate provenance nodes.
+The following save/restore example uses the existing **recorded**
+process/checkpoint path. It returns the task's existing created node, preserving
+workflow ``RETURN`` link rules. The separate pure-native launch path below
+creates no scientific nodes. Plain blocks create no separate provenance nodes.
 Blocks run synchronously on the graph runner: blocking helpers can stall its
 event loop. There is no worker isolation or daemon-safety claim, and the example
 below does not start a daemon.
@@ -1117,43 +1126,85 @@ made: permanent loss was not reproduced in these reruns, and the earlier
 single failed status request does not establish its cause. A general automatic
 recovery claim still requires evidence outside the paused checkpoint window.
 
-Provenance-independent persistence: design gate
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Pure native graph launches
+^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-The requested target remains durable worker/checkpoint reconstruction **without
-scientific provenance**. It is not implemented by this series. In this base:
+A pure experimental graph with **no explicit task or subgraph placements** can
+select provenance-independent execution using ordinary outer launch metadata.
+Save this declaration in an importable ``native_example.py`` on ``PYTHONPATH``
+(not in ``__main__``):
 
-* Both top-level and runner submission reject ``store_provenance=False``.
-* ``Process._create_and_setup_db_record`` disables persistence in that mode.
-* Process restoration binds ``CALC_ID`` through ``orm.load_node``.
-* ``AiidaCheckpointPersister`` locates checkpoint bytes through a stored process
-  node's UUID and checkpoint reference; checkpoint deletion uses that node too.
-* Graph scheduling stores child process PKs, and graph output ports expose stored
-  data nodes. A native final result is not a workflow ``RETURN`` of fresh data.
+.. code-block:: python
 
-Read-only inspection of the local ``feature/graphs/checkpoint-decoupling``
-(``a0494fc70``) and ``feature/graphs/checkpoint-only-ports`` (``c276e4cff``) work
-found reusable checkpoint-boundary and checkpoint-only value transport work,
-but neither provides provenance-free process identity: both still disable
-persistence without stored provenance. No changes were made to those branches.
+    from aiida.engine.processes.graphs.python_blocks import python_block_graph
 
-Before another implementation gate, assess alternatives for durable execution
-identity and discovery independently of scientific nodes, including reuse of
-the existing checkpoint file store. Specify publication/lookup, parent/child
-continuation references, restoration/import requirements, termination/kill/error
-cleanup, orphan retention, and archive/profile-backup behavior. This assessment
-must decide whether an existing storage abstraction suffices; a new schema or
-backend is **not** presumed necessary. Fresh recorded graph-output creation
-semantics remain a separate policy decision with Gio. No flags were silently
-changed and no workflow creation links were introduced.
+    @python_block_graph
+    def native_sum(value: int) -> int:
+        result: int = value
+        for index in range(3):
+            if index:
+                result += index
+        return result
 
-The smallest separate verification gate is one scalar graph plus one child,
-launched with recording disabled: save/exit, reconstruct in a fresh interpreter,
-and complete on a worker with the same durable execution identities and native
-result, no scientific process/data/link records, no repeated saved helper effect,
-and deterministic checkpoint cleanup on completion and kill. That design needs
-approval before implementation. It must not be represented by deleting the
-submission guard alone.
+From a separate client with its AiiDA profile loaded:
+
+.. code-block:: python
+
+    from aiida.engine import run, submit
+    from aiida.manage import get_manager
+    from native_example import native_sum
+
+    outputs = run(native_sum, value=2, metadata={'store_provenance': False})
+    assert outputs == {'result': 5}  # Native int, not an Int node.
+
+    # Requires a running configured daemon with the same importable module.
+    handle = submit(native_sum, value=2, metadata={'store_provenance': False}, wait=True)
+    persister = get_manager().get_runner().execution_persister
+    assert handle.result(persister=persister) == {'result': 5}
+    handle.delete(persister=persister)
+
+This same capability selection and declaration/input validation runs through
+``Runner.run`` and ``Runner.submit``. No scientific process, data, or link rows
+are created. The native result uses exact ``bool``, ``int``, ``float``, or ``str``
+types. A blocking ``run`` retrieves and discards its successful completion
+checkpoint; failed checkpoints remain available for explicit cleanup. A local
+non-broker ``Runner.submit`` schedules on that runner's own loop, which the
+caller must drive. Broker submissions return immediately unless ``wait=True``.
+``run_get_node`` and ``run_get_pk`` reject before executing, because this run has
+no scientific node or PK. Recorded defaults and ordinary compiled graphs are
+unchanged; a recorded graph still cannot return freshly computed data.
+
+The provisional ``aiida.engine.ExecutionHandle`` contains only execution UUID
+and profile UUID and survives serialization. Its ``status``, ``result``, and
+``delete`` methods require an explicitly supplied execution persister and reject
+profile-identity mismatches. Result retrieval retains the checkpoint for repeated
+reads, raises ``InvalidOperation`` while pending, and re-raises recorded failure
+or kill exceptions after termination. Missing/deleted checkpoints raise
+``PersistenceError``; no scientific tombstone distinguishes an unknown UUID from
+an explicitly cleaned result. Deletion rejects active executions, respects
+backup retention, and is retryable after successful deletion. It is not a kill
+or cancellation API. The persister's lower-level deletion API assumes the caller
+has already established that execution has stopped.
+
+This bounded adapter currently accepts only outer metadata
+``{'store_provenance': False}`` and an empty ``runtime_config``. Mixed unrecorded
+graphs with explicit tasks/subgraphs reject **before creating checkpoints or
+nodes**, with an actionable placement-policy error. This is a temporary
+capability limit, not a decision to reject such graphs permanently. In
+particular, outer recording disablement does not silently disable every child's
+provenance. Per-placement inheritance/overrides, unrecorded producers feeding
+recorded consumers, and fresh recorded graph outputs require separate policy
+agreements. No workflow ``CREATE`` links, hidden creators, or covert records
+implement native results.
+
+The pure body is one atomic Python block, including its ordinary nested loops
+and branches. It intentionally blocks its runner until it returns. Checkpoints
+are reconstructable only at actual engine boundaries, not in the middle of
+that block; cancellation/shutdown becomes observable when control returns.
+Worker tests recover a committed paused pre-body checkpoint automatically after
+worker replacement, then play the same UUID to completion, with one helper effect
+and zero Node rows. This is not proof of arbitrary crash recovery or exactly-once
+side effects inside the body.
 
 UUID-addressed execution checkpoint foundation
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -1192,12 +1243,12 @@ introduced. Missing, unsupported-version, and corrupt checkpoints have distinct
 errors. Fresh-interpreter tests reconstruct the same UUID, complete with a native
 result, save completion back to the same address, and verify **zero Node rows**.
 
-This foundation does not yet route ordinary ``submit`` or Python-block graph
-launches through provenance-free workers. Existing submission guards remain;
-per-placement inheritance, launch-handle/result APIs, and unrecorded producer to
-recorded consumer policy are separate integration contracts. In particular,
-outer ``metadata.store_provenance=False`` is not a transitive instruction to
-change every child's placement configuration.
+Pure experimental graphs now use this foundation through ``run``, ``submit``,
+and the canonical Runner adapter described above. Ordinary recorded submissions
+retain their existing provenance guards. Per-placement inheritance and
+unrecorded-producer to recorded-consumer policy remain separate integration
+contracts; outer ``metadata.store_provenance=False`` is not a transitive
+instruction to change every child's placement configuration.
 
 The internal continuation route ``execution:<canonical-UUID>`` now delegates to
 AiiDA's existing generic process launcher, configured with the UUID persister

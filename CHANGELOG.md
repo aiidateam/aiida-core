@@ -13,7 +13,12 @@ processes and checkpoints live scalar state, not Python frames or code objects.
 `build()`, `validate()`, and experimental graph launches share one cached
 validated-IR path, invoking installed mypy before body execution or submission.
 Successful results are reused for the immutable declaration handle lifetime;
-failed checks do not cache success and actual launch inputs are always checked. Nested experimental graphs remain explicit `GraphCall` process boundaries;
+failed checks do not cache success and actual launch inputs are always checked.
+Default source checking uses available annotations without rejecting untyped
+helpers or internal `Any`; actual typed task/graph boundary values remain
+runtime-validated. Explicit live-local transport annotations remain a PoC
+limitation, not a requirement of the target ordinary-Python API.
+Nested experimental graphs remain explicit `GraphCall` process boundaries;
 fresh-interpreter restoration covers unfinished children and iteration
 boundaries. Recursive calls, tracked calls inside `for`/exception handling, and
 arbitrary live-object transport are not supported. Scalar task/graph arguments
@@ -50,8 +55,16 @@ existing node checkpoints is required. An internal `execution:<UUID>`
 continuation route now runs checkpointed native `ExecutionProcess` instances
 through the existing AiiDA launcher and loop communicator, including automatic
 paused-checkpoint worker recovery. Profile-owned persistence is injected by the
-runner, not serialized as a backend. This does not yet change ordinary
-graph/task submission, child placement policy, or provenance defaults.
+runner, not serialized as a backend. Pure experimental Python-block graphs now
+select this route with outer `metadata={'store_provenance': False}` through
+`run`, `submit`, and canonical Runner APIs. They return native scalars with no
+scientific nodes. Submitted executions return provisional identity-only
+`aiida.engine.ExecutionHandle` objects with explicitly bound status/result/cleanup
+operations; node/PK-returning launch APIs reject before execution. Completed
+submitted results remain retained until explicit deletion. Mixed task/subgraph
+placements reject before creation pending inheritance/value-flow policy; outer
+metadata is not silently inherited by children. Recorded graph/task defaults
+remain unchanged. The pure body remains one inline, nonpreemptible atomic block.
 
 ### Data containers
 

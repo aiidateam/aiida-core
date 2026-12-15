@@ -16,7 +16,7 @@ import inspect
 import symtable
 import textwrap
 import typing as t
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from types import GenericAlias
 
 from aiida.common.exceptions import GraphLanguageError, GraphTypeCheckError
@@ -38,6 +38,7 @@ from aiida.engine.processes.graphs.ir import (
     output_binding_at,
 )
 from aiida.engine.processes.graphs.lowering import GraphHandle
+from aiida.engine.processes.graphs.native import NativeGraphProcess, native_launch_inputs
 from aiida.engine.processes.graphs.port_declarations import (
     LeafPortDeclaration,
     LeafType,
@@ -123,7 +124,8 @@ class PythonBlockGraphHandle(GraphHandle[P, R]):
             try:
                 template = _compile_blocks(self.function)
                 self._check_source()
-                validate_process_boundary(template)
+                if any(not isinstance(step, PythonBlock) for step in template.steps):
+                    validate_process_boundary(template)
                 self._template = template
             finally:
                 self._compiling = False
@@ -136,6 +138,36 @@ class PythonBlockGraphHandle(GraphHandle[P, R]):
         """
         return self.build()
 
+    @property
+    def execution_process_class(self) -> type[NativeGraphProcess]:
+        """Return the unrecorded native process class for explicit capability selection."""
+        return NativeGraphProcess
+
+    def get_execution_inputs(self, **inputs: t.Any) -> dict[str, object]:
+        """Validate a pure native graph invocation without creating scientific nodes."""
+        metadata = inputs.pop('metadata', {})
+        if metadata != {'store_provenance': False}:
+            _reject('native graph metadata currently accepts only `store_provenance=False`.')
+        runtime_config = inputs.pop('runtime_config', {})
+        if not isinstance(runtime_config, Mapping):
+            _reject('`runtime_config` must be a mapping.')
+        if runtime_config:
+            _reject('pure native graphs have no child placements to configure in `runtime_config`.')
+        graph = self.build()
+        bound = inspect.signature(self.function).bind(**inputs)
+        return native_launch_inputs(graph, bound.arguments)
+
+    @override
+    def get_launch_inputs(self, **inputs: t.Any) -> dict[str, t.Any]:
+        """Keep recorded output invariants; native launches use the execution adapter."""
+        graph = self.build()
+        if all(isinstance(step, PythonBlock) for step in graph.steps):
+            _reject(
+                'return an existing task-created node in a recorded graph; '
+                'select `metadata={"store_provenance": False}` for a pure native graph.'
+            )
+        return super().get_launch_inputs(**inputs)
+
     def _check_source(self) -> None:
         from mypy import api
 
@@ -146,8 +178,8 @@ class PythonBlockGraphHandle(GraphHandle[P, R]):
                 '--config-file=/dev/null',
                 '--follow-imports=silent',
                 '--check-untyped-defs',
-                '--disallow-untyped-calls',
-                '--disallow-any-expr',
+                # Unknown internal types are allowed; runtime ports enforce actual boundary contracts.
+                '--disable-error-code=var-annotated',
                 '--no-incremental',
                 '--cache-dir=/dev/null',
                 filename,
@@ -583,8 +615,12 @@ def _compile_blocks(function: Callable[..., t.Any]) -> GraphIR:
     compiler.inputs = t.cast(PortNamespaceDeclaration, stored_declaration(inputs))
     _compile_body(compiler, body[:-1], body[-1:])
     endpoint = compiler.bindings.get(body[-1].value.id)
-    if endpoint is None or endpoint.step is None or isinstance(compiler.steps[endpoint.step], PythonBlock):
-        _reject('return an existing task-created node, not a newly computed plain value.')
+    if endpoint is None:
+        _reject('return a bound name.')
+    if (endpoint.step is None or isinstance(compiler.steps[endpoint.step], PythonBlock)) and any(
+        not isinstance(step, PythonBlock) for step in compiler.steps
+    ):
+        _reject('return an existing task-created node, not a newly computed plain value in a mixed graph.')
     return GraphIR(
         steps=tuple(compiler.steps),
         input_declaration=inputs,

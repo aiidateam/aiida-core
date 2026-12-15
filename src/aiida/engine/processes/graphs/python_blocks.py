@@ -21,7 +21,7 @@ import textwrap
 import typing as t
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from types import GenericAlias
+from types import GenericAlias, UnionType
 
 from aiida.common.exceptions import GraphLanguageError, GraphTypeCheckError
 from aiida.common.lang import override
@@ -434,7 +434,11 @@ class _BlockCompiler:
 
     def __init__(self, function: Callable[..., t.Any]) -> None:
         self.function: Callable[..., t.Any] = function
-        self.hints: dict[str, t.Any] = t.get_type_hints(function)
+        try:
+            self.hints: dict[str, t.Any] = t.get_type_hints(function)
+        except (NameError, SyntaxError, TypeError) as exception:
+            msg = f'cannot resolve type hints for graph `{function.__qualname__}`: {exception}'
+            raise GraphLanguageError(msg) from exception
         self.bindings: dict[str, Endpoint] = {}
         # The values Python code reads and writes, as blocks receive them.
         self.declarations: dict[str, PortDeclaration] = {}
@@ -804,7 +808,7 @@ class _BlockCompiler:
         self.append(
             PythonBlock(
                 id=step_id,
-                name=f'python_block_{step_id}',
+                name=self._claim_step_label(f'python_block_{step_id}', None),
                 source=source,
                 module=self.function.__module__,
                 input_type=inputs,
@@ -824,8 +828,8 @@ class _BlockCompiler:
             return True
         return _is_partial_call(self, node)
 
-    def _claim_call_label(self, name: str, alias: str | None) -> str:
-        """Reserve an unused provenance call-link label, independently of step identity."""
+    def _claim_step_label(self, name: str, alias: str | None) -> str:
+        """Reserve a step label in this graph, also used for provenance call links."""
         if alias is not None:
             if alias in self.aliases:
                 _reject(f"call-site name '{alias}' is already in use.")
@@ -854,7 +858,7 @@ class _BlockCompiler:
         if isinstance(handle, (FunctionTaskHandle, PythonBlockGraphHandle)):
             _check_function_boundary(handle)
         # Reserve explicit names before nested calls generate theirs; nested graphs build on first read.
-        label = self._claim_call_label(callee.name, callee.alias)
+        label = self._claim_step_label(callee.name, callee.alias)
         if callee.catch and not _catchable(handle):
             _reject('`catch=True` requires a task with declared failures.')
         # Bind before reading the callee contract: a nested graph builds, and runs its checker, on first read.
@@ -989,7 +993,10 @@ class _BlockCompiler:
             steps=tuple(child.steps),
             input_declaration=child.inputs,
             dependencies=tuple(child.edges),
-            outputs={name: child.bindings[name] for name in sorted(outputs)},
+            outputs={
+                name: _output_tree(_Selection(child.bindings[name], child.declaration(name)))
+                for name in sorted(outputs)
+            },
         ), child.effectful
 
     def condition(self, test: ast.expr, future: Sequence[ast.stmt]) -> tuple[str, ast.AnnAssign]:
@@ -1061,7 +1068,7 @@ class _BlockCompiler:
             step_id = StepId(len(self.steps))
             step: BranchControl | LoopControl = BranchControl(
                 id=step_id,
-                name=f'branch_{step_id}',
+                name=self._claim_step_label(f'branch_{step_id}', None),
                 body=body,
                 otherwise=otherwise,
                 predicate=predicate,
@@ -1081,7 +1088,7 @@ class _BlockCompiler:
             step_id = StepId(len(self.steps))
             step = LoopControl(
                 id=step_id,
-                name=f'loop_{step_id}',
+                name=self._claim_step_label(f'loop_{step_id}', None),
                 body=body,
                 initial_state=initial,
                 condition_port=condition,
@@ -1418,8 +1425,9 @@ def _is_leaf_hint(hint: object) -> bool:
     """Return whether an annotation describes one stored leaf: a scalar, their union, or one node."""
     if isinstance(hint, type):
         return issubclass(hint, _SCALARS) or issubclass(hint, Data)
-    args: tuple[object, ...] = t.get_args(hint)
-    return bool(args) and all(isinstance(arg, type) and issubclass(arg, _SCALARS) for arg in args)
+    return t.get_origin(hint) in (t.Union, UnionType) and all(
+        isinstance(arg, type) and (arg is type(None) or issubclass(arg, _SCALARS)) for arg in t.get_args(hint)
+    )
 
 
 def _is_return_hint(hint: object) -> bool:
@@ -1662,19 +1670,22 @@ def _check_recorded_tree(compiler: _BlockCompiler, tree: OutputTree, path: str) 
     _check_recorded_output(compiler, path, tree)
 
 
-def _return_mapping(compiler: _BlockCompiler, returned: ast.Dict) -> dict[str, OutputTree]:
+def _return_mapping(compiler: _BlockCompiler, returned: ast.Dict, prefix: str = '') -> dict[str, OutputTree]:
     """Lower a returned mapping to named endpoint trees, expanding nested namespaces."""
     outputs: dict[str, OutputTree] = {}
     for key, value in zip(returned.keys, returned.values, strict=True):
         if not isinstance(key, ast.Constant) or not isinstance(key.value, str) or not key.value.isidentifier():
             _reject('graph output names become port names; name each output with a quoted name.')
+        path = f'{prefix}{key.value}'
         if key.value in outputs:
-            _reject(f'duplicate graph output `{key.value}`; name each output once.')
+            _reject(f'duplicate graph output `{path}`; name each output once.')
+        if isinstance(value, ast.Dict):
+            outputs[key.value] = _return_mapping(compiler, value, f'{path}.')
+            continue
         selection = compiler.reference(value) if isinstance(value, (ast.Name, ast.Attribute, ast.Subscript)) else None
         if selection is None:
             _reject(
-                f'graph output `{key.value}` must return an existing task-created node, '
-                'not a newly computed plain value.'
+                f'graph output `{path}` must return an existing task-created node, not a newly computed plain value.'
             )
         outputs[key.value] = _output_tree(selection)
     return outputs
@@ -1751,7 +1762,7 @@ def _compile_blocks(function: Callable[..., t.Any], *, inferred: Mapping[str, ob
         else:
             outputs = {'result': tree}
             hint = compiler.hints['return']
-            typehints = {'result': (hint,)} if _is_leaf_hint(hint) else {}
+            typehints = {'result': t.get_args(hint) or (hint,)} if _is_leaf_hint(hint) else {}
     for path, tree in outputs.items():
         _check_recorded_tree(compiler, tree, path)
     return GraphIR(

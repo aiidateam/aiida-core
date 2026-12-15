@@ -163,7 +163,7 @@ consume_dynamic_input = task(DynamicInputWorkChain)
 
 
 @graph
-def pack_text(text: Dict):
+def pack_text(text: Dict) -> dict[str, dict[str, Dict]]:
     """Expose a single field as a namespace rather than as a leaf result."""
     return {'bundle': {'text': text}}
 
@@ -172,9 +172,11 @@ def pack_text(text: Dict):
 def loop_into_dynamic_input(text: Dict, rounds: int) -> Dict:
     """Wire a namespace carried by a loop to a dynamic process input."""
     items = pack_text(text=text)
-    while is_positive(value=rounds):
+    running = is_positive(value=rounds)
+    while running:
         items = pack_text(text=text)
         rounds = decrement(value=rounds)
+        running = is_positive(value=rounds)
     result = consume_dynamic_input(items=items)
     return result
 

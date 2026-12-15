@@ -195,7 +195,8 @@ def reconfigured_callers(x: int) -> int:
 @graph
 def caller_in_branches(x: int) -> int:
     condition = add.bind('adjust')
-    if is_positive(value=x):
+    positive = is_positive(value=x)
+    if positive:
         result = condition(x=x, y=1)
     else:
         result = condition(x=x, y=-1)

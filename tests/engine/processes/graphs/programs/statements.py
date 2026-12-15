@@ -69,3 +69,13 @@ def assert_statement(value: int) -> int:
     """
     assert value > 0
     return add(x=value, y=1)
+
+
+@graph
+def local_class(value: int) -> int:
+    """Attempt to define a class in a graph block."""
+
+    class Local:
+        pass
+
+    return add(x=value, y=1)

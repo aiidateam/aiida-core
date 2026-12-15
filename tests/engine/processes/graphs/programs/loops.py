@@ -175,8 +175,10 @@ def chained_countdown(value: int) -> int:
 def unknown_name_in_loop(value: int) -> int:
     """Read an unknown name in a loop body; only enclosing names are visible."""
     total = add(x=value, y=1)
-    while is_positive(value=total):
+    running = is_positive(value=total)
+    while running:
         total = add(x=total, y=zz_missing_value)  # noqa: F821 - the undefined name is rejected
+        running = is_positive(value=total)
     return total
 
 
@@ -210,9 +212,11 @@ def loop_pair_sum(value: int, rounds: int) -> int:
     """Rebind a namespace across loop iterations; each pass adds one."""
     pair = arithmetic_pair(x=value, y=0)
     count = add(x=rounds, y=0)
-    while is_positive(value=count):
+    running = is_positive(value=count)
+    while running:
         pair = arithmetic_pair(x=pair.sum, y=1)
         count = decrement(value=count)
+        running = is_positive(value=count)
     return pair.sum
 
 

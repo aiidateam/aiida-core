@@ -8,8 +8,11 @@
 ###########################################################################
 """Task and graph boundaries of block-compiled graphs: process classes and module-qualified callees."""
 
+import typing as t
+
 from aiida.calculations.arithmetic.add import ArithmeticAddCalculation
 from aiida.engine import WorkChain, calcfunction, graph, task
+from aiida.engine.processes.port_model import PortModel
 from aiida.orm import Int
 from tests.engine.processes.graphs.programs import python_blocks
 
@@ -38,6 +41,79 @@ class AddWorkChain(WorkChain):
 
 add_chain = task(AddWorkChain)
 add_calc = task(ArithmeticAddCalculation)
+
+
+class ArithmeticPair(PortModel):
+    """Named outputs of the arithmetic pair task."""
+
+    sum: int
+    product: int
+
+
+@task
+def arithmetic_pair(x: int, y: int) -> ArithmeticPair:
+    """Return the sum and product as named outputs."""
+    return ArithmeticPair(sum=x + y, product=x * y)
+
+
+@task
+def add_natives(x: int, y: int) -> int:
+    """Add two integers; natives in, native out."""
+    return x + y
+
+
+@graph
+def unpack_pair(x: int, y: int) -> int:
+    # Unpacking a model-typed handle reads field names to mypy; the compiler binds declared outputs.
+    summation, _ = arithmetic_pair(x=x, y=y)
+    return summation  # type: ignore[return-value]
+
+
+@graph
+def unpack_pair_named(x: int, y: int) -> int:
+    _summation, product = arithmetic_pair(x=x, y=y)
+    return product  # type: ignore[return-value]
+
+
+@graph
+def select_pair(x: int, y: int) -> int:
+    pair = arithmetic_pair(x=x, y=y)
+    doubled: int = pair['sum'] + pair.sum
+    result = add_natives(x=doubled, y=doubled)
+    return result
+
+
+@graph
+def calcjob_output(x: int, y: int) -> int | float:
+    total = add_calc(x=x, y=y)
+    return total.sum
+
+
+@graph
+def unpack_arity_mismatch(value: int) -> int:
+    _first, _second, _third = arithmetic_pair(x=value, y=value)
+    return value
+
+
+@graph
+def unpack_scalar(value: int) -> int:
+    first, _second = add_chain(x=value, y=value)
+    return first
+
+
+@graph
+def unknown_output_field(value: int) -> int:
+    pair: t.Any = arithmetic_pair(x=value, y=value)
+    result = add_natives(x=pair.difference, y=value)
+    return result
+
+
+@graph
+def whole_namespace_read(value: int) -> int:
+    pair = arithmetic_pair(x=value, y=value)
+    prepared: int = len(str(pair))
+    result = add_natives(x=prepared, y=value)
+    return result
 
 
 @graph

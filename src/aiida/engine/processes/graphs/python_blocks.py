@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import copy
 import inspect
 import os
 import symtable
@@ -313,6 +314,47 @@ _Boundary: t.TypeAlias = (
 _TRACKED: t.Final = (FunctionTaskHandle, CalcJobTaskHandle, WorkChainTaskHandle, GraphHandle)
 
 
+class _Selection(t.NamedTuple):
+    """A live binding, or a declared field of one, with the declaration of the value it holds."""
+
+    endpoint: Endpoint
+    declaration: PortDeclaration
+
+
+def _field_endpoint(endpoint: Endpoint, field: str) -> Endpoint:
+    return Endpoint(f'{endpoint.port}.{field}' if endpoint.port else field, endpoint.step)
+
+
+class _FieldSelector(ast.NodeTransformer):
+    """Replace reads of declared leaf fields of namespace bindings by names wired to those fields."""
+
+    def __init__(self, compiler: _BlockCompiler) -> None:
+        self.compiler: _BlockCompiler = compiler
+        self.selected: dict[str, _Selection] = {}
+        self._names: dict[Endpoint, str] = {}
+
+    @override
+    @override
+    def visit_Attribute(self, node: ast.Attribute) -> ast.AST:
+        return self._select(node)
+
+    @override
+    @override
+    def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
+        return self._select(node)
+
+    def _select(self, node: ast.Attribute | ast.Subscript) -> ast.AST:
+        selection = self.compiler.reference(node) if isinstance(node.ctx, ast.Load) else None
+        if selection is None or isinstance(selection.declaration, PortNamespaceDeclaration):
+            return self.generic_visit(node)
+        name = self._names.get(selection.endpoint)
+        if name is None:
+            name = self.compiler.fresh('python_block_field')
+            self._names[selection.endpoint] = name
+            self.selected[name] = selection
+        return ast.copy_location(ast.Name(id=name, ctx=ast.Load()), node)
+
+
 @t.final
 class _BlockCompiler:
     """Own the live bindings and sequential dependency chain for one source body."""
@@ -353,6 +395,40 @@ class _BlockCompiler:
         """Return whether an expression statically refers to a task or graph handle."""
         return isinstance(self.resolve(expression), _TRACKED)
 
+    def reference(self, expression: ast.expr) -> _Selection | None:
+        """Return the live binding, or declared field path of one, that an expression reads.
+
+        :raises GraphLanguageError: if the expression selects an undeclared field of a namespace binding.
+        """
+        if isinstance(expression, ast.Name):
+            if expression.id not in self.bindings:
+                return None
+            return _Selection(self.bindings[expression.id], self.declaration(expression.id))
+        if isinstance(expression, ast.Attribute):
+            base, field = self.reference(expression.value), expression.attr
+        elif isinstance(expression, ast.Subscript) and isinstance(key := expression.slice, ast.Constant):
+            if not isinstance(key.value, str):
+                return None
+            base, field = self.reference(expression.value), key.value
+        else:
+            return None
+        if base is None or not isinstance(base.declaration, PortNamespaceDeclaration):
+            return None
+        fields = dict(base.declaration.fields)
+        if field not in fields:
+            label = ast.unparse(expression.value)
+            declared = ', '.join(f'`{name}`' for name in fields) or 'none'
+            _reject(f'`{label}` has no declared field `{field}`; declared fields: {declared}.')
+        return _Selection(_field_endpoint(base.endpoint, field), fields[field])
+
+    def fresh(self, prefix: str) -> str:
+        """Reserve a compiler-generated local name that shadows no source or module name."""
+        name = f'{prefix}_{len(self.locals)}'
+        while name in self.locals or name in self.function.__globals__:
+            name += '_value'
+        self.locals.add(name)
+        return name
+
     def append(self, step: GraphStep) -> None:
         if self.steps:
             self.edges.append(OrderDependency(source=self.steps[-1].id, target=step.id))
@@ -361,7 +437,9 @@ class _BlockCompiler:
     def wire(self, name: str, step: StepId, port: str) -> None:
         if name not in self.bindings:
             _reject(f'boundary input `{name}` is not a live binding; assign it in a preceding block.')
-        endpoint = self.bindings[name]
+        self.wire_endpoint(self.bindings[name], step, port)
+
+    def wire_endpoint(self, endpoint: Endpoint, step: StepId, port: str) -> None:
         self.edges.append(
             Dependency(
                 Source.GRAPH_INPUT if endpoint.step is None else endpoint.step,
@@ -375,15 +453,19 @@ class _BlockCompiler:
         if not body:
             return
         step_id = StepId(len(self.steps))
+        # Statements stay shared with enclosing analyses, such as a loop condition update, so rewrite a copy.
+        selector = _FieldSelector(self)
+        body = [selector.visit(statement) for statement in copy.deepcopy(body)]
+        selected = selector.selected
         source = ast.unparse(ast.Module(body=body, type_ignores=[]))
         table = symtable.symtable(source, '<python-block>', 'exec')
         symbols = table.get_symbols()
         assigned = {symbol.get_name() for symbol in symbols if symbol.is_assigned() or symbol.is_imported()}
         required = _global_reads(table) - assigned
-        missing = (required & self.locals) - self.bindings.keys()
+        missing = (required & self.locals) - self.bindings.keys() - selected.keys()
         if missing:
             _reject(f'local `{sorted(missing)[0]}` is not bound on every preceding path.')
-        reads = _names(body, ast.Load) & self.bindings.keys()
+        reads = (_names(body, ast.Load) & self.bindings.keys()) | selected.keys()
         writes = {symbol.get_name() for symbol in symbols if symbol.is_assigned()} & _names(future, ast.Load)
         self.declarations.update(_state_declarations(body))
         for name in sorted(writes):
@@ -392,6 +474,8 @@ class _BlockCompiler:
                     f'live local `{name}` needs an explicit supported state annotation '
                     '(bool/int/float/str, list[T], dict[str, T]).'
                 )
+        for name, selection in selected.items():
+            self.declarations[name] = runtime_declaration(selection.declaration)
         for name in sorted(reads):
             if isinstance(declaration := self.declarations[name], PortNamespaceDeclaration):
                 fields = ', '.join(f'`{name}.{field}`' for field, _ in declaration.fields)
@@ -404,7 +488,10 @@ class _BlockCompiler:
         source = _function_block_source(source, name=name, reads=reads, writes=writes)
         _ = compile(source, '<python-block>', 'exec')
         for name in sorted(reads):
-            self.wire(name, step_id, name)
+            if name in selected:
+                self.wire_endpoint(selected[name].endpoint, step_id, name)
+            else:
+                self.wire(name, step_id, name)
         self.append(
             PythonBlock(
                 id=step_id,
@@ -420,8 +507,9 @@ class _BlockCompiler:
 
     def boundary(self, statement: ast.Assign | ast.AnnAssign, call: ast.Call, handle: object) -> None:
         target = statement.targets[0] if isinstance(statement, ast.Assign) else statement.target
-        if not isinstance(target, ast.Name) or (isinstance(statement, ast.Assign) and len(statement.targets) != 1):
-            _reject('task results require a single name assignment.')
+        if isinstance(statement, ast.Assign) and len(statement.targets) != 1:
+            _reject('task results require a single target: one name, or a tuple of names.')
+        names = _target_names(target)
         if not isinstance(handle, (FunctionTaskHandle, CalcJobTaskHandle, WorkChainTaskHandle, PythonBlockGraphHandle)):
             _reject(
                 f'`{ast.unparse(call.func)}` holds a stored graph without a source declaration; '
@@ -433,8 +521,8 @@ class _BlockCompiler:
         values = _bind_arguments(call, handle)
         keywords = self.arguments(call, values, _boundary_inputs(handle))
         step_id = StepId(len(self.steps))
-        for port, name in keywords:
-            self.wire(name, step_id, port)
+        for port, endpoint in keywords:
+            self.wire_endpoint(endpoint, step_id, port)
         step: TaskCall | GraphCall
         if isinstance(handle, PythonBlockGraphHandle):
             step = GraphCall(id=step_id, name=f'{handle.function.__name__}_{step_id}', body=handle._require_template())
@@ -443,33 +531,53 @@ class _BlockCompiler:
             step = TaskCall(id=step_id, name=f'{handle.process_class.__name__}_{step_id}', spec=handle._task_spec)
             result_port, result_declaration = step.result_port, step.result_declaration
         self.append(step)
-        self.bindings[target.id] = Endpoint(result_port, step_id)
-        self.declarations[target.id] = runtime_declaration(result_declaration)
+        self.bind_result(names, _Selection(Endpoint(result_port, step_id), result_declaration))
+
+    def bind_result(self, names: list[str], result: _Selection) -> None:
+        """Bind a call result to one name, or unpack its declared fields in order, `_` discarding one."""
+        if len(names) == 1:
+            selections = [result]
+        elif isinstance(result.declaration, PortNamespaceDeclaration):
+            fields = result.declaration.fields
+            if len(names) != len(fields):
+                declared = ', '.join(f'`{name}`' for name, _ in fields)
+                _reject(f'unpack all {len(fields)} declared outputs ({declared}), one name each.')
+            selections = [_Selection(_field_endpoint(result.endpoint, name), child) for name, child in fields]
+        else:
+            _reject('the call has one output; assign it to one name instead of unpacking it.')
+        for name, selection in zip(names, selections):
+            if name == '_' and len(names) > 1:
+                continue
+            self.bindings[name] = selection.endpoint
+            self.declarations[name] = runtime_declaration(selection.declaration)
 
     def arguments(
         self, call: ast.Call, values: Mapping[str, ast.expr], inputs: PortNamespaceDeclaration
-    ) -> list[tuple[str, str]]:
-        """Bind every argument to a live name, evaluating expressions in one preceding block in source order."""
+    ) -> list[tuple[str, Endpoint]]:
+        """Wire each argument to the endpoint supplying it.
+
+        Live bindings and their declared fields wire directly, so task-created nodes keep their provenance.
+        Other expressions evaluate in one preceding block, in source order.
+        """
         ports = {id(value): port for port, value in values.items()}
-        names: dict[str, str] = {}
+        wired: dict[str, Endpoint] = {}
+        computed: dict[str, str] = {}
         statements: list[ast.stmt] = []
         for value in [*call.args, *(keyword.value for keyword in call.keywords)]:
             port = ports[id(value)]
-            if isinstance(value, ast.Name):
-                names[port] = value.id
+            if (selection := self.reference(value)) is not None:
+                wired[port] = selection.endpoint
                 continue
-            name = f'python_block_argument_{len(self.locals)}'
-            while name in self.locals:
-                name += '_value'
-            self.locals.add(name)
+            name = self.fresh('python_block_argument')
             self.declarations[name] = runtime_declaration(inputs.select(port))
-            names[port] = name
+            computed[port] = name
             statements.append(
                 ast.fix_missing_locations(ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=value))
             )
-        uses = [ast.Expr(value=ast.Name(id=name, ctx=ast.Load())) for name in names.values()]
+        uses = [ast.Expr(value=ast.Name(id=name, ctx=ast.Load())) for name in computed.values()]
         self.block(statements, uses)
-        return [(port, names[port]) for port in values]
+        wired.update((port, self.bindings[name]) for port, name in computed.items())
+        return [(port, wired[port]) for port in values]
 
     def declaration(self, name: str) -> PortDeclaration:
         endpoint = self.bindings[name]
@@ -559,6 +667,15 @@ class _BlockCompiler:
         self.append(step)
         for name in outputs:
             self.bindings[name] = Endpoint(name, step_id)
+
+
+def _target_names(target: ast.expr) -> list[str]:
+    """Return the names a call result binds: one name, or a tuple of names unpacking every output."""
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, ast.Tuple) and target.elts and all(isinstance(elt, ast.Name) for elt in target.elts):
+        return [t.cast(ast.Name, elt).id for elt in target.elts]
+    _reject('task results require one name, or a tuple of names unpacking every declared output.')
 
 
 def _block_local_jumps(statement: ast.stmt) -> set[ast.Break | ast.Continue]:
@@ -665,10 +782,8 @@ def _check_function_boundary(handle: FunctionTaskHandle[..., t.Any] | PythonBloc
         _reject('variadic task/graph boundaries are not supported.')
     if any(name not in hints for name in (*inspect.signature(handle).parameters, 'return')):
         _reject('task boundaries require all parameter and return annotations.')
-    if any(hint not in _SCALARS for hint in hints.values()) or (
-        isinstance(handle, FunctionTaskHandle) and handle.helper
-    ):
-        _reject('this first slice supports only scalar, non-helper function tasks.')
+    if isinstance(handle, FunctionTaskHandle) and handle.helper:
+        _reject('helper tasks run inline without a node; call the plain function instead.')
 
 
 def _boundary_inputs(handle: _Boundary) -> PortNamespaceDeclaration:
@@ -718,6 +833,14 @@ def _bind_process_arguments(
     return arguments
 
 
+def _is_scalar_hint(hint: object) -> bool:
+    """Return whether an annotation is a scalar or a union of scalars."""
+    if isinstance(hint, type):
+        return issubclass(hint, _SCALARS)
+    args: tuple[object, ...] = t.get_args(hint)
+    return bool(args) and all(isinstance(arg, type) and issubclass(arg, _SCALARS) for arg in args)
+
+
 def _graph_inputs(compiler: _BlockCompiler) -> PortNamespaceDeclaration:
     fields: list[tuple[str, PortDeclaration]] = []
     for name, parameter in inspect.signature(compiler.function).parameters.items():
@@ -731,7 +854,7 @@ def _graph_inputs(compiler: _BlockCompiler) -> PortNamespaceDeclaration:
         fields.append((name, declaration))
         compiler.bindings[name] = Endpoint(name)
         compiler.declarations[name] = declaration
-    if compiler.hints.get('return') not in _SCALARS:
+    if not _is_scalar_hint(compiler.hints.get('return')):
         _reject('the graph return boundary requires a scalar annotation.')
     compiler.inputs = PortNamespaceDeclaration(fields=tuple(fields))
     return compiler.inputs
@@ -799,15 +922,23 @@ def _compile_blocks(function: Callable[..., t.Any], *, inferred: Mapping[str, ob
     locals_ = _names(body, ast.Store) | compiler.bindings.keys()
     if any(isinstance(function.__globals__.get(name), _TRACKED) for name in locals_):
         _reject('local bindings cannot shadow module-level task or graph handles.')
-    if not isinstance(body[-1], ast.Return) or not isinstance(body[-1].value, ast.Name):
-        _reject('end with `return name` naming an existing task output.')
+    if not isinstance(body[-1], ast.Return) or body[-1].value is None:
+        _reject('end with `return name` naming an existing task output, or one of its declared fields.')
     compiler.locals = set(locals_)
     # Region captures describe the actual serialized inputs, not their source annotations.
     compiler.inputs = t.cast(PortNamespaceDeclaration, stored_declaration(inputs))
     _compile_body(compiler, body[:-1], body[-1:])
-    endpoint = compiler.bindings.get(body[-1].value.id)
-    if endpoint is None:
-        _reject('return a bound name.')
+    returned = body[-1].value
+    assert returned is not None
+    if isinstance(returned, ast.Name):
+        endpoint = compiler.bindings.get(returned.id)
+        if endpoint is None:
+            _reject('return a bound name.')
+    else:
+        selection = compiler.reference(returned)
+        if selection is None:
+            _reject('end with `return name` naming an existing task output, or one of its declared fields.')
+        endpoint = selection.endpoint
     if (endpoint.step is None or isinstance(compiler.steps[endpoint.step], PythonBlock)) and any(
         not isinstance(step, PythonBlock) for step in compiler.steps
     ):

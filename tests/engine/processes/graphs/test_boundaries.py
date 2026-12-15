@@ -16,7 +16,7 @@ from aiida.calculations.arithmetic.add import ArithmeticAddCalculation
 from aiida.common.exceptions import GraphLanguageError
 from aiida.common.links import LinkType
 from aiida.engine.launch import run_get_node
-from aiida.engine.processes.graphs.ir import GraphIR, TaskCall
+from aiida.engine.processes.graphs.ir import Dependency, Endpoint, GraphIR, TaskCall
 from aiida.engine.processes.graphs.python_blocks import PythonBlockGraphHandle
 from tests.engine.processes.graphs.programs import boundaries as programs
 
@@ -53,6 +53,32 @@ def test_process_class_tasks_compile_to_task_calls():
     assert len(graph.steps) == 2
 
 
+def test_output_unpacking_binds_each_field():
+    graph = _ir(programs.unpack_pair)
+    (call,) = [step for step in graph.steps if isinstance(step, TaskCall)]
+    assert graph.outputs == {'result': Endpoint('sum', call.id)}
+    assert Endpoint('product', call.id) not in graph.outputs.values()
+    assert 'summation' not in {name for name, _ in graph.input_declaration.fields}
+
+
+def test_output_field_access_wires_declared_fields():
+    graph = _ir(programs.select_pair)
+    (pair,) = [step for step in graph.steps if isinstance(step, TaskCall) and step.name.startswith('arithmetic')]
+    field_edges = [
+        edge
+        for edge in graph.dependencies
+        if isinstance(edge, Dependency) and edge.source is pair.id and edge.source_port == 'sum'
+    ]
+    assert field_edges, 'field reads must wire the selected output ports'
+    assert graph.outputs == {'result': Endpoint('result', graph.steps[-1].id)}
+
+
+def test_calcjob_output_field_compiles_to_leaf_endpoint():
+    graph = _ir(programs.calcjob_output)
+    (call,) = [step for step in graph.steps if isinstance(step, TaskCall)]
+    assert graph.outputs == {'result': Endpoint('sum', call.id)}
+
+
 def test_docstring_compiles_to_no_block():
     """`calcjob_recognized` opens with a docstring, which documents the graph and runs as no step."""
     assert [step.kind for step in _ir(programs.calcjob_recognized).steps] == ['process', 'process']
@@ -60,19 +86,24 @@ def test_docstring_compiles_to_no_block():
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 @pytest.mark.parametrize(
-    'handle,inputs,expected',
+    'handle,inputs,expected,calls',
     [
-        pytest.param(programs.workchain_sum, {'x': 2, 'y': 3}, 8, id='workchain'),
-        pytest.param(programs.module_qualified, {'value': 2}, 3, id='module-qualified'),
+        pytest.param(programs.workchain_sum, {'x': 2, 'y': 3}, 8, 1, id='workchain'),
+        pytest.param(programs.module_qualified, {'value': 2}, 3, 1, id='module-qualified'),
+        pytest.param(programs.unpack_pair, {'x': 2, 'y': 3}, 5, 1, id='unpack-discard'),
+        pytest.param(programs.unpack_pair_named, {'x': 2, 'y': 3}, 6, 1, id='unpack-named'),
+        pytest.param(programs.select_pair, {'x': 2, 'y': 3}, 20, 2, id='field-access'),
     ],
 )
-def test_boundary_runs_and_returns_task_node(handle, inputs, expected):
+def test_boundary_runs_and_returns_task_node(handle, inputs, expected, calls):
     outputs, node = run_get_node(handle, **inputs)
     assert node.is_finished_ok
     assert outputs['result'].value == expected
-    calls = node.base.links.get_outgoing(link_type=LinkType.CALL).all_nodes()
-    assert len(calls) == 1
-    assert outputs['result'].pk in {output.pk for output in calls[0].base.links.get_outgoing().all_nodes()}
+    outgoing = node.base.links.get_outgoing(link_type=LinkType.CALL).all_nodes()
+    assert len(outgoing) == calls
+    assert outputs['result'].pk in {
+        output.pk for call in outgoing for output in call.base.links.get_outgoing().all_nodes()
+    }
 
 
 @pytest.mark.parametrize(
@@ -91,6 +122,12 @@ def test_boundary_runs_and_returns_task_node(handle, inputs, expected):
         ),
         pytest.param('missing_process_input', r'`add_chain` is missing required inputs: y', id='missing'),
         pytest.param('calcjob_in_condition', 'tracked calls must be top-level assignments', id='condition'),
+        pytest.param(
+            'unpack_arity_mismatch', r'unpack all 2 declared outputs \(`sum`, `product`\), one name each', id='arity'
+        ),
+        pytest.param('unpack_scalar', 'the call has one output', id='scalar-unpack'),
+        pytest.param('unknown_output_field', 'has no declared field `difference`', id='unknown-field'),
+        pytest.param('whole_namespace_read', 'reads the whole output namespace', id='whole-namespace'),
     ],
 )
 def test_tracked_callee_misuse_rejects_at_build(name, message):

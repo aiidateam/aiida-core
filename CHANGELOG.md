@@ -12,6 +12,13 @@ inputs, and missing required inputs reject at build time. A task or graph
 referenced outside a top-level call assignment, for example an alias or
 `add.run(...)`, rejects at build time.
 A leading graph docstring no longer compiles into a Python block step.
+Task-call results bind to one name, or unpack a multi-output namespace
+positionally with `first, second = pair_task(...)`, discarding with `_`.
+Attribute and item reads such as `total.sum` or `pair['sum']` select
+declared output fields; reading a whole namespace in Python code, or a
+field it does not declare, rejects at build time. A graph may return a
+declared output field directly with `return total.sum`. Task functions
+no longer need scalar-only annotations at block boundaries.
 
 ### Two-tier graph validation
 

@@ -148,19 +148,18 @@ def test_cold_native_launch_rejects_static_type_error_before_dispatch(
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_warm_native_launch_reuses_checker_but_checks_each_input(monkeypatch):
-    from mypy import api
-
+    from aiida.engine.processes.graphs import python_blocks
     from aiida.engine.processes.graphs.python_blocks import PythonBlockGraphHandle
 
     handle = PythonBlockGraphHandle(programs.pure_python.function)
-    checker = api.run
+    check_source = python_blocks.collect_static_check
     calls = []
 
-    def checked(arguments):
-        calls.append(arguments)
-        return checker(arguments)
+    def checked(function, *, config_file=None):
+        calls.append(function)
+        return check_source(function, config_file=config_file)
 
-    monkeypatch.setattr(api, 'run', checked)
+    monkeypatch.setattr(python_blocks, 'collect_static_check', checked)
     assert run(handle, value=0, metadata={'store_provenance': False}) == {'result': 7}
     assert run(handle, value=5, metadata={'store_provenance': False}) == {'result': 6}
     with pytest.raises(GraphError, match='value'):

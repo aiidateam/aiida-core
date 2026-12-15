@@ -469,7 +469,7 @@ def pure_invalid_runtime(value: int) -> int:
 def pure_exception(value: int) -> int:
     prepared: int = value
     raise ValueError('native helper failed')
-    return prepared
+    return prepared  # type: ignore[unreachable]
 
 
 @python_block_graph

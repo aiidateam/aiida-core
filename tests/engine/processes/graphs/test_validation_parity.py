@@ -16,11 +16,13 @@ instead; the allowed untyped-helper case and the cached-build reuse are covered 
 """
 
 import importlib
+import sys
 import textwrap
 
 import pytest
 
 from aiida.common.exceptions import GraphLanguageError, GraphTypeCheckError, GraphValidationError
+from aiida.engine.processes.graphs import typecheck
 from aiida.engine.processes.graphs.ir import GraphIR
 from aiida.engine.processes.graphs.lowering import GraphHandle
 from aiida.engine.processes.graphs.tasks import task
@@ -45,13 +47,22 @@ def increment(value: int) -> int:
 
 
 def _write_module(tmp_path, monkeypatch, name, body):
-    """Write an isolated graph module so mypy diagnostics stay scoped to one case."""
+    """Write an isolated graph module so its diagnostics stay scoped to one case."""
     (tmp_path / f'{name}.py').write_text(textwrap.dedent(body))
     monkeypatch.syspath_prepend(str(tmp_path))
     return importlib.import_module(name)
 
 
-def test_branch_arm_output_type_gap_rejects_at_build(tmp_path, monkeypatch):
+@pytest.fixture
+def without_mypy(monkeypatch):
+    """Make `mypy` unimportable so only tier-1 boundary checks run."""
+    monkeypatch.setitem(sys.modules, 'mypy', None)
+    typecheck._report_tier1_only.cache_clear()
+    yield
+    typecheck._report_tier1_only.cache_clear()
+
+
+def test_branch_arm_output_type_gap_rejects_at_build(tmp_path, monkeypatch, without_mypy):
     module = _write_module(
         tmp_path,
         monkeypatch,
@@ -71,8 +82,8 @@ def workflow(value: int) -> int:
     return result
 """,
     )
-    with pytest.raises(GraphTypeCheckError, match='Incompatible'):
-        module.workflow.build()
+    with pytest.raises(GraphTypeCheckError, match='graph output `result` has incompatible types'):
+        module.workflow.validate()
 
 
 def test_loop_carried_state_requires_pre_loop_binding(tmp_path, monkeypatch):

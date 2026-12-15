@@ -9,6 +9,7 @@
 """Black-box Python compilation, process checkpoints, and hidden-launch policy."""
 
 import importlib
+import sys
 import textwrap
 import typing as t
 
@@ -229,16 +230,28 @@ def test_plain_control_flow_between_two_tasks():
 @pytest.mark.parametrize(
     'name,message',
     [
-        ('missing_local_annotation', 'live local `prepared` needs an explicit'),
         ('crossing_for', 'tracked calls must be top-level'),
         ('crossing_try', 'unsupported statement `Try`'),
         ('parallel_block', 'unsupported statement `With`'),
-        ('mutable_alias', 'live local `alias` needs an explicit'),
     ],
 )
 def test_boundary_restrictions(name, message):
     with pytest.raises(GraphLanguageError, match=message):
         getattr(programs, name).build()
+
+
+@pytest.mark.parametrize('name', ['missing_local_annotation', 'mutable_alias'])
+def test_unannotated_live_locals_infer_with_tier2(name):
+    handle = PythonBlockGraphHandle(getattr(programs, name).function)
+    assert handle.build() is handle
+
+
+@pytest.mark.parametrize('name', ['missing_local_annotation', 'mutable_alias'])
+def test_unannotated_live_locals_reject_without_tier2(name, monkeypatch):
+    monkeypatch.setitem(sys.modules, 'mypy', None)
+    handle = PythonBlockGraphHandle(getattr(programs, name).function)
+    with pytest.raises(GraphLanguageError, match='needs an explicit'):
+        handle.build()
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -711,26 +724,24 @@ def test_cold_launch_checks_source_before_body_or_dispatch(tmp_path, monkeypatch
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_successful_validated_ir_is_shared_by_build_validate_and_launch(monkeypatch):
-    from mypy import api
-
     from aiida.engine import run
     from aiida.engine.processes.graphs import python_blocks
 
     handle = PythonBlockGraphHandle(programs.straight.function)
     checker_calls = []
     build_calls = []
-    check_source = api.run
+    check_source = python_blocks.collect_static_check
     compile_blocks = python_blocks._compile_blocks
 
-    def checked(arguments):
-        checker_calls.append(arguments)
-        return check_source(arguments)
+    def checked(function, *, config_file=None):
+        checker_calls.append(function)
+        return check_source(function, config_file=config_file)
 
-    def compiled(function):
+    def compiled(function, *, inferred=None):
         build_calls.append(function)
-        return compile_blocks(function)
+        return compile_blocks(function, inferred=inferred)
 
-    monkeypatch.setattr(api, 'run', checked)
+    monkeypatch.setattr(python_blocks, 'collect_static_check', checked)
     monkeypatch.setattr(python_blocks, '_compile_blocks', compiled)
     _ir(handle)
     assert handle.validate() is None
@@ -745,19 +756,20 @@ def test_successful_validated_ir_is_shared_by_build_validate_and_launch(monkeypa
 
 
 def test_checker_failure_does_not_cache_success(monkeypatch):
-    from mypy import api
+    from aiida.engine.processes.graphs import python_blocks
 
     handle = PythonBlockGraphHandle(programs.straight.function)
-    check_source = api.run
+    check_source = python_blocks.collect_static_check
     calls = []
 
-    def checked(arguments):
-        calls.append(arguments)
+    def checked(function, *, config_file=None):
+        calls.append(function)
         if len(calls) == 1:
-            return '', 'checker unavailable', 2
-        return check_source(arguments)
+            msg = 'checker unavailable'
+            raise GraphTypeCheckError(msg)
+        return check_source(function, config_file=config_file)
 
-    monkeypatch.setattr(api, 'run', checked)
+    monkeypatch.setattr(python_blocks, 'collect_static_check', checked)
     with pytest.raises(GraphTypeCheckError, match='checker unavailable'):
         handle.build()
     handle.validate()
@@ -767,19 +779,19 @@ def test_checker_failure_does_not_cache_success(monkeypatch):
 
 
 def test_nested_graph_uses_each_successful_declaration_cache(monkeypatch):
-    from mypy import api
+    from aiida.engine.processes.graphs import python_blocks
 
     child = PythonBlockGraphHandle(programs.child.function)
     parent = PythonBlockGraphHandle(programs.parent.function)
     monkeypatch.setattr(programs, 'child', child)
-    check_source = api.run
+    check_source = python_blocks.collect_static_check
     calls = []
 
-    def checked(arguments):
-        calls.append(arguments)
-        return check_source(arguments)
+    def checked(function, *, config_file=None):
+        calls.append(function)
+        return check_source(function, config_file=config_file)
 
-    monkeypatch.setattr(api, 'run', checked)
+    monkeypatch.setattr(python_blocks, 'collect_static_check', checked)
     assert parent.validate() is None
     _ir(parent)
     assert parent.build() is parent

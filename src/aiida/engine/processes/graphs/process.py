@@ -32,7 +32,52 @@ from aiida.engine.processes.states import Continue, Wait
 from aiida.orm import Dict, GraphNode, Node
 from aiida.orm.utils.serialize import serialize_data
 
-__all__ = ('GraphProcess',)
+__all__ = ('GraphProcess', 'GraphSchedulingDriver')
+
+
+class GraphSchedulingDriver:
+    """Own the canonical ``GraphRun`` tick loop shared by recorded and unrecorded shells.
+
+    ``GraphProcess`` is the canonical owner: it dispatches child processes, waits on them,
+    and finishes with provenance links and exit codes. The unrecorded shell reuses this loop
+    so task dispatch, continuation signaling, checkpoint boundaries, and output assembly follow
+    one path. Shells supply only the provenance policy: how to dispatch one start, how to wait
+    for pending dispatches, and how to finish the run.
+    """
+
+    @property
+    def _driver_run(self) -> GraphRun:
+        """Return the scheduling progress driven by `_do_step`."""
+        raise NotImplementedError
+
+    def _dispatch_start(self, start: _Start) -> None:
+        """Dispatch one scheduled step instance under its explicit call link."""
+        raise NotImplementedError
+
+    def _wait_for_pending(self) -> t.Any:
+        """Yield the engine until the pending dispatches finish."""
+        raise NotImplementedError
+
+    def _finish_run(self) -> t.Any:
+        """Assemble the run outputs once every dispatch settled."""
+        raise NotImplementedError
+
+    def _do_step(self) -> t.Any:
+        """Dispatch the ready steps, then yield, wait, or finish the graph."""
+        run = self._driver_run
+        tick = run.step()
+        # Sample after the tick: advancement may forget collapsed-body records,
+        # so only growth during dispatch below counts as inline progress.
+        completed = len(run.done)
+        for start in tick.starts:
+            self._dispatch_start(start)
+        # Yield before scheduling successors of inline tasks or atomic Python blocks,
+        # so the completed-block state commits to the checkpoint first.
+        if len(run.done) > completed or tick.checkpoint_requested:
+            return Continue(self._do_step)
+        if run.pending:
+            return self._wait_for_pending()
+        return self._finish_run()
 
 
 def _store_run_nodes(data: t.Any) -> None:
@@ -85,7 +130,7 @@ def _serialize_graph_inputs(graph: GraphIR, given: Mapping[str, t.Any]) -> dict[
     return serialized
 
 
-class GraphProcess(Process):
+class GraphProcess(GraphSchedulingDriver, Process):
     """Dispatch the runs chosen by GraphRun and return their existing data nodes."""
 
     _node_class = GraphNode
@@ -159,6 +204,11 @@ class GraphProcess(Process):
         return self._run
 
     @property
+    @override
+    def _driver_run(self) -> GraphRun:
+        return self._run_state
+
+    @property
     def _graph(self) -> GraphIR:
         """Return the static graph this process executes."""
         return self._run_state.graph
@@ -204,21 +254,20 @@ class GraphProcess(Process):
         """Dispatch one scheduling step; the engine re-enters `_do_step` until no steps pend."""
         return self._do_step()
 
-    def _do_step(self) -> t.Any:
-        """Dispatch the ready steps, then wait for them or finish the graph."""
-        step = self._run_state.step()
-        completed = len(self._run_state.done)
-        for start in step.starts:
-            self._submit(start)
-        # Yield before scheduling successors of inline tasks or atomic Python blocks.
-        if len(self._run_state.done) > completed or step.checkpoint_requested:
-            return Continue(self._do_step)
-        if self._run_state.pending:
-            return Wait(self._do_step, 'waiting for dispatched steps')
+    @override
+    def _dispatch_start(self, start: _Start) -> None:
+        """Submit one step instance as a child process with an explicit call link."""
+        self._submit(start)
+
+    @override
+    def _wait_for_pending(self) -> t.Any:
+        return Wait(self._do_step, 'waiting for dispatched steps')
+
+    @override
+    def _finish_run(self) -> ExitCode | None:
         return self._finish()
 
     def _submit(self, start: _Start) -> None:
-        """Submit one step instance as a child process with an explicit call link."""
         process_class: type[Process]
         configured = self.inputs.get(self._RUNTIME_CONFIG, {})
         if isinstance(start.step, GraphCall):

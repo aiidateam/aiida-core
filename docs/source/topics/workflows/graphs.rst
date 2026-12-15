@@ -1054,37 +1054,39 @@ Real worker evidence and remaining limits
 
 ``test_python_block_daemon.py`` starts only fixture-owned, isolated SQLite /
 ZeroMQ test profiles. Actual daemon workers execute nested recorded Python-block
-graphs and return 5. PID-tagged file effects distinguish worker execution from
-in-process launcher tests. A second test pauses a running loop, waits for its
-child calls to terminate, restarts daemon workers, explicitly revives the paused
-process, and plays it to output 21. Previously saved child/task identities remain
-present, and the 30 expected helper effects occur in order without duplicates.
-Different before/after worker PIDs prove reconstruction on restarted workers.
-This is a graceful paused-state recovery test, not an arbitrary-kill guarantee.
+graphs and return 5 (or 16 with aliased mutable local state). PID-tagged file
+effects distinguish worker execution from in-process launcher tests. Restart
+cases pause a running loop, wait for its child calls to terminate and its
+checkpoint to exist, then either gracefully restart workers or send ``SIGKILL``
+to the fixture-owned worker. Existing ZeroMQ redelivery reconstructs the saved
+paused graph without ``revive_processes``. After its RPC recipient becomes
+reachable, an explicit play completes the scalar graph with 21 or the mutable
+variant with 232. Previously saved child/task identities remain present, and
+all 30 expected helper effects occur in order without duplicates. Different
+before/after worker PIDs prove reconstruction on replacement workers.
 
-**Explicit revival is necessary in the tested backend:** a graceful worker or
-full daemon stop/start left no recipient for the paused graph; simply playing it
-reported ``Recipient not found``. The test uses existing ``revive_processes``
-only after old workers have stopped, on its isolated process. It does not claim
-automatic broker redelivery or recommend blindly reviving reachable processes
-(which can duplicate execution). Full broker restart recovery is not proven.
+This evidence is limited to a **committed paused checkpoint with no pending
+children** and a live broker/circus supervisor. It does not cover arbitrary
+crashes inside blocks or child dispatch, full broker restart, split-brain
+workers, or exactly-once effects across an uncommitted checkpoint window.
+RPC requests can time out or report ``Recipient not found`` while dead-peer
+detection/redelivery is in progress; tests poll for eventual readiness before
+playing the process. A request made immediately after restart is not proof of
+permanent recipient loss. Do not blindly revive a process during that window:
+manual recreation can duplicate execution.
 
 Blocking helpers remain unsafe for responsiveness. A concurrent runner heartbeat
 probe measured about 0.2 seconds without a heartbeat while a block called
 ``time.sleep(0.2)``. No blocking-code isolation was added, and successful worker
 execution does not imply daemon safety for arbitrary ordinary Python helpers.
 
-The paused-recipient failure also reproduces without the Python-block compiler:
-submit the existing ``tests.utils.processes.WaitProcess`` to an isolated ZeroMQ
-daemon, wait for ``WAITING``, pause it, restart workers with
-``daemon_client.restart_daemon(wait=True)``, then request
-``controller.get_status(node.pk)``. The request reports
-``Recipient not found: <pk>``. The diagnostic used the normal daemon fixtures,
-revived/killed only its own test process, and let the fixture stop its daemon.
-This is baseline lifecycle behavior, not evidence that a new block was replayed
-or that checkpoint data was corrupt. The correctness impact is liveness: the
-paused process remains stuck until explicitly reconstructed. No broker lifecycle
-code was changed by this experiment.
+An earlier baseline ``WaitProcess`` diagnostic reported ``Recipient not found``
+after restart, but subsequent repeated isolated runs recover automatically.
+``tests/engine/test_daemon_recovery.py`` now asserts eventual recovery and kill
+of that baseline independently of the compiler. No broker lifecycle fix was
+made: permanent loss was not reproduced in these reruns, and the earlier
+single failed status request does not establish its cause. A general automatic
+recovery claim still requires evidence outside the paused checkpoint window.
 
 Provenance-independent persistence: design gate
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -23,8 +23,10 @@ without replaying completed blocks and tasks. The existing `@graph` is unchanged
 See the experimental section of the graph workflow documentation for a
 save/restore examples and the exact recovery, execution, and provenance limits.
 Isolated real ZeroMQ workers now exercise nested recorded graphs and graceful
-paused-state recovery after worker restart with explicit process revival.
-Automatic redelivery and blocking-helper isolation are not established.
+paused-state recovery after graceful worker restart or worker SIGKILL, without
+explicit process revival. This covers committed paused checkpoints with no
+pending children and a live broker/supervisor, not arbitrary crash windows.
+Blocking-helper isolation is not established.
 Blocks use ordinary function scope so reads before local assignment cannot
 silently fall back to same-named module globals; unbound cross-block closure
 reads reject at build time. Live local state now also supports exact builtin

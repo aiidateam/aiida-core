@@ -9,6 +9,7 @@
 """Real worker execution and graceful daemon restart of recorded Python blocks."""
 
 import os
+import signal
 import time
 from collections.abc import Callable
 
@@ -16,7 +17,7 @@ import pytest
 
 from aiida.common.links import LinkType
 from aiida.engine import submit
-from aiida.engine.processes.control import pause_processes, play_processes, revive_processes
+from aiida.engine.processes.control import pause_processes, play_processes
 from aiida.engine.processes.graphs.process import GraphProcess
 from aiida.manage import get_manager
 from aiida.orm import GraphNode
@@ -50,9 +51,13 @@ def test_recorded_python_blocks_on_real_workers(submit_and_await, tmp_path):
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-def test_nested_graph_restores_on_restarted_workers_with_explicit_revival(started_daemon_client, tmp_path):
+@pytest.mark.parametrize('graph,expected', [(programs.worker_loop, 21), (programs.mutable_worker, 232)])
+@pytest.mark.parametrize('restart', ['graceful', 'crash'])
+def test_nested_graph_restores_automatically_on_restarted_workers(
+    started_daemon_client, tmp_path, graph, expected, restart
+):
     path = tmp_path / 'effects.txt'
-    node = submit(programs.worker_loop, value=1, limit=21, path=str(path))
+    node = submit(graph, value=1, limit=21, path=str(path))
     _until(lambda: path.exists() and len(path.read_text().splitlines()) >= 3)
     pause_processes([node], timeout=20)
     _until(lambda: node.paused and node.checkpoint is not None)
@@ -61,15 +66,22 @@ def test_nested_graph_restores_on_restarted_workers_with_explicit_revival(starte
     saved_events = path.read_text().splitlines()
     assert saved_children
     old_pid = started_daemon_client.get_daemon_pid()
-    started_daemon_client.restart_daemon(wait=True)
+    if restart == 'crash':
+        # The effect file identifies only this fixture-owned profile's worker.
+        worker_pid = int(saved_events[-1].split(':')[2])
+        assert str(worker_pid) in started_daemon_client.get_worker_info()['info']
+        os.kill(worker_pid, signal.SIGKILL)
+    else:
+        started_daemon_client.restart_daemon(wait=True)
     assert node.paused
-    # Graceful worker shutdown drops the paused recipient in this backend.
-    # Old workers are gone; explicitly recreate its process task, not its node.
-    revive_processes([node])
     controller = get_manager().get_process_controller()
 
     def reachable():
-        error = controller.get_status(node.pk).exception(timeout=5)
+        try:
+            error = controller.get_status(node.pk).exception(timeout=5)
+        except TimeoutError:
+            # A crash leaves the old RPC route until ZeroMQ detects disconnect.
+            return False
         if error is None:
             return True
         if str(error) == f'Recipient not found: {node.pk}':
@@ -80,7 +92,7 @@ def test_nested_graph_restores_on_restarted_workers_with_explicit_revival(starte
     play_processes([node], timeout=20)
     _until(lambda: node.is_terminated)
     assert node.is_finished_ok
-    assert node.outputs.result.value == 21
+    assert node.outputs.result.value == expected
     assert saved_children <= {child.pk for child in node.called}
     events = path.read_text().splitlines()
     assert events[: len(saved_events)] == saved_events
@@ -90,7 +102,7 @@ def test_nested_graph_restores_on_restarted_workers_with_explicit_revival(starte
     assert all(int(pid) != os.getpid() for _, _, pid in parsed)
     assert parsed[-1][2] != parsed[0][2]
     print(
-        f'RESTART result=21 daemon={old_pid}->{started_daemon_client.get_daemon_pid()} '
+        f'AUTOMATIC {restart} result={expected} daemon={old_pid}->{started_daemon_client.get_daemon_pid()} '
         f'saved={saved_children} events={len(events)} workers={parsed[0][2]}->{parsed[-1][2]}'
     )
 

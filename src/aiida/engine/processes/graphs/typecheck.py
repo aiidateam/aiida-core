@@ -32,13 +32,13 @@ import functools
 import gc
 import inspect
 import io
+import json
 import os
 import pathlib
-import re
 import sys
 import tokenize
 import typing as t
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import GenericAlias
 
@@ -55,11 +55,6 @@ Severity: t.TypeAlias = t.Literal['error', 'warning', 'note']
 # Mirrors `mypy.defaults.CONFIG_NAMES` and `SHARED_CONFIG_NAMES`, in mypy's search order.
 _CONFIG_NAMES: t.Final = ('mypy.ini', '.mypy.ini', 'pyproject.toml', 'setup.cfg')
 _REPOSITORY_MARKERS: t.Final = ('.git', '.hg')
-# `file:line: [col:] severity: message [code]`, as produced with `--show-error-codes`.
-_DIAGNOSTIC_RE: t.Final = re.compile(
-    r'^(?P<file>.+?):(?P<line>\d+):(?:(?P<column>\d+):)?\s*'
-    r'(?P<severity>error|warning|note):\s*(?P<message>.*?)(?:\s*\[(?P<code>[a-z\-]+)\])?$'
-)
 
 
 @dataclass(frozen=True)
@@ -67,7 +62,10 @@ class Diagnostic:
     """One `mypy` diagnostic located in a source file.
 
     :param path: resolved path of the file the diagnostic refers to.
-    :param line: 1-based line number.
+    :param line: 1-based line number, or a negative value if unavailable.
+    :param column: zero-based starting byte offset on the line.
+    :param end_line: 1-based line number of the range end.
+    :param end_column: exclusive ending byte offset on the end line.
     """
 
     path: pathlib.Path
@@ -75,24 +73,54 @@ class Diagnostic:
     severity: Severity
     message: str
     code: str | None = None
+    column: int = -1
+    end_line: int = -1
+    end_column: int = -1
 
     def __str__(self) -> str:
+        location = str(self.path)
+        if self.line > 0:
+            location += f':{self.line}'
+            if self.column >= 0:
+                location += f':{self.column + 1}'
         code = f'  [{self.code}]' if self.code else ''
-        return f'{self.path}:{self.line}: {self.severity}: {self.message}{code}'
+        return f'{location}: {self.severity}: {self.message}{code}'
+
+    def render(self, source: Sequence[str]) -> str:
+        """Show the affected line and underline the available range on that line."""
+        header = str(self)
+        if not 1 <= self.line <= len(source) or self.column < 0:
+            return header
+        line = source[self.line - 1]
+        encoded = line.encode('utf-8')
+        if self.column > len(encoded):
+            return header
+        offset = len(encoded[: self.column].decode('utf-8', errors='ignore').expandtabs())
+        line = line.expandtabs()
+        if self.end_line == self.line and self.end_column > self.column:
+            end = len(encoded[: self.end_column].decode('utf-8', errors='ignore').expandtabs())
+        elif self.end_line > self.line:
+            end = len(line)
+        else:
+            end = offset + 1
+        return f'{header}\n{line}\n{" " * offset}^{"~" * max(0, end - offset - 1)}'
 
     @classmethod
     def from_line(cls, line: str) -> Diagnostic | None:
-        """Return the diagnostic encoded in one `mypy` output line, if it parses."""
-        match = _DIAGNOSTIC_RE.match(line)
-        if match is None:
+        """Decode a structured diagnostic; plain-text build failures are reported verbatim."""
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
             return None
-        severity = match['severity']
         return cls(
-            path=pathlib.Path(match['file']).resolve(),
-            line=int(match['line']),
-            severity=t.cast(Severity, severity) if severity in ('error', 'warning') else 'note',
-            message=match['message'],
-            code=match['code'],
+            path=pathlib.Path(item['file']).resolve(),
+            line=item['line'],
+            severity=item['severity'],
+            message=item['message'],
+            code=item['code'],
+            column=item['column'],
+            end_line=item['end_line'],
+            end_column=item['end_column'],
         )
 
 
@@ -439,6 +467,11 @@ def collect_static_check(
         raise GraphTypeCheckError(msg) from exception
     start = source_lines[1]
     end = start + len(source_lines[0]) - 1
+    module_lines = text.splitlines()
+
+    def render(diagnostic: Diagnostic) -> str:
+        return diagnostic.render(module_lines) if diagnostic.path == path else str(diagnostic)
+
     resolved = _resolve_config_file(config_file, start=path.parent)
     arguments = [
         # An empty value selects mypy's defaults without searching the working directory.
@@ -451,7 +484,7 @@ def collect_static_check(
         # Imported modules inform types only; their own diagnostics are not the graph's concern.
         '--follow-imports=silent',
         '--show-absolute-path',
-        '--show-error-codes',
+        '--output=json',
         '--no-error-summary',
         str(path),
     ]
@@ -478,7 +511,10 @@ def collect_static_check(
                 stderr=stderr_buffer,
             )
         except CompileError as exception:
-            report = '\n'.join(exception.messages)
+            report = '\n'.join(
+                render(diagnostic) if (diagnostic := Diagnostic.from_line(line)) is not None else line
+                for line in exception.messages
+            )
             msg = f'Python block validation failed: {label} could not check `{path}`:\n{report}'
             raise GraphTypeCheckError(msg) from exception
         except SystemExit as exception:
@@ -490,15 +526,14 @@ def collect_static_check(
         for line in result.errors
         if (diagnostic := Diagnostic.from_line(line)) is not None and diagnostic.severity == 'error'
     ]
-    fatal = [item for item in diagnostics if _is_import_failure(item)]
-    if fatal:
-        report = '\n'.join(str(item) for item in diagnostics)
+    if any(item.line <= 0 or _is_import_failure(item) for item in diagnostics):
+        report = '\n'.join(map(render, diagnostics))
         msg = f'Python block validation failed: {label} could not check `{path}`:\n{report}'
         raise GraphTypeCheckError(msg)
-    scoped = [item for item in diagnostics if item.path == path and start <= item.line <= end and item not in fatal]
+    scoped = [item for item in diagnostics if item.path == path and start <= item.line <= end]
     pending = None
     if scoped:
-        report = '\n'.join(str(item) for item in scoped)
+        report = '\n'.join(map(render, scoped))
         msg = f'Python block validation failed: {label} reported:\n{report}'
         pending = GraphTypeCheckError(msg)
     tree = result.files.get(sources[0].module)

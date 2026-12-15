@@ -149,13 +149,44 @@ def workflow(value: int) -> int:
     )
     with pytest.raises(GraphTypeCheckError) as exception:
         module.workflow.validate()
-    header, diagnostic = str(exception.value).splitlines()
+    header, diagnostic, *_ = str(exception.value).splitlines()
     assert header.startswith('Python block validation failed: `mypy` on graph `typecheck_wrong_argument.workflow`')
     assert diagnostic.endswith('[arg-type]')
     assert str(exception.value).count('error:') == 1
 
 
-def test_validate_rejects_wrong_return_at_boundary(tmp_path, monkeypatch):
+def test_checker_underlines_wrong_operand(tmp_path, monkeypatch):
+    pytest.importorskip('mypy')
+    module = _write_module(
+        tmp_path,
+        monkeypatch,
+        'typecheck_wrong_operand',
+        """@python_block_graph
+def workflow(value: int) -> int:
+    prepared: int = value + 'bad'
+    result = increment(value=prepared)
+    return result
+""",
+    )
+    with pytest.raises(GraphTypeCheckError) as exception:
+        module.workflow.validate()
+    _, diagnostic, source, underline = str(exception.value).splitlines()
+    assert 'typecheck_wrong_operand.py:11:29: error: Unsupported operand types' in diagnostic
+    assert diagnostic.endswith('[operator]')
+    assert source == "    prepared: int = value + 'bad'"
+    assert underline == ' ' * source.index("'bad'") + '^~~~~'
+
+
+@pytest.mark.parametrize('line', [1, -1])
+def test_diagnostic_without_coordinates_preserves_message(tmp_path, line):
+    path = tmp_path / 'source.py'
+    diagnostic = typecheck.Diagnostic(path, line, 'error', 'Example error', 'operator')
+    location = f'{path}:1' if line > 0 else str(path)
+    assert diagnostic.render(['    value + "bad"']) == f'{location}: error: Example error  [operator]'
+
+
+def test_checker_reports_wrong_return(tmp_path, monkeypatch):
+    pytest.importorskip('mypy')
     module = _write_module(
         tmp_path,
         monkeypatch,
@@ -166,7 +197,7 @@ def workflow(value: int) -> str:
     return result
 """,
     )
-    with pytest.raises(GraphTypeCheckError, match=r'graph output `result` has incompatible types'):
+    with pytest.raises(GraphTypeCheckError, match=r'Incompatible return value type.*\[return-value\]'):
         module.workflow.validate()
 
 

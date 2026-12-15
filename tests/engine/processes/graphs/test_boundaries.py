@@ -95,6 +95,11 @@ def test_docstring_compiles_to_no_block():
         pytest.param(programs.select_pair, {'x': 2, 'y': 3}, 20, 2, id='field-access'),
         pytest.param(programs.forward_namespace, {'x': 2, 'y': 3}, 11, 2, id='namespace-input'),
         pytest.param(programs.scaled_graph, {'value': 3, 'config': {'scale': 4}}, 12, 1, id='pydantic-input'),
+        pytest.param(programs.scaled_default, {'value': 1}, 6, 2, id='defaults-filled'),
+        pytest.param(programs.scaled_default, {'value': 1, 'amount': 10}, 13, 2, id='default-overridden'),
+        pytest.param(programs.scaled_default, {'value': 1, 'scale': 10}, 14, 2, id='kwonly-overridden'),
+        pytest.param(programs.parent_positional, {'value': 5}, 6, 1, id='positional-calls'),
+        pytest.param(programs.parent_default, {'value': 2}, 5, 1, id='omitted-default'),
     ],
 )
 def test_boundary_runs_and_returns_task_node(handle, inputs, expected, calls):
@@ -155,6 +160,15 @@ def test_data_live_value_restore_reuses_nodes(saved_after, aiida_localhost):
         process.close()
 
 
+def test_graph_parameter_defaults_declare_optional_inputs():
+    declaration = _ir(programs.scaled_default).input_declaration
+    assert declaration.select('value').required
+    assert declaration.select('amount').default == 3
+    assert not declaration.select('amount').required
+    assert declaration.select('scale').default == 2
+    assert not declaration.select('scale').required
+
+
 @pytest.mark.parametrize(
     'name,message',
     [
@@ -179,6 +193,9 @@ def test_data_live_value_restore_reuses_nodes(saved_after, aiida_localhost):
         pytest.param('whole_namespace_read', 'reads the whole output namespace', id='whole-namespace'),
         pytest.param('native_field_read', 'receives as a native; use the binding directly', id='native-field'),
         pytest.param('native_item_read', 'receives as a native; use the binding directly', id='native-item'),
+        pytest.param('variadic_graph', 'variadic graph parameters are not supported', id='variadic'),
+        pytest.param('kwargs_graph', 'variadic graph parameters are not supported', id='kwargs'),
+        pytest.param('bad_default', 'graph parameter default for `value` must be a finite JSON value', id='default'),
     ],
 )
 def test_tracked_callee_misuse_rejects_at_build(name, message):

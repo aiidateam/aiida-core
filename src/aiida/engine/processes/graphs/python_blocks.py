@@ -49,6 +49,8 @@ from aiida.engine.processes.graphs.port_declarations import (
     PortNamespaceDeclaration,
     declaration_at,
     declaration_for_annotation,
+    json_default,
+    namespace_declaration_for,
     required_declaration,
     runtime_declaration,
     stored_declaration,
@@ -830,7 +832,11 @@ def _boundary_inputs(handle: _Boundary) -> PortNamespaceDeclaration:
 
 
 def _bind_arguments(call: ast.Call, handle: _Boundary) -> dict[str, ast.expr]:
-    """Map each call-site argument expression to the input port it supplies."""
+    """Map each call-site argument expression to the input port it supplies.
+
+    Only explicitly passed arguments bind; omitted defaulted parameters stay absent
+    so the callee fills them at launch. Values are always source expressions.
+    """
     if any(isinstance(arg, ast.Starred) for arg in call.args) or any(kw.arg is None for kw in call.keywords):
         _reject('starred task/graph arguments are not supported.')
     if any(isinstance(node, ast.NamedExpr) for node in ast.walk(call)):
@@ -839,10 +845,20 @@ def _bind_arguments(call: ast.Call, handle: _Boundary) -> dict[str, ast.expr]:
     if isinstance(handle, (CalcJobTaskHandle, WorkChainTaskHandle)):
         spec = handle._task_spec
         return _bind_process_arguments(call, label, spec.input_declaration, spec.runtime_input_paths())
+    signature = inspect.signature(handle)
     try:
-        bound = inspect.signature(handle).bind(*call.args, **{t.cast(str, kw.arg): kw.value for kw in call.keywords})
+        bound = signature.bind_partial(*call.args, **{t.cast(str, kw.arg): kw.value for kw in call.keywords})
     except TypeError as exception:
         _reject(f'invalid arguments to `{label}`: {exception}')
+    missing = [
+        name
+        for name, parameter in signature.parameters.items()
+        if not _has_default(parameter)
+        and parameter.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        and name not in bound.arguments
+    ]
+    if missing:
+        _reject(f'invalid arguments to `{label}`: missing a required argument: `{missing[0]}`.')
     return t.cast(dict[str, ast.expr], bound.arguments)
 
 
@@ -877,16 +893,44 @@ def _is_return_hint(hint: object) -> bool:
     return bool(args) and all(isinstance(arg, type) and issubclass(arg, _SCALARS) for arg in args)
 
 
+def _has_default(parameter: inspect.Parameter) -> bool:
+    """Return whether a signature parameter declares a default value."""
+    default: object = parameter.default
+    return default is not inspect.Parameter.empty
+
+
+def _graph_parameter_defaults(function: Callable[..., t.Any]) -> dict[str, t.Any]:
+    """Read evaluated parameter defaults; only finite JSON values travel, as with model defaults."""
+    defaults: dict[str, t.Any] = {}
+    for name, parameter in inspect.signature(function).parameters.items():
+        default: object = parameter.default
+        if default is inspect.Parameter.empty:
+            continue
+        try:
+            defaults[name] = json_default(default)
+        except GraphTypeCheckError:
+            _reject(
+                f'graph parameter default for `{name}` must be a finite JSON value; '
+                'pick a finite default, or use a task or an input instead.'
+            )
+    return defaults
+
+
 def _graph_inputs(compiler: _BlockCompiler) -> PortNamespaceDeclaration:
     fields: list[tuple[str, PortDeclaration]] = []
-    for name, parameter in inspect.signature(compiler.function).parameters.items():
-        if (
-            name not in compiler.hints
-            or parameter.default is not inspect.Parameter.empty
-            or parameter.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-        ):
-            _reject('graph parameters require annotations and no defaults in this slice.')
-        declaration = declaration_for_annotation(compiler.hints[name])
+    parameters = inspect.signature(compiler.function).parameters
+    if any(
+        parameter.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        for parameter in parameters.values()
+    ):
+        _reject('variadic graph parameters are not supported; declare each input by name.')
+    if any(name not in compiler.hints for name in parameters):
+        _reject('graph parameters require annotations.')
+    declarations = namespace_declaration_for(
+        compiler.hints, tuple(parameters), defaults=_graph_parameter_defaults(compiler.function)
+    )
+    for name in parameters:
+        declaration = declarations.select(name)
         fields.append((name, declaration))
         compiler.bindings[name] = Endpoint(name)
         compiler.declarations[name] = declaration

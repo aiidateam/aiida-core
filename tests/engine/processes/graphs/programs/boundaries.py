@@ -138,6 +138,55 @@ def scaled_graph(value: int, config: ScaleConfig) -> int:
 
 
 @graph
+def scaled_default(value: int, amount: int = 3, *, scale: int = 2) -> int:
+    first = add_natives(x=value, y=amount)
+    result = add_natives(x=first, y=scale)
+    return result
+
+
+@graph
+def child_positional(first: int, second: int, /) -> int:
+    result = add_natives(x=first, y=second)
+    return result
+
+
+@graph
+def parent_positional(value: int) -> int:
+    result = child_positional(value, 1)
+    return result
+
+
+@graph
+def child_default(value: int, amount: int = 3) -> int:
+    result = add_natives(x=value, y=amount)
+    return result
+
+
+@graph
+def parent_default(value: int) -> int:
+    result = child_default(value=value)
+    return result
+
+
+@graph
+def variadic_graph(value: int, *rest: int) -> int:
+    result = add_natives(x=value, y=value)
+    return result
+
+
+@graph
+def kwargs_graph(value: int, **options: int) -> int:
+    result = add_natives(x=value, y=value)
+    return result
+
+
+@graph
+def bad_default(value: t.Any = object()) -> int:
+    result = add_natives(x=value, y=value)
+    return result
+
+
+@graph
 def native_field_read(value: int) -> int:
     boxed: t.Any = box(value=value)
     result = add_natives(x=boxed.value, y=value)

@@ -41,6 +41,16 @@ config folder>/cache/mypy`, and resolves its configuration by explicit
 `config_file` argument, then the `graphs.mypy_config` option, then project
 discovery from the declaring module, then its defaults.
 
+### Graph parameter defaults and forms
+
+Graph parameters accept positional-only, positional-or-keyword, and
+keyword-only forms with finite JSON defaults, declared as optional inputs
+with their defaults. Omitted defaulted arguments stay unwired at call
+sites so the callee fills them at launch; calls may pass positionals and
+nested graphs validate missing and unexpected arguments at build time.
+Variadic parameters, unannotated parameters, and non-JSON defaults reject
+at build time.
+
 ### Block-only handle API
 
 `GraphHandle.build()` now returns the validated handle itself (chainable) and

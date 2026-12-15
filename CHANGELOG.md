@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Block-only graph execution
+
+Expression-step execution is retired: the scheduler raises an actionable
+error for stored graphs containing expression steps instead of evaluating
+them, and the expression evaluation entry points are removed. Expression
+types, inference, and dump/load helpers remain so stored graphs and
+checkpoints restore for inspection and migration. The approach-A graph
+tests and programs are removed in-series; they remain available on the
+prior branch for comparison. Recorded and unrecorded Python-block graphs,
+their provenance, checkpoint, and worker semantics are unchanged.
+
 ### Experimental Python-block graphs
 
 The provisional `aiida.engine.processes.graphs.python_blocks.python_block_graph`

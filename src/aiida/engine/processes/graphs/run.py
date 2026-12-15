@@ -22,7 +22,6 @@ from aiida.common.loaders import get_object_loader
 from aiida.engine._process_creation import python_block_scope
 from aiida.engine.processes.exit_code import ExitCode
 from aiida.engine.processes.generic.ports import UNSPECIFIED
-from aiida.engine.processes.graphs.expressions import evaluate_expression
 from aiida.engine.processes.graphs.inputs import _at, _drops_none_value, _place, _prepare_graph_inputs
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
@@ -630,7 +629,12 @@ class GraphRun:
             self._execute_python_block(graph_step, inputs)
             step.checkpoint_requested = True
         elif isinstance(graph_step, ExprStep):
-            self._evaluate_expression(graph_step, inputs)
+            msg = (
+                f'expression step `{graph_step.name}` uses the retired expression compiler; '
+                'rebuild the graph with ordinary Python blocks between task boundaries. '
+                'Stored expression steps restore for inspection but cannot execute under block-only scheduling.'
+            )
+            raise GraphRuntimeError(msg)
         elif isinstance(graph_step, HelperCall):
             self._call_helper(graph_step, inputs)
         else:
@@ -656,10 +660,6 @@ class GraphRun:
                     raise GraphRuntimeError(msg)
         self.passed[step.id] = outputs
 
-    def _evaluate_expression(self, step: ExprStep, inputs: dict[str, t.Any]) -> None:
-        """Evaluate an expression without dispatching a process or storing an output node."""
-        self._pass_result(step, evaluate_expression(step.expression, inputs), f'expression step `{step.name}`')
-
     def _call_helper(self, step: HelperCall, inputs: dict[str, t.Any]) -> None:
         """Call a helper function without dispatching a process or storing an output node.
 
@@ -677,7 +677,7 @@ class GraphRun:
         self._pass_result(step, result, f'helper `{step.name}`')
         LOGGER.debug('evaluated helper `%s`', self._qualify(step.name))
 
-    def _pass_result(self, step: ExprStep | HelperCall, result: object, label: str) -> None:
+    def _pass_result(self, step: HelperCall, result: object, label: str) -> None:
         """Hold the plain result of a step evaluated without a process, as its declared runtime type."""
         result_type = step.output_type.select('result')
         assert isinstance(result_type, LeafType)
@@ -767,7 +767,7 @@ class GraphRun:
         for edge in self.graph.incoming(graph_step.id, inputs=ports):
             source, target = edge.source_port, edge.target_port
             if edge.source is not Source.GRAPH_INPUT:
-                default = UNSPECIFIED if isinstance(graph_step, ExprStep) else None
+                default = None
                 if edge.source in self.passed:
                     value = _at_or_default(self.passed[edge.source], source, default=default)
                 else:
@@ -776,13 +776,8 @@ class GraphRun:
                 value = _at_or_default(self.given, source, default=UNSPECIFIED)
             if value is UNSPECIFIED or (value is None and _drops_none(graph_step, target)):
                 continue
-            if isinstance(graph_step, (ExprStep, PythonBlock)) and isinstance(
-                leaf := value_type_at(
-                    value_type_of(graph_step.input_type)
-                    if isinstance(graph_step, PythonBlock)
-                    else graph_step.input_type,
-                    target,
-                ),
+            if isinstance(graph_step, PythonBlock) and isinstance(
+                leaf := value_type_at(value_type_of(graph_step.input_type), target),
                 LeafType,
             ):
                 # Keep stored graph inputs for provenance; native computation reads runtime values.

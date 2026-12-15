@@ -6,7 +6,11 @@
 # For further information on the license, see the LICENSE.txt file        #
 # For further information please visit http://www.aiida.net               #
 ###########################################################################
-"""Value expressions independent of graph source syntax and scheduling."""
+"""Expression types, typing, and stored-format support; execution was retired with block-only scheduling.
+
+The AST, inference, and dump/load helpers remain so stored graphs and checkpoints restore
+for inspection and migration. Member and operation registries keep their implementations as
+signature sources for stored-graph validation; nothing executes expression implementations."""
 
 from __future__ import annotations
 
@@ -26,12 +30,9 @@ from functools import cached_property
 from typing_extensions import assert_never
 
 from aiida.common.exceptions import GraphRuntimeError, GraphTypeCheckError
-from aiida.engine.processes.graphs.inputs import _at
 from aiida.engine.processes.graphs.port_declarations import LeafType, NamespaceType, ValueType, value_type_at
 from aiida.engine.processes.graphs.python_operations import (
-    execute_operation,
     iteration_item_type,
-    iteration_rows,
     mapping_items_type,
     operation_spec,
     snapshot_mapping_items,
@@ -311,10 +312,12 @@ def _int_from_bytes(
 
 
 def _str_encode(value: str, /, encoding: str = 'utf-8', errors: str = 'strict') -> object:
+    # Retained as the signature source for the member registry; stored-graph validation
+    # reads the signature, and nothing executes expression implementations anymore.
     if errors != 'strict':
         msg = '`str.encode()` only supports strict error handling in graph expressions.'
         raise GraphRuntimeError(msg)
-    return execute_operation('bytes', (value, encoding))
+    return value.encode(encoding)
 
 
 _INT_MEMBERS = {
@@ -1093,332 +1096,3 @@ def load_expression(data: object) -> ValueExpr:
                 raise GraphTypeCheckError(msg) from exception
     msg = f'malformed or unsupported graph expression: {data!r}.'
     raise GraphTypeCheckError(msg)
-
-
-def evaluate_expression(expression: ValueExpr, scope: Mapping[str, object]) -> object:
-    """Evaluate an expression against already-bound step inputs."""
-    if isinstance(expression, Literal):
-        return expression.value
-    if isinstance(expression, Reference):
-        try:
-            return _at(scope, expression.path)
-        except KeyError as exception:
-            msg = f'expression input `{expression.path}` was not supplied.'
-            raise GraphRuntimeError(msg) from exception
-    if isinstance(expression, BinaryOperation):
-        return _evaluate_binary(
-            expression.operation,
-            evaluate_expression(expression.left, scope),
-            evaluate_expression(expression.right, scope),
-        )
-    if isinstance(expression, UnaryOperation):
-        return _evaluate_unary(expression.operation, evaluate_expression(expression.operand, scope))
-    if isinstance(expression, Comparison):
-        return _evaluate_comparison(
-            expression.operation,
-            evaluate_expression(expression.left, scope),
-            evaluate_expression(expression.right, scope),
-        )
-    if isinstance(expression, ComparisonChain):
-        previous = evaluate_expression(expression.operands[0], scope)
-        for operation, operand in zip(expression.operations, expression.operands[1:]):
-            following = evaluate_expression(operand, scope)
-            if not _evaluate_comparison(operation, previous, following):
-                return False
-            previous = following
-        return True
-    if isinstance(expression, NotOperation):
-        return not _strict_bool_value(evaluate_expression(expression.operand, scope))
-    if isinstance(expression, BooleanOperation):
-        left = _strict_bool_value(evaluate_expression(expression.left, scope))
-        if expression.operation is BooleanOperator.AND and not left:
-            return False
-        if expression.operation is BooleanOperator.OR and left:
-            return True
-        return _strict_bool_value(evaluate_expression(expression.right, scope))
-    if isinstance(expression, Conditional):
-        taken = _strict_bool_value(evaluate_expression(expression.condition, scope))
-        value = evaluate_expression(expression.body if taken else expression.orelse, scope)
-        kind = _SCALAR_TYPES.get(type(value), type(value))
-        if kind in (int, float):
-            return _number(value)
-        if kind in (str, bool, bytes):
-            return _member_value(value, kind)
-        msg = 'conditional requires a non-nullable scalar value.'
-        raise GraphRuntimeError(msg)
-    if isinstance(expression, MemberCall):
-        spec = _member_spec(expression.receiver_type, expression.member)
-        prefix: tuple[object, ...] = ()
-        if expression.receiver is not None:
-            receiver = _member_value(
-                evaluate_expression(expression.receiver, scope), _NATIVE_TYPES[expression.receiver_type]
-            )
-            if not spec.on_type:
-                prefix = (receiver,)
-        arguments = {
-            name: _member_argument(
-                evaluate_expression(value, scope), _member_parameter_type(spec.parameter_types[name])
-            )
-            for name, value in expression.arguments.items()
-        }
-        parameters = list(spec.signature.parameters.values())
-        if not spec.on_type:
-            parameters = parameters[1:]
-        positional: list[object] = []
-        keyword: dict[str, object] = {}
-        for parameter in parameters:
-            if parameter.name not in arguments:
-                continue
-            if parameter.kind is inspect.Parameter.POSITIONAL_ONLY:
-                positional.append(arguments[parameter.name])
-            else:
-                keyword[parameter.name] = arguments[parameter.name]
-        try:
-            return spec.implementation(*prefix, *positional, **keyword)
-        except (OverflowError, TypeError, ValueError) as exception:
-            msg = f'member `{expression.receiver_type.value}.{expression.member}` failed: {exception}'
-            raise GraphRuntimeError(msg) from exception
-    if isinstance(expression, Comprehension):
-        return _evaluate_comprehension(expression, scope)
-    if isinstance(expression, Application):
-        return execute_operation(
-            expression.name, tuple(evaluate_expression(item, scope) for item in expression.operands)
-        )
-    if isinstance(expression, FormatValue):
-        value = evaluate_expression(expression.operand, scope)
-        kind = _SCALAR_TYPES.get(type(value), type(value))
-        if kind in (int, float):
-            value = _number(value)
-        elif kind in (bool, str):
-            value = _member_value(value, kind)
-        else:
-            msg = 'f-string formatting requires a scalar value.'
-            raise GraphRuntimeError(msg)
-        try:
-            check_format_type(expression.spec, LeafType(types=(kind,)))
-            return format(value, expression.spec)
-        except (GraphTypeCheckError, ValueError, OverflowError) as exception:
-            msg = f'f-string formatting failed: {exception}'
-            raise GraphRuntimeError(msg) from exception
-    if isinstance(expression, MemberAccess):
-        receiver = _member_value(evaluate_expression(expression.receiver, scope), int)
-        return getattr(receiver, expression.member)
-    assert_never(expression)
-
-
-def _evaluate_comprehension(expression: Comprehension, scope: Mapping[str, object]) -> list[object] | dict[str, object]:
-    source = evaluate_expression(expression.source, scope)
-    result_list: list[object] = []
-    result_dict: dict[str, object] = {}
-    local = dict(scope)
-    for row in iteration_rows(source):
-        local.update(zip(expression.slots, row, strict=True))
-        if not all(_strict_bool_value(evaluate_expression(item, local)) for item in expression.filters):
-            continue
-        if expression.key is None:
-            result_list.append(evaluate_expression(expression.value, local))
-        else:
-            key = t.cast(str, _member_value(evaluate_expression(expression.key, local), str))
-            result_dict[key] = evaluate_expression(expression.value, local)
-    return result_list if expression.key is None else result_dict
-
-
-def _strict_bool_value(value: object) -> bool:
-    """Unwrap only boolean nodes without truthiness coercion."""
-    if type(value) is Bool:
-        return value.value
-    if type(value) is bool:
-        return value
-    msg = 'boolean operations require bool values.'
-    raise GraphRuntimeError(msg)
-
-
-def _member_argument(value: object, expected: LeafType) -> object:
-    actual = type(value)
-    native = _MEMBER_NATIVE_TYPES.get(actual, actual)
-    if native not in (expected.types or ()):
-        msg = f'member call expected {_describe_member_type(expected)}, got `{actual.__name__}`.'
-        raise GraphRuntimeError(msg)
-    if native is dict:
-        mapping = _member_value(value, dict)
-        if not isinstance(mapping, dict) or any(type(key) is not str for key in mapping):
-            msg = 'member calls require dictionaries with plain string keys.'
-            raise GraphRuntimeError(msg)
-        return mapping
-    if isinstance(expected.element, LeafType):
-        if type(value) is list:
-            return [_member_argument(item, expected.element) for item in value]
-        if type(value) is tuple:
-            return tuple(_member_argument(item, expected.element) for item in value)
-    return _member_value(value, native)
-
-
-def _member_value(value: object, expected: type) -> object:
-    """Unwrap only declared node equivalents and never dispatch on arbitrary objects."""
-    if type(value) is _NODE_TYPES.get(expected):
-        value = t.cast(Int | Float | Str | Bool, value).value
-    elif expected is dict and type(value) is Dict:
-        value = value.get_dict()
-    if type(value) is not expected:
-        msg = f'member call expected `{expected.__name__}`, got `{type(value).__name__}`.'
-        raise GraphRuntimeError(msg)
-    return value
-
-
-def _number(value: object) -> int | float:
-    """Normalize only known numeric nodes; never dispatch to user-defined numeric methods."""
-    if type(value) in (Int, Float):
-        value = t.cast(Int | Float, value).value
-    if type(value) is int or (type(value) is float and math.isfinite(value)):
-        return value
-    msg = 'arithmetic in graph expressions requires finite int or float values.'
-    raise GraphRuntimeError(msg)
-
-
-def _integer(value: object) -> int:
-    """Normalize only known integer nodes, rejecting booleans which subclass `int`."""
-    if type(value) is Int:
-        value = value.value
-    if type(value) is int:
-        return value
-    msg = 'integer operators require int values.'
-    raise GraphRuntimeError(msg)
-
-
-def _evaluate_binary(operation: BinaryOperator, left: object, right: object) -> object:
-    """Evaluate one binary operator without dispatching on arbitrary objects."""
-    if operation in _INTEGER_OPERATORS:
-        return _binary_integers(operation, _integer(left), _integer(right))
-    if operation is BinaryOperator.ADD:
-        if type(left) in (str, Str) or type(right) in (str, Str):
-            return _text(left) + _text(right)
-        left_value = left.value if type(left) is Bool else left
-        right_value = right.value if type(right) is Bool else right
-        if type(left_value) is bool and type(right_value) is not bool:
-            return int(left_value) + _integer(right)
-        if type(right_value) is bool and type(left_value) is not bool:
-            return _integer(left) + int(right_value)
-    return _checked_float_result(_binary_numbers(operation, _number(left), _number(right)))
-
-
-def _text(value: object) -> str:
-    """Normalize only known string nodes for concatenation."""
-    if type(value) is Str:
-        return value.value
-    if type(value) is str:
-        return value
-    msg = 'string concatenation requires str values.'
-    raise GraphRuntimeError(msg)
-
-
-def _binary_numbers(operation: BinaryOperator, left: int | float, right: int | float) -> int | float:
-    """Apply a numeric operator, mapping zero division and overflow to runtime errors."""
-    try:
-        if operation is BinaryOperator.ADD:
-            return operator.add(left, right)
-        if operation is BinaryOperator.SUBTRACT:
-            return operator.sub(left, right)
-        if operation is BinaryOperator.MULTIPLY:
-            return operator.mul(left, right)
-        if operation is BinaryOperator.FLOOR_DIVIDE:
-            return operator.floordiv(left, right)
-        if operation is BinaryOperator.MODULO:
-            return operator.mod(left, right)
-        if operation is BinaryOperator.TRUE_DIVIDE:
-            return operator.truediv(left, right)
-    except ZeroDivisionError as exception:
-        msg = 'divide by zero in a graph expression.'
-        raise GraphRuntimeError(msg) from exception
-    except OverflowError as exception:
-        msg = 'arithmetic result is outside the supported numeric range.'
-        raise GraphRuntimeError(msg) from exception
-    raise AssertionError(operation)
-
-
-def _checked_float_result(value: int | float) -> int | float:
-    """Reject nonfinite float results without coercing integer results."""
-    if type(value) is float and not math.isfinite(value):
-        msg = 'arithmetic result is nonfinite; requires finite int or float values.'
-        raise GraphRuntimeError(msg)
-    if type(value) is int or (type(value) is float and math.isfinite(value)):
-        return value
-    msg = 'arithmetic in graph expressions requires finite int or float values.'
-    raise GraphRuntimeError(msg)
-
-
-def _binary_integers(operation: BinaryOperator, left: int, right: int) -> int:
-    """Apply an integer-only operator with documented bounds on exponent and shift."""
-    try:
-        if operation is BinaryOperator.POWER:
-            if right < 0:
-                msg = 'power with a negative exponent is not supported.'
-                raise GraphRuntimeError(msg)
-            if right > _MAX_INT_POWER:
-                msg = f'power exponent exceeds the supported bound {_MAX_INT_POWER}.'
-                raise GraphRuntimeError(msg)
-            return pow(left, right)
-        if operation is BinaryOperator.BIT_AND:
-            return operator.and_(left, right)
-        if operation is BinaryOperator.BIT_OR:
-            return operator.or_(left, right)
-        if operation is BinaryOperator.BIT_XOR:
-            return operator.xor(left, right)
-        if operation in (BinaryOperator.LSHIFT, BinaryOperator.RSHIFT):
-            if right < 0:
-                msg = 'shift with a negative amount is not supported.'
-                raise GraphRuntimeError(msg)
-            if right > _MAX_SHIFT:
-                msg = f'shift amount exceeds the supported bound {_MAX_SHIFT}.'
-                raise GraphRuntimeError(msg)
-            return operator.lshift(left, right) if operation is BinaryOperator.LSHIFT else operator.rshift(left, right)
-    except (OverflowError, ValueError) as exception:
-        msg = f'integer operation failed: {exception}'
-        raise GraphRuntimeError(msg) from exception
-    raise AssertionError(operation)
-
-
-def _evaluate_unary(operation: UnaryOperator, operand: object) -> int | float:
-    """Evaluate a unary sign without dispatching on arbitrary objects."""
-    value = _number(operand)
-    result = +value if operation is UnaryOperator.POS else -value
-    if type(result) is float and not math.isfinite(result):
-        msg = 'arithmetic result is nonfinite; requires finite int or float values.'
-        raise GraphRuntimeError(msg)
-    return result
-
-
-def _evaluate_comparison(operation: ComparisonOperator, left: object, right: object) -> bool:
-    """Evaluate a comparison without dispatching on arbitrary objects."""
-    if operation in (ComparisonOperator.IS, ComparisonOperator.IS_NOT):
-        # `x is None` holds exactly when the evaluated side is the `None` singleton.
-        if left is None or right is None:
-            matched = left is right
-            return matched if operation is ComparisonOperator.IS else not matched
-        msg = '`is` comparisons in graph expressions only support `None`.'
-        raise GraphRuntimeError(msg)
-    if operation in (ComparisonOperator.LT, ComparisonOperator.LTE, ComparisonOperator.GT, ComparisonOperator.GTE):
-        left_number = _number(left)
-        right_number = _number(right)
-        comparisons = {
-            ComparisonOperator.LT: operator.lt,
-            ComparisonOperator.LTE: operator.le,
-            ComparisonOperator.GT: operator.gt,
-            ComparisonOperator.GTE: operator.ge,
-        }
-        return bool(comparisons[operation](left_number, right_number))
-    if operation in (ComparisonOperator.EQ, ComparisonOperator.NE):
-        matched = _equality(left, right)
-        return matched if operation is ComparisonOperator.EQ else not matched
-    assert_never(operation)
-
-
-def _equality(left: object, right: object) -> bool:
-    """Compare numerics, booleans, or strings strictly within one category."""
-    if type(left) in (int, float, Int, Float) and type(right) in (int, float, Int, Float):
-        return _number(left) == _number(right)
-    if type(left) in (bool, Bool) and type(right) in (bool, Bool):
-        return _member_value(left, bool) is _member_value(right, bool)
-    if type(left) in (str, Str) and type(right) in (str, Str):
-        return _text(left) == _text(right)
-    msg = 'equality requires two numeric, two bool, or two string values.'
-    raise GraphRuntimeError(msg)

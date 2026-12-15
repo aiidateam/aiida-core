@@ -1013,7 +1013,10 @@ class LoopControl(GraphStep):
 
 @dataclass(frozen=True, kw_only=True)
 class ExprStep(GraphStep):
-    """An expression the scheduler evaluates without launching a child process."""
+    """A retired expression step; kept only so stored graphs and checkpoints restore for inspection.
+
+    Block-only scheduling cannot execute expression steps: the scheduler raises an actionable
+    error naming the rebuild path. New graphs express computation as ordinary Python blocks."""
 
     KIND: t.ClassVar[_StepKind] = 'expression'
     expression: ValueExpr

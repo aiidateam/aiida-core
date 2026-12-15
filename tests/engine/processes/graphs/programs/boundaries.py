@@ -49,6 +49,7 @@ def workchain_sum(x: int, y: int) -> int:
 
 @graph
 def calcjob_recognized(x: int, y: int) -> int:
+    """Compile a `CalcJob` call to a task call; its code arrives through `runtime_config`."""
     added = add_calc(x=x, y=y)  # noqa: F841 - compiled for its step only
     total = add_chain(x=x, y=y)
     return total

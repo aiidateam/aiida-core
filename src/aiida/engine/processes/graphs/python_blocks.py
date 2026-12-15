@@ -792,6 +792,10 @@ def _compile_blocks(function: Callable[..., t.Any], *, inferred: Mapping[str, ob
     if not isinstance(definition, ast.FunctionDef):
         _reject('only synchronous graph functions are supported.')
     body = definition.body
+    if len(body) > 1 and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+        # A docstring documents the declaration; executing it as a block would add a step and a checkpoint.
+        if isinstance(body[0].value.value, str):
+            body = body[1:]
     locals_ = _names(body, ast.Store) | compiler.bindings.keys()
     if any(isinstance(function.__globals__.get(name), _TRACKED) for name in locals_):
         _reject('local bindings cannot shadow module-level task or graph handles.')

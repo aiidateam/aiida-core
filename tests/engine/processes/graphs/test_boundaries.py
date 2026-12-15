@@ -53,6 +53,11 @@ def test_process_class_tasks_compile_to_task_calls():
     assert len(graph.steps) == 2
 
 
+def test_docstring_compiles_to_no_block():
+    """`calcjob_recognized` opens with a docstring, which documents the graph and runs as no step."""
+    assert [step.kind for step in _ir(programs.calcjob_recognized).steps] == ['process', 'process']
+
+
 @pytest.mark.usefixtures('aiida_profile_clean')
 @pytest.mark.parametrize(
     'handle,inputs,expected',

@@ -11,6 +11,7 @@ time. Process-class tasks take named inputs; positional arguments, unknown
 inputs, and missing required inputs reject at build time. A task or graph
 referenced outside a top-level call assignment, for example an alias or
 `add.run(...)`, rejects at build time.
+A leading graph docstring no longer compiles into a Python block step.
 
 ### Two-tier graph validation
 

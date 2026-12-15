@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib
 import logging
 import typing as t
@@ -665,11 +666,26 @@ class GraphRun:
         return True
 
     def _execute_python_block(self, step: PythonBlock, inputs: dict[str, t.Any]) -> None:
-        """Run one atomic block and retain only explicitly declared live outputs."""
+        """Run one atomic block and retain only explicitly declared live outputs.
+
+        The block compiles against its declaring file with its recorded first line, so a
+        failure reads as the graph source instead of the generated wrapper: the wrapper
+        parses back to the same statements, shifted so its first body statement lands on
+        `source_lines`. Blocks stored without that range keep the synthetic module name.
+        """
         with python_block_scope(step.name):
-            namespace = dict(vars(importlib.import_module(step.module)))
+            module = importlib.import_module(step.module)
+            namespace = dict(vars(module))
             namespace.update(inputs)
-            exec(compile(step.source, f'<{step.module}:{step.name}>', 'exec'), namespace)
+            filename = getattr(module, '__file__', None)
+            if step.source_lines is None or filename is None:
+                exec(compile(step.source, filename or f'<{step.module}:{step.name}>', 'exec'), namespace)
+            else:
+                tree = ast.parse(step.source)
+                first = tree.body[0]
+                assert isinstance(first, (ast.FunctionDef, ast.AsyncFunctionDef)) and first.body
+                ast.increment_lineno(tree, step.source_lines[0] - first.body[0].lineno)
+                exec(compile(tree, filename, 'exec'), namespace)
         outputs = {name: namespace[name] for name, _ in step.output_declaration.fields}
         # Mutations can change a captured value without assigning its binding.
         # Validate those aliases too, including values retained by earlier steps.

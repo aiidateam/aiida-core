@@ -9,8 +9,10 @@
 """Black-box Python compilation, process checkpoints, and hidden-launch policy."""
 
 import importlib
+import inspect
 import sys
 import textwrap
+import traceback
 import typing as t
 
 import pytest
@@ -22,6 +24,7 @@ from aiida.engine.processes.graphs.expressions import Literal
 from aiida.engine.processes.graphs.ir import BranchControl, Dependency, Endpoint, GraphIR, PythonBlock, Source, StepId
 from aiida.engine.processes.graphs.process import GraphProcess
 from aiida.engine.processes.graphs.python_blocks import PythonBlockGraphHandle
+from aiida.engine.processes.graphs.run import GraphRun
 from aiida.engine.processes.states import Continue
 from aiida.orm import ProcessNode, QueryBuilder
 from tests.engine.processes.graphs.programs import python_blocks as programs
@@ -263,6 +266,20 @@ def test_runtime_live_annotation_enforced():
         assert programs.increment.run(value=1) == 2
     finally:
         process.close()
+
+
+@pytest.mark.usefixtures('skip_source_check')
+def test_block_traceback_points_at_declaring_file():
+    """A block failure names the graph file and line, not the synthetic block module."""
+    template = programs.exploding.build()._require_template()
+    run = GraphRun(template, given={'value': 1})
+    with pytest.raises(ValueError, match='block boom') as excinfo:
+        run.step()
+    source, start = inspect.getsourcelines(programs.exploding.function)
+    expected = next(number for number, line in enumerate(source, start) if 'block boom' in line)
+    frames = traceback.extract_tb(excinfo.value.__traceback__)
+    assert frames[-1].filename == inspect.getsourcefile(programs.exploding.function)
+    assert frames[-1].lineno == expected
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')

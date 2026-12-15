@@ -76,6 +76,15 @@ def several_blocks(value: int) -> int:
     return second
 
 
+@python_block_graph
+def exploding(value: int) -> int:
+    prepared: int = value + 1
+    if prepared > 0:
+        raise ValueError('block boom')
+    result = increment(value=prepared)
+    return result
+
+
 def hidden_launch(value: int, mode: str) -> int:
     from aiida.engine import run, submit
 

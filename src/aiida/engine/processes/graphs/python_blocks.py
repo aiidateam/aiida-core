@@ -38,7 +38,6 @@ from aiida.engine.processes.graphs.ir import (
     output_binding_at,
 )
 from aiida.engine.processes.graphs.lowering import GraphHandle
-from aiida.engine.processes.graphs.native import NativeGraphProcess, native_launch_inputs
 from aiida.engine.processes.graphs.port_declarations import (
     LeafPortDeclaration,
     LeafType,
@@ -50,6 +49,7 @@ from aiida.engine.processes.graphs.port_declarations import (
     stored_declaration,
 )
 from aiida.engine.processes.graphs.tasks import FunctionTaskHandle
+from aiida.engine.processes.graphs.unrecorded import UnrecordedGraphProcess, unrecorded_launch_inputs
 from aiida.engine.processes.graphs.validate import validate_process_boundary
 
 P = t.ParamSpec('P')
@@ -139,9 +139,9 @@ class PythonBlockGraphHandle(GraphHandle[P, R]):
         return self.build()
 
     @property
-    def execution_process_class(self) -> type[NativeGraphProcess]:
-        """Return the unrecorded native process class for explicit capability selection."""
-        return NativeGraphProcess
+    def execution_process_class(self) -> type[UnrecordedGraphProcess]:
+        """Return the unrecorded process class for explicit capability selection."""
+        return UnrecordedGraphProcess
 
     def get_execution_inputs(self, **inputs: t.Any) -> dict[str, object]:
         """Validate a pure native graph invocation without creating scientific nodes."""
@@ -155,7 +155,7 @@ class PythonBlockGraphHandle(GraphHandle[P, R]):
             _reject('pure native graphs have no child placements to configure in `runtime_config`.')
         graph = self.build()
         bound = inspect.signature(self.function).bind(**inputs)
-        return native_launch_inputs(graph, bound.arguments)
+        return unrecorded_launch_inputs(graph, bound.arguments)
 
     @override
     def get_launch_inputs(self, **inputs: t.Any) -> dict[str, t.Any]:

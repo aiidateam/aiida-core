@@ -402,6 +402,84 @@ class TaskProcess(FunctionProcessBase):
         super()._out_result(stored)
 
 
+def _checked_bind_options(alias: str | None, catch: bool) -> tuple[str | None, bool]:
+    """Validate call-site options shared by every handle `bind()`."""
+    if alias is not None and not isinstance(t.cast(object, alias), str):
+        msg = f'`alias` requires a literal string name, not `{alias!r}`.'
+        raise GraphTypeCheckError(msg)
+    if alias is not None:
+        try:
+            validate_link_label(alias)
+        except ValueError as exception:
+            msg = f'invalid call-site name {alias!r}: {exception}'
+            raise GraphTypeCheckError(msg) from exception
+    if not isinstance(t.cast(object, catch), bool):
+        msg = f'`catch` requires a literal boolean, not `{catch!r}`.'
+        raise GraphTypeCheckError(msg)
+    return alias, catch
+
+
+def _catchable(handle: object) -> bool:
+    """Return whether a handle declares failures a `catch=True` call may trap."""
+    spec = getattr(handle, '_task_spec', None)
+    return bool(spec is not None and spec.exit_codes)
+
+
+@t.final
+class _ConfiguredBoundary(t.Generic[P, R]):
+    """A task or graph handle with call-site options applied, awaiting invocation in a graph body.
+
+    Call the result in a `@graph` body; it never runs standalone. Arguments keep the
+    handle signature, so type checkers still validate them, while the result types as
+    `Any`: the compiler rebinds it to the declared task outputs.
+    """
+
+    def __init__(
+        self,
+        handle: FunctionTaskHandle[P, R] | CalcJobTaskHandle | WorkChainTaskHandle | t.Any,
+        *,
+        alias: str | None = None,
+        catch: bool = False,
+    ) -> None:
+        self._handle = handle
+        self._alias = alias
+        self._catch = catch
+
+    @property
+    def handle(
+        self,
+    ) -> FunctionTaskHandle[P, R] | CalcJobTaskHandle | WorkChainTaskHandle | t.Any:
+        """Return the underlying task or graph handle."""
+        return self._handle
+
+    @property
+    def alias(self) -> str | None:
+        """Return the explicit call-site name, if one was bound."""
+        return self._alias
+
+    @property
+    def catch(self) -> bool:
+        """Return whether a call through this boundary traps declared failures."""
+        return self._catch
+
+    def bind(self, alias: str | None = None, catch: bool | None = None) -> _ConfiguredBoundary[P, R]:
+        """Overlay call-site options, keeping what this boundary already binds."""
+        checked_alias, checked_catch = _checked_bind_options(alias, False if catch is None else catch)
+        if checked_catch and not _catchable(self._handle):
+            msg = '`catch=True` requires a task with declared failures.'
+            raise GraphTypeCheckError(msg)
+        return _ConfiguredBoundary(
+            self._handle,
+            alias=checked_alias if alias is not None else self._alias,
+            catch=checked_catch if catch is not None else self._catch,
+        )
+
+    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> t.Any:
+        """Reject direct calls; configured boundaries run at `@graph` call sites."""
+        msg = 'a configured boundary declares a call for `@graph` bodies and never runs standalone.'
+        raise GraphError(msg)
+
+
 class FunctionTaskHandle(t.Generic[P, R]):
     """A callable process function carrying its graph declaration."""
 
@@ -445,6 +523,19 @@ class FunctionTaskHandle(t.Generic[P, R]):
             + 'launch it with `run` or `run_get_node`, or place the call in a graph.'
         )
         raise GraphError(msg)
+
+    def bind(self, alias: str | None = None, catch: bool | None = None) -> _ConfiguredBoundary[P, R]:
+        """Apply call-site options without invoking; call the result in a `@graph` body.
+
+        :param alias: an explicit call-site name, unique within the graph.
+        :param catch: trap declared failures into `value`/`error` arms instead of failing.
+        :return: a configured boundary awaiting invocation.
+        """
+        checked_alias, checked_catch = _checked_bind_options(alias, False if catch is None else catch)
+        if checked_catch and not _catchable(self):
+            msg = '`catch=True` requires a task with declared failures.'
+            raise GraphTypeCheckError(msg)
+        return _ConfiguredBoundary(self, alias=checked_alias, catch=checked_catch)
 
     @property
     def process_class(self) -> type[TaskProcess]:
@@ -517,6 +608,19 @@ class CalcJobTaskHandle:
         _, node = run_get_node(self._process_class, **kwargs)
         return node
 
+    def bind(self, alias: str | None = None, catch: bool | None = None) -> _ConfiguredBoundary[t.Any, t.Any]:
+        """Apply call-site options without invoking; call the result in a `@graph` body.
+
+        :param alias: an explicit call-site name, unique within the graph.
+        :param catch: trap declared failures into `value`/`error` arms instead of failing.
+        :return: a configured boundary awaiting invocation.
+        """
+        checked_alias, checked_catch = _checked_bind_options(alias, False if catch is None else catch)
+        if checked_catch and not _catchable(self):
+            msg = '`catch=True` requires a task with declared failures.'
+            raise GraphTypeCheckError(msg)
+        return _ConfiguredBoundary(self, alias=checked_alias, catch=checked_catch)
+
     @property
     def process_class(self) -> type[CalcJob]:
         """Return the task process class behind the handle."""
@@ -570,6 +674,19 @@ class WorkChainTaskHandle:
 
         _, node = run_get_node(self._process_class, **kwargs)
         return node
+
+    def bind(self, alias: str | None = None, catch: bool | None = None) -> _ConfiguredBoundary[t.Any, t.Any]:
+        """Apply call-site options without invoking; call the result in a `@graph` body.
+
+        :param alias: an explicit call-site name, unique within the graph.
+        :param catch: trap declared failures into `value`/`error` arms instead of failing.
+        :return: a configured boundary awaiting invocation.
+        """
+        checked_alias, checked_catch = _checked_bind_options(alias, False if catch is None else catch)
+        if checked_catch and not _catchable(self):
+            msg = '`catch=True` requires a task with declared failures.'
+            raise GraphTypeCheckError(msg)
+        return _ConfiguredBoundary(self, alias=checked_alias, catch=checked_catch)
 
     @property
     def process_class(self) -> type[WorkChain]:

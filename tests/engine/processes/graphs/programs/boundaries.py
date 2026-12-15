@@ -9,11 +9,14 @@
 """Task and graph boundaries of block-compiled graphs: process classes and module-qualified callees."""
 
 import typing as t
+from functools import partial
 
 import pydantic
 
 from aiida.calculations.arithmetic.add import ArithmeticAddCalculation
 from aiida.engine import WorkChain, calcfunction, graph, task
+from aiida.engine.processes.exit_code import ExitCode, ExitCodeEnum
+from aiida.engine.processes.graphs.results import Err, Ok, Result
 from aiida.engine.processes.port_model import PortModel
 from aiida.orm import Code, Int
 from tests.engine.processes.graphs.programs import python_blocks
@@ -88,6 +91,55 @@ def scale_value(value: int, config: ScaleConfig) -> int:
     return value * config.scale
 
 
+class DivisionErrors(ExitCodeEnum):
+    """Declared failures of the signed division task."""
+
+    ZERO_DENOMINATOR = ExitCode(410, 'The denominator is zero.')
+    NEGATIVE_RESULT = ExitCode(411, 'The result is negative.')
+
+
+@task
+def divide_signed(numerator: float, denominator: float) -> Result[float, DivisionErrors]:
+    """Divide, routing declared failures to the error arm."""
+    if denominator == 0:
+        return Err(DivisionErrors.ZERO_DENOMINATOR)
+    result = numerator / denominator
+    if result < 0:
+        return Err(DivisionErrors.NEGATIVE_RESULT)
+    return Ok(result)
+
+
+@task
+def recover_zero(error: DivisionErrors) -> float:
+    """Recover a zero denominator with a zero result."""
+    return 0.0
+
+
+@task
+def union_fallback(numerator: float, error: DivisionErrors) -> float:
+    """Recover any other failure by negating the numerator."""
+    return -numerator
+
+
+class InnerSettings(PortModel):
+    """A nested structured value, stored two levels deep."""
+
+    count: int
+    nullable: int | None = None
+
+
+class OuterSettings(PortModel):
+    """A structured value nesting another model."""
+
+    settings: InnerSettings
+
+
+@task
+def read_nested(config: OuterSettings) -> int:
+    """Read a nested namespace selected two levels deep."""
+    return config.settings.count + (config.settings.nullable or 0)
+
+
 @graph
 def unpack_pair(x: int, y: int) -> int:
     # Unpacking a model-typed handle reads field names to mypy; the compiler binds declared outputs.
@@ -152,6 +204,199 @@ def namespace_return(x: int, y: int) -> ArithmeticPair:
 @graph
 def direct_call_return(value: int) -> int:
     return add_natives(x=value, y=1)
+
+
+@graph
+def named_calls(value: int) -> int:
+    prepare = python_blocks.increment.bind('prepare_sum')
+    finish = add_natives.bind('finish_sum')
+    first = prepare(value)
+    result = finish(first, 1)
+    return result
+
+
+@graph
+def reconfigured_callers(value: int) -> int:
+    original = add_natives.bind('first')
+    second = original.bind('second')(x=value, y=2)
+    result = original(x=second, y=1)
+    return result
+
+
+@graph
+def caller_in_branches(value: int, flag: bool) -> int:
+    condition = add_natives.bind('adjust')
+    if flag:
+        result = condition(x=value, y=1)
+    else:
+        result = condition(x=value, y=-1)
+    return result
+
+
+@graph
+def argument_free_bind(x: int, y: int) -> int:
+    configured = add_natives.bind()
+    return configured(x=x, y=y)
+
+
+@graph
+def reused_partial(x: int) -> int:
+    configured: t.Any = partial(add_natives, y=1 + x)
+    first = configured(x)
+    result = configured(first)
+    return result
+
+
+@graph
+def partial_subgraph(x: int, z: int) -> int:
+    configured: t.Any = partial(partial(child_default.bind('calibrated'), value=x), amount=z)
+    result = configured()
+    return result
+
+
+@graph
+def partial_namespace(count: int) -> int:
+    configured: t.Any = partial(
+        read_nested,
+        config={'settings': {'count': count}},  # type: ignore[arg-type]
+    )
+    result = configured(config={'settings': {'nullable': None}})
+    return result
+
+
+@graph
+def ratio_signed(numerator: float, denominator: float) -> float:
+    value, error = divide_signed.bind(catch=True)(numerator=numerator, denominator=denominator)
+    if error is None:
+        selected = value
+    elif error is DivisionErrors.ZERO_DENOMINATOR:
+        selected = recover_zero(error=error)
+    else:
+        selected = union_fallback(numerator=numerator, error=error)
+    return selected
+
+
+@graph
+def selected_ratio(numerator: float, denominator: float) -> float:
+    outcome = divide_signed.bind('fallible', catch=True)(numerator=numerator, denominator=denominator)
+    if outcome.error is None:
+        selected = outcome.value
+    else:
+        selected = union_fallback(numerator=numerator, error=outcome.error)
+    return selected
+
+
+@graph
+def aliased_catch(numerator: float, denominator: float) -> float:
+    value, _ = divide_signed.bind('quotient', True)(numerator=numerator, denominator=denominator)
+    return value
+
+
+@graph
+def override_catch(numerator: float, denominator: float) -> float:
+    configured = divide_signed.bind(catch=True)
+    value = configured.bind(catch=False)(numerator=numerator, denominator=denominator)
+    return value
+
+
+@graph
+def invalid_graph_catch(value: int) -> int:
+    result = child_default.bind(catch=True)(value=value)
+    return result
+
+
+@graph
+def catch_without_declared_failures(value: int) -> int:
+    result = add_natives.bind(catch=True)(x=value, y=1)
+    return result
+
+
+@graph
+def duplicate_call_alias(value: int) -> int:
+    first = add_natives.bind(alias='same')(x=value, y=1)
+    second = add_natives.bind(alias='same')(x=first, y=2)
+    return second
+
+
+@graph
+def invalid_call_alias(value: int) -> int:
+    result = add_natives.bind(alias='not-a-label')(x=value, y=1)
+    return result
+
+
+@graph
+def dynamic_call_alias(value: int, name: str) -> int:
+    result = add_natives.bind(alias=name)(x=value, y=1)
+    return result
+
+
+@graph
+def unknown_call_option(value: int) -> int:
+    result = add_natives.bind(name='named')(x=value, y=1)  # type: ignore[call-arg]
+    return result
+
+
+@graph
+def unpacked_call_options(value: int) -> int:
+    options: t.Any = {'alias': 'named'}
+    result = add_natives.bind(**options)(x=value, y=1)
+    return result
+
+
+@graph
+def starred_call_options(value: int) -> int:
+    result = add_natives.bind(*('named',))(x=value, y=1)
+    return result
+
+
+@graph
+def duplicate_call_option(value: int) -> int:
+    result = add_natives.bind('first', alias='second')(x=value, y=1)  # type: ignore[misc]
+    return result
+
+
+@graph
+def caller_as_output(value: int) -> int:
+    configured = add_natives.bind(alias='named')
+    return configured  # type: ignore[return-value]
+
+
+@graph
+def catch_after_invocation(value: int) -> int:
+    bound = add_natives(x=value, y=1).bind(catch=True)  # type: ignore[attr-defined]
+    result = bound(x=value, y=1)
+    return result
+
+
+@graph
+def caller_reassignment(value: int) -> int:
+    configured = add_natives.bind(catch=False)
+    configured = add_natives.bind(catch=True)
+    return configured(x=value, y=1)
+
+
+@graph
+def partial_duplicate_at_invocation(x: int) -> int:
+    result = partial(add_natives, x=1)(x=x, y=2)
+    return result
+
+
+@graph
+def partial_duplicate_at_configuration(x: int) -> int:
+    result = partial(partial(add_natives, x=1), x=x)(y=2)
+    return result
+
+
+@graph
+def partial_unknown_input(x: int) -> int:
+    result = partial(add_natives, z=1)(x=x, y=2)  # type: ignore[call-arg]
+    return result
+
+
+@graph
+def partial_positional_input(x: int) -> int:
+    result = partial(add_natives, 2)(x)
+    return result
 
 
 @graph

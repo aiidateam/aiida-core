@@ -486,8 +486,14 @@ def test_boundary_argument_order_defaults_and_positional_calls(value, expected, 
 @pytest.mark.parametrize(
     'body,message',
     [
-        ('result = increment()\nreturn result', 'invalid arguments.*missing'),
-        ('result = increment(value, value=value)\nreturn result', 'invalid arguments.*multiple'),
+        (
+            'result = increment()\nreturn result',
+            r"task 'increment' is missing required inputs: \['value'\]; pass them as call arguments",
+        ),
+        (
+            'result = increment(value, value=value)\nreturn result',
+            "one port takes one value; duplicate input 'value'; pass it once",
+        ),
         ('result = increment(*[value])\nreturn result', 'starred'),
         ('result = increment(value=(value := 2))\nreturn result', 'assignment expressions'),
     ],

@@ -16,7 +16,7 @@ from aiida.calculations.arithmetic.add import ArithmeticAddCalculation
 from aiida.common.exceptions import GraphLanguageError
 from aiida.common.links import LinkType
 from aiida.engine.launch import run_get_node
-from aiida.engine.processes.graphs.ir import Dependency, Endpoint, GraphIR, TaskCall
+from aiida.engine.processes.graphs.ir import Dependency, Endpoint, GraphIR, Source, TaskCall
 from aiida.engine.processes.graphs.python_blocks import PythonBlockGraphHandle
 from tests.engine.processes.graphs.programs import boundaries as programs
 
@@ -177,6 +177,127 @@ def test_namespace_return_regroups_task_outputs():
     assert outputs['result']['product'].value == 6
 
 
+def test_call_site_aliases_name_steps_and_wire():
+    graph = _ir(programs.named_calls)
+    assert [step.name for step in graph.steps] == ['prepare_sum', 'finish_sum']
+    first, second = (step.id for step in graph.steps)
+    assert [edge for edge in graph.dependencies if isinstance(edge, Dependency)] == [
+        Dependency(Source.GRAPH_INPUT, first, 'value', 'value'),
+        Dependency(first, second, 'result', 'x'),
+    ]
+
+
+def test_reconfiguring_a_caller_keeps_each_name():
+    assert [step.name for step in _ir(programs.reconfigured_callers).steps] == ['second', 'first']
+
+
+def test_configured_caller_visible_in_branch_body():
+    from aiida.engine.processes.graphs.ir import BranchControl, TaskCall
+
+    graph = _ir(programs.caller_in_branches)
+    (branch,) = [step for step in graph.steps if isinstance(step, BranchControl)]
+    for body in (branch.body, branch.otherwise):
+        (call,) = [step for step in body.steps if isinstance(step, TaskCall)]
+        assert call.name == 'adjust'
+
+
+def test_catch_combines_with_alias():
+    from aiida.engine.processes.graphs.ir import TaskCall
+
+    (call,) = [step for step in _ir(programs.aliased_catch).steps if isinstance(step, TaskCall)]
+    assert call.catch and call.name == 'quotient'
+
+
+def test_partial_subgraph_names_configured_graph_call():
+    from aiida.engine.processes.graphs.ir import GraphCall
+
+    graph = _ir(programs.partial_subgraph)
+    (call,) = [step for step in graph.steps if isinstance(step, GraphCall)]
+    assert call.name == 'calibrated'
+    assert call.inputs == {}
+
+
+def test_partial_reuses_one_computed_input_wire():
+    from aiida.engine.processes.graphs.ir import PythonBlock, TaskCall
+
+    graph = _ir(programs.reused_partial)
+    (block,) = [step for step in graph.steps if isinstance(step, PythonBlock)]
+    calls = [step for step in graph.steps if isinstance(step, TaskCall)]
+    assert len(calls) == 2
+    assert all(
+        Dependency(block.id, call.id, next(iter(block.output_declaration.fields))[0], 'y') in graph.dependencies
+        for call in calls
+    )
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'handle,inputs,expected',
+    [
+        pytest.param(programs.named_calls, {'value': 1}, 3, id='named'),
+        pytest.param(programs.reconfigured_callers, {'value': 1}, 4, id='reconfigured'),
+        pytest.param(programs.argument_free_bind, {'x': 1, 'y': 2}, 3, id='bind-free'),
+        pytest.param(programs.reused_partial, {'x': 1}, 5, id='partial-shared'),
+        pytest.param(programs.partial_subgraph, {'x': 1, 'z': 2}, 3, id='partial-graph'),
+        pytest.param(programs.partial_namespace, {'count': 1}, 1, id='partial-namespace'),
+        pytest.param(programs.override_catch, {'numerator': 4.0, 'denominator': 2.0}, 2.0, id='override'),
+    ],
+)
+def test_configured_calls_run(handle, inputs, expected):
+    outputs, node = run_get_node(handle, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'flag,expected',
+    [pytest.param(True, 2, id='taken'), pytest.param(False, 0, id='otherwise')],
+)
+def test_configured_caller_in_branches_runs(flag, expected):
+    outputs, node = run_get_node(programs.caller_in_branches, value=1, flag=flag)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'inputs,expected,status',
+    [
+        pytest.param({'numerator': 4.0, 'denominator': 2.0}, 2.0, 0, id='success'),
+        pytest.param({'numerator': 1.0, 'denominator': 0.0}, 0.0, 410, id='zero-denominator'),
+        pytest.param({'numerator': -1.0, 'denominator': 2.0}, 1.0, 411, id='negative'),
+    ],
+)
+def test_ratio_signed_routes_failures(inputs, expected, status):
+    from aiida.orm import TaskNode
+
+    outputs, node = run_get_node(programs.ratio_signed, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+    fallible = [
+        call
+        for call in node.base.links.get_outgoing(link_type=LinkType.CALL).all_nodes()
+        if isinstance(call, TaskNode) and call.process_label == 'divide_signed'
+    ]
+    assert len(fallible) == 1
+    assert fallible[0].exit_status == status
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'inputs,expected',
+    [
+        pytest.param({'numerator': 1.0, 'denominator': 2.0}, 0.5, id='success'),
+        pytest.param({'numerator': 1.0, 'denominator': 0.0}, -1.0, id='fallback'),
+    ],
+)
+def test_selected_ratio_selects_arms(inputs, expected):
+    outputs, node = run_get_node(programs.selected_ratio, **inputs)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
+
+
 def test_graph_parameter_defaults_declare_optional_inputs():
     declaration = _ir(programs.scaled_default).input_declaration
     assert declaration.select('value').required
@@ -198,9 +319,13 @@ def test_graph_parameter_defaults_declare_optional_inputs():
         ),
         pytest.param('positional_process', r'`add_chain` takes named inputs only', id='positional-process'),
         pytest.param(
-            'unknown_process_input', r'`z` is not an input of `add_chain`; declared inputs: x, y', id='unknown'
+            'unknown_process_input', "'z' is not an input of 'add_chain'; check the spelling instead", id='unknown'
         ),
-        pytest.param('missing_process_input', r'`add_chain` is missing required inputs: y', id='missing'),
+        pytest.param(
+            'missing_process_input',
+            r"task 'add_chain' is missing required inputs: \['y'\]; pass them as call arguments",
+            id='missing',
+        ),
         pytest.param('calcjob_in_condition', 'tracked calls must be top-level assignments', id='condition'),
         pytest.param(
             'unpack_arity_mismatch', r'unpack all 2 declared outputs \(`sum`, `product`\), one name each', id='arity'
@@ -220,6 +345,22 @@ def test_graph_parameter_defaults_declare_optional_inputs():
         ),
         pytest.param('duplicate_dict_key', 'duplicate graph output `total`', id='duplicate-key'),
         pytest.param('unquoted_dict_key', 'name each output with a quoted name', id='unquoted-key'),
+        pytest.param('invalid_graph_catch', 'requires a task with declared failures', id='graph-catch'),
+        pytest.param('catch_without_declared_failures', 'requires a task with declared failures', id='infallible'),
+        pytest.param('duplicate_call_alias', "call-site name 'same' is already in use", id='duplicate-alias'),
+        pytest.param('invalid_call_alias', "invalid call-site name 'not-a-label'", id='invalid-alias'),
+        pytest.param('dynamic_call_alias', 'requires a literal string name', id='dynamic-alias'),
+        pytest.param('unknown_call_option', 'accepts only explicit', id='unknown-option'),
+        pytest.param('unpacked_call_options', 'accepts only explicit', id='unpacked-options'),
+        pytest.param('starred_call_options', 'does not support positional unpacking', id='starred-options'),
+        pytest.param('duplicate_call_option', r'duplicate `bind\(\)` option', id='duplicate-option'),
+        pytest.param('caller_as_output', 'a configured caller is not a graph value', id='caller-as-output'),
+        pytest.param('catch_after_invocation', 'before invoking', id='already-invoked'),
+        pytest.param('caller_reassignment', 'cannot be reassigned', id='caller-reassignment'),
+        pytest.param('partial_duplicate_at_invocation', "input 'x' is already fixed", id='duplicate-call'),
+        pytest.param('partial_duplicate_at_configuration', "input 'x' is already fixed", id='duplicate-binding'),
+        pytest.param('partial_unknown_input', "'z' is not an input", id='unknown-partial'),
+        pytest.param('partial_positional_input', 'fixed inputs by keyword', id='positional-partial'),
     ],
 )
 def test_tracked_callee_misuse_rejects_at_build(name, message):

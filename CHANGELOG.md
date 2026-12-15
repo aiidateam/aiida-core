@@ -50,6 +50,17 @@ config folder>/cache/mypy`, and resolves its configuration by explicit
 `config_file` argument, then the `graphs.mypy_config` option, then project
 discovery from the declaring module, then its defaults.
 
+### Graph call-site options
+
+Task and graph handles expose `bind(alias=..., catch=...)`, and graph
+bodies accept `functools.partial(...)` targets, to configure individual
+calls. An alias names the call and its provenance links; `catch=True`
+traps declared failures into `value`/`error` arms instead of failing,
+which `is None` and enum-identity branch tests can route on. Calls may
+unpack `Result` outputs positionally, and pure `name = value` rebindings
+alias endpoints without computing. Unknown inputs, duplicate options,
+and non-literal aliases reject at build time.
+
 ### Graph parameter defaults and forms
 
 Graph parameters accept positional-only, positional-or-keyword, and

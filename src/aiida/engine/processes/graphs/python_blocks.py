@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import builtins
 import copy
+import functools
 import inspect
 import os
 import symtable
@@ -23,6 +24,9 @@ from types import GenericAlias
 
 from aiida.common.exceptions import GraphLanguageError, GraphTypeCheckError
 from aiida.common.lang import override
+from aiida.common.links import validate_link_label
+from aiida.common.loaders import get_object_loader
+from aiida.engine.processes.exit_code import ExitCodeEnum
 from aiida.engine.processes.generic.ports import UNSPECIFIED
 from aiida.engine.processes.graphs.ir import (
     BranchControl,
@@ -56,7 +60,14 @@ from aiida.engine.processes.graphs.port_declarations import (
     runtime_declaration,
     stored_declaration,
 )
-from aiida.engine.processes.graphs.tasks import CalcJobTaskHandle, FunctionTaskHandle, WorkChainTaskHandle
+from aiida.engine.processes.graphs.tasks import (
+    CalcJobTaskHandle,
+    FunctionTaskHandle,
+    WorkChainTaskHandle,
+    _catchable,
+    _checked_bind_options,
+    _ConfiguredBoundary,
+)
 from aiida.engine.processes.graphs.typecheck import collect_static_check
 from aiida.engine.processes.graphs.unrecorded import UnrecordedGraphProcess, unrecorded_launch_inputs
 from aiida.engine.processes.graphs.validate import validate_process_boundary
@@ -185,6 +196,19 @@ class PythonBlockGraphHandle(GraphHandle[P, R]):
         finally:
             self._compiling = False
         return self
+
+    def bind(self, alias: str | None = None, catch: bool | None = None) -> _ConfiguredBoundary[P, R]:
+        """Apply call-site options without invoking; call the result in a `@graph` body.
+
+        :param alias: an explicit call-site name, unique within the graph.
+        :param catch: graphs declare no failures, so only `catch=False` applies.
+        :return: a configured boundary awaiting invocation.
+        """
+        checked_alias, checked_catch = _checked_bind_options(alias, False if catch is None else catch)
+        if checked_catch and not _catchable(self):
+            msg = '`catch=True` requires a task with declared failures.'
+            raise GraphTypeCheckError(msg)
+        return _ConfiguredBoundary(self, alias=checked_alias, catch=checked_catch)
 
     @property
     def execution_process_class(self) -> type[UnrecordedGraphProcess]:
@@ -319,6 +343,19 @@ _Boundary: t.TypeAlias = (
 )
 _TRACKED: t.Final = (FunctionTaskHandle, CalcJobTaskHandle, WorkChainTaskHandle, GraphHandle)
 
+_ConditionTest: t.TypeAlias = t.Literal['is_none', 'is_not_none', 'is_member', 'is_not_member']
+"""Branch tests the block compiler recognizes without evaluating Python."""
+
+
+class _Callee(t.NamedTuple):
+    """A boundary callee with merged call-site options, before it is wired into a step."""
+
+    handle: _Boundary
+    name: str
+    alias: str | None
+    catch: bool
+    fixed: dict[str, ast.expr | Endpoint]
+
 
 class _Selection(t.NamedTuple):
     """A live binding, or a declared field of one, with the declaration of the value it holds."""
@@ -376,6 +413,10 @@ class _BlockCompiler:
         self.inputs = PortNamespaceDeclaration()
         self.locals: set[str] = set()
         self.condition_index: int = 0
+        self.enclosing: _BlockCompiler | None = None
+        self.configured: dict[str, _Callee] = {}
+        self.aliases: set[str] = set()
+        self.call_counts: dict[str, int] = {}
 
     def resolve(self, expression: ast.expr) -> object | None:
         """Return the module-level object a name or module-qualified path refers to, if static.
@@ -400,6 +441,152 @@ class _BlockCompiler:
     def is_tracked(self, expression: ast.expr) -> bool:
         """Return whether an expression statically refers to a task or graph handle."""
         return isinstance(self.resolve(expression), _TRACKED)
+
+    def _callee_name(self, func: ast.expr) -> str:
+        """Return the call-site base name of a callee: the assigned name or final dotted part."""
+        node = func
+        while isinstance(node, ast.Attribute):
+            if node.attr in ('bind', 'partial'):
+                break
+            node = node.value
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            return node.attr
+        _reject('calls resolve by module-level name to importable declarations.')
+
+    def _resolve_callee(self, func: ast.expr) -> _Callee | None:
+        """Resolve a call callee to its handle with merged call-site options."""
+        if isinstance(func, ast.Name):
+            if func.id in self.configured:
+                return self.configured[func.id]
+            handle = self.resolve(func)
+            if isinstance(handle, (FunctionTaskHandle, CalcJobTaskHandle, WorkChainTaskHandle)):
+                return _Callee(handle, func.id, None, False, {})
+            if isinstance(handle, PythonBlockGraphHandle):
+                return _Callee(handle, func.id, None, False, {})
+            if isinstance(handle, GraphHandle):
+                _reject(
+                    f'`{ast.unparse(func)}` holds a stored graph without a source declaration; '
+                    'call a `@graph` declaration instead.'
+                )
+            if isinstance(handle, _ConfiguredBoundary):
+                return self._from_configured(handle, func.id)
+            if isinstance(handle, functools.partial):
+                return self._from_partial_object(handle, func.id)
+            return None
+        if isinstance(func, ast.Attribute):
+            handle = self.resolve(func)
+            if isinstance(handle, (FunctionTaskHandle, CalcJobTaskHandle, WorkChainTaskHandle)):
+                return _Callee(handle, func.attr, None, False, {})
+            if isinstance(handle, PythonBlockGraphHandle):
+                return _Callee(handle, func.attr, None, False, {})
+            if isinstance(handle, GraphHandle):
+                _reject(
+                    f'`{ast.unparse(func)}` holds a stored graph without a source declaration; '
+                    'call a `@graph` declaration instead.'
+                )
+            return None
+        if isinstance(func, ast.Call):
+            return self._inline_callee(func)
+        return None
+
+    def _from_configured(self, configured: _ConfiguredBoundary[t.Any, t.Any], name: str) -> _Callee:
+        """Read a module-level configured boundary with the call-site name."""
+        handle = configured.handle
+        if isinstance(handle, (FunctionTaskHandle, CalcJobTaskHandle, WorkChainTaskHandle, PythonBlockGraphHandle)):
+            return _Callee(handle, name, configured.alias, configured.catch, {})
+        _reject('configured boundaries wrap tasks or graphs.')
+
+    def _from_partial_object(self, partial: functools.partial[t.Any], name: str) -> _Callee | None:
+        """Read a module-level `functools.partial` object as a configured callee."""
+        target = self._resolve_callee_target(partial.func, name)
+        if target is None:
+            return None
+        if partial.args:
+            _reject('`partial()` requires one positional target and fixed inputs by keyword.')
+        fixed = _fixed_constants(dict(partial.keywords))
+        return _Callee(target.handle, name, target.alias, target.catch, {**target.fixed, **fixed})
+
+    def _resolve_callee_target(self, target: object, name: str) -> _Callee | None:
+        """Resolve a partial target object to its handle with no options."""
+        if isinstance(target, (FunctionTaskHandle, CalcJobTaskHandle, WorkChainTaskHandle, PythonBlockGraphHandle)):
+            return _Callee(target, name, None, False, {})
+        if isinstance(target, _ConfiguredBoundary):
+            handle = target.handle
+            if not isinstance(
+                handle, (FunctionTaskHandle, CalcJobTaskHandle, WorkChainTaskHandle, PythonBlockGraphHandle)
+            ):
+                return None
+            return _Callee(handle, name, target.alias, target.catch, {})
+        return None
+
+    def _inline_callee(self, call: ast.Call) -> _Callee | None:
+        """Resolve an inline `bind(...)` or `partial(...)` call to its configured callee."""
+        func = call.func
+        if isinstance(func, ast.Attribute) and func.attr == 'bind':
+            if isinstance(func.value, ast.Call) and not self._is_options_call(func.value):
+                _reject('apply `bind()` before invoking the target.')
+            receiver = self._resolve_callee(func.value)
+            if receiver is None:
+                return None
+            alias, catch = self._bind_options(call)
+            return _Callee(
+                receiver.handle,
+                receiver.name,
+                alias if alias is not None else receiver.alias,
+                catch if catch is not None else receiver.catch,
+                receiver.fixed,
+            )
+        if _is_partial_call(self, call):
+            if len(call.args) != 1 or isinstance(call.args[0], ast.Starred):
+                _reject('`partial()` requires one positional target and fixed inputs by keyword.')
+            if not call.keywords or any(keyword.arg is None for keyword in call.keywords):
+                _reject('`partial()` requires at least one explicit keyword input.')
+            target = call.args[0]
+            if isinstance(target, ast.Call) and not self._is_options_call(target):
+                _reject('apply `partial()` before invoking the target.')
+            receiver = self._resolve_callee(target)
+            if receiver is None:
+                return None
+            fixed = {t.cast(str, keyword.arg): keyword.value for keyword in call.keywords}
+            inputs = _boundary_inputs(receiver.handle)
+            merged = _checked_fixed_merge(receiver.fixed, fixed, inputs, receiver.name)
+            return _Callee(receiver.handle, receiver.name, receiver.alias, receiver.catch, merged)
+        return None
+
+    def _bind_options(self, call: ast.Call) -> tuple[str | None, bool | None]:
+        """Read literal `bind()` options, mirroring the compiled-graph contract."""
+        order = ('alias', 'catch')
+        if len(call.args) > len(order):
+            _reject('`bind()` accepts at most two positional arguments: alias, catch.')
+        for argument in call.args:
+            if isinstance(argument, ast.Starred):
+                _reject('`bind()` does not support positional unpacking.')
+        options: dict[str, ast.expr] = dict(zip(order, call.args))
+        for keyword in call.keywords:
+            if keyword.arg not in order:
+                _reject('`bind()` accepts only explicit `alias` and `catch` keywords.')
+            if keyword.arg in options:
+                _reject(f'duplicate `bind()` option {keyword.arg!r}.')
+            options[keyword.arg] = keyword.value
+        alias: str | None = None
+        catch: bool | None = None
+        if 'alias' in options:
+            value = options['alias']
+            if not isinstance(value, ast.Constant) or not isinstance(value.value, str):
+                _reject('`alias` requires a literal string name.')
+            try:
+                validate_link_label(value.value)
+            except ValueError as exception:
+                _reject(f'invalid call-site name {value.value!r}: {exception}')
+            alias = value.value
+        if 'catch' in options:
+            value = options['catch']
+            if not isinstance(value, ast.Constant) or not isinstance(value.value, bool):
+                _reject('`catch` requires a literal boolean.')
+            catch = value.value
+        return alias, catch
 
     def reference(self, expression: ast.expr) -> _Selection | None:
         """Return the live binding, or declared field path of one, that an expression reads.
@@ -544,11 +731,36 @@ class _BlockCompiler:
         for name in sorted(writes):
             self.bindings[name] = Endpoint(name, step_id)
 
-    def boundary(self, statement: ast.Assign | ast.AnnAssign, call: ast.Call, handle: object) -> None:
+    def _is_options_call(self, node: ast.expr) -> bool:
+        """Distinguish a caller configuration from a process invocation."""
+        if not isinstance(node, ast.Call):
+            return False
+        if isinstance(node.func, ast.Attribute) and node.func.attr == 'bind':
+            return True
+        return _is_partial_call(self, node)
+
+    def _claim_call_label(self, name: str, alias: str | None) -> str:
+        """Reserve an unused provenance call-link label, independently of step identity."""
+        if alias is not None:
+            if alias in self.aliases:
+                _reject(f"call-site name '{alias}' is already in use.")
+            self.aliases.add(alias)
+            return alias
+        index = self.call_counts.get(name, 0) + 1
+        label = name if index == 1 else f'{name}_{index}'
+        while label in self.aliases:
+            index += 1
+            label = f'{name}_{index}'
+        self.call_counts[name] = index
+        self.aliases.add(label)
+        return label
+
+    def boundary(self, statement: ast.Assign | ast.AnnAssign, call: ast.Call, callee: _Callee) -> None:
         target = statement.targets[0] if isinstance(statement, ast.Assign) else statement.target
         if isinstance(statement, ast.Assign) and len(statement.targets) != 1:
             _reject('task results require a single target: one name, or a tuple of names.')
         names = _target_names(target)
+        handle = callee.handle
         if not isinstance(handle, (FunctionTaskHandle, CalcJobTaskHandle, WorkChainTaskHandle, PythonBlockGraphHandle)):
             _reject(
                 f'`{ast.unparse(call.func)}` holds a stored graph without a source declaration; '
@@ -556,18 +768,27 @@ class _BlockCompiler:
             )
         if isinstance(handle, (FunctionTaskHandle, PythonBlockGraphHandle)):
             _check_function_boundary(handle)
+        # Reserve explicit names before nested calls generate theirs; nested graphs build on first read.
+        label = self._claim_call_label(callee.name, callee.alias)
+        if callee.catch and not _catchable(handle):
+            _reject('`catch=True` requires a task with declared failures.')
         # Bind before reading the callee contract: a nested graph builds, and runs its checker, on first read.
-        values = _bind_arguments(call, handle)
-        keywords = self.arguments(call, values, _boundary_inputs(handle))
+        inputs = _boundary_inputs(handle)
+        ordered = _bind_arguments(call, handle, callee.fixed, inputs, label)
+        prewired = [(port, item) for port, item in ordered if isinstance(item, Endpoint)]
+        to_eval = [(port, item) for port, item in ordered if not isinstance(item, Endpoint)]
+        literals, wired = self.arguments(to_eval, inputs)
         step_id = StepId(len(self.steps))
-        for port, endpoint in keywords:
+        for port, endpoint in prewired:
+            self.wire_endpoint(endpoint, step_id, port)
+        for port, endpoint in wired:
             self.wire_endpoint(endpoint, step_id, port)
         step: TaskCall | GraphCall
         if isinstance(handle, PythonBlockGraphHandle):
-            step = GraphCall(id=step_id, name=f'{handle.function.__name__}_{step_id}', body=handle._require_template())
+            step = GraphCall(id=step_id, name=label, body=handle._require_template(), inputs=literals)
             result_port, result_declaration = step.body.result_port, step.body.result_declaration
         else:
-            step = TaskCall(id=step_id, name=f'{handle.process_class.__name__}_{step_id}', spec=handle._task_spec)
+            step = TaskCall(id=step_id, name=label, spec=handle._task_spec, catch=callee.catch, inputs=literals)
             result_port, result_declaration = step.result_port, step.result_declaration
         self.append(step)
         self.bind_result(names, _Selection(Endpoint(result_port, step_id), result_declaration))
@@ -591,22 +812,31 @@ class _BlockCompiler:
             self.declarations[name] = runtime_declaration(selection.declaration)
 
     def arguments(
-        self, call: ast.Call, values: Mapping[str, ast.expr], inputs: PortNamespaceDeclaration
-    ) -> list[tuple[str, Endpoint]]:
-        """Wire each argument to the endpoint supplying it.
+        self, ordered: Sequence[tuple[str, ast.expr | Endpoint]], inputs: PortNamespaceDeclaration
+    ) -> tuple[dict[str, t.Any], list[tuple[str, Endpoint]]]:
+        """Wire each argument to the endpoint supplying it, placing finite JSON literals directly.
 
-        Live bindings and their declared fields wire directly, so task-created nodes keep their provenance.
-        Other expressions evaluate in one preceding block, in source order.
+        Live bindings and their declared fields wire directly, so task-created nodes keep
+        their provenance. Other expressions evaluate in one preceding block, in source order.
         """
-        ports = {id(value): port for port, value in values.items()}
+        literals: dict[str, t.Any] = {}
         wired: dict[str, Endpoint] = {}
         computed: dict[str, str] = {}
         statements: list[ast.stmt] = []
-        for value in [*call.args, *(keyword.value for keyword in call.keywords)]:
-            port = ports[id(value)]
+        for port, value in ordered:
+            if isinstance(value, Endpoint):
+                wired[port] = value
+                continue
             if (selection := self.reference(value)) is not None:
                 wired[port] = selection.endpoint
                 continue
+            if isinstance(value, ast.Constant):
+                try:
+                    literals[port] = json_default(value.value)
+                except GraphTypeCheckError:
+                    pass
+                else:
+                    continue
             name = self.fresh('python_block_argument')
             self.declarations[name] = runtime_declaration(inputs.select(port))
             computed[port] = name
@@ -616,7 +846,30 @@ class _BlockCompiler:
         uses = [ast.Expr(value=ast.Name(id=name, ctx=ast.Load())) for name in computed.values()]
         self.block(statements, uses)
         wired.update((port, self.bindings[name]) for port, name in computed.items())
-        return [(port, wired[port]) for port in values]
+        return literals, [(port, wired[port]) for port, _ in ordered if port not in literals]
+
+    def _evaluate_fixed(self, callee: _Callee) -> _Callee:
+        """Evaluate a configured caller's fixed AST inputs once, keeping literals and endpoints as is.
+
+        Namespace displays stay unevaluated so they merge with call-site displays at each call.
+        """
+        inputs = _boundary_inputs(callee.handle)
+        to_eval = [
+            (port, expression)
+            for port, expression in callee.fixed.items()
+            if not isinstance(expression, (Endpoint, ast.Dict))
+        ]
+        literals, wired = self.arguments(to_eval, inputs)
+        by_port = dict(wired)
+        fixed: dict[str, ast.expr | Endpoint] = {}
+        for port, expression in callee.fixed.items():
+            if port in literals:
+                fixed[port] = expression
+            elif port in by_port:
+                fixed[port] = by_port[port]
+            else:
+                fixed[port] = expression
+        return _Callee(callee.handle, callee.name, callee.alias, callee.catch, fixed)
 
     def declaration(self, name: str) -> PortDeclaration:
         endpoint = self.bindings[name]
@@ -632,6 +885,8 @@ class _BlockCompiler:
         child = _BlockCompiler(self.function)
         child.declarations = self.declarations.copy()
         child.locals = self.locals.copy()
+        child.enclosing = self
+        child.configured = dict(self.configured)
         child.inputs = PortNamespaceDeclaration(
             fields=tuple((name, self.declaration(name)) for name in sorted(self.bindings))
         )
@@ -668,9 +923,48 @@ class _BlockCompiler:
         self.block([assignment], [*future, use])
         return name, assignment
 
+    def _match_condition(self, test: ast.expr) -> tuple[Endpoint, _ConditionTest, tuple[str, str] | None] | None:
+        """Recognize `is None` and enum identity tests on live bindings, without evaluating Python."""
+        if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], (ast.Is, ast.IsNot))):
+            return None
+        [comparator] = test.comparators
+        negated = isinstance(test.ops[0], ast.IsNot)
+        for operand, other in ((test.left, comparator), (comparator, test.left)):
+            if isinstance(other, ast.Constant) and other.value is None:
+                selection = self.reference(operand)
+                if selection is None:
+                    return None
+                return selection.endpoint, ('is_not_none' if negated else 'is_none'), None
+            member = self._enum_member(other)
+            if member is not None:
+                selection = self.reference(operand)
+                if selection is None:
+                    return None
+                return selection.endpoint, ('is_not_member' if negated else 'is_member'), member
+        return None
+
+    def _enum_member(self, node: ast.expr) -> tuple[str, str] | None:
+        """Resolve an enum member access to its loader identifier and member name."""
+        if not (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)):
+            return None
+        enum = self.function.__globals__.get(node.value.id)
+        if not (inspect.isclass(enum) and issubclass(enum, ExitCodeEnum)):
+            return None
+        if node.attr not in enum.__members__:
+            _reject(f'`{node.attr}` is not a member of `{node.value.id}`; check the spelling instead.')
+        return get_object_loader().identify_object(enum), node.attr
+
     def control(self, statement: ast.If | ast.While, future: Sequence[ast.stmt]) -> None:
         _validate_statement(ast.Expr(value=statement.test), None, self)
-        condition, update = self.condition(statement.test, [statement, *future])
+        recognized = self._match_condition(statement.test) if isinstance(statement, ast.If) else None
+        if recognized is None:
+            condition, update = self.condition(statement.test, [statement, *future])
+            predicate: Endpoint = self.bindings[condition]
+            condition_test: t.Literal['truthy', 'is_none', 'is_not_none', 'is_member', 'is_not_member'] = 'truthy'
+            condition_member: tuple[str, str] | None = None
+        else:
+            predicate, condition_test, condition_member = recognized
+            condition, update = '', None
         assigned = _names([statement], ast.Store)
         if isinstance(statement, ast.If):
             outputs = assigned & _names(future, ast.Load)
@@ -682,11 +976,14 @@ class _BlockCompiler:
                 name=f'branch_{step_id}',
                 body=body,
                 otherwise=otherwise,
-                predicate=self.bindings[condition],
+                predicate=predicate,
+                condition_test=condition_test,
+                condition_member=condition_member,
             )
         else:
             if statement.orelse:
                 _reject('boundary-crossing while/else is not supported.')
+            assert update is not None
             outputs = (self.bindings.keys() & (_names([statement], ast.Load) | _names(future, ast.Load))) | {condition}
             missing = (assigned & _names(future, ast.Load)) - self.bindings.keys()
             if missing:
@@ -715,6 +1012,101 @@ def _target_names(target: ast.expr) -> list[str]:
     if isinstance(target, ast.Tuple) and target.elts and all(isinstance(elt, ast.Name) for elt in target.elts):
         return [t.cast(ast.Name, elt).id for elt in target.elts]
     _reject('task results require one name, or a tuple of names unpacking every declared output.')
+
+
+def _is_partial_call(compiler: _BlockCompiler, call: ast.Call) -> bool:
+    """Recognize `partial(...)` syntax resolving to `functools.partial`, unless shadowed."""
+    func = call.func
+    if isinstance(func, ast.Name) and func.id in compiler.configured:
+        return False
+    return compiler.resolve(func) is functools.partial
+
+
+def _constant(value: object) -> ast.expr:
+    """Build a constant expression for a finite JSON value."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return ast.Constant(value=value)
+    if isinstance(value, list):
+        return ast.List(elts=[_constant(item) for item in value], ctx=ast.Load())
+    if isinstance(value, dict):
+        return ast.Dict(keys=[_constant(key) for key in value], values=[_constant(item) for item in value.values()])
+    msg = f'non-JSON value {value!r} cannot travel as a fixed input.'
+    raise AssertionError(msg)
+
+
+def _fixed_constants(values: Mapping[str, t.Any]) -> dict[str, ast.expr]:
+    """Convert module-level fixed runtime values to constant expressions."""
+    fixed: dict[str, ast.expr] = {}
+    for port, value in values.items():
+        try:
+            literal = json_default(value)
+        except GraphTypeCheckError:
+            _reject(f'`partial()` fixed inputs must be finite JSON values; input `{port}` is not one.')
+        fixed[port] = _constant(literal)
+    return fixed
+
+
+def _merge_dicts(first: ast.Dict, second: ast.Dict) -> ast.Dict:
+    """Overlay one mapping display on another, merging shared nested mappings."""
+
+    def key_of(node: ast.expr | None) -> str | None:
+        return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+    keys = [key_of(key) for key in first.keys]
+    merged_keys = list(first.keys)
+    merged_values = list(first.values)
+    for key, item in zip(second.keys, second.values):
+        name = key_of(key)
+        if name is not None and name in keys:
+            old = merged_values[keys.index(name)]
+            if isinstance(old, ast.Dict) and isinstance(item, ast.Dict):
+                merged_values[keys.index(name)] = _merge_dicts(old, item)
+            else:
+                merged_values[keys.index(name)] = item
+        else:
+            merged_keys.append(key)
+            merged_values.append(item)
+    return ast.Dict(keys=merged_keys, values=merged_values)
+
+
+def _checked_fixed_merge(
+    old: Mapping[str, ast.expr | Endpoint],
+    new: Mapping[str, ast.expr | Endpoint],
+    inputs: PortNamespaceDeclaration,
+    label: str,
+) -> dict[str, ast.expr | Endpoint]:
+    """Combine fixed inputs, merging spelled namespaces and rejecting overlaps."""
+    merged: dict[str, ast.expr | Endpoint] = dict(old)
+    for port, expression in new.items():
+        try:
+            declared = inputs.select(port)
+        except KeyError:
+            _reject(f'{port!r} is not an input of {label!r}; check the spelling instead.')
+        if port in merged:
+            previous = merged[port]
+            if (
+                isinstance(previous, ast.Dict)
+                and isinstance(expression, ast.Dict)
+                and isinstance(declared, PortNamespaceDeclaration)
+            ):
+                merged[port] = _merge_dicts(previous, expression)
+            else:
+                _reject(f'input {port!r} is already fixed by `partial()`.')
+        else:
+            merged[port] = expression
+    return merged
+
+
+def _merge_fixed_inputs(
+    fixed: Mapping[str, ast.expr | Endpoint],
+    explicit: Mapping[str, ast.expr | Endpoint],
+    inputs: PortNamespaceDeclaration,
+    label: str,
+) -> list[tuple[str, ast.expr | Endpoint]]:
+    """Combine fixed and explicit arguments in wiring order, merging spelled namespaces."""
+    merged = _checked_fixed_merge({}, fixed, inputs, label)
+    merged = _checked_fixed_merge(merged, explicit, inputs, label)
+    return list(merged.items())
 
 
 def _block_local_jumps(statement: ast.stmt) -> set[ast.Break | ast.Continue]:
@@ -765,9 +1157,12 @@ def _validate_statement(statement: ast.stmt, boundary: ast.Call | None, compiler
 
 def _check_tracked_references(statement: ast.stmt, boundary: ast.Call | None, compiler: _BlockCompiler) -> None:
     """Reject every static task or graph reference except the callee of this statement's boundary."""
+    allowed: set[int] = set()
+    if boundary is not None:
+        allowed = {id(node) for node in ast.walk(boundary.func)}
     callees = {id(node.func) for node in ast.walk(statement) if isinstance(node, ast.Call)}
     for node in _tracked_references(statement, compiler):
-        if boundary is not None and node is boundary.func:
+        if id(node) in allowed:
             continue
         if id(node) in callees:
             _reject('tracked calls must be top-level assignments, not nested expressions or control flow.')
@@ -832,8 +1227,14 @@ def _boundary_inputs(handle: _Boundary) -> PortNamespaceDeclaration:
     return handle._task_spec.input_declaration
 
 
-def _bind_arguments(call: ast.Call, handle: _Boundary) -> dict[str, ast.expr]:
-    """Map each call-site argument expression to the input port it supplies.
+def _bind_arguments(
+    call: ast.Call,
+    handle: _Boundary,
+    fixed: Mapping[str, ast.expr | Endpoint],
+    inputs: PortNamespaceDeclaration,
+    label: str,
+) -> list[tuple[str, ast.expr | Endpoint]]:
+    """Map call-site arguments to input ports in source order, as compiled graphs bind them.
 
     Only explicitly passed arguments bind; omitted defaulted parameters stay absent
     so the callee fills them at launch. Values are always source expressions.
@@ -842,48 +1243,67 @@ def _bind_arguments(call: ast.Call, handle: _Boundary) -> dict[str, ast.expr]:
         _reject('starred task/graph arguments are not supported.')
     if any(isinstance(node, ast.NamedExpr) for node in ast.walk(call)):
         _reject('assignment expressions in task/graph arguments are not supported.')
-    label = ast.unparse(call.func)
     if isinstance(handle, (CalcJobTaskHandle, WorkChainTaskHandle)):
-        spec = handle._task_spec
-        return _bind_process_arguments(call, label, spec.input_declaration, spec.runtime_input_paths())
-    signature = inspect.signature(handle)
-    try:
-        bound = signature.bind_partial(*call.args, **{t.cast(str, kw.arg): kw.value for kw in call.keywords})
-    except TypeError as exception:
-        _reject(f'invalid arguments to `{label}`: {exception}')
-    missing = [
-        name
-        for name, parameter in signature.parameters.items()
-        if not _has_default(parameter)
-        and parameter.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-        and name not in bound.arguments
-    ]
-    if missing:
-        _reject(f'invalid arguments to `{label}`: missing a required argument: `{missing[0]}`.')
-    return t.cast(dict[str, ast.expr], bound.arguments)
+        if call.args:
+            _reject(f'`{label}` takes named inputs only; pass each input by name instead.')
+        explicit = {t.cast(str, keyword.arg): keyword.value for keyword in call.keywords}
+        runtime_paths = handle._task_spec.runtime_input_paths()
+    else:
+        explicit = _bind_positional(call, label, inputs, fixed)
+        runtime_paths = frozenset()
+    for port in explicit:
+        try:
+            inputs.select(port)
+        except KeyError:
+            _reject(f'{port!r} is not an input of {label!r}; check the spelling instead.')
+    merged = _merge_fixed_inputs(fixed, explicit, inputs, label)
+    if missing := _missing_inputs(inputs, dict(merged), runtime_paths):
+        _reject(
+            'required inputs must be wired before the graph is stored; '
+            f'task {label!r} is missing required inputs: {missing}; pass them as call arguments.'
+        )
+    return merged
 
 
-def _bind_process_arguments(
-    call: ast.Call, label: str, inputs: PortNamespaceDeclaration, runtime_paths: frozenset[str]
+def _bind_positional(
+    call: ast.Call, label: str, inputs: PortNamespaceDeclaration, fixed: Mapping[str, ast.expr | Endpoint]
 ) -> dict[str, ast.expr]:
-    """Bind keyword arguments to the ports of a process-class task, as its handle accepts them."""
-    if call.args:
-        _reject(f'`{label}` takes named inputs only; pass each input by name instead.')
-    arguments = {t.cast(str, keyword.arg): keyword.value for keyword in call.keywords}
-    declared = dict(inputs.fields)
-    if unknown := sorted(arguments.keys() - declared.keys()):
-        _reject(f'`{unknown[0]}` is not an input of `{label}`; declared inputs: {", ".join(sorted(declared))}.')
-    missing = [
-        name
-        for name, declaration in inputs.fields
-        if declaration.required
-        and declaration.default is UNSPECIFIED
-        and name not in arguments
-        and name not in runtime_paths
-    ]
-    if missing:
-        _reject(f'`{label}` is missing required inputs: {", ".join(missing)}; pass them as call arguments.')
-    return arguments
+    """Bind positional arguments in declared input order, skipping fixed ports."""
+    order = [field for field, _ in inputs.fields if field not in fixed]
+    if len(call.args) > len(order):
+        _reject(
+            'positional arguments follow declared input order, so extras map to nothing; '
+            f'too many positional arguments for `{label}`; drop the extras.'
+        )
+    keywords = [ast.keyword(arg=field, value=arg) for field, arg in zip(order, call.args)]
+    keywords.extend(call.keywords)
+    seen: set[str] = set()
+    bound: dict[str, ast.expr] = {}
+    for keyword in keywords:
+        port = t.cast(str, keyword.arg)
+        if port in seen:
+            _reject(f'one port takes one value; duplicate input {port!r}; pass it once.')
+        seen.add(port)
+        bound[port] = keyword.value
+    return bound
+
+
+def _missing_inputs(
+    inputs: PortNamespaceDeclaration, merged: Mapping[str, ast.expr | Endpoint], runtime_paths: frozenset[str]
+) -> list[str]:
+    """Return required input ports with no wired argument and no runtime configuration path."""
+    missing: list[str] = []
+    for name, declaration in inputs.fields:
+        if name in merged:
+            continue
+        if any(name == prefix or name.startswith(f'{prefix}.') for prefix in runtime_paths):
+            continue
+        if isinstance(declaration, PortNamespaceDeclaration):
+            if declaration.required:
+                missing.append(name)
+        elif declaration.required and declaration.default is UNSPECIFIED:
+            missing.append(name)
+    return missing
 
 
 def _is_leaf_hint(hint: object) -> bool:
@@ -901,12 +1321,6 @@ def _is_return_hint(hint: object) -> bool:
     except (GraphTypeCheckError, GraphLanguageError, TypeError):
         return False
     return True
-
-
-def _has_default(parameter: inspect.Parameter) -> bool:
-    """Return whether a signature parameter declares a default value."""
-    default: object = parameter.default
-    return default is not inspect.Parameter.empty
 
 
 def _graph_parameter_defaults(function: Callable[..., t.Any]) -> dict[str, t.Any]:
@@ -952,20 +1366,89 @@ def _graph_inputs(compiler: _BlockCompiler) -> PortNamespaceDeclaration:
     return compiler.inputs
 
 
-def _boundary_assignment(statement: ast.stmt, compiler: _BlockCompiler) -> tuple[ast.Call, object] | None:
+def _boundary_assignment(statement: ast.stmt, compiler: _BlockCompiler) -> tuple[ast.Call, _Callee] | None:
     if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
         return None
     call = statement.value
     if not isinstance(call, ast.Call):
         return None
-    handle = compiler.resolve(call.func)
-    if not isinstance(handle, _TRACKED):
+    callee = compiler._resolve_callee(call.func)
+    if callee is None:
         return None
-    return call, handle
+    return call, callee
+
+
+def _resolve_configured(statement: ast.stmt, compiler: _BlockCompiler) -> tuple[str, _Callee] | None:
+    """Resolve a configured-caller assignment to its name and callee, without emitting blocks."""
+    if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
+        return None
+    target = statement.targets[0] if isinstance(statement, ast.Assign) else statement.target
+    if (
+        not isinstance(target, ast.Name)
+        or (isinstance(statement, ast.Assign) and len(statement.targets) != 1)
+        or not isinstance(statement.value, ast.Call)
+    ):
+        return None
+    call = statement.value
+    name = target.id
+    if isinstance(call.func, ast.Attribute) and call.func.attr == 'bind':
+        if isinstance(call.func.value, ast.Call) and not compiler._is_options_call(call.func.value):
+            _reject('apply `bind()` before invoking the target.')
+        receiver = compiler._resolve_callee(call.func.value)
+        if receiver is None:
+            return None
+        if name in compiler.bindings or name in compiler.configured:
+            _reject(f'configured caller `{name}` cannot be reassigned.')
+        if compiler.enclosing is not None:
+            _reject('bind a configured caller to one name at the graph body level.')
+        alias, catch = compiler._bind_options(call)
+        return name, _Callee(
+            receiver.handle,
+            receiver.name,
+            alias if alias is not None else receiver.alias,
+            catch if catch is not None else receiver.catch,
+            receiver.fixed,
+        )
+    if not _is_partial_call(compiler, call):
+        return None
+    if len(call.args) != 1 or isinstance(call.args[0], ast.Starred):
+        _reject('`partial()` requires one positional target and fixed inputs by keyword.')
+    if not call.keywords or any(keyword.arg is None for keyword in call.keywords):
+        _reject('`partial()` requires at least one explicit keyword input.')
+    receiver = compiler._resolve_callee(call.args[0])
+    if receiver is None:
+        return None
+    if name in compiler.bindings or name in compiler.configured:
+        _reject(f'configured caller `{name}` cannot be reassigned.')
+    if compiler.enclosing is not None:
+        _reject('bind a configured caller to one name at the graph body level.')
+    inputs = _boundary_inputs(receiver.handle)
+    fixed = {t.cast(str, keyword.arg): keyword.value for keyword in call.keywords}
+    for expression in fixed.values():
+        if compiler.reference(expression) is None:
+            _validate_statement(ast.Expr(value=expression), None, compiler)
+    merged = _checked_fixed_merge(receiver.fixed, fixed, inputs, receiver.name)
+    return name, _Callee(receiver.handle, receiver.name, receiver.alias, receiver.catch, merged)
 
 
 def _contains_tracked(statement: ast.stmt, compiler: _BlockCompiler) -> bool:
-    return bool(_tracked_references(statement, compiler))
+    if _tracked_references(statement, compiler):
+        return True
+    return any(
+        isinstance(node, ast.Call) and compiler._resolve_callee(node.func) is not None for node in ast.walk(statement)
+    )
+
+
+def _rebind_target(statement: ast.stmt) -> ast.expr | None:
+    """Return the referenced value of a bare `name = ...` rebinding statement, if it has that shape."""
+    if (
+        isinstance(statement, ast.Assign)
+        and len(statement.targets) == 1
+        and isinstance(statement.targets[0], ast.Name)
+        and isinstance(statement.value, (ast.Name, ast.Attribute, ast.Subscript))
+    ):
+        return statement.value
+    return None
 
 
 def _compile_body(compiler: _BlockCompiler, body: list[ast.stmt], future: Sequence[ast.stmt]) -> None:
@@ -976,6 +1459,28 @@ def _compile_body(compiler: _BlockCompiler, body: list[ast.stmt], future: Sequen
             compiler.block(pending, [statement, *remaining])
             pending = []
             compiler.control(statement, remaining)
+            continue
+        configured = _resolve_configured(statement, compiler)
+        if configured is not None:
+            name, options = configured
+            compiler.block(pending, [statement, *remaining])
+            pending = []
+            compiler.configured[name] = compiler._evaluate_fixed(options)
+            continue
+        if (rebound := _rebind_target(statement)) is not None:
+            _validate_statement(statement, None, compiler)
+            compiler.block(pending, [statement, *remaining])
+            pending = []
+            assert isinstance(statement, ast.Assign) and isinstance(statement.targets[0], ast.Name)
+            selection = compiler.reference(rebound)
+            if selection is not None and (
+                selection.endpoint.step is None or not isinstance(compiler.steps[selection.endpoint.step], PythonBlock)
+            ):
+                # A pure rebinding aliases the endpoint without computing; the contract travels with it.
+                compiler.bindings[statement.targets[0].id] = selection.endpoint
+                compiler.declarations[statement.targets[0].id] = runtime_declaration(selection.declaration)
+                continue
+            pending.append(statement)
             continue
         boundary = _boundary_assignment(statement, compiler)
         _validate_statement(statement, boundary[0] if boundary is not None else None, compiler)
@@ -1093,6 +1598,8 @@ def _compile_blocks(function: Callable[..., t.Any], *, inferred: Mapping[str, ob
     else:
         selection: _Selection | None
         if isinstance(returned, ast.Name):
+            if returned.id in compiler.configured:
+                _reject('a configured caller is not a graph value.')
             endpoint = compiler.bindings.get(returned.id)
             if endpoint is None:
                 _reject('return a bound name.')

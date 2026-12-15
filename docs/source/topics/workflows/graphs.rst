@@ -851,30 +851,51 @@ external services, module-global mutations, and helper side effects are not
 captured or made durable.
 
 ``workflow.build()``, ``workflow.validate()``, and launch through ``run`` or
-``submit`` share one canonical validated-build path. The first successful call
-compiles the declaration and invokes installed mypy on its **whole source
-module**, including helpers defined there, before any graph body or worker
-dispatch. It checks available Python types without executing the source,
-including unannotated function bodies, and reports statically known mismatches.
-Ordinary helpers and internal temporaries need not be annotated: untyped calls
-and internal ``Any`` are allowed, and the ``var-annotated`` diagnostic for
-otherwise unknown internal variables is disabled. Unknown types are not proof
+``submit`` share one canonical validated-build path with two tiers of checks,
+both run before any graph body or worker dispatch:
+
+* **Boundary checks** always run, need no extra dependency, and take
+  milliseconds. They cover the supported language subset, task/graph
+  signatures, live locals against the ports they feed, and the
+  structural validation of the compiled graph (for example a graph return
+  annotation that the returned task output cannot satisfy).
+* **Static type checking** runs ``mypy`` in-process on the declaring module
+  when it is installed (``aiida-core[typecheck]``); without ``mypy`` only
+  boundary checks run and live locals crossing a boundary need explicit
+  annotations. ``mypy`` diagnostics are scoped to the graph function, so a
+  bad graph in the same file does not fail a good one, while missing
+  imports and analysis failures stay fatal. ``validate(*, strict=True)``
+  additionally rejects unknown static types feeding a port as a build error.
+
+.. code-block:: console
+
+   $ verdi config set graphs.mypy_config /path/to/mypy.ini
+
+The checker uses the project's own configuration, resolved by explicit
+``config_file`` argument, then the ``graphs.mypy_config`` option, then
+``mypy`` project discovery from the declaring module (``pyproject.toml``,
+``mypy.ini``), then ``mypy`` defaults, exactly as a command-line run from
+that directory would. ``mypy`` keeps a persistent incremental cache in
+``<AiiDA config folder>/cache/mypy``: a cold check takes seconds, a warm one
+well under a second. Live-local types are inferred from ``mypy`` where
+possible, so ordinary helpers and internal temporaries need not be
+annotated: untyped calls and internal ``Any`` are allowed, and the
+``var-annotated`` diagnostic for otherwise unknown internal variables is
+disabled. Unknown types are not proof
 that an AiiDA boundary is safe: actual boundary values are still validated at
-runtime before task dispatch. Unrelated statically known module errors also
-fail validation. Missing imports are not ignored. Imported modules are followed
+runtime before task dispatch. Imported modules are followed
 silently: their declared signatures inform checking, but this does
-not audit all imported helper bodies or prove their purity. Both ``build()``
-and ``validate()`` return the same cached IR. Only complete checker/build success
-is cached, so a checker failure can be retried. Each declaration handle owns its
-cache; nested graph handles reuse their own successful result. Launch inputs
-are still validated on every invocation and values/results are never cached.
-Stored IR restoration validates its structural/version contract without running
-mypy at every worker tick.
+not audit all imported helper bodies or prove their purity. Only complete
+checker/build success is cached, so a checker failure can be retried. Each
+declaration handle owns its cache; nested graph handles reuse their own
+successful result. Launch inputs are still validated on every invocation and
+values/results are never cached. Stored IR restoration validates its
+structural/version contract without running the checker at every worker tick.
 
 The bounded cache assumes the declaration, annotations, referenced source and
 dependencies, and the fixed checker configuration remain unchanged during the
 handle's lifetime. Construct a new handle after editing that environment. This
-is not a comprehensive dependency fingerprint or a persistent checker cache.
+is not a comprehensive dependency fingerprint.
 Automatic source checking is scoped to the experimental graph entry point;
 existing compiled graphs and standalone task launch APIs are not globally
 retrofitted. Task/subgraph calls inside the checked source retain their annotated
@@ -887,11 +908,11 @@ annotations in ordinary Python make ``validate()`` more useful, but absent
 helper annotations do not themselves reject a graph. Tests accept an untyped
 helper passed directly to a typed task, retain static rejection of a known wrong
 call, and reject a wrong actual untyped result before creating the task node.
-No helper needs an AiiDA decorator merely because a block calls it. The separate
-PoC restriction on explicitly annotated live checkpoint locals remains: the
-compiler does not yet infer every local's transport contract from downstream
-task ports. This is a remaining implementation gap, not the target requirement
-to annotate ordinary internal state.
+No helper needs an AiiDA decorator merely because a block calls it. Live locals
+that cross a boundary keep their explicit annotations wherever ``mypy`` cannot
+infer a supported type; the compiled graph records them as port declarations
+and checks them against actual values at runtime. ``validate(*, strict=True)``
+rejects locals whose static type stays unknown.
 
 Recovery and execution limits
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

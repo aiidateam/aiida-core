@@ -94,6 +94,30 @@ needs an explicit stored-format migration (not done here).
 - `tests/engine/test_launch.py` dry-run tests flake under `pytest -n` (parallel profile
   interference; different test each time) and pass serially (`-n 0`).
 
+## M16: two-tier validation and checker policy
+
+- Tier 1 (always, no dependency, ~6 ms): `_compile_blocks` language rules
+  plus `validate_process_boundary`, run before any checker. Runtime value
+  checks stay in `run.py`; statically unknown block outputs pass through
+  and task input ports validate them before dispatch.
+- Tier 2 (`typecheck.py`): `mypy` only, in-process via `mypy.build.build`
+  (never a subprocess). Config precedence: explicit `config_file` argument
+  > `graphs.mypy_config` option > project discovery from the declaring
+  module (`mypy.ini`/`.mypy.ini`/`pyproject.toml`/`setup.cfg`, repo root
+  stops the walk, then user config) > `mypy` defaults. Persistent
+  incremental cache under `<config>/cache/mypy`. Measured: first-ever cold
+  run ~70 s (whole dependency tree), warm recheck of one module ~0.7 s.
+- Diagnostics are scoped to the graph function source range, so a bad graph
+  in the same file does not fail a good one. Missing imports and analysis
+  failures stay fatal. No `mypy` installed: tier 1 only, annotations
+  required at boundary crossings, reported once per process.
+- B4 (revised): with tier 2, live-local types are inferred from `mypy`
+  (`mypy.build` type map over the checked tree) instead of requiring
+  annotations; explicit annotations always win, conflicting inferences
+  stay unknown. Without tier 2, annotations are required. `strict=True`
+  rejects unknown static types feeding a port, mirroring the compiled
+  graph's `require_static_port_type_compatibility` message.
+
 ## Remaining legacy-deletion / migration needs
 
 - `dataflow`/`Forward` export removal once unused (M12).

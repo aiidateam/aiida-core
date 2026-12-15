@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Two-tier graph validation
+
+Graph `build()`, `validate()`, `run()`, and `submit()` no longer require
+`mypy`. Boundary and structural checks always run, in milliseconds.
+Static type checking is optional: when `mypy` is installed, `validate()`
+also runs it in-process (never a subprocess), scoped to the graph body,
+and infers live-local types so only genuinely uninferable locals still
+need annotations. `validate(*, strict=True)` additionally rejects unknown
+static types feeding a port as a build error. `mypy` moves to the new
+`aiida-core[typecheck]` extra, keeps a persistent cache under `<AiiDA
+config folder>/cache/mypy`, and resolves its configuration by explicit
+`config_file` argument, then the `graphs.mypy_config` option, then project
+discovery from the declaring module, then its defaults.
+
 ### Block-only handle API
 
 `GraphHandle.build()` now returns the validated handle itself (chainable) and

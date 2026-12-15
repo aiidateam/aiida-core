@@ -17,7 +17,7 @@ import typing as t
 from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 if t.TYPE_CHECKING:
     from aiida.orm.implementation.storage_backend import StorageBackend
@@ -51,6 +51,10 @@ def _discard_file(*, path: Path) -> bool:
     return True
 
 
+_EXECUTION_DIRECTORY: t.Final[str] = 'executions-v1'
+_EXECUTION_HEADER: t.Final[bytes] = b'aiida-execution-checkpoint-v1\n'
+
+
 def _fsync_dir(path: Path) -> None:
     """Synchronize `path` so a newly created entry survives a crash."""
     descriptor: int = os.open(path, os.O_RDONLY)
@@ -58,6 +62,19 @@ def _fsync_dir(path: Path) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def _write_file(*, destination: Path, staged: Path, content: bytes) -> None:
+    """Publish a complete file without exposing a partial replacement to readers."""
+    try:
+        with open(staged, 'wb') as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(staged, destination)
+    finally:
+        staged.unlink(missing_ok=True)
+    _fsync_dir(destination.parent)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -89,18 +106,63 @@ class CheckpointStore:
         _fsync_dir(destination.parent.parent)
         staged: Path = destination.parent / f'.{node_uuid}-{uuid4().hex}'
 
-        try:
-            with open(staged, 'wb') as handle:
-                handle.write(data.content)
-                handle.flush()
-                os.fsync(handle.fileno())
+        _write_file(destination=destination, staged=staged, content=data.content)
 
-            # Module attribute, not `Path.replace`: tests intercept it, which a bound reference would bypass.
-            os.replace(staged, destination)
-        finally:
-            staged.unlink(missing_ok=True)
+    def _execution_path(self, execution_id: UUID) -> Path:
+        return self.storage.get_checkpoint_directory() / _EXECUTION_DIRECTORY / f'{execution_id}.pkl'
 
-        _fsync_dir(destination.parent)
+    def write_execution(self, *, execution_id: UUID, data: CheckpointBytes) -> None:
+        """Replace a UUID-addressed execution checkpoint, independently of scientific nodes.
+
+        The versioned subdirectory is included in existing profile backups but is
+        deliberately outside node-owned file enumeration and garbage collection.
+        """
+        destination: Path = self._execution_path(execution_id)
+        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _fsync_dir(destination.parent.parent.parent)
+        _fsync_dir(destination.parent.parent)
+        content: bytes = _EXECUTION_HEADER + data.digest.encode('ascii') + b'\n' + data.content
+        staged: Path = destination.parent / f'.{execution_id}-{uuid4().hex}'
+        _write_file(destination=destination, staged=staged, content=content)
+
+    def read_execution(self, *, execution_id: UUID) -> bytes:
+        """Read the latest complete checkpoint, rejecting unsupported or corrupt files."""
+        content: bytes = self._execution_path(execution_id).read_bytes()
+        if not content.startswith(_EXECUTION_HEADER):
+            msg: str = f'Execution {execution_id} has an unsupported checkpoint format.'
+            raise ValueError(msg)
+        digest, separator, payload = content[len(_EXECUTION_HEADER) :].partition(b'\n')
+        if not separator or digest != hashlib.sha256(payload).hexdigest().encode('ascii'):
+            msg = f'Execution {execution_id} has a corrupt checkpoint (digest mismatch).'
+            raise ValueError(msg)
+        return payload
+
+    def iter_executions(self) -> Iterator[UUID]:
+        """Yield stable execution addresses without deserializing user checkpoints."""
+        directory: Path = self.storage.get_checkpoint_directory() / _EXECUTION_DIRECTORY
+        for path in sorted(directory.glob('*.pkl')):
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                execution_id: UUID = UUID(path.stem)
+            except ValueError:
+                continue
+            if path.stem == str(execution_id):
+                yield execution_id
+
+    def discard_execution(self, *, execution_id: UUID) -> bool:
+        """Discard a retained execution, returning whether cleanup completed.
+
+        Readers, backups, or unavailable file locking can defer deletion.
+        Completed executions are retained until explicitly discarded.
+        """
+        path: Path = self._execution_path(execution_id)
+        if not path.exists():
+            return True
+        if not self.discard_files(paths=[path]):
+            return False
+        _fsync_dir(path.parent)
+        return True
 
     def discard_one(self, *, node_uuid: str, digest: str) -> None:
         """Delete an obsolete file after its checkpoint update has committed."""

@@ -1075,39 +1075,21 @@ playing the process. A request made immediately after restart is not proof of
 permanent recipient loss. Do not blindly revive a process during that window:
 manual recreation can duplicate execution.
 
-Blocking helpers in ``GraphRun`` remain unsafe for responsiveness: its
-concurrent-heartbeat probe still stalls while the block sleeps. The separate
-**test-only subprocess hypothesis** in ``block_isolation_probe.py`` uses
-``asyncio.create_subprocess_exec`` with the current project interpreter and
-``start_new_session=True``. The engine has no existing general block-isolation
-facility to reuse; scheduler-backed CalcJobs have a different resource/transport
-contract, and thread offload cannot forcibly cancel arbitrary Python helpers.
+**Inline ordinary Python is the accepted execution contract.** A synchronous
+block runs on its AiiDA runner without preemption. Blocking helpers occupy that
+runner/event loop and can delay heartbeat, cancellation, shutdown, and other
+co-located work. Cancellation and shutdown are observed when the block returns
+control to the engine. Actual worker submission and parallel task boundaries
+remain explicit AiiDA execution mechanisms; scheduling alone does not make
+arbitrary synchronous Python preemptible. No thread or per-block subprocess
+runtime is selected or required.
 
-The executable probe demonstrates these narrower properties:
-
-* A 0.3-second sleeping helper runs alongside a responsive parent heartbeat
-  (one measured run: 89 ticks; about **2.2 seconds end to end**, including fresh
-  interpreter/profile imports, checkpoint transport, and shutdown).
-* Actual checkpoint pickle transport preserves list aliases and stored ORM
-  references inside one request/result, after loading the same test profile.
-* Cancellation terminates and awaits the child interpreter; no completion effect
-  occurs and its PID no longer exists. The probe does not supervise arbitrary
-  descendants created by user helpers or promise repeated-cancellation safety.
-* Exceptions retain a remote traceback. The hidden-engine-launch guard enters
-  before loading the request/importing its user module, not merely before
-  executing block source. This is cooperative policy, **not a security sandbox**.
-* Parent globals and ContextVars are **not** shared: child global mutations stay
-  in the child, input containers are transported copies, and the child observes
-  fresh ContextVar defaults. Returned values share aliases only within the
-  transported result, not with retained parent run state.
-
-This probe is deliberately not wired into ``GraphRun`` and is not a new launch
-policy. Per-block subprocess adoption would change ordinary Python semantics
-and could split aliases retained by earlier steps in the enclosing checkpoint.
-A restored pending block, atomic whole-state replacement, durable cancellation,
-and process shutdown remain runtime design gates. At-least-once rerun of an
-uncommitted block would be necessary; a subprocess does not establish
-exactly-once effects or safe runtime isolation by itself.
+A historical test-only subprocess alternative remains in
+``block_isolation_probe.py``. It measured a responsive heartbeat during a
+0.3-second helper, but about 2.2 seconds end to end, fresh globals/ContextVars,
+and copied input state. Its cancellation/ORM-transport evidence does not make
+it the graph runtime or preserve parent aliases. It is not a user-facing
+execution option or security sandbox.
 
 An earlier baseline ``WaitProcess`` diagnostic reported ``Recipient not found``
 after restart, but subsequent repeated isolated runs recover automatically.
@@ -1154,3 +1136,47 @@ result, no scientific process/data/link records, no repeated saved helper effect
 and deterministic checkpoint cleanup on completion and kill. That design needs
 approval before implementation. It must not be represented by deleting the
 submission guard alone.
+
+UUID-addressed execution checkpoint foundation
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``aiida.engine.persistence.ExecutionCheckpointPersister`` persists the existing
+generic process state machine without a scientific process/data node. A generic
+process already owns a UUID and typed native ports; it does not need a second
+execution-record lifecycle. Its payload includes inputs, continuation, status,
+and native results. The stable UUID resolves the **latest committed** payload,
+not an immutable digest from an earlier dispatch envelope.
+
+The profile-owned namespace is ``checkpoints/executions-v1/<UUID>.pkl``. Each
+single file has an explicit version header and SHA-256 checksum over the existing
+checkpoint-pickle payload. Publication stages a complete file, fsyncs it,
+atomically replaces the UUID address, and fsyncs the containing directory.
+An update interrupted before replacement leaves the previous committed state;
+a failure after replacement can leave the new complete state committed. No
+exactly-once effects, concurrent-writer exclusion, or distributed lease is added.
+Only trusted profiles may be deserialized; the defining process module and its
+dependencies must remain available.
+
+This is an additive, versioned on-disk namespace: no database schema changes,
+backfill, or reinterpretation of existing node checkpoint files is required.
+Existing profile backups recursively include it (unfinished dotfiles excluded),
+and node-based checkpoint GC ignores it even during full maintenance. Older
+code cannot execute these new checkpoints, but must not reinterpret them as
+node-owned files. Scientific archive export is not execution-state backup.
+
+Completed native results are retained at their execution address until explicitly
+loaded and discarded by the caller. ``delete_checkpoint`` is idempotent and
+raises an actionable retention error if a reader/backup or unavailable locking
+defers deletion, so callers can retry instead of silently losing the result. Callers must stop
+execution before deleting its checkpoint; deleting an active execution is not
+a cancellation protocol. No automatic expiry or covert provenance recording is
+introduced. Missing, unsupported-version, and corrupt checkpoints have distinct
+errors. Fresh-interpreter tests reconstruct the same UUID, complete with a native
+result, save completion back to the same address, and verify **zero Node rows**.
+
+This foundation does not yet route ordinary ``submit`` or Python-block graph
+launches through provenance-free workers. Existing submission guards remain;
+per-placement inheritance, launch-handle/result APIs, and unrecorded producer to
+recorded consumer policy are separate integration contracts. In particular,
+outer ``metadata.store_provenance=False`` is not a transitive instruction to
+change every child's placement configuration.

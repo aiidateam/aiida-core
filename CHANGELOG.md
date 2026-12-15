@@ -26,7 +26,8 @@ Isolated real ZeroMQ workers now exercise nested recorded graphs and graceful
 paused-state recovery after graceful worker restart or worker SIGKILL, without
 explicit process revival. This covers committed paused checkpoints with no
 pending children and a live broker/supervisor, not arbitrary crash windows.
-Blocking-helper isolation is not established.
+Ordinary synchronous Python intentionally blocks its executing runner until
+control returns; no per-block offload or preemption is implied.
 Blocks use ordinary function scope so reads before local assignment cannot
 silently fall back to same-named module globals; unbound cross-block closure
 reads reject at build time. Live local state now also supports exact builtin
@@ -34,6 +35,17 @@ reads reject at build time. Live local state now also supports exact builtin
 enclosing graph survive actual checkpoint save/load and nested regions;
 cycles, subclasses, and mistyped members reject before the next task dispatch.
 Task/subgraph parameter and return boundaries remain scalar.
+
+### UUID-addressed execution checkpoint foundation
+
+`aiida.engine.persistence.ExecutionCheckpointPersister` stores generic process
+state and native results independently of scientific nodes. Stable UUID addresses
+resolve the latest atomically committed checkpoint in the additive versioned
+`checkpoints/executions-v1` profile namespace. Existing profile backup includes
+it; node-based GC does not delete it. Completed results are explicitly retained
+until caller cleanup. No database schema migration or reinterpretation of
+existing node checkpoints is required. This foundation does not yet change
+ordinary graph/task submission, child placement policy, or provenance defaults.
 
 ### Data containers
 

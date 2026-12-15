@@ -71,7 +71,7 @@ from aiida.engine.processes.graphs.tasks import (
 )
 from aiida.engine.processes.graphs.typecheck import collect_static_check
 from aiida.engine.processes.graphs.unrecorded import UnrecordedGraphProcess, unrecorded_launch_inputs
-from aiida.engine.processes.graphs.validate import validate_process_boundary
+from aiida.engine.processes.graphs.validate import validate_literal_inputs, validate_process_boundary
 from aiida.orm import Data
 
 P = t.ParamSpec('P')
@@ -205,6 +205,10 @@ class PythonBlockGraphHandle(GraphHandle[P, R]):
             template = _compile_blocks(self.function, inferred=static.seeds)
             if static.error is not None:
                 raise static.error
+            for body in _walk_templates(template):
+                for step in body.steps:
+                    if isinstance(step, ProcessCall):
+                        validate_literal_inputs(step)
             if any(not isinstance(step, PythonBlock) for step in template.steps):
                 validate_process_boundary(template)
             if strict:
@@ -647,14 +651,15 @@ class _BlockCompiler:
                 field = None
             if field is None:
                 if base is not None and not isinstance(base.declaration, PortNamespaceDeclaration):
-                    self._reject_converted_leaf(expression, base)
+                    self._reject_converted_leaf(expression, base.endpoint, '__getitem__')
                 return None
         else:
             return None
         if base is None:
             return None
         if not isinstance(base.declaration, PortNamespaceDeclaration):
-            self._reject_converted_leaf(expression, base)
+            member = expression.attr if isinstance(expression, ast.Attribute) else '__getitem__'
+            self._reject_converted_leaf(expression, base.endpoint, member)
             return None
         fields = dict(base.declaration.fields)
         if field not in fields:
@@ -672,15 +677,21 @@ class _BlockCompiler:
             return declaration_at(step.output_declaration, endpoint.port)
         return None
 
-    def _reject_converted_leaf(self, node: ast.Attribute | ast.Subscript, base: _Selection) -> None:
-        """Reject field reads on bindings Python receives converted to native values.
-
-        A block sees the native value of a convertible node binding, so attribute or item
-        reads meant for the node cannot work; the binding itself carries the value.
-        Bindings without a native counterpart genuinely hold their node and pass through.
-        """
-        stored = self._stored_selection(base.endpoint)
-        if isinstance(stored, LeafPortDeclaration) and runtime_declaration(stored) != stored:
+    def _reject_converted_leaf(self, node: ast.expr, endpoint: Endpoint, member: str) -> None:
+        """Explain a lost ORM attribute without blocking ordinary native methods or fields."""
+        stored = self._stored_selection(endpoint)
+        if not isinstance(stored, LeafPortDeclaration) or stored.types is None:
+            return
+        native = runtime_declaration(stored)
+        assert isinstance(native, LeafPortDeclaration) and native.types is not None
+        if (
+            stored.types != native.types
+            and (
+                member == '__getitem__'
+                or any(inspect.getattr_static(kind, member, None) is not None for kind in stored.types)
+            )
+            and not any(inspect.getattr_static(kind, member, None) is not None for kind in native.types)
+        ):
             label = ast.unparse(node)
             _reject(f'`{label}` reads a field of a value Python receives as a native; use the binding directly.')
 
@@ -1339,7 +1350,7 @@ def _bind_arguments(
         explicit = {t.cast(str, keyword.arg): keyword.value for keyword in call.keywords}
         runtime_paths = handle._task_spec.runtime_input_paths()
     else:
-        explicit = _bind_positional(call, label, inputs, fixed)
+        explicit = _bind_function_arguments(call, label, inspect.signature(handle).parameters, fixed)
         runtime_paths = frozenset()
     for port in explicit:
         try:
@@ -1355,25 +1366,32 @@ def _bind_arguments(
     return merged
 
 
-def _bind_positional(
-    call: ast.Call, label: str, inputs: PortNamespaceDeclaration, fixed: Mapping[str, ast.expr | Endpoint]
+def _bind_function_arguments(
+    call: ast.Call,
+    label: str,
+    parameters: Mapping[str, inspect.Parameter],
+    fixed: Mapping[str, ast.expr | Endpoint],
 ) -> dict[str, ast.expr]:
-    """Bind positional arguments in declared input order, skipping fixed ports."""
-    order = [field for field, _ in inputs.fields if field not in fixed]
+    """Bind arguments in signature order while leaving configured inputs fixed."""
+    order = [
+        name
+        for name, parameter in parameters.items()
+        if name not in fixed
+        and parameter.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
     if len(call.args) > len(order):
         _reject(
             'positional arguments follow declared input order, so extras map to nothing; '
             f'too many positional arguments for `{label}`; drop the extras.'
         )
-    keywords = [ast.keyword(arg=field, value=arg) for field, arg in zip(order, call.args)]
-    keywords.extend(call.keywords)
-    seen: set[str] = set()
-    bound: dict[str, ast.expr] = {}
-    for keyword in keywords:
+    bound = dict(zip(order, call.args))
+    for keyword in call.keywords:
         port = t.cast(str, keyword.arg)
-        if port in seen:
+        if port in bound:
             _reject(f'one port takes one value; duplicate input {port!r}; pass it once.')
-        seen.add(port)
+        parameter = parameters.get(port)
+        if parameter is not None and parameter.kind is inspect.Parameter.POSITIONAL_ONLY:
+            _reject(f'`{label}` takes `{port}` by position only.')
         bound[port] = keyword.value
     return bound
 

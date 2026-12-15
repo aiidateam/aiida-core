@@ -136,6 +136,7 @@ def workflow(value: int) -> int:
 
 
 def test_checker_reports_wrong_task_argument(tmp_path, monkeypatch):
+    pytest.importorskip('mypy')
     module = _write_module(
         tmp_path,
         monkeypatch,
@@ -154,7 +155,7 @@ def workflow(value: int) -> int:
     assert str(exception.value).count('error:') == 1
 
 
-def test_checker_reports_wrong_return(tmp_path, monkeypatch):
+def test_validate_rejects_wrong_return_at_boundary(tmp_path, monkeypatch):
     module = _write_module(
         tmp_path,
         monkeypatch,
@@ -165,11 +166,12 @@ def workflow(value: int) -> str:
     return result
 """,
     )
-    with pytest.raises(GraphTypeCheckError, match=r'Incompatible return value type.*\[return-value\]'):
+    with pytest.raises(GraphTypeCheckError, match=r'graph output `result` has incompatible types'):
         module.workflow.validate()
 
 
 def test_bad_graph_in_same_file_does_not_fail_good_one(tmp_path, monkeypatch):
+    pytest.importorskip('mypy')
     module = _write_module(
         tmp_path,
         monkeypatch,
@@ -192,6 +194,7 @@ def bad(value: int) -> int:
 
 
 def test_checker_missing_import_stays_fatal(tmp_path, monkeypatch):
+    pytest.importorskip('mypy')
     module = _write_module(
         tmp_path,
         monkeypatch,
@@ -216,6 +219,7 @@ def workflow(value: int) -> int:
 
 
 def test_checker_misconfiguration_stays_fatal(tmp_path, monkeypatch):
+    pytest.importorskip('mypy')
     module = _write_module(
         tmp_path,
         monkeypatch,
@@ -236,6 +240,7 @@ def workflow(value: int) -> int:
 
 
 def test_missing_config_file_is_rejected(tmp_path, monkeypatch):
+    pytest.importorskip('mypy')
     module = _write_module(
         tmp_path,
         monkeypatch,
@@ -251,6 +256,7 @@ def workflow(value: int) -> int:
 
 
 def test_inference_avoids_annotations_at_boundary(tmp_path, monkeypatch):
+    pytest.importorskip('mypy')
     module = _write_module(
         tmp_path,
         monkeypatch,
@@ -267,6 +273,7 @@ def workflow(value: int) -> int:
 
 
 def test_strict_rejects_unknown_static_type(tmp_path, monkeypatch):
+    pytest.importorskip('mypy')
     module = _write_module(
         tmp_path,
         monkeypatch,
@@ -288,6 +295,7 @@ def workflow(value: int) -> int:
 
 
 def test_strict_rejects_conflicting_inferred_types(tmp_path, monkeypatch):
+    pytest.importorskip('mypy')
     module = _write_module(
         tmp_path,
         monkeypatch,
@@ -312,6 +320,7 @@ def workflow(value: int) -> int:
 
 
 def test_project_discovery_applies_to_graph_module(tmp_path, monkeypatch):
+    pytest.importorskip('mypy')
     (tmp_path / 'mypy.ini').write_text('[mypy]\ndisallow_untyped_calls = True\n')
     module = _write_module(
         tmp_path,
@@ -333,6 +342,7 @@ def workflow(value: int) -> int:
 
 
 def test_config_file_argument_overrides_discovery(tmp_path, monkeypatch):
+    pytest.importorskip('mypy')
     (tmp_path / 'mypy.ini').write_text('[mypy]\ndisallow_untyped_calls = True\n')
     lenient = tmp_path / 'lenient.ini'
     lenient.write_text('[mypy]\n')
@@ -357,6 +367,7 @@ def workflow(value: int) -> int:
 
 
 def test_aiida_option_selects_config_file(tmp_path, monkeypatch):
+    pytest.importorskip('mypy')
     from aiida.manage import configuration
 
     (tmp_path / 'mypy.ini').write_text('[mypy]\ndisallow_untyped_calls = True\n')

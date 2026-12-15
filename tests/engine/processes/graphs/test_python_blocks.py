@@ -119,7 +119,6 @@ def _ir(handle: PythonBlockGraphHandle[t.Any, t.Any]) -> GraphIR:
             'Argument 1 to "prepare" has incompatible type',
         ),
         ('wrong_task', "result = increment(value='wrong')\nreturn result", 'int', 'Argument.*incompatible type'),
-        ('wrong_return', 'result = increment(value=value)\nreturn result', 'str', 'Incompatible return value type'),
         (
             'missing_import',
             'prepared: int = missing_python_block_dependency.prepare(value)\n'
@@ -130,12 +129,13 @@ def _ir(handle: PythonBlockGraphHandle[t.Any, t.Any]) -> GraphIR:
     ],
 )
 def test_mypy_reports_graph_internal_errors(tmp_path, monkeypatch, name, body, returns, message):
+    pytest.importorskip('mypy')
     graph = _validation_graph(tmp_path, monkeypatch, name, body=body, returns=returns)
     with pytest.raises(GraphTypeCheckError, match=message) as exception:
         graph.validate()
     if name != 'missing_import':
         assert 'Cannot find implementation' not in str(exception.value)
-    if name in ('wrong_call', 'wrong_return'):
+    if name == 'wrong_call':
         assert str(exception.value).count('error:') == 1
 
 
@@ -244,6 +244,7 @@ def test_boundary_restrictions(name, message):
 
 @pytest.mark.parametrize('name', ['missing_local_annotation', 'mutable_alias'])
 def test_unannotated_live_locals_infer_with_tier2(name):
+    pytest.importorskip('mypy')
     handle = PythonBlockGraphHandle(getattr(programs, name).function)
     assert handle.build() is handle
 
@@ -587,6 +588,7 @@ def test_blocking_helper_stalls_runner_heartbeat():
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_block_local_cannot_fall_back_to_shadowed_module_global(tmp_path, monkeypatch):
+    pytest.importorskip('mypy')
     handle = _validation_graph(
         tmp_path,
         monkeypatch,
@@ -730,6 +732,7 @@ def test_unsupported_mutable_state_annotation(tmp_path, monkeypatch, annotation)
 @pytest.mark.usefixtures('aiida_profile_clean')
 @pytest.mark.parametrize('launcher', ['run', 'submit'])
 def test_cold_launch_checks_source_before_body_or_dispatch(tmp_path, monkeypatch, started_daemon_client, launcher):
+    pytest.importorskip('mypy')
     from aiida import engine
 
     handle = _validation_graph(

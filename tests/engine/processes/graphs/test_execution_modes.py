@@ -65,19 +65,19 @@ _SCENARIOS: dict[str, tuple[Callable[[], dict[str, t.Any]], int]] = {
 def _modes(mode: str) -> list[t.Any]:
     """Return the scenarios with the expected mode of each call site, `mode` for dispatched call sites."""
     return [
-        pytest.param('tasks', {'increment_1': 'in-process', 'increment_3': 'in-process'}, id='tasks'),
-        pytest.param('arm', {'branch_1__if__increment_1': 'in-process'}, id='arm'),
+        pytest.param('tasks', {'increment': 'in-process', 'increment_2': 'in-process'}, id='tasks'),
+        pytest.param('arm', {'branch_1__if__increment': 'in-process'}, id='arm'),
         pytest.param(
             'loop',
-            {'loop_1_iteration_0__increment_0': 'in-process', 'loop_1_iteration_1__increment_0': 'in-process'},
+            {'loop_1_iteration_0__increment': 'in-process', 'loop_1_iteration_1__increment': 'in-process'},
             id='loop',
         ),
-        pytest.param('graph', {'child_0': mode, 'increment_1': 'in-process'}, id='graph'),
+        pytest.param('graph', {'child': mode, 'increment': 'in-process'}, id='graph'),
         pytest.param(
             'graph-in-loop',
             {
-                'loop_2_iteration_0__branch_1__if__child_0': mode,
-                'loop_2_iteration_1__branch_1__if__child_0': mode,
+                'loop_2_iteration_0__branch_1__if__child': mode,
+                'loop_2_iteration_1__branch_1__if__child': mode,
             },
             id='graph-in-loop',
         ),
@@ -286,13 +286,13 @@ def test_called_graph_runs_its_tasks_in_process(
     node = _run_or_submit(request, launcher, runtime.calls_child.get_launch_inputs(value=3))
     assert node.is_finished_ok
     assert node.outputs.result.value == 8
-    assert _call_site_modes(node, submit_routes) == {'child_0': mode, 'increment_1': 'in-process'}
+    assert _call_site_modes(node, submit_routes) == {'child': mode, 'increment': 'in-process'}
     called = {
         link.link_label: _call_site_modes(link.node, submit_routes)
         for link in node.base.links.get_outgoing(link_type=LinkType.CALL).all()
         if isinstance(link.node, GraphNode)
     }
-    assert called == {'child_0': {'increment_1': 'in-process'}}
+    assert called == {'child': {'increment': 'in-process'}}
 
 
 @pytest.mark.usefixtures('aiida_profile_clean', 'stopped_daemon_client')
@@ -356,10 +356,10 @@ def test_local_and_inline_reports() -> None:
     assert node.is_finished_ok
     assert outputs['result'].value == 8
     called = {link.link_label: link.node for link in node.base.links.get_outgoing(link_type=LinkType.CALL)}
-    assert set(called) == {'child_0', 'increment_1'}
+    assert set(called) == {'child', 'increment'}
     assert _reports(node) == [
-        f"scheduled step `child_0` as {called['child_0'].pk} on this runner's event loop",
-        f'completed inline task `increment_1` as {called["increment_1"].pk}',
+        f"scheduled step `child` as {called['child'].pk} on this runner's event loop",
+        f'completed inline task `increment` as {called["increment"].pk}',
     ]
 
 
@@ -395,7 +395,7 @@ def test_inline_failure_report() -> None:
     assert node.exit_status == 400
     assert len(node.called) == 1
     assert node.called[0].is_excepted
-    assert _reports(node) == ['task `fail_always_1` raised ValueError: deliberately failed']
+    assert _reports(node) == ['task `fail_always` raised ValueError: deliberately failed']
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')

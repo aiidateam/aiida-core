@@ -122,11 +122,12 @@ def workflow(value: int) -> int:
     return result
 """,
     )
-    with pytest.raises(GraphLanguageError, match='invalid arguments'):
+    with pytest.raises(GraphLanguageError, match="'bogus' is not an input of 'child'"):
         module.workflow.build()
 
 
 def test_subgraph_input_type_mismatch_rejects_at_build(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, 'mypy', None)
     module = _write_module(
         tmp_path,
         monkeypatch,
@@ -146,6 +147,34 @@ def workflow(value: int) -> int:
     )
     with pytest.raises(GraphTypeCheckError, match='incompatible'):
         module.workflow.build()
+
+
+@pytest.mark.parametrize(
+    ('name', 'call', 'message'),
+    [
+        ('positional_only', 'child(value=value)', 'by position only'),
+        ('keyword_only', 'child(value, 2)', 'too many positional arguments'),
+    ],
+)
+def test_subgraph_call_respects_parameter_forms(tmp_path, monkeypatch, name, call, message):
+    monkeypatch.setitem(sys.modules, 'mypy', None)
+    module = _write_module(
+        tmp_path,
+        monkeypatch,
+        f'parity_parameter_forms_{name}',
+        _TASK_PRELUDE
+        + f"""@python_block_graph
+def child(value: int, /, *, offset: int = 1) -> int:
+    return increment(value=value + offset)
+
+
+@python_block_graph
+def workflow(value: int) -> int:
+    return {call}
+""",
+    )
+    with pytest.raises(GraphLanguageError, match=message):
+        module.workflow.validate()
 
 
 def test_recorded_returning_block_value_rejects_at_launch_prep(tmp_path, monkeypatch):

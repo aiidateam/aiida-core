@@ -20,16 +20,7 @@ from aiida.engine.processes.graphs.ir import Dependency, Endpoint, GraphIR, Sour
 from aiida.engine.processes.graphs.python_blocks import PythonBlockGraphHandle
 from tests.engine.processes.graphs.programs import boundaries as programs
 
-pytestmark = pytest.mark.presto
-
-
-@pytest.fixture(autouse=True)
-def skip_source_check(monkeypatch):
-    """Skip the mypy pass of `build`, which costs seconds per handle and is not under test here.
-
-    `test_programs_type_check` runs the real check once on a fresh handle so the program module stays well-typed.
-    """
-    monkeypatch.setattr(PythonBlockGraphHandle, '_check_source', lambda self: None)
+pytestmark = [pytest.mark.presto, pytest.mark.usefixtures('skip_source_check')]
 
 
 def _ir(handle: PythonBlockGraphHandle[t.Any, t.Any]) -> GraphIR:
@@ -40,6 +31,7 @@ def _ir(handle: PythonBlockGraphHandle[t.Any, t.Any]) -> GraphIR:
 
 
 def test_programs_type_check(monkeypatch):
+    pytest.importorskip('mypy')
     monkeypatch.undo()
     PythonBlockGraphHandle(programs.workchain_sum.function).validate()
 

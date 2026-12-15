@@ -246,6 +246,15 @@ def _validate_loop_entry(graph: GraphIR, edge: Dependency, initial: PortDeclarat
         )
 
 
+def validate_literal_inputs(step: ProcessCall) -> None:
+    """Check literals that the block compiler places directly on a call rather than on edges."""
+    for path, value in step.inputs.items():
+        for target in input_declarations_at(step, path):
+            _check_value_types(
+                LeafType(types=(type(value),)), target, f'input `{step.name}.{path}`', allow_orm_conversion=True
+            )
+
+
 def validate_process_boundary(graph: GraphIR) -> None:
     """Check serialized root inputs and node-backed outputs at a process boundary."""
     _validate_outputs(graph, graph.output_declaration)

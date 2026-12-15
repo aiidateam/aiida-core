@@ -39,18 +39,7 @@ from aiida.engine.processes.states import Continue, Wait
 from aiida.orm import GraphNode
 from tests.engine.processes.graphs.programs import dataflow as programs
 
-pytestmark = pytest.mark.presto
-
-_CHECK_SOURCE = PythonBlockGraphHandle._check_source
-
-
-@pytest.fixture(autouse=True)
-def _skip_source_check(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Skip the per-handle mypy run (about 9 s per build) for scheduling tests.
-
-    `test_programs_type_check` runs the checker once on the programs module.
-    """
-    monkeypatch.setattr(PythonBlockGraphHandle, '_check_source', lambda _self: None)
+pytestmark = [pytest.mark.presto, pytest.mark.usefixtures('skip_source_check')]
 
 
 def _ir(handle: PythonBlockGraphHandle[t.Any, t.Any]) -> GraphIR:
@@ -72,15 +61,17 @@ def _done_names(process: GraphProcess) -> set[str]:
     return {run.graph.step(step_id).name for [(step_id, _)] in run.done}
 
 
-def test_programs_type_check() -> None:
-    _CHECK_SOURCE(programs.parallel_tasks)
+def test_programs_type_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip('mypy')
+    monkeypatch.undo()
+    PythonBlockGraphHandle(programs.parallel_tasks.function).validate()
 
 
 @pytest.mark.parametrize(
     ('declaration', 'expected'),
     [
-        pytest.param(programs.sequential_tasks, ['add_0'], id='sequential'),
-        pytest.param(programs.parallel_tasks, ['add_0', 'decrement_1'], id='dataflow'),
+        pytest.param(programs.sequential_tasks, ['add'], id='sequential'),
+        pytest.param(programs.parallel_tasks, ['add', 'decrement'], id='dataflow'),
     ],
 )
 def test_initial_ready_call_sites(declaration, expected) -> None:
@@ -129,60 +120,48 @@ def _task_calls(body: GraphIR, prefix: str = '') -> dict[str, bool]:
     [
         pytest.param(
             programs.branch_in_block,
-            {'branch_1.if.add_1': True, 'branch_1.else.add_1': True, 'add_3': True, 'add_4': False},
+            {'branch_1.if.add': True, 'branch_1.else.add': True, 'add': True, 'add_2': False},
             id='branch',
         ),
         pytest.param(
             programs.loop_in_block,
-            {
-                'loop_1.decrement_0': True,
-                'loop_1.add_2': True,
-                'loop_1.is_positive_3': True,
-                'add_3': True,
-                'add_4': False,
-            },
+            {'loop_1.decrement': True, 'loop_1.add': True, 'loop_1.is_positive': True, 'add': True, 'add_2': False},
             id='loop',
         ),
         pytest.param(
             programs.arm_in_block,
             {
-                'branch_1.if.add_1': True,
-                'branch_1.if.add_3': True,
-                'branch_1.else.add_1': True,
-                'add_3': True,
-                'add_4': False,
+                'branch_1.if.add': True,
+                'branch_1.if.add_2': True,
+                'branch_1.else.add': True,
+                'add': True,
+                'add_2': False,
             },
             id='arm-in-block',
         ),
         pytest.param(
             programs.block_in_arm,
             {
-                'branch_1.if.add_1': True,
-                'branch_1.if.add_3': True,
-                'branch_1.if.add_4': False,
-                'branch_1.else.add_1': False,
+                'branch_1.if.add': True,
+                'branch_1.if.add_2': True,
+                'branch_1.if.add_3': False,
+                'branch_1.else.add': False,
             },
             id='block-in-arm',
         ),
         pytest.param(
             programs.parallel,
-            {
-                'chain_1.add_0': False,
-                'chain_1.add_1': False,
-                'chain_3.add_0': False,
-                'chain_3.add_1': False,
-                'add_4': False,
-            },
+            {'chain.add': False, 'chain.add_2': False, 'chain_2.add': False, 'chain_2.add_2': False, 'add': False},
             id='called-graph',
         ),
         pytest.param(
             programs.graph_in_block,
             {
-                'parallel_tasks_0.add_0': True,
-                'parallel_tasks_0.decrement_1': True,
-                'parallel_tasks_0.add_2': False,
-                'add_2': True,
-                'add_3': False,
+                'parallel_tasks.add': True,
+                'parallel_tasks.decrement': True,
+                'parallel_tasks.add_2': False,
+                'add': True,
+                'add_2': False,
             },
             id='called-graph-with-block',
         ),
@@ -196,12 +175,11 @@ def test_dataflow_reaches_nested_bodies(declaration, expected) -> None:
 def test_dataflow_loop_body_keeps_only_value_dependencies() -> None:
     """A loop body inside `dataflow()` orders its steps by value dependencies alone."""
     loop = next(step for step in _ir(programs.loop_in_block).steps if isinstance(step, LoopControl))
-    value, argument, count, running, condition = loop.body.steps
-    assert isinstance(argument, PythonBlock)
+    value, count, running, condition = loop.body.steps
     assert isinstance(condition, PythonBlock)
     assert _orders(loop.body) == set()
     assert loop.body.predecessors(running.id) == {value.id}
-    assert loop.body.predecessors(count.id) == {argument.id}
+    assert loop.body.predecessors(count.id) == set()
     assert loop.body.predecessors(condition.id) == {running.id}
 
 
@@ -210,14 +188,14 @@ def test_effectful_blocks_keep_source_order() -> None:
     graph = _ir(programs.effects)
     names = [step.name for step in graph.steps]
     assert names == [
-        'add_0',
+        'add',
         'python_block_1',
-        'decrement_2',
+        'decrement',
         'python_block_3',
-        'add_4',
+        'add_2',
         'python_block_5',
-        'add_6',
-        'add_7',
+        'add_3',
+        'add_4',
     ]
     assert _orders(graph) == {(1, 5), *((source, 7) for source in range(7))}
     assert graph.predecessors(3) == set()
@@ -400,7 +378,7 @@ def test_function_tasks_submit_inside_dataflow(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(process, '_execute_in_process', execute_in_process)
     try:
         assert isinstance(process._do_step(), Wait)
-        assert submitted == ['add_0', 'decrement_1']
+        assert submitted == ['add', 'decrement']
         assert executed == []
         assert set(process._run_state.pending.values()) == {101, 102}
         assert process._run_state.done == {}
@@ -413,9 +391,9 @@ def test_function_tasks_run_in_process_outside_dataflow() -> None:
     process = GraphProcess(inputs=programs.sequential_tasks.get_launch_inputs(value=1))
     try:
         assert isinstance(process._do_step(), Continue)
-        assert _done_names(process) == {'add_0'}
+        assert _done_names(process) == {'add'}
         assert isinstance(process._do_step(), Continue)
-        assert _done_names(process) == {'add_0', 'decrement_1'}
+        assert _done_names(process) == {'add', 'decrement'}
     finally:
         process.close()
 
@@ -440,10 +418,10 @@ def test_run_submits_dataflow_function_tasks(runner, monkeypatch: pytest.MonkeyP
         assert process.node.is_finished_ok
         assert process.outputs['result'].value == 8
         assert sorted(saved) == [
-            ('add_0', 'created'),
-            ('add_0', 'running'),
-            ('decrement_1', 'created'),
-            ('decrement_1', 'running'),
+            ('add', 'created'),
+            ('add', 'running'),
+            ('decrement', 'created'),
+            ('decrement', 'running'),
         ]
     finally:
         process.close()
@@ -461,10 +439,10 @@ def test_run_interleaves_dataflow_graphs() -> None:
         for link in graph.base.links.get_outgoing(link_type=LinkType.CALL).all()
     )
     assert [(graph, task) for _, graph, task in tasks] == [
-        ('chain_1', 'add_0'),
-        ('chain_3', 'add_0'),
-        ('chain_1', 'add_1'),
-        ('chain_3', 'add_1'),
+        ('chain', 'add'),
+        ('chain_2', 'add'),
+        ('chain', 'add_2'),
+        ('chain_2', 'add_2'),
     ]
 
 
@@ -472,8 +450,8 @@ def test_run_interleaves_dataflow_graphs() -> None:
 @pytest.mark.parametrize(
     ('declaration', 'children', 'expected'),
     [
-        pytest.param(programs.parallel_tasks, {'add_0', 'decrement_1'}, 8, id='tasks'),
-        pytest.param(programs.parallel, {'chain_1', 'chain_3'}, 12, id='graphs'),
+        pytest.param(programs.parallel_tasks, {'add', 'decrement'}, 8, id='tasks'),
+        pytest.param(programs.parallel, {'chain', 'chain_2'}, 12, id='graphs'),
     ],
 )
 def test_restore_with_parallel_children_in_flight(declaration, children: set[str], expected: int) -> None:

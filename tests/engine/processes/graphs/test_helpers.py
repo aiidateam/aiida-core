@@ -37,7 +37,7 @@ def _called(node: orm.ProcessNode) -> dict[str, orm.Node]:
 def test_helper_call_compiles_into_block() -> None:
     """A helper call is block code: it adds no step, and only function tasks become task calls."""
     template = programs.doubled._require_template()
-    assert [type(step) for step in template.steps] == [PythonBlock, PythonBlock, TaskCall]
+    assert [type(step) for step in template.steps] == [PythonBlock, TaskCall]
     block = template.steps[0]
     assert isinstance(block, PythonBlock)
     assert 'double(value=value)' in block.source
@@ -74,9 +74,9 @@ def test_helper_runs_without_process() -> None:
     assert node.is_finished_ok
     assert outputs['result'].value == 9
     called = _called(node)
-    assert list(called) == ['add_2']
+    assert list(called) == ['add']
     assert orm.QueryBuilder().append(orm.ProcessNode).count() == process_count + 2
-    received = called['add_2'].inputs.x
+    received = called['add'].inputs.x
     assert received.value == 8
     assert received.creator is None
 
@@ -87,7 +87,7 @@ def test_helper_in_boundary_argument_runs() -> None:
     outputs, node = run_get_node(programs.helper_in_argument, value=3)
     assert node.is_finished_ok
     assert outputs['result'].value == 7
-    assert list(_called(node)) == ['add_1']
+    assert list(_called(node)) == ['add']
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -97,12 +97,12 @@ def test_helper_in_loop_body() -> None:
     assert node.is_finished_ok
     assert outputs['result'].value == 0
     called = _called(node)
-    assert sorted(called) == [f'loop_1_iteration_{index}__add_1' for index in range(4)]
-    assert [called[f'loop_1_iteration_{index}__add_1'].inputs.x.value for index in range(4)] == [4, 2, 1, 0]
+    assert sorted(called) == [f'loop_1_iteration_{index}__add' for index in range(4)]
+    assert [called[f'loop_1_iteration_{index}__add'].inputs.x.value for index in range(4)] == [4, 2, 1, 0]
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.parametrize(('value', 'result', 'arm'), [(4, 5, 'if__add_1'), (3, 13, 'else__add_1')])
+@pytest.mark.parametrize(('value', 'result', 'arm'), [(4, 5, 'if__add'), (3, 13, 'else__add')])
 def test_helper_selects_branch(value: int, result: int, arm: str) -> None:
     """A boolean helper result selects a branch arm."""
     outputs, node = run_get_node(programs.branch_on_helper, value=value)
@@ -121,9 +121,9 @@ def test_resume_before_checkpoint_reruns_helper() -> None:
     process = t.cast(GraphProcess, GraphProcess(inputs=programs.doubled_after_task.get_launch_inputs(value=2)))
     restored: GraphProcess | None = None
     try:
-        for _ in range(2):
-            assert isinstance(process._do_step(), Continue)
-        first = _called(process.node)['add_1']
+        assert isinstance(process._do_step(), Continue)
+        assert programs.CALLS == []
+        first = _called(process.node)['add']
         persister = AiidaCheckpointPersister()
         persister.save_checkpoint(process)
         assert isinstance(process._do_step(), Continue)
@@ -135,8 +135,8 @@ def test_resume_before_checkpoint_reruns_helper() -> None:
         assert programs.CALLS == ['double:3', 'double:3']
         assert restored.outputs['result'].value == 7
         called = _called(restored.node)
-        assert called['add_1'].pk == first.pk
-        assert sorted(called) == ['add_1', 'add_4']
+        assert called['add'].pk == first.pk
+        assert sorted(called) == ['add', 'add_2']
     finally:
         if restored is not None:
             restored.close()
@@ -145,7 +145,7 @@ def test_resume_before_checkpoint_reruns_helper() -> None:
 
 def test_helper_result_cannot_be_graph_output() -> None:
     """A graph cannot return the plain result of a helper, because it has no node."""
-    with pytest.raises(GraphLanguageError, match='return an existing task-created node'):
+    with pytest.raises(GraphLanguageError, match='must return an existing task-created node'):
         programs.returns_helper_result.build()
 
 

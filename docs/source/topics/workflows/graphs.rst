@@ -576,40 +576,8 @@ A caught child finishing with a mapped status counts as completed, with its succ
 Retrying declared failures
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-A ``while`` loop retries a fallible task: its body unpacks the ``Result`` on every iteration, and the condition reads the latest error arm.
-
-.. code:: python
-
-    from aiida.engine import RestartErrors
-    from aiida.orm import StructureData
-
-    class StepErrors(ExitCodeEnum):
-        UNSTABLE = ExitCode(410, 'Unstable step.')
-
-    @task
-    def run_step(structure: StructureData, attempt: int) -> Result[float, StepErrors]:
-        if attempt < 2:
-            return Err(StepErrors.UNSTABLE)
-        return Ok(1.5)
-
-    @task
-    def should_restart(error: StepErrors | None, attempt: int, max_attempts: int) -> bool:
-        return error is not None and attempt < max_attempts
-
-    @graph
-    def restartable(structure: StructureData, max_attempts: int) -> float:
-        attempt = zero()
-        value, error = run_step.bind(catch=True)(structure=structure, attempt=attempt)
-        retry = should_restart(error=error, attempt=attempt, max_attempts=max_attempts)
-        while retry:
-            attempt = step(attempt=attempt)
-            value, error = run_step.bind(catch=True)(structure=structure, attempt=attempt)
-            retry = should_restart(error=error, attempt=attempt, max_attempts=max_attempts)
-        return ensure(value=value, error=error)
-
-Here ``zero`` seeds the counter, ``step`` increments it, and ``ensure`` returns the value or fails when no attempt succeeded.
-Each iteration rebinds every unpacked name, so an arm the latest attempt left absent reads as ``None``.
-``_`` discards an arm without carrying it into the next iteration.
+A graph can branch on a declared failure, but retry loops that carry the optional ``value`` and ``error`` arms of a caught ``Result`` across iterations are not yet supported by the block compiler.
+Keep that retry policy in a task or a restart work chain for now.
 ``RestartErrors`` names the failures of the restart machinery itself, with the statuses ``BaseRestartWorkChain`` uses (301, 302, 401, 402), so a task that gives up after the last attempt can return ``Err(RestartErrors.UNHANDLED_FAILURE)``.
 
 .. _topics:workflows:graphs:control_flow:
@@ -743,7 +711,7 @@ Under development
 
 These are gaps in the current implementation, expected to be closed with further development:
 
-* **Coarse error handling:** an undeclared task failure fails the graph, see `Failures and restarts`_. Declared failures branch and retry in the graph, see :ref:`topics:workflows:graphs:retries`; reusable error handlers and partial reruns are not yet available.
+* **Coarse error handling:** an undeclared task failure fails the graph, see `Failures and restarts`_. Graphs can branch on declared failures; see :ref:`topics:workflows:graphs:retries` for the current retry limit. Reusable error handlers and partial reruns are not yet available.
 * **Stored provenance only:** graphs and their tasks always store their nodes; unstored runs and unstored intermediate nodes are not supported.
 * **No dry runs:** graph metadata rejects ``dry_run``.
 * **Local function tasks:** a function task runs in the interpreter that runs the graph, on a daemon worker when submitted. Running it on a remote computer is not yet supported.
@@ -798,15 +766,15 @@ The experiment deliberately supports only:
   Source and module references reconstruct blocks; blocks do not serialize raw
   code objects or Python frames. Keep referenced modules/helpers available and
   unchanged between saving and restoring.
-* Fully annotated graph and task boundaries using ``bool``, ``int``, ``float``,
-  or ``str``. Graph parameters cannot have defaults or be variadic.
-* Explicit ``name = task(...)`` or nested experimental-graph assignments, using
-  a module-level handle. Positional and keyword arguments bind against the
-  function signature; omitted task defaults remain task defaults. Argument
-  expressions run in a preceding Python block in Python evaluation order.
+* Annotated graph and task boundaries, including native scalars, collections,
+  ``Data`` types, and port namespaces. Graph parameters may have finite JSON
+  defaults. Variadic boundaries are not supported.
+* Explicit calls assigned to a name or unpacked into names, using a module-level
+  task or graph handle. Omitted arguments keep the callee's defaults. Computed
+  arguments run in a preceding Python block in Python evaluation order.
   Starred arguments and assignment expressions in arguments reject at build
-  time; graph parameter defaults and variadic boundaries remain unsupported.
-  Calls run in source order, including calls without value dependencies.
+  time. Outside ``dataflow()``, calls run in source order even without value
+  dependencies.
 * ``with dataflow():`` blocks, at the top of a graph body, branch arm, or loop
   body. Steps inside the block are ordered by their wired values; steps before
   and after it wait for the whole block, and function tasks inside it are
@@ -821,8 +789,10 @@ The experiment deliberately supports only:
   types. Empty containers and shared references are supported. Exact builtin
   runtime types are required: subclasses, cyclic containers, wrong member/key
   types, unparameterized collections, arbitrary classes, and ``Any`` are not
-  supported live state. The parser does not evaluate local annotation code.
-  Graph parameters and task results remain scalar boundaries in this slice.
+  supported as explicitly annotated local state. The parser does not evaluate
+  local annotation code. Values from graph inputs and task outputs use their
+  boundary declarations instead: Python sees native counterparts of convertible
+  nodes, other nodes unchanged, and selected fields of port namespaces.
   A conservative name-use analysis determines live state; it can request
   annotations for values later overwritten. Block temporaries need not serialize.
   Runtime checks validate outputs and captured inputs after a block, including
@@ -834,16 +804,17 @@ The experiment deliberately supports only:
   and checkpoint restoration. Mutation is visible through those aliases, just
   as in ordinary Python; historical passed-step values are not immutable
   snapshots. No alias identity is promised **through** process argument/output
-  adapters: a child task/subgraph is a separate process boundary with scalar
-  arguments here. Module-global aliases and mutations are outside the checkpoint
+  adapters: a child task/subgraph is a separate process boundary.
+  Module-global aliases and mutations are outside the checkpoint
   contract. Failed blocks can mutate in-memory state before raising; restoration
   uses the last committed checkpoint, not a rollback of arbitrary Python effects.
-* A final ``return name``. A recorded graph must reference an existing task
-  output, not a fresh plain value. A pure graph explicitly launched with
-  ``metadata={'store_provenance': False}`` may return a native scalar instead;
-  see the native launch example below.
+* A final return, which may name an output, select a declared output field,
+  return a call directly, or regroup existing output leaves into named outputs.
+  A recorded graph cannot return a freshly computed plain value. A pure graph
+  explicitly launched with ``metadata={'store_provenance': False}`` may return
+  a native value instead; see the native launch example below.
 
-Tracked calls nested in expressions, ``for`` or exception handling, helper tasks, nested definitions, ``with``, suspension,
+Tracked calls nested in other expressions, ``for`` or exception handling, nested definitions, unsupported ``with`` forms, suspension,
 ``global``/``nonlocal``, deletion, and dynamic scope inspection/evaluation are
 unsupported. Local bindings cannot shadow module-level task/graph handles.
 Plain helpers can have their own internal implementation, but must not hide

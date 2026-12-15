@@ -13,11 +13,17 @@ from __future__ import annotations
 import functools
 import inspect
 import typing as t
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import replace
 from types import UnionType
 
-from aiida.common.exceptions import GraphError, GraphLanguageError, GraphTypeCheckError, GraphValidationError
+from aiida.common.exceptions import (
+    GraphError,
+    GraphLanguageError,
+    GraphRuntimeError,
+    GraphTypeCheckError,
+    GraphValidationError,
+)
 from aiida.common.lang import override
 from aiida.common.links import validate_link_label
 from aiida.common.loaders import get_object_loader
@@ -222,7 +228,7 @@ class TaskProcess(FunctionProcessBase):
         spec.outputs.dynamic = False
 
     @classmethod
-    def call_function(cls, inputs: Mapping[str, t.Any]) -> t.Any:
+    def call_function(cls, inputs: Mapping[str, t.Any], *, helper_name: str | None = None) -> t.Any:
         """Call the wrapped function with the given inputs, without creating a process or a node.
 
         The input ports fill defaults, validate the inputs, and convert stored nodes to the runtime
@@ -230,7 +236,9 @@ class TaskProcess(FunctionProcessBase):
         with a `TypeVar` receives the plain Python value of a stored node.
 
         :param inputs: the inputs of the function, keyed by parameter name.
-        :return: the value that the function returns.
+        :param helper_name: the call-site name for an error if a helper returns a node.
+        :return: the plain value that the helper returns.
+        :raises GraphRuntimeError: if the result contains a stored or unstored data node.
         :raises GraphValidationError: if the inputs violate the input ports of the function, or a
             `TypeVar` parameter receives a node without a plain Python value.
         """
@@ -246,7 +254,15 @@ class TaskProcess(FunctionProcessBase):
             name: cls._plain_value(name, value) if name in generic else value for name, value in runtime.items()
         }
         args, kwargs = cls._arguments_from(arguments)
-        return cls._func(*args, **kwargs)
+        result = cls._func(*args, **kwargs)
+        if kind := _helper_node_type(result, set()):
+            name = helper_name if helper_name is not None else cls._func.__name__
+            msg = (
+                f'helper `{name}` returned a `Data` node (`{kind.__name__}`), possibly nested in a collection; '
+                'return only plain Python values, or drop `helper=True` to store the result as a task output.'
+            )
+            raise GraphRuntimeError(msg)
+        return result
 
     @classmethod
     def _plain_value(cls, name: str, value: object) -> object:
@@ -523,6 +539,7 @@ class FunctionTaskHandle(t.Generic[P, R]):
 
         :raises GraphError: if the task is not a helper.
         :raises GraphValidationError: if a helper receives inputs that violate its task ports.
+        :raises GraphRuntimeError: if a helper returns a data node.
         """
         if self.helper:
             arguments = inspect.signature(self._function).bind(*args, **kwargs).arguments
@@ -783,6 +800,26 @@ def _check_task_contract(
 def _snapshot_task_default(default: object) -> object:
     """Freeze factories but leave ordinary process input defaults unchanged."""
     return json_serialize_port_default(default) if callable(default) else default
+
+
+def _helper_node_type(value: object, seen: set[int]) -> type[Data] | None:
+    """Find nested Data without repeatedly visiting shared or cyclic containers."""
+    if isinstance(value, Data):
+        return type(value)
+    if id(value) in seen:
+        return None
+    members: Iterable[object]
+    if isinstance(value, Mapping):
+        members = (item for pair in value.items() for item in pair)
+    elif isinstance(value, Collection) and not isinstance(value, (str, bytes, bytearray)):
+        members = value
+    else:
+        return None
+    seen.add(id(value))
+    for member in members:
+        if kind := _helper_node_type(member, seen):
+            return kind
+    return None
 
 
 def _helper_node_types(annotation: object) -> tuple[type[Data], ...]:

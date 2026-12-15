@@ -82,7 +82,7 @@ def test_loop_checkpoints_hold_only_current_iteration(runner, monkeypatch) -> No
         assert saved
         for keys, iterations in saved:
             (loop_id, iteration), _ = next(iter(keys))
-            assert keys <= _iteration(template, iteration, 'decrement_0', 'is_positive_1')
+            assert keys <= _iteration(template, iteration, 'decrement', 'is_positive')
             assert iterations == {str(loop_id): iteration + 1}
         assert [(source, target) for owner, source, target in entered if owner is process] == _path(
             CREATED, RUNNING, *[RUNNING] * 10, FINISHED
@@ -94,7 +94,7 @@ def test_loop_checkpoints_hold_only_current_iteration(runner, monkeypatch) -> No
         assert state['dispatched'] == []
         assert state['done'] == []
         assert state['iterations'] == {'1': 3}
-        assert state['passed']['1']['value'] == calls['loop_1_iteration_2__decrement_0'].outputs.result
+        assert state['passed']['1']['value'] == calls['loop_1_iteration_2__decrement'].outputs.result
     finally:
         process.close()
 
@@ -111,8 +111,8 @@ def test_resume_mid_iteration_does_not_repeat_task() -> None:
         for _ in range(5):
             assert isinstance(process._do_step(), Continue)
         state = process._run_state.to_dict()
-        assert {key for key, _ in state['done']} == _iteration(template, 1, 'decrement_0')
-        carried = process.node.base.links.get_outgoing(link_label_filter='loop_1_iteration_0__decrement_0').one().node
+        assert {key for key, _ in state['done']} == _iteration(template, 1, 'decrement')
+        carried = process.node.base.links.get_outgoing(link_label_filter='loop_1_iteration_0__decrement').one().node
         assert state['bodies']['1']['given']['value'] == carried.outputs.result
         persister = AiidaCheckpointPersister()
         persister.save_checkpoint(process)
@@ -123,10 +123,10 @@ def test_resume_mid_iteration_does_not_repeat_task() -> None:
         assert restored.outputs['result'].value == 0
         labels = restored.node.base.links.get_outgoing(link_type=LinkType.CALL).all_link_labels()
         assert sorted(labels) == [
-            f'loop_1_iteration_{index}__{name}' for index in range(3) for name in ('decrement_0', 'is_positive_1')
+            f'loop_1_iteration_{index}__{name}' for index in range(3) for name in ('decrement', 'is_positive')
         ]
-        resumed = restored.node.base.links.get_outgoing(link_label_filter='loop_1_iteration_1__decrement_0').one().node
-        assert [pk for key, pk in state['done'] if key in _iteration(template, 1, 'decrement_0')] == [resumed.pk]
+        resumed = restored.node.base.links.get_outgoing(link_label_filter='loop_1_iteration_1__decrement').one().node
+        assert [pk for key, pk in state['done'] if key in _iteration(template, 1, 'decrement')] == [resumed.pk]
     finally:
         if restored is not None:
             restored.close()
@@ -150,7 +150,7 @@ def test_resume_mid_iteration_preserves_plain_state() -> None:
         assert isinstance(body['given']['remaining'], int)
         (block,) = (step for step in loop.body.steps if step.kind == 'python_block' and step.id == 0)
         assert body['passed'][str(block.id)] == {'remaining': 1}
-        completed: InstanceKey = ((loop.id, 1), (loop.body.step('is_positive_1').id, 0))
+        completed: InstanceKey = ((loop.id, 1), (loop.body.step('is_positive').id, 0))
         (task_pk,) = [pk for key, pk in state['done'] if key == completed]
         assert state['iterations'] == {str(loop.id): 2}
         persister: AiidaCheckpointPersister = AiidaCheckpointPersister()
@@ -166,8 +166,8 @@ def test_resume_mid_iteration_preserves_plain_state() -> None:
         calls = {
             link.link_label: link.node.pk for link in restored.node.base.links.get_outgoing(link_type=LinkType.CALL)
         }
-        assert sorted(calls) == ['add_3', *[f'loop_1_iteration_{index}__is_positive_1' for index in range(3)]]
-        assert calls['loop_1_iteration_1__is_positive_1'] == task_pk
+        assert sorted(calls) == ['add', *[f'loop_1_iteration_{index}__is_positive' for index in range(3)]]
+        assert calls['loop_1_iteration_1__is_positive'] == task_pk
         assert restored._run_state.bodies == {}
     finally:
         if restored is not None:
@@ -182,7 +182,8 @@ def test_resume_after_loop_preserves_plain_state() -> None:
     process = t.cast(GraphProcess, GraphProcess(inputs=inputs))
     restored: GraphProcess | None = None
     try:
-        for _ in range(10):
+        first_call = ((process._graph.step('add').id, 0),)
+        while first_call not in process._run_state.done:
             assert isinstance(process._do_step(), Continue)
         state = process._run_state.to_dict()
         loop = process._graph.step('loop_1')
@@ -192,7 +193,7 @@ def test_resume_after_loop_preserves_plain_state() -> None:
         assert type(passed['remaining']) is int
         assert isinstance(passed['running'], Bool) and passed['running'].value is False
         assert state['bodies'] == {}
-        (first,) = [pk for key, pk in state['done'] if key == ((process._graph.step('add_3').id, 0),)]
+        (first,) = [pk for key, pk in state['done'] if key == first_call]
         persister: AiidaCheckpointPersister = AiidaCheckpointPersister()
         persister.save_checkpoint(process)
         process.close()
@@ -205,12 +206,12 @@ def test_resume_after_loop_preserves_plain_state() -> None:
             link.link_label: link.node.pk for link in restored.node.base.links.get_outgoing(link_type=LinkType.CALL)
         }
         assert sorted(calls) == [
-            'add_3',
-            'add_4',
-            'loop_1_iteration_0__is_positive_1',
-            'loop_1_iteration_1__is_positive_1',
+            'add',
+            'add_2',
+            'loop_1_iteration_0__is_positive',
+            'loop_1_iteration_1__is_positive',
         ]
-        assert calls['add_3'] == first
+        assert calls['add'] == first
     finally:
         if restored is not None:
             restored.close()
@@ -254,7 +255,7 @@ def test_branch_arm_run_roundtrips() -> None:
     state = GraphRun(template, given={'value': Int(2), 'condition': True})
     while not (starts := state.step().starts):
         pass
-    label = 'branch_1__if__add_1'
+    label = 'branch_1__if__add'
     assert [start.call_link_label for start in starts] == [label]
     saved = state.to_dict()
     assert saved['bodies']['1'].get('arm') == 'body'
@@ -272,12 +273,12 @@ def test_resume_mid_arm_does_not_repeat_task() -> None:
     )
     restored = None
     try:
-        for _ in range(3):
+        for _ in range(2):
             assert isinstance(process._do_step(), Continue)
         state = process._run_state.to_dict()
         branch = checkpoints.two_statement_arms._require_template().step('branch_1')
         assert isinstance(branch, BranchControl)
-        first = ((branch.id, 0), (branch.body.step('add_1').id, 0))
+        first = ((branch.id, 0), (branch.body.step('add').id, 0))
         assert {key for key, _ in state['done']} == {first}
         assert state['bodies']['1'].get('arm') == 'body'
         persister = AiidaCheckpointPersister()
@@ -288,8 +289,8 @@ def test_resume_mid_arm_does_not_repeat_task() -> None:
         restored.execute()
         assert restored.outputs['result'].value == 13
         links = restored.node.base.links.get_outgoing(link_type=LinkType.CALL)
-        assert sorted(links.all_link_labels()) == ['branch_1__if__add_1', 'branch_1__if__add_3']
-        resumed = restored.node.base.links.get_outgoing(link_label_filter='branch_1__if__add_1').one().node
+        assert sorted(links.all_link_labels()) == ['branch_1__if__add', 'branch_1__if__add_2']
+        resumed = restored.node.base.links.get_outgoing(link_label_filter='branch_1__if__add').one().node
         assert [pk for key, pk in state['done'] if key == first] == [resumed.pk]
     finally:
         if restored is not None:
@@ -302,8 +303,8 @@ def test_initial_predicate_label_roundtrips() -> None:
     """The call-link label of an explicit initial predicate survives a checkpoint round trip."""
     template = GraphIR.from_dict(checkpoints.predicated._require_template().to_dict())
     state = GraphRun(template, given={'value': Int(2)})
-    assert [start.call_link_label for start in state.step().starts] == ['is_positive_0']
+    assert [start.call_link_label for start in state.step().starts] == ['is_positive']
     saved = state.to_dict()
     restored = GraphRun.from_dict(template, state.given, saved)
     assert restored.to_dict() == saved
-    assert restored.call_link_label(template.steps[0].id) == 'is_positive_0'
+    assert restored.call_link_label(template.steps[0].id) == 'is_positive'

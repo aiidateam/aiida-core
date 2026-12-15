@@ -46,7 +46,7 @@ def test_python_block_labels_carry_source_lines() -> None:
         '    in__value{{value}}',
         '    in__value -->|value| step_0',
         f'    step_0["python_block_0 (lines {first}-{last})"]',
-        '    step_1["increment_1"]',
+        '    step_1["increment"]',
         f'    step_2["python_block_2 (line {final})"]',
     ]
 
@@ -69,11 +69,11 @@ def test_python_block_labels_carry_source_lines() -> None:
         pytest.param(
             programs.grandparent,
             [
-                'step_0["parent_0"]',
+                'step_0["parent"]',
                 'step_0 --> step_0__in__value',
-                'step_0__step_2["parent_0/loop_2"]',
-                'step_0__step_2__step_1__step_0["parent_0/loop_2/branch_1/child_0"]',
-                'step_0__step_2__step_1__otherwise__step_0["parent_0/loop_2/branch_1/otherwise/increment_0"]',
+                'step_0__step_2["parent/loop_2"]',
+                'step_0__step_2__step_1__step_0["parent/loop_2/branch_1/child"]',
+                'step_0__step_2__step_1__otherwise__step_0["parent/loop_2/branch_1/otherwise/increment"]',
                 'step_0 -->|result| out__result',
             ],
             ['-.->', 'step_0__in__value{{value}}\n    step_0__in__value{{value}}'],
@@ -84,8 +84,8 @@ def test_python_block_labels_carry_source_lines() -> None:
             [
                 'step_1["branch_1"]',
                 'step_0 -->|python_block_condition_0 -> condition| step_1',
-                'step_1__step_1["branch_1/increment_1"]',
-                'step_1__otherwise__step_0["branch_1/otherwise/increment_0"]',
+                'step_1__step_1["branch_1/increment"]',
+                'step_1__otherwise__step_0["branch_1/otherwise/increment"]',
                 'step_1 -->|result| out__result',
             ],
             ['-.->'],
@@ -96,7 +96,7 @@ def test_python_block_labels_carry_source_lines() -> None:
             [
                 'step_1["loop_1"]',
                 'step_1 --> step_1__in__value',
-                'step_1__step_0["loop_1/increment_0"]',
+                'step_1__step_0["loop_1/increment"]',
                 'step_1__step_0 -->|result -> value| step_1__step_1',
                 'step_1 -->|value| out__result',
             ],

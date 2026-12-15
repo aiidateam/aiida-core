@@ -203,6 +203,9 @@ tui = [
 tutorials = [
     { name = "gsrd" },
 ]
+typecheck = [
+    { name = "mypy" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -212,7 +215,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aiida-core", extras = ["atomic-tools", "rest"], marker = "extra == 'tests'" },
-    { name = "aiida-core", extras = ["tests"], marker = "extra == 'pre-commit'" },
+    { name = "aiida-core", extras = ["tests", "typecheck"], marker = "extra == 'pre-commit'" },
     { name = "aiida-export-migration-tests", marker = "extra == 'tests'", specifier = "==0.9.0" },
     { name = "aio-pika", specifier = "~=9.5.0" },
     { name = "alembic", specifier = "~=1.8" },
@@ -245,7 +248,7 @@ requires-dist = [
     { name = "jupyter", marker = "extra == 'notebook'", specifier = "~=1.0" },
     { name = "jupyter-client", marker = "extra == 'notebook'", specifier = "~=8.0" },
     { name = "matplotlib", marker = "extra == 'atomic-tools'", specifier = "~=3.3,>=3.3.4" },
-    { name = "mypy", marker = "extra == 'pre-commit'", specifier = "~=2.4.0" },
+    { name = "mypy", marker = "extra == 'typecheck'", specifier = "~=2.4.0" },
     { name = "myst-nb", marker = "extra == 'docs'", specifier = "~=1.0.0" },
     { name = "nbclient", marker = "extra == 'tests'", specifier = "~=0.10" },
     { name = "nbformat", marker = "extra == 'tests'", specifier = "~=5.10" },
@@ -311,7 +314,7 @@ requires-dist = [
     { name = "upf-to-json", specifier = "~=0.9.2" },
     { name = "wrapt", specifier = "~=1.11" },
 ]
-provides-extras = ["atomic-tools", "bpython", "docs", "notebook", "pre-commit", "rest", "ssh-kerberos", "tests", "tui", "tutorials"]
+provides-extras = ["atomic-tools", "bpython", "docs", "notebook", "pre-commit", "rest", "ssh-kerberos", "tests", "tui", "tutorials", "typecheck"]
 
 [package.metadata.requires-dev]
 dev = [{ name = "aiida-core", extras = ["atomic-tools", "rest", "tests", "pre-commit", "tests", "docs"] }]

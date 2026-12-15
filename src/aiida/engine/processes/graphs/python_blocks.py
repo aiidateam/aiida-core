@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import builtins
 import inspect
+import os
 import symtable
 import textwrap
 import typing as t
@@ -49,6 +50,7 @@ from aiida.engine.processes.graphs.port_declarations import (
     stored_declaration,
 )
 from aiida.engine.processes.graphs.tasks import FunctionTaskHandle
+from aiida.engine.processes.graphs.typecheck import collect_static_check
 from aiida.engine.processes.graphs.unrecorded import UnrecordedGraphProcess, unrecorded_launch_inputs
 from aiida.engine.processes.graphs.validate import validate_process_boundary
 
@@ -110,35 +112,71 @@ class PythonBlockGraphHandle(GraphHandle[P, R]):
         self._compiling: bool = False
 
     @override
-    def build(self) -> PythonBlockGraphHandle[P, R]:
+    def build(
+        self, *, strict: bool = False, config_file: str | os.PathLike[str] | None = None
+    ) -> PythonBlockGraphHandle[P, R]:
         """Validate and compile an immutable declaration once, without running its body.
 
         The compiled template stays private; chain the handle instead of reading `GraphIR`.
+        Boundary and structural checks always run. Static type checking runs `mypy`
+        in-process when it is installed, inferring live-local types so only genuinely
+        uninferable locals still require explicit annotations.
+
+        :param strict: reject unknown static types feeding a port as a build error.
+        :param config_file: `mypy` configuration file, overriding the option and discovery.
+        :raises GraphLanguageError: if the declaration violates a boundary or language rule.
+        :raises GraphTypeCheckError: if static checking fails or reports an error, including
+            an unknown static type feeding a port in `strict` mode.
 
         Only a completely successful checker/build result is cached. Source,
         dependencies, annotations, and checker configuration must remain unchanged
         for this handle's lifetime; make a new declaration handle after edits.
         """
-        if self._template is None:
-            if self._compiling:
-                _reject('recursive graph calls are not supported.')
-            self._compiling = True
-            try:
-                template = _compile_blocks(self.function)
-                self._check_source()
-                if any(not isinstance(step, PythonBlock) for step in template.steps):
-                    validate_process_boundary(template)
-                self._template = template
-            finally:
-                self._compiling = False
-        return self
+        return self._build(strict=strict, config_file=config_file)
 
-    def validate(self) -> None:
+    def validate(self, *, strict: bool = False, config_file: str | os.PathLike[str] | None = None) -> None:
         """Validate the declaration used by build and every launch.
 
-        :raises GraphTypeCheckError: if mypy reports diagnostics.
+        Boundary and structural checks always run. Static type checking of the declaring
+        module runs `mypy` in-process when it is installed.
+
+        :param strict: reject unknown static types feeding a port as a build error.
+        :param config_file: `mypy` configuration file, overriding the option and discovery.
+        :raises GraphLanguageError: if the declaration violates a boundary or language rule.
+        :raises GraphTypeCheckError: if static checking fails or reports an error.
         """
-        self.build()
+        _ = self._build(strict=strict, config_file=config_file)
+
+    def _build(self, *, strict: bool, config_file: str | os.PathLike[str] | None) -> PythonBlockGraphHandle[P, R]:
+        if not isinstance(strict, bool):
+            msg = f'`strict` must be a boolean, got {strict!r}.'  # type: ignore[unreachable]
+            raise GraphTypeCheckError(msg)
+        if config_file is not None and not isinstance(config_file, (str, os.PathLike)):
+            msg = f'`config_file` must be a path, got {config_file!r}.'  # type: ignore[unreachable]
+            raise GraphTypeCheckError(msg)
+        if self._compiling:
+            _reject('recursive graph calls are not supported.')
+        if self._template is not None:
+            if strict:
+                _check_strict_unknown(self._template)
+            return self
+        self._compiling = True
+        try:
+            # Collect `mypy` diagnostics and inferred types without reporting them yet, so
+            # tier-1 language errors keep their precedence over static ones.
+            static = collect_static_check(self.function, config_file=config_file)
+            # Boundary checks need no external tool and run in milliseconds.
+            template = _compile_blocks(self.function, inferred=static.seeds)
+            if static.error is not None:
+                raise static.error
+            if any(not isinstance(step, PythonBlock) for step in template.steps):
+                validate_process_boundary(template)
+            if strict:
+                _check_strict_unknown(template)
+            self._template = template
+        finally:
+            self._compiling = False
+        return self
 
     @property
     def execution_process_class(self) -> type[UnrecordedGraphProcess]:
@@ -170,26 +208,55 @@ class PythonBlockGraphHandle(GraphHandle[P, R]):
             )
         return super().get_launch_inputs(**inputs)
 
-    def _check_source(self) -> None:
-        from mypy import api
 
-        filename = inspect.getsourcefile(self.function)
-        assert filename is not None
-        stdout, stderr, status = api.run(
-            [
-                '--config-file=/dev/null',
-                '--follow-imports=silent',
-                '--check-untyped-defs',
-                # Unknown internal types are allowed; runtime ports enforce actual boundary contracts.
-                '--disable-error-code=var-annotated',
-                '--no-incremental',
-                '--cache-dir=/dev/null',
-                filename,
-            ]
+def _walk_templates(template: GraphIR) -> t.Iterator[GraphIR]:
+    """Yield a template and every nested region or subgraph body it contains."""
+    yield template
+    for step in template.steps:
+        if isinstance(step, BranchControl):
+            yield from _walk_templates(step.body)
+            yield from _walk_templates(step.otherwise)
+        elif isinstance(step, LoopControl):
+            yield from _walk_templates(step.body)
+        elif isinstance(step, GraphCall):
+            yield from _walk_templates(step.body)
+
+
+def _check_strict_output(graph: GraphIR, tree: t.Any, context: str) -> None:
+    """Reject graph outputs whose static type is unknown in `strict` mode."""
+    if isinstance(tree, dict):
+        for name, child in tree.items():
+            _check_strict_output(graph, child, f'{context}.{name}')
+        return
+    if tree.step is None:
+        return
+    origin = output_binding_at(graph.step(tree.step), tree.port)
+    if isinstance(origin, (LeafPortDeclaration, LeafType)) and origin.types is None:
+        msg = (
+            f'{context} has incompatible types: an undeclared type cannot feed a declared port; '
+            'annotate the live local or drop `strict=True`.'
         )
-        if status:
-            msg = f'Python block validation failed:\n{stdout}{stderr}'
-            raise GraphTypeCheckError(msg)
+        raise GraphTypeCheckError(msg)
+
+
+def _check_strict_unknown(template: GraphIR) -> None:
+    """Reject unknown static types feeding a port, mirroring compiled-graph strictness."""
+    for graph in _walk_templates(template):
+        for edge in graph.dependencies:
+            if not isinstance(edge, Dependency) or edge.source is Source.GRAPH_INPUT:
+                continue
+            origin = output_binding_at(graph.step(edge.source), edge.source_port)
+            if isinstance(origin, (LeafPortDeclaration, LeafType)) and origin.types is None:
+                source = graph.step(edge.source)
+                target = graph.step(edge.target)
+                context = f'dependency `{source.name}.{edge.source_port}` to `{target.name}.{edge.target_port}`'
+                msg = (
+                    f'{context} has incompatible types: an undeclared type cannot feed a declared port; '
+                    'annotate the live local or drop `strict=True`.'
+                )
+                raise GraphTypeCheckError(msg)
+        for name, tree in graph.outputs.items():
+            _check_strict_output(graph, tree, f'graph output `{name}`')
 
 
 def python_block_graph(function: Callable[P, R]) -> PythonBlockGraphHandle[P, R]:
@@ -636,10 +703,17 @@ def _compile_body(compiler: _BlockCompiler, body: list[ast.stmt], future: Sequen
     compiler.block(pending, future)
 
 
-def _compile_blocks(function: Callable[..., t.Any]) -> GraphIR:
+def _compile_blocks(function: Callable[..., t.Any], *, inferred: Mapping[str, object] | None = None) -> GraphIR:
+    """Compile a graph declaration into an immutable template.
+
+    :param inferred: live-local annotations inferred by tier-2 static checking; explicit
+        source annotations always win because block compilation applies them afterwards.
+    """
     if function.__module__ == '__main__' or '<locals>' in function.__qualname__ or function.__closure__:
         _reject('graph declarations must be module-level and importable, without closures.')
     compiler = _BlockCompiler(function)
+    if inferred:
+        compiler.types.update(inferred)
     inputs = _graph_inputs(compiler)
     definition = ast.parse(textwrap.dedent(inspect.getsource(function))).body[0]
     if not isinstance(definition, ast.FunctionDef):

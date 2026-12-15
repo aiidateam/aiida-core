@@ -103,6 +103,10 @@ def _helper_node_type(value: object, seen: set[int]) -> type[Data] | None:
 
 def _python_block_value_matches(value: object, declaration: PortDeclaration, active: set[int]) -> bool:
     """Check exact builtin state shapes without invoking user serialization hooks."""
+    if isinstance(declaration, LeafPortDeclaration) and declaration.types is None:
+        # Unknown static type: tier-1/tier-2 checking could not prove the contract, so the
+        # value passes here and the task input ports validate it before dispatch.
+        return True
     if not isinstance(declaration, LeafPortDeclaration) or type(value) not in (declaration.types or ()):
         return False
     if declaration.element is None:

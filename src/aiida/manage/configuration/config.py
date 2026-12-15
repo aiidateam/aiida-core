@@ -242,6 +242,13 @@ class ProfileOptionsSchema(BaseModel, defer_build=True):
         description='Timeout in seconds for communications with RabbitMQ.',
         json_schema_extra={'deprecated_by': 'broker.task_timeout', 'requires_daemon_restart': True},
     )
+    graphs__mypy_config: str | None = Field(
+        None,
+        description=(
+            'Path to a mypy configuration file used for static type checking of graph declarations, '
+            'overriding project discovery. An explicit `config_file` argument to `validate()` takes precedence.'
+        ),
+    )
     storage__sandbox: str | None = Field(None, description='Absolute path to the directory to store sandbox folders.')
     caching__default_enabled: bool = Field(
         False,

@@ -319,7 +319,7 @@ def _forwarded_declaration(
     from aiida.engine.processes.graphs.lowering import GraphHandle
 
     if isinstance(task, GraphHandle):
-        declaration = task.build().input_declaration
+        declaration = task._require_template().input_declaration
     else:
         spec = getattr(task, '_task_spec', None)
         if spec is None:

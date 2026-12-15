@@ -79,8 +79,10 @@ class GraphHandle(t.Generic[P, R]):
             raise InvalidOperation(msg)
         return self._source
 
-    def build(self) -> GraphIR:
-        """Return the stored template, compiling nothing.
+    def build(self) -> GraphHandle[P, R]:
+        """Return this handle after ensuring its stored template exists.
+
+        The compiled template stays private; no public API returns `GraphIR`.
 
         :raises GraphLanguageError: if the handle holds a source declaration, which only
             the block compiler can build.
@@ -91,7 +93,13 @@ class GraphHandle(t.Generic[P, R]):
                 'declare graphs with `@graph` instead of constructing handles directly.'
             )
             raise GraphLanguageError(msg)
-        return self._template
+        return self
+
+    def _require_template(self) -> GraphIR:
+        """Return the privately cached template, insisting a build ran first."""
+        template = self.build()._template
+        assert template is not None
+        return template
 
     @property
     def process_class(self) -> type[GraphProcess]:
@@ -128,7 +136,7 @@ class GraphHandle(t.Generic[P, R]):
                 for parameter in inspect.signature(self._source).parameters.values()
             ]
             inputs = dict(inspect.Signature(parameters).bind_partial(**inputs).arguments)
-        launch_inputs = GraphProcess._launch_inputs(self.build(), inputs, runtime_config=runtime_config)
+        launch_inputs = GraphProcess._launch_inputs(self._require_template(), inputs, runtime_config=runtime_config)
         if metadata is not None:
             launch_inputs['metadata'] = metadata
         return launch_inputs

@@ -30,7 +30,7 @@ pytestmark = pytest.mark.presto
 
 def test_build_without_execution():
     programs.EVENTS.clear()
-    graph = programs.straight.build()
+    graph = _ir(programs.straight)
     assert programs.EVENTS == []
     assert [step.kind for step in graph.steps] == ['python_block', 'process', 'python_block']
     assert GraphIR.from_dict(graph.to_dict()).to_dict() == graph.to_dict()
@@ -96,6 +96,13 @@ def workflow({parameter}) -> {returns}:
     monkeypatch.syspath_prepend(str(tmp_path))
     module = importlib.import_module(module_name)
     return t.cast(PythonBlockGraphHandle[..., object], module.workflow)
+
+
+def _ir(handle: PythonBlockGraphHandle[t.Any, t.Any]) -> GraphIR:
+    """Return the privately cached template of a built handle for white-box assertions."""
+    template = handle.build()._template
+    assert template is not None
+    return template
 
 
 @pytest.mark.parametrize(
@@ -251,7 +258,7 @@ def test_runtime_live_annotation_enforced():
 def test_block_checkpoint_request_propagates_without_collapsing_region(saved_after):
     """Exercise the existing region scheduler, not support for region source syntax."""
     programs.EVENTS.clear()
-    body = programs.straight.build()
+    body = _ir(programs.straight)
     region_id = StepId(0)
     region = BranchControl(
         id=region_id,
@@ -316,7 +323,7 @@ def test_nested_control_execution(name, value, limit, expected, events):
     if limit is not None:
         arguments['limit'] = limit
     handle = getattr(programs, name)
-    graph = handle.build()
+    graph = _ir(handle)
     assert GraphIR.from_dict(graph.to_dict()).to_dict() == graph.to_dict()
     assert programs.EVENTS == []
     process = t.cast(GraphProcess, GraphProcess(inputs=handle.get_launch_inputs(**arguments)))
@@ -394,7 +401,7 @@ def test_nested_subgraphs_execute_and_retain_calls():
     from aiida.orm import GraphNode
 
     programs.EVENTS.clear()
-    ir = programs.grandparent.build()
+    ir = _ir(programs.grandparent)
     assert ir.steps[0].kind == 'graph'
     assert GraphIR.from_dict(ir.to_dict()).to_dict() == ir.to_dict()
     assert programs.EVENTS == []
@@ -725,16 +732,16 @@ def test_successful_validated_ir_is_shared_by_build_validate_and_launch(monkeypa
 
     monkeypatch.setattr(api, 'run', checked)
     monkeypatch.setattr(python_blocks, '_compile_blocks', compiled)
-    template = handle.build()
-    assert handle.validate() is template
-    assert handle.build() is template
+    _ir(handle)
+    assert handle.validate() is None
+    assert handle.build() is handle
     assert run(handle, value=1)['result'].value == 3
     assert run(handle, value=4)['result'].value == 17
     with pytest.raises(GraphError, match='value'):
         run(handle, value='wrong')
     assert len(checker_calls) == 1
     assert build_calls == [programs.straight.function]
-    assert handle.validate() is template
+    assert handle.validate() is None
 
 
 def test_checker_failure_does_not_cache_success(monkeypatch):
@@ -753,8 +760,9 @@ def test_checker_failure_does_not_cache_success(monkeypatch):
     monkeypatch.setattr(api, 'run', checked)
     with pytest.raises(GraphTypeCheckError, match='checker unavailable'):
         handle.build()
-    template = handle.validate()
-    assert handle.build() is template
+    handle.validate()
+    _ir(handle)
+    assert handle.build() is handle
     assert len(calls) == 2
 
 
@@ -772,9 +780,11 @@ def test_nested_graph_uses_each_successful_declaration_cache(monkeypatch):
         return check_source(arguments)
 
     monkeypatch.setattr(api, 'run', checked)
-    template = parent.validate()
-    assert parent.build() is template
-    assert child.build() is child.validate()
+    assert parent.validate() is None
+    _ir(parent)
+    assert parent.build() is parent
+    assert child.build() is child
+    assert child.validate() is None
     assert len(calls) == 2
 
 
@@ -789,7 +799,8 @@ def test_untyped_helper_and_internal_unknowns_are_allowed(tmp_path, monkeypatch)
         body='result = increment(value=untyped_helper(value))\nreturn result',
         helper_body='unused = []\nreturn value',
     )
-    assert graph.validate() is graph.build()
+    assert graph.validate() is None
+    assert graph.build() is graph
     assert run(graph, value=2)['result'].value == 3
 
 
@@ -805,7 +816,8 @@ def test_untyped_wrong_actual_value_rejects_before_task_dispatch(tmp_path, monke
         body='result = increment(value=untyped_helper(value))\nreturn result',
         helper_body='return str(value)',
     )
-    assert graph.validate() is graph.build()
+    assert graph.validate() is None
+    assert graph.build() is graph
     with pytest.raises(GraphRuntimeError, match='annotation'):
         run(graph, value=2)
     assert QueryBuilder().append(TaskNode).count() == 0

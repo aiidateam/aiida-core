@@ -110,8 +110,10 @@ class PythonBlockGraphHandle(GraphHandle[P, R]):
         self._compiling: bool = False
 
     @override
-    def build(self) -> GraphIR:
+    def build(self) -> PythonBlockGraphHandle[P, R]:
         """Validate and compile an immutable declaration once, without running its body.
+
+        The compiled template stays private; chain the handle instead of reading `GraphIR`.
 
         Only a completely successful checker/build result is cached. Source,
         dependencies, annotations, and checker configuration must remain unchanged
@@ -129,14 +131,14 @@ class PythonBlockGraphHandle(GraphHandle[P, R]):
                 self._template = template
             finally:
                 self._compiling = False
-        return self._template
+        return self
 
-    def validate(self) -> GraphIR:
-        """Return the same validated IR used by build and every launch.
+    def validate(self) -> None:
+        """Validate the declaration used by build and every launch.
 
         :raises GraphTypeCheckError: if mypy reports diagnostics.
         """
-        return self.build()
+        self.build()
 
     @property
     def execution_process_class(self) -> type[UnrecordedGraphProcess]:
@@ -153,14 +155,14 @@ class PythonBlockGraphHandle(GraphHandle[P, R]):
             _reject('`runtime_config` must be a mapping.')
         if runtime_config:
             _reject('pure native graphs have no child placements to configure in `runtime_config`.')
-        graph = self.build()
+        graph = self._require_template()
         bound = inspect.signature(self.function).bind(**inputs)
         return unrecorded_launch_inputs(graph, bound.arguments)
 
     @override
     def get_launch_inputs(self, **inputs: t.Any) -> dict[str, t.Any]:
         """Keep recorded output invariants; native launches use the execution adapter."""
-        graph = self.build()
+        graph = self._require_template()
         if all(isinstance(step, PythonBlock) for step in graph.steps):
             _reject(
                 'return an existing task-created node in a recorded graph; '
@@ -333,7 +335,7 @@ class _BlockCompiler:
             self.wire(name, step_id, port)
         step: TaskCall | GraphCall
         if isinstance(handle, PythonBlockGraphHandle):
-            step = GraphCall(id=step_id, name=f'{handle.function.__name__}_{step_id}', body=handle.build())
+            step = GraphCall(id=step_id, name=f'{handle.function.__name__}_{step_id}', body=handle._require_template())
         else:
             step = TaskCall(
                 id=step_id, name=f'{handle.process_class.__name__}_{step_id}', spec=TaskIR.from_process(handle)

@@ -145,10 +145,16 @@ class GraphHandle(t.Generic[P, R]):
 def dataflow() -> AbstractContextManager[None]:
     """Declare call sites that may run concurrently inside a graph body.
 
-    The restricted source compiler that interpreted `dataflow()` blocks is
-    retired and block compilation rejects the marker at build time. The name
-    is retained so existing declarations fail with the compiler diagnostic
-    instead of an import error; removal follows once no declaration uses it.
+    Steps inside the block are ordered by their data dependencies; steps before
+    and after the block wait for the entire block. Python blocks that may touch
+    shared state (module-level names other than side-effect-free builtins,
+    imports, or `list`/`dict` live values) keep source order among themselves.
+
+    The block is lexical within one graph body: branch arms and loop bodies
+    inside it, at any nesting depth, belong to the block. Loop iterations stay
+    sequential through their carried state. The body of a called graph
+    declares its own `dataflow()` blocks. Compilation rejects a block opened
+    inside another block of the same graph body.
 
     :raises GraphLanguageError: if called outside a compiled graph body.
     """

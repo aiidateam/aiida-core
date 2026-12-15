@@ -20,6 +20,7 @@ import symtable
 import textwrap
 import typing as t
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from types import GenericAlias
 
 from aiida.common.exceptions import GraphLanguageError, GraphTypeCheckError
@@ -45,7 +46,7 @@ from aiida.engine.processes.graphs.ir import (
     TaskCall,
     output_binding_at,
 )
-from aiida.engine.processes.graphs.lowering import GraphHandle
+from aiida.engine.processes.graphs.lowering import GraphHandle, dataflow
 from aiida.engine.processes.graphs.port_declarations import (
     LeafPortDeclaration,
     LeafType,
@@ -76,6 +77,15 @@ from aiida.orm import Data
 P = t.ParamSpec('P')
 R = t.TypeVar('R')
 _SCALARS = (bool, int, float, str)
+# Builtins that neither mutate their arguments nor reach state outside the block. A block
+# referencing any other non-local name may observe or change module state, so it keeps
+# source order among the effectful steps of a `dataflow()` stage.
+_PURE_BUILTINS: t.Final = frozenset(
+    'abs all any bool chr dict divmod enumerate filter float frozenset int isinstance len list map max min '
+    'ord pow range reversed round set sorted str sum tuple zip'.split()
+)
+# Python 3.14 annotation scopes reference this compiler-synthesized module name.
+_SYNTHESIZED_NAMES: t.Final = frozenset({'__conditional_annotations__'})
 
 
 def _reject(detail: str) -> t.NoReturn:
@@ -377,11 +387,9 @@ class _FieldSelector(ast.NodeTransformer):
         self._names: dict[Endpoint, str] = {}
 
     @override
-    @override
     def visit_Attribute(self, node: ast.Attribute) -> ast.AST:
         return self._select(node)
 
-    @override
     @override
     def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
         return self._select(node)
@@ -400,7 +408,19 @@ class _FieldSelector(ast.NodeTransformer):
 
 @t.final
 class _BlockCompiler:
-    """Own the live bindings and sequential dependency chain for one source body."""
+    """Own the live bindings and the stage ordering for one source body.
+
+    Outside `dataflow()`, every step forms its own stage, so steps run in source order.
+    Inside `dataflow()`, the block forms one stage: its steps wait for the previous
+    stage and are otherwise ordered by data dependencies, except effectful steps,
+    which keep source order among themselves. A Python block is effectful when it
+    imports, references a module-level name other than `_PURE_BUILTINS`, or reads or
+    writes a live value of mutable type (`list`/`dict` state), because such a block can
+    mutate or observe state shared with another block. A branch or loop is effectful
+    when its body contains an effectful step. Task and graph calls are processes with
+    explicit inputs; they order by their wired inputs alone, and side effects inside
+    their bodies are outside this guarantee.
+    """
 
     def __init__(self, function: Callable[..., t.Any]) -> None:
         self.function: Callable[..., t.Any] = function
@@ -417,6 +437,11 @@ class _BlockCompiler:
         self.configured: dict[str, _Callee] = {}
         self.aliases: set[str] = set()
         self.call_counts: dict[str, int] = {}
+        self.dataflow: ast.With | None = None
+        self.stages: list[list[StepId]] = []
+        self.joining: bool = False
+        self.ordered: StepId | None = None
+        self.effectful: bool = False
 
     def resolve(self, expression: ast.expr) -> object | None:
         """Return the module-level object a name or module-qualified path refers to, if static.
@@ -655,10 +680,32 @@ class _BlockCompiler:
         self.locals.add(name)
         return name
 
-    def append(self, step: GraphStep) -> None:
-        if self.steps:
-            self.edges.append(OrderDependency(source=self.steps[-1].id, target=step.id))
+    def append(self, step: GraphStep, *, effectful: bool = False) -> None:
+        """Place a step after every step of the previous stage, joining an open `dataflow()` stage."""
+        if not self.joining:
+            self.stages.append([])
+            self.ordered = None
+        self.joining = self.dataflow is not None
+        previous = self.stages[-2] if len(self.stages) > 1 else []
+        self.edges.extend(OrderDependency(source=source, target=step.id) for source in previous)
+        if self.dataflow is not None:
+            if isinstance(step, TaskCall):
+                # Submitted function tasks overlap; in-process ones would run to completion first.
+                step = replace(step, parallel=True)
+            if effectful:
+                if self.ordered is not None:
+                    self.edges.append(OrderDependency(source=self.ordered, target=step.id))
+                self.ordered = step.id
+        self.effectful |= effectful
+        self.stages[-1].append(step.id)
         self.steps.append(step)
+
+    def stage(self, statement: ast.With, future: Sequence[ast.stmt]) -> None:
+        """Compile a `with dataflow():` body as one stage."""
+        _check_dataflow_block(self, statement)
+        self.dataflow, self.joining = statement, False
+        _compile_body(self, statement.body, future)
+        self.dataflow, self.joining = None, False
 
     def wire(self, name: str, step: StepId, port: str) -> None:
         if name not in self.bindings:
@@ -708,6 +755,19 @@ class _BlockCompiler:
                 _reject(f'Python code reads the whole output namespace `{name}`; select a declared field: {fields}.')
         inputs = PortNamespaceDeclaration(fields=tuple((name, self.declarations[name]) for name in sorted(reads)))
         outputs = PortNamespaceDeclaration(fields=tuple((name, self.declarations[name]) for name in sorted(writes)))
+        effectful = (
+            any(symbol.is_imported() for symbol in symbols)
+            or any(
+                name not in _PURE_BUILTINS or name in self.function.__globals__
+                for name in required - self.locals - _SYNTHESIZED_NAMES
+            )
+            or any(
+                not isinstance(declaration, LeafPortDeclaration)
+                or declaration.types is None
+                or not all(kind in _SCALARS for kind in declaration.types)
+                for _, declaration in (*inputs.fields, *outputs.fields)
+            )
+        )
         name = f'python_block_impl_{step_id}'
         while name in self.locals or name in self.function.__globals__:
             name += '_scope'
@@ -726,7 +786,8 @@ class _BlockCompiler:
                 module=self.function.__module__,
                 input_type=inputs,
                 output_declaration=outputs,
-            )
+            ),
+            effectful=effectful,
         )
         for name in sorted(writes):
             self.bindings[name] = Endpoint(name, step_id)
@@ -881,8 +942,11 @@ class _BlockCompiler:
         assert isinstance(declaration, (PortNamespaceDeclaration, LeafPortDeclaration))
         return declaration
 
-    def region(self, body: list[ast.stmt], outputs: set[str]) -> GraphIR:
+    def region(self, body: list[ast.stmt], outputs: set[str]) -> tuple[GraphIR, bool]:
+        """Compile a branch arm or loop body; return it and whether it contains an effectful step."""
         child = _BlockCompiler(self.function)
+        # `dataflow()` is lexical: arms and loop bodies inside a block belong to it.
+        child.dataflow = self.dataflow
         child.declarations = self.declarations.copy()
         child.locals = self.locals.copy()
         child.enclosing = self
@@ -903,7 +967,7 @@ class _BlockCompiler:
             input_declaration=child.inputs,
             dependencies=tuple(child.edges),
             outputs={name: child.bindings[name] for name in sorted(outputs)},
-        )
+        ), child.effectful
 
     def condition(self, test: ast.expr, future: Sequence[ast.stmt]) -> tuple[str, ast.AnnAssign]:
         name = f'python_block_condition_{self.condition_index}'
@@ -968,8 +1032,9 @@ class _BlockCompiler:
         assigned = _names([statement], ast.Store)
         if isinstance(statement, ast.If):
             outputs = assigned & _names(future, ast.Load)
-            body = self.region(statement.body, outputs)
-            otherwise = self.region(statement.orelse, outputs)
+            body, effectful = self.region(statement.body, outputs)
+            otherwise, otherwise_effectful = self.region(statement.orelse, outputs)
+            effectful |= otherwise_effectful
             step_id = StepId(len(self.steps))
             step: BranchControl | LoopControl = BranchControl(
                 id=step_id,
@@ -989,7 +1054,7 @@ class _BlockCompiler:
             if missing:
                 _reject(f'loop-carried local `{sorted(missing)[0]}` needs a binding before the loop (zero iterations).')
             initial = PortNamespaceDeclaration(fields=tuple((name, self.declaration(name)) for name in sorted(outputs)))
-            body = self.region([*statement.body, update], outputs)
+            body, effectful = self.region([*statement.body, update], outputs)
             step_id = StepId(len(self.steps))
             step = LoopControl(
                 id=step_id,
@@ -1000,7 +1065,7 @@ class _BlockCompiler:
             )
         for name, _ in body.input_declaration.fields:
             self.wire(name, step_id, name)
-        self.append(step)
+        self.append(step, effectful=effectful)
         for name in outputs:
             self.bindings[name] = Endpoint(name, step_id)
 
@@ -1451,10 +1516,38 @@ def _rebind_target(statement: ast.stmt) -> ast.expr | None:
     return None
 
 
+def _check_dataflow_block(compiler: _BlockCompiler, statement: ast.With) -> None:
+    """Reject a `with` statement that is not a `dataflow()` block the body can open here."""
+    item = statement.items[0]
+    call = item.context_expr
+    if (
+        len(statement.items) != 1
+        or item.optional_vars is not None
+        or not isinstance(call, ast.Call)
+        or call.args
+        or call.keywords
+        or compiler.resolve(call.func) is not dataflow
+    ):
+        _reject('only `with dataflow():` is supported here; for other context managers, move it into a task.')
+    if any(isinstance(node, ast.Return) for node in ast.walk(statement)):
+        _reject('a `dataflow` block cannot return; move the return outside it.')
+    if compiler.dataflow is not None:
+        line = inspect.getsourcelines(compiler.function)[1] + compiler.dataflow.lineno - 1
+        _reject(
+            f'already inside `dataflow()` (opened at line {line}); a nested block has no effect, '
+            'because the enclosing block covers its call sites; remove the inner `with dataflow():`.'
+        )
+
+
 def _compile_body(compiler: _BlockCompiler, body: list[ast.stmt], future: Sequence[ast.stmt]) -> None:
     pending: list[ast.stmt] = []
     for index, statement in enumerate(body):
         remaining = [*body[index + 1 :], *future]
+        if isinstance(statement, ast.With):
+            compiler.block(pending, [statement, *remaining])
+            pending = []
+            compiler.stage(statement, remaining)
+            continue
         if isinstance(statement, (ast.If, ast.While)) and _contains_tracked(statement, compiler):
             compiler.block(pending, [statement, *remaining])
             pending = []

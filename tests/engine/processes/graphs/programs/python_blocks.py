@@ -10,7 +10,7 @@
 
 import typing as t
 
-from aiida.engine import dataflow, task
+from aiida.engine import task
 from aiida.engine.processes.graphs.python_blocks import python_block_graph
 
 EVENTS: list[str] = []
@@ -165,13 +165,6 @@ def hidden_graph(value: int) -> int:
 def hidden_graph_call(value: int) -> int:
     prepared: int = hidden_graph(value)
     result = increment(value=prepared)
-    return result
-
-
-@python_block_graph
-def parallel_block(value: int) -> int:
-    with dataflow():
-        result = increment(value=value)
     return result
 
 

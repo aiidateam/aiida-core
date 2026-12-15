@@ -87,8 +87,8 @@ boundaries) instead of lowering a restricted expression subset. This is a
 breaking behavior change for `@graph` bodies that relied on inline
 expressions: rewrite them as Python blocks between task calls. `task`
 relocates to `aiida.engine.processes.graphs.tasks` with the `aiida.engine.task`
-import unchanged. `dataflow`/`Forward` markers are retained until no
-declaration uses them. Stored `GraphIR` documents and checkpoints keep their
+import unchanged. The `Forward` marker is retained until no declaration
+uses it. Stored `GraphIR` documents and checkpoints keep their
 format; expression steps restore for inspection but raise an actionable
 error on execution.
 
@@ -102,6 +102,17 @@ checkpoints restore for inspection and migration. The approach-A graph
 tests and programs are removed in-series; they remain available on the
 prior branch for comparison. Recorded and unrecorded Python-block graphs,
 their provenance, checkpoint, and worker semantics are unchanged.
+
+### Block-compiled `dataflow()`
+
+`with dataflow():` is accepted again in `@graph` bodies. Steps inside the
+block are ordered by their data dependencies and function tasks inside it are
+submitted, so independent task and graph calls run concurrently; steps before
+and after the block wait for the whole block, as before the block-only switch.
+Python blocks that import, reference module-level names other than
+side-effect-free builtins, or touch `list`/`dict` live values keep source
+order among themselves inside the block. Graphs without `dataflow()` keep
+running every step in source order.
 
 ### Experimental Python-block graphs
 

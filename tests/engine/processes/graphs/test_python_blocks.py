@@ -232,7 +232,6 @@ def test_plain_control_flow_between_two_tasks():
     [
         ('crossing_for', 'tracked calls must be top-level'),
         ('crossing_try', 'unsupported statement `Try`'),
-        ('parallel_block', 'unsupported statement `With`'),
     ],
 )
 def test_boundary_restrictions(name, message):

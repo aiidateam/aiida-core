@@ -70,10 +70,19 @@ whole declaring file and module-level invalid graphs would poison every build of
 compiler; `python_block_graph` remains as an alias so existing tests, programs, and docs keep
 working. Alias removal is follow-up work.
 
-## M12: `dataflow`/`Forward` retained
+## M12: `dataflow()` compiled at block granularity; `Forward` retained
 
-`parallel_block` (B rejection test) imports `dataflow`, so the marker stays importable and keeps
-raising its compiler diagnostic. Removal follows once no declaration uses it (parent-approved).
+`with dataflow():` opens one stage in `_BlockCompiler`: its steps wait for the previous stage and
+are otherwise ordered by data wires; the next stage waits for every step of the block (A's
+semantics and diagnostics). Arms and loop bodies inherit the block lexically; called graphs do
+not. Function `TaskCall`s inside a block get `parallel=True`, so they are submitted.
+
+Conservative block rule: a Python block is effectful when it imports, references a non-local name
+outside `_PURE_BUILTINS`, or reads/writes a `list`/`dict` live value. Effectful blocks (and
+branches/loops whose bodies contain one) chain in source order inside a stage; pure blocks only
+see immutable scalars and builtins, so no reordering can be observed. Task/graph bodies are
+process boundaries with explicit inputs and are outside the guarantee, as in A.
+`Forward` removal follows once no declaration uses it (parent-approved).
 
 ## M13: `results.py` untouched
 
@@ -120,7 +129,7 @@ needs an explicit stored-format migration (not done here).
 
 ## Remaining legacy-deletion / migration needs
 
-- `dataflow`/`Forward` export removal once unused (M12).
+- `Forward` export removal once unused (M12).
 - `python_block_graph` alias removal (M11).
 - `results.py` retention decision (M13).
 - `graphs.rst` full B-only rewrite (M9).

@@ -19,7 +19,7 @@ Graphs
 
    Retained: ``@task`` (same import path), ``@graph`` (same import, now block compilation),
    ``GraphHandle`` (stored graphs), ``GraphProcess``/``GraphRun``/``GraphIR`` scheduling
-   and checkpoints, ``dataflow``/``Forward`` markers (removal deferred), and expression
+   and checkpoints, ``dataflow`` blocks, the ``Forward`` marker (removal deferred), and expression
    types, inference, and dump/load for stored-format compatibility.
 
    Removed: expression-step lowering and execution, and the approach-A graph tests
@@ -807,10 +807,16 @@ The experiment deliberately supports only:
   expressions run in a preceding Python block in Python evaluation order.
   Starred arguments and assignment expressions in arguments reject at build
   time; graph parameter defaults and variadic boundaries remain unsupported.
-  Calls remain sequential, including calls without value dependencies.
-  ``dataflow()`` is explicitly rejected: a multi-statement block coarsens
-  scheduling to the whole block, and read/write names alone cannot prove
-  independence of arbitrary mutable Python operations.
+  Calls run in source order, including calls without value dependencies.
+* ``with dataflow():`` blocks, at the top of a graph body, branch arm, or loop
+  body. Steps inside the block are ordered by their wired values; steps before
+  and after it wait for the whole block, and function tasks inside it are
+  submitted so that independent calls overlap. Python blocks that import,
+  reference module-level names other than side-effect-free builtins, or touch
+  ``list``/``dict`` live values keep source order among themselves (together
+  with branches and loops containing such blocks); task and graph bodies are
+  outside this guarantee. Nested blocks, blocks with arguments or ``as``
+  targets, and ``return`` inside a block reject at build time.
 * Live locals with explicit builtin annotations: ``bool``, ``int``, ``float``,
   ``str``, and recursively nested ``list[T]`` or ``dict[str, T]`` over those
   types. Empty containers and shared references are supported. Exact builtin

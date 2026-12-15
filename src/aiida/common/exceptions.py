@@ -18,6 +18,8 @@ __all__ = (
     'ConfirmationRequiredError',
     'ContentNotExistent',
     'CorruptStorage',
+    'DataMigrationError',
+    'DataVersionError',
     'DbContentError',
     'EntryPointError',
     'FailedError',
@@ -367,3 +369,11 @@ class GraphRuntimeError(GraphError):
 
 class GraphMaxIterationsError(GraphRuntimeError):
     """A loop exceeded its `max_iterations` without its condition clearing."""
+
+
+class DataVersionError(AiidaException):
+    """Raised when stored data has a schema version that the installed ``Data`` class cannot read."""
+
+
+class DataMigrationError(AiidaException):
+    """Raised when stored data cannot be migrated to the schema version of the installed ``Data`` class."""

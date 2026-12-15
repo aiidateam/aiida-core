@@ -37,6 +37,7 @@ from aiida.repository.backend.sandbox import SandboxRepositoryBackend
 from aiida.storage.sqlite_zip import models, orm
 from aiida.storage.sqlite_zip.migrator import get_schema_version_head
 from aiida.storage.sqlite_zip.utils import create_sqla_engine, sqlite_transaction
+from aiida.storage.utils import default_bulk_node_data_columns
 
 if t.TYPE_CHECKING:
     from aiida.repository.backend.abstract import InfoDictType
@@ -310,6 +311,17 @@ class SqliteTempBackend(StorageBackend):
         keys = {key for key, col in mapper.c.items() if with_pk or col not in mapper.primary_key}
         return mapper, keys
 
+    def store_data_schema(self, schema_hash: str, content: dict[str, t.Any]) -> int:
+        from aiida.storage.utils import store_data_schema
+
+        with nullcontext() if self.in_transaction else self.transaction():
+            return store_data_schema(self.get_session(), models.DbDataSchema, schema_hash, content)
+
+    def get_data_schema(self, schema_id: int) -> dict[str, t.Any]:
+        from aiida.storage.utils import get_data_schema
+
+        return get_data_schema(self.get_session(), models.DbDataSchema, schema_id)
+
     def _ownership_models(self) -> tuple[t.Any, t.Any]:
         """Return the ``(DbNode, DbMembership)`` model classes for this backend."""
         from aiida.storage.sqlite_zip.models import DbMembership, DbNode
@@ -335,6 +347,7 @@ class SqliteTempBackend(StorageBackend):
             # Ownership columns default to standalone for rows predating them; existing standalone
             # nodes remain standalone through migration.
             ownership_contract.default_bulk_node_rows(rows)
+            default_bulk_node_data_columns(rows)
             ownership_contract.validate_bulk_node_insert(rows)
         if entity_type is EntityTypes.LINK:
             from aiida.storage import ownership as ownership_contract

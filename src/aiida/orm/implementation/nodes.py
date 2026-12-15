@@ -9,6 +9,7 @@
 """Abstract BackendNode and BackendNodeCollection implementation."""
 
 import abc
+import dataclasses
 import typing as t
 from collections.abc import Iterable, Sequence
 from datetime import datetime
@@ -20,9 +21,30 @@ if t.TYPE_CHECKING:
     from aiida.orm.implementation.users import BackendUser
     from aiida.orm.utils import LinkTriple
 
-__all__ = ('BackendNode', 'BackendNodeCollection')
+__all__ = ('BackendDataRecord', 'BackendNode', 'BackendNodeCollection')
 
 BackendNodeType = t.TypeVar('BackendNodeType', bound='BackendNode')
+
+
+@dataclasses.dataclass(frozen=True)
+class BackendDataRecord:
+    """The columns that identify a node written from a v3 ``Data`` class.
+
+    They are set together, once, before the node is stored, so they are exchanged as one value.
+
+    :param data_type: the entry point name of the ``Data`` class
+    :param data_version: the schema version of the ``Data`` class the node was written with
+    :param data_schema_id: the id of the stored schema the node was written with; ``None`` for version 0, data
+        stored before v3, which has no schema
+    :param content_hash: the content hash computed by core; ``None`` for version 0
+    :param hash_scheme: the scheme that produced ``content_hash``; ``None`` for version 0
+    """
+
+    data_type: str
+    data_version: int
+    data_schema_id: int | None
+    content_hash: str | None
+    hash_scheme: str | None
 
 
 class BackendNode(BackendEntity, BackendEntityExtrasMixin, metaclass=abc.ABCMeta):
@@ -68,6 +90,19 @@ class BackendNode(BackendEntity, BackendEntityExtrasMixin, metaclass=abc.ABCMeta
         """Set the process type.
 
         :param value: the new value to set
+        """
+
+    @property
+    @abc.abstractmethod
+    def data_record(self) -> BackendDataRecord | None:
+        """Return the columns of a node written from a v3 ``Data`` class, or ``None`` for any other node."""
+
+    @data_record.setter
+    @abc.abstractmethod
+    def data_record(self, value: BackendDataRecord) -> None:
+        """Set the columns of a node written from a v3 ``Data`` class.
+
+        :param value: the columns to set
         """
 
     @property

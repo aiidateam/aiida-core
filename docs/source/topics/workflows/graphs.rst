@@ -5,6 +5,26 @@ Graphs
 
 .. versionadded:: 3.0
 
+.. important::
+
+   **Block-only graphs (experimental).**
+   ``@graph`` now compiles ordinary Python blocks between explicit task boundaries; the
+   restricted expression compiler is retired and will be rewritten out of this page next.
+   Until then, most of this page still describes the retired expression mode: read the
+   ``@task``/``@graph`` signatures and provenance/checkpoint notes as current, and the
+   body-language rules as superseded. Stored graphs and checkpoints keep their format:
+   expression steps restore for inspection and migration but raise an actionable error
+   if executed. The retired expression tests and programs remain on the prior branch
+   for comparison.
+
+   Retained: ``@task`` (same import path), ``@graph`` (same import, now block compilation),
+   ``GraphHandle`` (stored graphs), ``GraphProcess``/``GraphRun``/``GraphIR`` scheduling
+   and checkpoints, ``dataflow``/``Forward`` markers (removal deferred), and expression
+   types, inference, and dump/load for stored-format compatibility.
+
+   Removed: expression-step lowering and execution, and the approach-A graph tests
+   and programs (kept on the prior branch).
+
 Besides work chains and work functions, workflows can also be written as graphs: plain Python functions that connect individual steps, called tasks.
 Two decorators define them:
 

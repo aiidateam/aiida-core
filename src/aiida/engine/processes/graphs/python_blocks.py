@@ -199,6 +199,44 @@ def python_block_graph(function: Callable[P, R]) -> PythonBlockGraphHandle[P, R]
     return PythonBlockGraphHandle(function)
 
 
+@t.overload
+def graph(function: Callable[P, R]) -> PythonBlockGraphHandle[P, R]: ...
+
+
+@t.overload
+def graph(function: None = None) -> Callable[[Callable[P, R]], PythonBlockGraphHandle[P, R]]: ...
+
+
+def graph(function: Callable[..., t.Any] | None = None, *, helper: bool = False) -> t.Any:
+    """Declare a graph compiled as ordinary Python blocks between explicit task boundaries.
+
+    The body is never executed at decoration time: tracked calls and control
+    flow containing them lower to orchestration, and the intervening code runs
+    as atomic Python blocks. A graph is launched like any other process, by
+    passing it to ``run`` or ``submit``.
+
+    :param function: the function to decorate.
+    :param helper: rejected; graphs always run as processes. Use
+        ``@task(helper=True)`` on a task function for a plain helper computation.
+    :return: a launchable handle; decoration never runs the body.
+    """
+    if helper:
+        msg: str = (
+            'graphs always run as processes; use `@task(helper=True)` on a task function '
+            'for a plain helper computation, or drop `helper=True` from `@graph`.'
+        )
+        raise GraphTypeCheckError(msg)
+
+    def decorate(target: Callable[P, R]) -> PythonBlockGraphHandle[P, R]:
+        """Wrap the graph function without executing its body."""
+        return PythonBlockGraphHandle(target)
+
+    if function is not None:
+        return decorate(function)
+
+    return decorate
+
+
 @t.final
 class _BlockCompiler:
     """Own the live bindings and sequential dependency chain for one source body."""

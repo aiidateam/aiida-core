@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Block-only graph surface
+
+The restricted source compiler is removed: `aiida.engine.graph` now declares
+block-compiled graphs (ordinary Python blocks between explicit task
+boundaries) instead of lowering a restricted expression subset. This is a
+breaking behavior change for `@graph` bodies that relied on inline
+expressions: rewrite them as Python blocks between task calls. `task`
+relocates to `aiida.engine.processes.graphs.tasks` with the `aiida.engine.task`
+import unchanged. `dataflow`/`Forward` markers are retained until no
+declaration uses them. Stored `GraphIR` documents and checkpoints keep their
+format; expression steps restore for inspection but raise an actionable
+error on execution.
+
 ### Block-only graph execution
 
 Expression-step execution is retired: the scheduler raises an actionable

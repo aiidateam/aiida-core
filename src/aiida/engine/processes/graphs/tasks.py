@@ -17,7 +17,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from types import UnionType
 
-from aiida.common.exceptions import GraphError, GraphTypeCheckError, GraphValidationError
+from aiida.common.exceptions import GraphError, GraphLanguageError, GraphTypeCheckError, GraphValidationError
 from aiida.common.lang import override
 from aiida.common.links import validate_link_label
 from aiida.common.loaders import get_object_loader
@@ -57,6 +57,7 @@ __all__ = (
     'PortDeclarationMapping',
     'TaskProcess',
     'WorkChainTaskHandle',
+    'task',
 )
 
 
@@ -712,3 +713,110 @@ def _build_task(
         exit_codes=exit_codes,
         helper=helper,
     )
+
+
+def _function_identifier(function: Callable[..., t.Any]) -> str:
+    """Return the function identifier; unimportable modules persist through pickled executors."""
+    if not inspect.isfunction(function):
+        raise GraphLanguageError('Registered declarations must be Python functions, not process classes or builders')
+    if function.__qualname__ != function.__name__:
+        raise GraphLanguageError('Registered functions must be defined at module scope, not nested in other code')
+    try:
+        validate_link_label(function.__name__)
+    except ValueError as exception:
+        msg = (
+            f'declaration name `{function.__name__}` is invalid as a link label ({exception}); '
+            + 'use alphanumerics and underscores without leading or trailing underscores instead'
+        )
+        raise GraphLanguageError(msg) from exception
+    return f'{function.__module__}:{function.__name__}'
+
+
+# `type[CalcJob]`/`type[WorkChain]` intentionally precede `Callable`: classes are
+# callable, so the general overload would swallow them (binding `R` to the instance).
+# Overload resolution tries these first, which both checkers honor at call sites;
+# the `overload-overlap` ignores below record that this overlap is deliberate.
+@t.overload
+def task(  # type: ignore[overload-overlap]
+    function: type[CalcJob],
+    *,
+    inputs: PortDeclarationMapping | None = None,
+    outputs: PortDeclarationMapping | None = None,
+    errors: type[ExitCodeEnum] | UnionType | None = None,
+) -> CalcJobTaskHandle: ...
+
+
+@t.overload
+def task(  # type: ignore[overload-overlap]
+    function: type[WorkChain],
+    *,
+    inputs: PortDeclarationMapping | None = None,
+    outputs: PortDeclarationMapping | None = None,
+    errors: type[ExitCodeEnum] | UnionType | None = None,
+) -> WorkChainTaskHandle: ...
+
+
+@t.overload
+def task(function: Callable[P, R], *, helper: bool = False) -> FunctionTaskHandle[P, R]: ...
+
+
+@t.overload
+def task(
+    function: None = None,
+    *,
+    helper: bool = False,
+) -> Callable[
+    [Callable[P, R] | type[CalcJob] | type[WorkChain]],
+    FunctionTaskHandle[P, R] | CalcJobTaskHandle | WorkChainTaskHandle,
+]: ...
+
+
+def task(
+    function: Callable[..., t.Any] | type[CalcJob] | type[WorkChain] | None = None,
+    *,
+    inputs: PortDeclarationMapping | None = None,
+    outputs: PortDeclarationMapping | None = None,
+    errors: type[ExitCodeEnum] | UnionType | None = None,
+    helper: bool = False,
+) -> t.Any:
+    """Register an importable task with static ports and fixed graph inputs.
+
+    Accepts a task function, a `CalcJob` subclass, or a `WorkChain` subclass.
+    Task inputs can come from graph inputs or earlier task outputs.
+    Execution inputs for `CalcJob` and `WorkChain` tasks may also come from `runtime_config` at launch.
+
+    :param function: the function, `CalcJob` subclass, or `WorkChain` subclass to decorate.
+    :param inputs: names and node types inside dynamic input namespaces of a process class,
+        e.g. ``{'nodes': {'text': SinglefileData}}``.
+    :param outputs: names and node types of the dynamic outputs of a process class.
+    :param errors: an `ExitCodeEnum` subclass, or a union of them, mapping the exit
+        statuses a `CalcJob` or `WorkChain` task may finish with onto declared failures.
+    :param helper: mark a task function as a helper. A graph calls a helper as a plain Python
+        function within its own step, without a process, a node, or a checkpoint, and holds its
+        plain result in the run state. A helper must be pure and deterministic, because a graph
+        that resumes from an earlier checkpoint calls it again.
+    :return: a callable, launchable task handle.
+    :raises GraphValidationError: if `helper` is not a boolean.
+    :raises GraphTypeCheckError: if `helper` is set for a process class, or for a function that returns
+        no single plain value.
+    """
+    if not isinstance(t.cast(object, helper), bool):
+        msg = f'`helper` must be a boolean, not {helper!r}.'
+        raise GraphValidationError(msg)
+
+    def decorate(target: Callable[..., t.Any] | type[CalcJob] | type[WorkChain]) -> t.Any:
+        """Validate the importable task reference and construct its process wrapper."""
+        if not inspect.isclass(target):
+            _function_identifier(target)
+        elif helper:
+            msg = (
+                f'`helper=True` applies to task functions; `{target.__name__}` is a process class, '
+                'which always runs as a process; drop `helper=True`.'
+            )
+            raise GraphTypeCheckError(msg)
+        return _build_task(target, inputs=inputs, outputs=outputs, errors=errors, helper=helper)
+
+    if function is not None:
+        return decorate(function)
+
+    return decorate

@@ -10,7 +10,7 @@
 
 import typing as t
 
-from aiida.engine import dataflow, graph, task
+from aiida.engine import dataflow, task
 from aiida.engine.processes.graphs.python_blocks import python_block_graph
 
 EVENTS: list[str] = []
@@ -151,14 +151,14 @@ def crossing_try(value: int) -> int:
     return value
 
 
-@graph
-def legacy(value: int) -> int:
+@python_block_graph
+def concealed(value: int) -> int:
     result = increment(value=value)
     return result
 
 
 def hidden_graph(value: int) -> int:
-    return legacy(value=value)
+    return concealed(value=value)
 
 
 @python_block_graph

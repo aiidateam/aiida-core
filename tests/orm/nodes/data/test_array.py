@@ -81,3 +81,37 @@ def test_save_and_load_arrays():
     assert set(deserialized) == {'a', 'b'}
     assert numpy.array_equal(deserialized['a'], arrays['a'])
     assert numpy.array_equal(deserialized['b'], arrays['b'])
+
+
+@pytest.mark.parametrize(
+    ('array', 'expected'),
+    (
+        (numpy.array([[1.0, numpy.nan], [numpy.inf, -numpy.inf]]), [[1.0, None], [None, None]]),
+        (numpy.array([1, 2, 3]), [1, 2, 3]),
+        (numpy.array([True, False]), [True, False]),
+        (numpy.array(['a', 'b']), ['a', 'b']),
+        (numpy.array([[b'5', b'hello']]), [['5', 'hello']]),
+    ),
+)
+def test_prepare_json_dtypes(array, expected):
+    """Test ``ArrayData._prepare_json`` for supported numpy dtypes."""
+    import json
+
+    node = ArrayData({'arr': array})
+    raw, _ = node._prepare_json(comments=False)
+    data = json.loads(raw.decode('utf-8'))
+    assert data['arr'] == expected
+
+
+@pytest.mark.parametrize(
+    'array',
+    (
+        numpy.array([b'\xff\xfe']),
+        numpy.array([1 + 2j, 3 + 4j]),
+    ),
+)
+def test_prepare_json_unsupported_dtypes(array):
+    """Test ``ArrayData._prepare_json`` raises ``TypeError`` for unsupported dtypes."""
+    node = ArrayData({'arr': array})
+    with pytest.raises(TypeError, match='cannot be serialized to JSON'):
+        node._prepare_json(comments=False)

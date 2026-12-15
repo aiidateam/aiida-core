@@ -387,23 +387,34 @@ class ArrayData(Data):
 
 
 def clean_array(array: np.ndarray) -> list:
-    """Replacing np.nan and np.inf/-np.inf for Nones.
+    """Sanitize a numpy array for JSON serialization.
 
-    The function will also sanitize the array removing ``np.nan`` and ``np.inf``
-    for ``None`` of this way the resulting JSON is always valid.
-    Both ``np.nan`` and ``np.inf``/``-np.inf`` are set to None to be in
-    accordance with the
+    For floating-point arrays, ``np.nan`` and ``np.inf``/``-np.inf`` are replaced
+    with ``None`` in accordance with the
     `ECMA-262 standard <https://www.ecma-international.org/publications-and-standards/standards/ecma-262/>`_.
+    Byte-string arrays are decoded as UTF-8. Unsupported dtypes raise ``TypeError``.
 
     :param array: input array to be cleaned
     :return: cleaned list to be serialized
-    :rtype: list
+    :raises TypeError: if the array dtype cannot be serialized to JSON
     """
-    output = np.reshape(
-        np.asarray(
-            [entry if not np.isnan(entry) and not np.isinf(entry) else None for entry in array.flatten().tolist()]
-        ),
-        array.shape,
-    )
+    if np.issubdtype(array.dtype, np.floating):
+        output = np.reshape(
+            np.asarray([entry if np.isfinite(entry) else None for entry in array.flatten().tolist()], dtype=object),
+            array.shape,
+        )
+        return output.tolist()
 
-    return output.tolist()
+    if any(np.issubdtype(array.dtype, dtype) for dtype in (np.integer, np.bool_, np.str_)):
+        return array.tolist()
+
+    if np.issubdtype(array.dtype, np.bytes_):
+        try:
+            decoded = [entry.decode('utf-8') for entry in array.flatten().tolist()]
+        except UnicodeDecodeError as err:
+            msg = f'Array with dtype `{array.dtype}` contains non-UTF-8 bytes and cannot be serialized to JSON.'
+            raise TypeError(msg) from err
+        return np.reshape(np.asarray(decoded, dtype=object), array.shape).tolist()
+
+    msg = f'Array with dtype `{array.dtype}` cannot be serialized to JSON.'
+    raise TypeError(msg)

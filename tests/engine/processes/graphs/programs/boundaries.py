@@ -10,10 +10,12 @@
 
 import typing as t
 
+import pydantic
+
 from aiida.calculations.arithmetic.add import ArithmeticAddCalculation
 from aiida.engine import WorkChain, calcfunction, graph, task
 from aiida.engine.processes.port_model import PortModel
-from aiida.orm import Int
+from aiida.orm import Code, Int
 from tests.engine.processes.graphs.programs import python_blocks
 
 
@@ -62,6 +64,30 @@ def add_natives(x: int, y: int) -> int:
     return x + y
 
 
+class ScaleConfig(pydantic.BaseModel):
+    """A flat structured task input with a default."""
+
+    scale: int = 2
+
+
+@task
+def box(value: int) -> Int:
+    """Box a native integer as a node."""
+    return Int(value)
+
+
+@task
+def sum_pair(pair: ArithmeticPair) -> int:
+    """Consume a whole structured input."""
+    return pair.sum + pair.product
+
+
+@task
+def scale_value(value: int, config: ScaleConfig) -> int:
+    """Scale a value through a pydantic task input."""
+    return value * config.scale
+
+
 @graph
 def unpack_pair(x: int, y: int) -> int:
     # Unpacking a model-typed handle reads field names to mypy; the compiler binds declared outputs.
@@ -87,6 +113,42 @@ def select_pair(x: int, y: int) -> int:
 def calcjob_output(x: int, y: int) -> int | float:
     total = add_calc(x=x, y=y)
     return total.sum
+
+
+@graph
+def data_live_value(value: int, code: Code) -> int | float:
+    """Hold a Data node and a Code input across blocks to a later CalcJob boundary."""
+    boxed: t.Any = box(value=value)
+    doubled: int = boxed * 2
+    total = add_calc(x=doubled, y=value, code=code)
+    return total.sum
+
+
+@graph
+def forward_namespace(x: int, y: int) -> int:
+    pair = arithmetic_pair(x=x, y=y)
+    result = sum_pair(pair=pair)
+    return result
+
+
+@graph
+def scaled_graph(value: int, config: ScaleConfig) -> int:
+    result = scale_value(value=value, config=config)
+    return result
+
+
+@graph
+def native_field_read(value: int) -> int:
+    boxed: t.Any = box(value=value)
+    result = add_natives(x=boxed.value, y=value)
+    return result
+
+
+@graph
+def native_item_read(value: int) -> int:
+    boxed: t.Any = box(value=value)
+    result = add_natives(x=boxed[0], y=value)
+    return result
 
 
 @graph

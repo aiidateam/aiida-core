@@ -18,7 +18,14 @@ Attribute and item reads such as `total.sum` or `pair['sum']` select
 declared output fields; reading a whole namespace in Python code, or a
 field it does not declare, rejects at build time. A graph may return a
 declared output field directly with `return total.sum`. Task functions
-no longer need scalar-only annotations at block boundaries.
+no longer need scalar-only annotations at block boundaries. Task and
+graph boundaries accept `Data`, namespace (`PortModel`, pydantic, named
+tuple), and collection ports: whole namespaces wire task to task, and
+declared fields select from them. Python code sees convertible node
+bindings as natives, so field reads on those reject at build time with an
+actionable message; bindings without a native counterpart genuinely hold
+their node. Graph parameters accept the same port annotations, and graph
+returns accept a single node annotation besides scalars and their unions.
 
 ### Two-tier graph validation
 

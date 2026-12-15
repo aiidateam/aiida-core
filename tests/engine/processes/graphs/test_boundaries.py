@@ -93,6 +93,8 @@ def test_docstring_compiles_to_no_block():
         pytest.param(programs.unpack_pair, {'x': 2, 'y': 3}, 5, 1, id='unpack-discard'),
         pytest.param(programs.unpack_pair_named, {'x': 2, 'y': 3}, 6, 1, id='unpack-named'),
         pytest.param(programs.select_pair, {'x': 2, 'y': 3}, 20, 2, id='field-access'),
+        pytest.param(programs.forward_namespace, {'x': 2, 'y': 3}, 11, 2, id='namespace-input'),
+        pytest.param(programs.scaled_graph, {'value': 3, 'config': {'scale': 4}}, 12, 1, id='pydantic-input'),
     ],
 )
 def test_boundary_runs_and_returns_task_node(handle, inputs, expected, calls):
@@ -104,6 +106,53 @@ def test_boundary_runs_and_returns_task_node(handle, inputs, expected, calls):
     assert outputs['result'].pk in {
         output.pk for call in outgoing for output in call.base.links.get_outgoing().all_nodes()
     }
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_data_live_value_calcjob_runs_end_to_end(aiida_localhost):
+    from aiida.orm import InstalledCode
+
+    code = InstalledCode(computer=aiida_localhost, filepath_executable='/bin/bash')
+    outputs, node = run_get_node(programs.data_live_value, value=2, code=code)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 6
+    calls = node.base.links.get_outgoing(link_type=LinkType.CALL).all_nodes()
+    assert {type(call).__name__ for call in calls} == {'TaskNode', 'CalcJobNode'}
+    assert outputs['result'].pk in {
+        output.pk for call in calls for output in call.base.links.get_outgoing().all_nodes()
+    }
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize('saved_after', [1, 2, 3])
+def test_data_live_value_restore_reuses_nodes(saved_after, aiida_localhost):
+    from aiida.engine.persistence import AiidaCheckpointPersister
+    from aiida.engine.processes.graphs.process import GraphProcess
+    from aiida.engine.processes.states import Continue, Wait
+    from aiida.orm import InstalledCode
+
+    code = InstalledCode(computer=aiida_localhost, filepath_executable='/bin/bash')
+    process = t.cast(GraphProcess, GraphProcess(inputs=programs.data_live_value.get_launch_inputs(value=2, code=code)))
+    restored = None
+    try:
+        for _ in range(saved_after):
+            assert isinstance(process._do_step(), (Continue, Wait))
+        completed = {entry.node.pk for entry in process.node.base.links.get_outgoing(link_type=LinkType.CALL).all()}
+        state = process._run_state.to_dict()
+        persister = AiidaCheckpointPersister()
+        persister.save_checkpoint(process)
+        process.close()
+        restored = t.cast(GraphProcess, persister.load_checkpoint(process.pid).decode())
+        assert restored._run_state.to_dict() == state
+        restored.execute()
+        assert restored.node.is_finished_ok
+        assert restored.outputs['result'].value == 6
+        calls = restored.node.base.links.get_outgoing(link_type=LinkType.CALL).all()
+        assert completed <= {entry.node.pk for entry in calls}
+    finally:
+        if restored is not None:
+            restored.close()
+        process.close()
 
 
 @pytest.mark.parametrize(
@@ -128,6 +177,8 @@ def test_boundary_runs_and_returns_task_node(handle, inputs, expected, calls):
         pytest.param('unpack_scalar', 'the call has one output', id='scalar-unpack'),
         pytest.param('unknown_output_field', 'has no declared field `difference`', id='unknown-field'),
         pytest.param('whole_namespace_read', 'reads the whole output namespace', id='whole-namespace'),
+        pytest.param('native_field_read', 'receives as a native; use the binding directly', id='native-field'),
+        pytest.param('native_item_read', 'receives as a native; use the binding directly', id='native-item'),
     ],
 )
 def test_tracked_callee_misuse_rejects_at_build(name, message):

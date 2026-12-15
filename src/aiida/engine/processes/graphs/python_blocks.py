@@ -33,6 +33,7 @@ from aiida.engine.processes.graphs.ir import (
     GraphStep,
     LoopControl,
     OrderDependency,
+    ProcessCall,
     PythonBlock,
     Source,
     StepId,
@@ -46,6 +47,7 @@ from aiida.engine.processes.graphs.port_declarations import (
     NamespaceType,
     PortDeclaration,
     PortNamespaceDeclaration,
+    declaration_at,
     declaration_for_annotation,
     required_declaration,
     runtime_declaration,
@@ -55,6 +57,7 @@ from aiida.engine.processes.graphs.tasks import CalcJobTaskHandle, FunctionTaskH
 from aiida.engine.processes.graphs.typecheck import collect_static_check
 from aiida.engine.processes.graphs.unrecorded import UnrecordedGraphProcess, unrecorded_launch_inputs
 from aiida.engine.processes.graphs.validate import validate_process_boundary
+from aiida.orm import Data
 
 P = t.ParamSpec('P')
 R = t.TypeVar('R')
@@ -398,21 +401,33 @@ class _BlockCompiler:
     def reference(self, expression: ast.expr) -> _Selection | None:
         """Return the live binding, or declared field path of one, that an expression reads.
 
-        :raises GraphLanguageError: if the expression selects an undeclared field of a namespace binding.
+        :raises GraphLanguageError: if the expression selects an undeclared field of a namespace binding,
+            or a field of a binding Python receives converted to a native value.
         """
         if isinstance(expression, ast.Name):
             if expression.id not in self.bindings:
                 return None
             return _Selection(self.bindings[expression.id], self.declaration(expression.id))
-        if isinstance(expression, ast.Attribute):
-            base, field = self.reference(expression.value), expression.attr
-        elif isinstance(expression, ast.Subscript) and isinstance(key := expression.slice, ast.Constant):
-            if not isinstance(key.value, str):
+        if isinstance(expression, (ast.Attribute, ast.Subscript)):
+            if not isinstance(expression.ctx, ast.Load):
                 return None
-            base, field = self.reference(expression.value), key.value
+            base = self.reference(expression.value)
+            if isinstance(expression, ast.Attribute):
+                field: str | None = expression.attr
+            elif isinstance(expression.slice, ast.Constant) and isinstance(expression.slice.value, str):
+                field = expression.slice.value
+            else:
+                field = None
+            if field is None:
+                if base is not None and not isinstance(base.declaration, PortNamespaceDeclaration):
+                    self._reject_converted_leaf(expression, base)
+                return None
         else:
             return None
-        if base is None or not isinstance(base.declaration, PortNamespaceDeclaration):
+        if base is None:
+            return None
+        if not isinstance(base.declaration, PortNamespaceDeclaration):
+            self._reject_converted_leaf(expression, base)
             return None
         fields = dict(base.declaration.fields)
         if field not in fields:
@@ -420,6 +435,27 @@ class _BlockCompiler:
             declared = ', '.join(f'`{name}`' for name in fields) or 'none'
             _reject(f'`{label}` has no declared field `{field}`; declared fields: {declared}.')
         return _Selection(_field_endpoint(base.endpoint, field), fields[field])
+
+    def _stored_selection(self, endpoint: Endpoint) -> PortDeclaration | None:
+        """Return the stored contract behind an endpoint, or `None` when it has no port declaration."""
+        if endpoint.step is None:
+            return declaration_at(self.inputs, endpoint.port)
+        step = self.steps[endpoint.step]
+        if isinstance(step, (PythonBlock, ProcessCall, BranchControl, LoopControl)):
+            return declaration_at(step.output_declaration, endpoint.port)
+        return None
+
+    def _reject_converted_leaf(self, node: ast.Attribute | ast.Subscript, base: _Selection) -> None:
+        """Reject field reads on bindings Python receives converted to native values.
+
+        A block sees the native value of a convertible node binding, so attribute or item
+        reads meant for the node cannot work; the binding itself carries the value.
+        Bindings without a native counterpart genuinely hold their node and pass through.
+        """
+        stored = self._stored_selection(base.endpoint)
+        if isinstance(stored, LeafPortDeclaration) and runtime_declaration(stored) != stored:
+            label = ast.unparse(node)
+            _reject(f'`{label}` reads a field of a value Python receives as a native; use the binding directly.')
 
     def fresh(self, prefix: str) -> str:
         """Reserve a compiler-generated local name that shadows no source or module name."""
@@ -833,10 +869,10 @@ def _bind_process_arguments(
     return arguments
 
 
-def _is_scalar_hint(hint: object) -> bool:
-    """Return whether an annotation is a scalar or a union of scalars."""
+def _is_return_hint(hint: object) -> bool:
+    """Return whether an annotation fits a recorded graph return: scalars, their unions, or one node."""
     if isinstance(hint, type):
-        return issubclass(hint, _SCALARS)
+        return issubclass(hint, _SCALARS) or issubclass(hint, Data)
     args: tuple[object, ...] = t.get_args(hint)
     return bool(args) and all(isinstance(arg, type) and issubclass(arg, _SCALARS) for arg in args)
 
@@ -845,17 +881,17 @@ def _graph_inputs(compiler: _BlockCompiler) -> PortNamespaceDeclaration:
     fields: list[tuple[str, PortDeclaration]] = []
     for name, parameter in inspect.signature(compiler.function).parameters.items():
         if (
-            compiler.hints.get(name) not in _SCALARS
+            name not in compiler.hints
             or parameter.default is not inspect.Parameter.empty
             or parameter.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
         ):
-            _reject('graph parameters require scalar annotations and no defaults in this slice.')
+            _reject('graph parameters require annotations and no defaults in this slice.')
         declaration = declaration_for_annotation(compiler.hints[name])
         fields.append((name, declaration))
         compiler.bindings[name] = Endpoint(name)
         compiler.declarations[name] = declaration
-    if not _is_scalar_hint(compiler.hints.get('return')):
-        _reject('the graph return boundary requires a scalar annotation.')
+    if not _is_return_hint(compiler.hints.get('return')):
+        _reject('the graph return boundary requires a scalar, scalar union, or single node annotation.')
     compiler.inputs = PortNamespaceDeclaration(fields=tuple(fields))
     return compiler.inputs
 

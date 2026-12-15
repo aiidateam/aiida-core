@@ -144,7 +144,7 @@ def test_graph_boundary_annotations_required(tmp_path, monkeypatch):
         parameter='value',
         body='result = increment(value=value)\nreturn result',
     )
-    with pytest.raises(GraphLanguageError, match='graph parameters require scalar annotations'):
+    with pytest.raises(GraphLanguageError, match='graph parameters require annotations and no defaults'):
         graph.build()
 
 

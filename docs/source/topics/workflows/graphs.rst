@@ -1075,10 +1075,39 @@ playing the process. A request made immediately after restart is not proof of
 permanent recipient loss. Do not blindly revive a process during that window:
 manual recreation can duplicate execution.
 
-Blocking helpers remain unsafe for responsiveness. A concurrent runner heartbeat
-probe measured about 0.2 seconds without a heartbeat while a block called
-``time.sleep(0.2)``. No blocking-code isolation was added, and successful worker
-execution does not imply daemon safety for arbitrary ordinary Python helpers.
+Blocking helpers in ``GraphRun`` remain unsafe for responsiveness: its
+concurrent-heartbeat probe still stalls while the block sleeps. The separate
+**test-only subprocess hypothesis** in ``block_isolation_probe.py`` uses
+``asyncio.create_subprocess_exec`` with the current project interpreter and
+``start_new_session=True``. The engine has no existing general block-isolation
+facility to reuse; scheduler-backed CalcJobs have a different resource/transport
+contract, and thread offload cannot forcibly cancel arbitrary Python helpers.
+
+The executable probe demonstrates these narrower properties:
+
+* A 0.3-second sleeping helper runs alongside a responsive parent heartbeat
+  (one measured run: 89 ticks; about **2.2 seconds end to end**, including fresh
+  interpreter/profile imports, checkpoint transport, and shutdown).
+* Actual checkpoint pickle transport preserves list aliases and stored ORM
+  references inside one request/result, after loading the same test profile.
+* Cancellation terminates and awaits the child interpreter; no completion effect
+  occurs and its PID no longer exists. The probe does not supervise arbitrary
+  descendants created by user helpers or promise repeated-cancellation safety.
+* Exceptions retain a remote traceback. The hidden-engine-launch guard enters
+  before loading the request/importing its user module, not merely before
+  executing block source. This is cooperative policy, **not a security sandbox**.
+* Parent globals and ContextVars are **not** shared: child global mutations stay
+  in the child, input containers are transported copies, and the child observes
+  fresh ContextVar defaults. Returned values share aliases only within the
+  transported result, not with retained parent run state.
+
+This probe is deliberately not wired into ``GraphRun`` and is not a new launch
+policy. Per-block subprocess adoption would change ordinary Python semantics
+and could split aliases retained by earlier steps in the enclosing checkpoint.
+A restored pending block, atomic whole-state replacement, durable cancellation,
+and process shutdown remain runtime design gates. At-least-once rerun of an
+uncommitted block would be necessary; a subprocess does not establish
+exactly-once effects or safe runtime isolation by itself.
 
 An earlier baseline ``WaitProcess`` diagnostic reported ``Recipient not found``
 after restart, but subsequent repeated isolated runs recover automatically.

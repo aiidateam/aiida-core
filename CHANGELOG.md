@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Graph task boundaries
+
+`@graph` bodies now compile calls of `CalcJob` and `WorkChain` tasks, and
+module-qualified calls such as `tasks.add(x=x)`, into task-call boundaries.
+Previously these calls compiled into Python blocks and failed only at run
+time. Process-class tasks take named inputs; positional arguments, unknown
+inputs, and missing required inputs reject at build time. A task or graph
+referenced outside a top-level call assignment, for example an alias or
+`add.run(...)`, rejects at build time.
+
 ### Two-tier graph validation
 
 Graph `build()`, `validate()`, `run()`, and `submit()` no longer require

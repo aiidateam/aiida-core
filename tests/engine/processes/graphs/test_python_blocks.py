@@ -237,7 +237,7 @@ def test_boundary_restrictions(name, message):
 def test_runtime_live_annotation_enforced():
     process = t.cast(GraphProcess, GraphProcess(inputs=programs.broken_live_value.get_launch_inputs(value=4)))
     try:
-        with pytest.raises(GraphRuntimeError, match='live value `prepared` violates its scalar annotation'):
+        with pytest.raises(GraphRuntimeError, match='live value `prepared` violates its state annotation'):
             process._do_step()
         assert process.node.base.links.get_outgoing(link_type=LinkType.CALL).all() == []
         assert programs.increment.run(value=1) == 2
@@ -593,3 +593,78 @@ def test_skipped_controls_and_task_updated_condition(name, value, limit, expecte
     outputs, node = run_get_node(getattr(programs, name), **inputs)
     assert node.is_finished_ok
     assert outputs['result'].value == expected
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize('saved_after', [0, 1, 2, 3, 4, 5, 6, 7, 8])
+def test_mutable_state_aliases_survive_engine_checkpoint(saved_after):
+    """Nested regions and scalar child-process boundaries share the enclosing live state."""
+    process = t.cast(GraphProcess, GraphProcess(inputs=programs.mutable_state.get_launch_inputs(value=1)))
+    restored = None
+    try:
+        for _ in range(saved_after):
+            assert isinstance(process._do_step(), Continue)
+        if saved_after:
+            initial = process._run_state.to_dict()['passed']['0']
+            assert initial['values'] is initial['alias']
+            assert initial['captured']['values'] is initial['alias']
+        persister = AiidaCheckpointPersister()
+        persister.save_checkpoint(process)
+        process.close()
+        restored = t.cast(GraphProcess, persister.load_checkpoint(process.pid).decode())
+        if saved_after:
+            initial = restored._run_state.to_dict()['passed']['0']
+            assert initial['values'] is initial['alias']
+            assert initial['captured']['values'] is initial['alias']
+        restored.execute()
+        assert restored.node.is_finished_ok
+        assert restored.outputs['result'].value == 5
+    finally:
+        if restored is not None:
+            restored.close()
+        process.close()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize('kind', ['cycle', 'subclass', 'member'])
+def test_unsafe_mutable_state_rejected_before_task(kind):
+    process = t.cast(GraphProcess, GraphProcess(inputs=programs.invalid_mutable_state.get_launch_inputs(kind=kind)))
+    try:
+        with pytest.raises(GraphRuntimeError, match='live value `values` violates its state annotation'):
+            process._do_step()
+        assert process.node.called == []
+    finally:
+        process.close()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_mutated_capture_is_validated_without_reassignment():
+    process = t.cast(GraphProcess, GraphProcess(inputs=programs.invalid_mutation.get_launch_inputs(value=1)))
+    try:
+        assert isinstance(process._do_step(), Continue)
+        assert isinstance(process._do_step(), Continue)
+        with pytest.raises(GraphRuntimeError, match='live value `values` violates its state annotation'):
+            process._do_step()
+        assert len(process.node.called) == 1
+    finally:
+        process.close()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_mutable_state_uninterrupted():
+    from aiida.engine import run
+
+    assert run(programs.mutable_state, value=1)['result'].value == 5
+
+
+@pytest.mark.parametrize('annotation', ['list', 'dict[int, int]', 'list[object]', 'tuple[int, ...]'])
+def test_unsupported_mutable_state_annotation(tmp_path, monkeypatch, annotation):
+    graph = _validation_graph(
+        tmp_path,
+        monkeypatch,
+        'unsupported_state_' + annotation.split('[')[0],
+        body=f'values: {annotation} = []\nfirst = increment(value=value)\n'
+        'prepared: int = len(values) + first\nresult = increment(value=prepared)\nreturn result',
+    )
+    with pytest.raises(GraphLanguageError, match='live local `values` needs an explicit supported state annotation'):
+        graph.build()

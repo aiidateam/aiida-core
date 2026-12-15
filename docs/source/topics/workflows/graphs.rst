@@ -791,16 +791,28 @@ The experiment deliberately supports only:
   ``dataflow()`` is explicitly rejected: a multi-statement block coarsens
   scheduling to the whole block, and read/write names alone cannot prove
   independence of arbitrary mutable Python operations.
-* Scalar locals crossing a boundary, with explicit builtin annotations such as
-  ``prepared: int``. Graph parameters and task results already have boundary
-  types. A conservative name-use analysis determines the live state; it can
-  request annotations for values that later code overwrites. Block temporaries
-  need not serialize. Runtime checks reject incorrectly typed live outputs.
-  Mutable containers and their aliases cannot cross as local state in this
-  slice: this gate intentionally retains only scalar **value** transport.
-  Neither mutable aliasing nor Python object identity is promised through
-  task adapters/checkpoints. Containers remain usable entirely within a block.
-  Module-global aliases and mutations are outside the checkpoint contract.
+* Live locals with explicit builtin annotations: ``bool``, ``int``, ``float``,
+  ``str``, and recursively nested ``list[T]`` or ``dict[str, T]`` over those
+  types. Empty containers and shared references are supported. Exact builtin
+  runtime types are required: subclasses, cyclic containers, wrong member/key
+  types, unparameterized collections, arbitrary classes, and ``Any`` are not
+  supported live state. The parser does not evaluate local annotation code.
+  Graph parameters and task results remain scalar boundaries in this slice.
+  A conservative name-use analysis determines live state; it can request
+  annotations for values later overwritten. Block temporaries need not serialize.
+  Runtime checks validate outputs and captured inputs after a block, including
+  mutation without rebinding. Helpers must not retain live-state references in
+  module globals or mutate them after the block completes.
+
+  The enclosing graph checkpoint serializes its complete state in one pass:
+  aliases between its local lists/dicts survive tasks, nested control regions,
+  and checkpoint restoration. Mutation is visible through those aliases, just
+  as in ordinary Python; historical passed-step values are not immutable
+  snapshots. No alias identity is promised **through** process argument/output
+  adapters: a child task/subgraph is a separate process boundary with scalar
+  arguments here. Module-global aliases and mutations are outside the checkpoint
+  contract. Failed blocks can mutate in-memory state before raising; restoration
+  uses the last committed checkpoint, not a rollback of arbitrary Python effects.
 * A final ``return name`` referencing an existing task output. A recorded graph
   cannot return a fresh plain value; use a final tracked task to create it.
 

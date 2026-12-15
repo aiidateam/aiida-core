@@ -93,3 +93,14 @@ def test_nested_graph_restores_on_restarted_workers_with_explicit_revival(starte
         f'RESTART result=21 daemon={old_pid}->{started_daemon_client.get_daemon_pid()} '
         f'saved={saved_children} events={len(events)} workers={parsed[0][2]}->{parsed[-1][2]}'
     )
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_mutable_python_block_state_on_real_workers(submit_and_await, tmp_path):
+    path = tmp_path / 'effects.txt'
+    node = submit_and_await(GraphProcess, **programs.mutable_worker.get_launch_inputs(value=1, limit=5, path=str(path)))
+    assert node.is_finished_ok
+    assert node.outputs.result.value == 16
+    events = [line.split(':') for line in path.read_text().splitlines()]
+    assert [int(value) for kind, value, _ in events if kind == 'root'] == [2, 3, 4, 5]
+    assert all(int(pid) != os.getpid() for _, _, pid in events)

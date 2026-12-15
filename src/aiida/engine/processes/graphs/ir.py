@@ -1046,7 +1046,7 @@ class ExprStep(GraphStep):
 
 @dataclass(frozen=True, kw_only=True)
 class PythonBlock(GraphStep):
-    """Experimental atomic Python source with explicit scalar live-in/live-out state.
+    """Experimental atomic Python source with explicitly typed live-in/live-out state.
 
     Code is rebuilt from source. Globals resolve from an importable module, not
     from a pickled code object or a captured Python frame.

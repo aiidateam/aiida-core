@@ -17,6 +17,7 @@ import symtable
 import textwrap
 import typing as t
 from collections.abc import Callable, Sequence
+from types import GenericAlias
 
 from aiida.common.exceptions import GraphLanguageError, GraphTypeCheckError
 from aiida.common.lang import override
@@ -99,7 +100,7 @@ def _function_block_source(body: str, *, name: str, reads: set[str], writes: set
 class PythonBlockGraphHandle(GraphHandle[P, R]):
     """Provisional graph handle compiling ordinary Python between explicit calls.
 
-    Live scalar locals need annotations. Module globals/helpers must remain
+    Live scalar or builtin list/dict locals need annotations. Module globals/helpers must remain
     importable and unchanged for restoration. No Python frame is persisted.
     """
 
@@ -166,7 +167,7 @@ class _BlockCompiler:
         self.function: Callable[..., t.Any] = function
         self.hints: dict[str, t.Any] = t.get_type_hints(function)
         self.bindings: dict[str, Endpoint] = {}
-        self.types: dict[str, type] = {}
+        self.types: dict[str, object] = {}
         self.steps: list[GraphStep] = []
         self.edges: list[Dependency | OrderDependency] = []
         self.inputs = PortNamespaceDeclaration()
@@ -205,10 +206,13 @@ class _BlockCompiler:
             _reject(f'local `{sorted(missing)[0]}` is not bound on every preceding path.')
         reads = _names(body, ast.Load) & self.bindings.keys()
         writes = {symbol.get_name() for symbol in symbols if symbol.is_assigned()} & _names(future, ast.Load)
-        self.types.update(_scalar_annotations(body))
+        self.types.update(_state_annotations(body))
         for name in sorted(writes):
             if name not in self.types:
-                _reject(f'live local `{name}` needs an explicit bool/int/float/str annotation.')
+                _reject(
+                    f'live local `{name}` needs an explicit supported state annotation '
+                    '(bool/int/float/str, list[T], dict[str, T]).'
+                )
         inputs = PortNamespaceDeclaration(
             fields=tuple((name, declaration_for_annotation(self.types[name])) for name in sorted(reads))
         )
@@ -438,13 +442,28 @@ def _validate_statement(statement: ast.stmt, boundary: ast.expr | None, namespac
             _validate_call(node, boundary, namespace)
 
 
-def _scalar_annotations(body: Sequence[ast.stmt]) -> dict[str, type]:
-    annotations: dict[str, type] = {}
+def _state_annotation(node: ast.expr) -> object | None:
+    match node:
+        case ast.Name(id=name):
+            annotation = getattr(builtins, name, None)
+            return annotation if annotation in _SCALARS else None
+        case ast.Subscript(value=ast.Name(id='list'), slice=member_node):
+            member = _state_annotation(member_node)
+            return GenericAlias(list, member) if member is not None else None
+        case ast.Subscript(value=ast.Name(id='dict'), slice=ast.Tuple(elts=[ast.Name(id='str'), member_node])):
+            member = _state_annotation(member_node)
+            return GenericAlias(dict, (str, member)) if member is not None else None
+        case _:
+            return None
+
+
+def _state_annotations(body: Sequence[ast.stmt]) -> dict[str, object]:
+    annotations: dict[str, object] = {}
     for node in ast.walk(ast.Module(body=list(body), type_ignores=[])):
         if not isinstance(node, ast.AnnAssign) or not isinstance(node.target, ast.Name):
             continue
-        annotation = getattr(builtins, node.annotation.id, None) if isinstance(node.annotation, ast.Name) else None
-        if annotation in _SCALARS:
+        annotation = _state_annotation(node.annotation)
+        if annotation is not None:
             annotations[node.target.id] = annotation
     return annotations
 

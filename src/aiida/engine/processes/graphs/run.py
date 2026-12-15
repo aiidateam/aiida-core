@@ -45,6 +45,7 @@ from aiida.engine.processes.graphs.ir import (
 from aiida.engine.processes.graphs.port_declarations import (
     LeafPortDeclaration,
     LeafType,
+    PortDeclaration,
     PortNamespaceDeclaration,
     value_type_at,
     value_type_of,
@@ -99,6 +100,29 @@ def _helper_node_type(value: object, seen: set[int]) -> type[Data] | None:
         if kind := _helper_node_type(member, seen):
             return kind
     return None
+
+
+def _python_block_value_matches(value: object, declaration: PortDeclaration, active: set[int]) -> bool:
+    """Check exact builtin state shapes without invoking user serialization hooks."""
+    if not isinstance(declaration, LeafPortDeclaration) or type(value) not in (declaration.types or ()):
+        return False
+    if declaration.element is None:
+        return True
+    if id(value) in active:
+        return False
+    members: Iterable[object]
+    if type(value) is dict:
+        if any(type(key) is not str for key in value):
+            return False
+        members = value.values()
+    elif type(value) is list:
+        members = value
+    else:
+        return False
+    active.add(id(value))
+    valid = all(_python_block_value_matches(member, declaration.element, active) for member in members)
+    active.remove(id(value))
+    return valid
 
 
 def _missing_declared_outputs(declared: PortNamespaceDeclaration, node: Node) -> list[str]:
@@ -622,14 +646,14 @@ class GraphRun:
             namespace = dict(vars(importlib.import_module(step.module)))
             namespace.update(inputs)
             exec(compile(step.source, f'<{step.module}:{step.name}>', 'exec'), namespace)
-        outputs = {}
-        for name, declaration in step.output_declaration.fields:
-            assert isinstance(declaration, LeafPortDeclaration)
-            value = namespace[name]
-            if declaration.types is None or type(value) not in declaration.types:
-                msg = f'Python block `{step.name}` live value `{name}` violates its scalar annotation.'
-                raise GraphRuntimeError(msg)
-            outputs[name] = value
+        outputs = {name: namespace[name] for name, _ in step.output_declaration.fields}
+        # Mutations can change a captured value without assigning its binding.
+        # Validate those aliases too, including values retained by earlier steps.
+        for declaration, values in ((step.input_type, inputs), (step.output_declaration, outputs)):
+            for name, contract in declaration.fields:
+                if not _python_block_value_matches(values[name], contract, set()):
+                    msg = f'Python block `{step.name}` live value `{name}` violates its state annotation.'
+                    raise GraphRuntimeError(msg)
         self.passed[step.id] = outputs
 
     def _evaluate_expression(self, step: ExprStep, inputs: dict[str, t.Any]) -> None:

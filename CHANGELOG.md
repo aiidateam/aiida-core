@@ -27,7 +27,11 @@ paused-state recovery after worker restart with explicit process revival.
 Automatic redelivery and blocking-helper isolation are not established.
 Blocks use ordinary function scope so reads before local assignment cannot
 silently fall back to same-named module globals; unbound cross-block closure
-reads reject at build time.
+reads reject at build time. Live local state now also supports exact builtin
+`list[T]` and `dict[str, T]`, recursively over scalar types. Aliases within an
+enclosing graph survive actual checkpoint save/load and nested regions;
+cycles, subclasses, and mistyped members reject before the next task dispatch.
+Task/subgraph parameter and return boundaries remain scalar.
 
 ### Data containers
 

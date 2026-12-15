@@ -365,3 +365,81 @@ def condition_from_task(value: int, limit: int) -> int:
         condition = less_than(value=value, limit=limit)
     result = increment(value=value)
     return result
+
+
+@python_block_graph
+def mutable_state(value: int) -> int:
+    values: list[int] = [value]
+    alias: list[int] = values
+    captured: dict[str, list[int]] = {'values': values}
+    current: int = value
+    while current < 3:
+        if current % 2 == 0:
+            values.append(current)
+            current = child(value=current)
+        else:
+            captured['values'].append(current)
+            current = increment(value=current)
+        assert values is alias
+        assert captured['values'] is alias
+    prepared: int = sum(alias)
+    result = increment(value=prepared)
+    return result
+
+
+def unsafe_state(kind: str) -> list[list[int]]:
+    if kind == 'cycle':
+        cyclic: list[object] = []
+        cyclic.append(cyclic)
+        return t.cast(list[list[int]], cyclic)
+    if kind == 'subclass':
+
+        class UnsafeList(list[list[int]]):
+            pass
+
+        return UnsafeList([[1]])
+    wrong: list[list[str]] = [['wrong']]
+    return t.cast(list[list[int]], wrong)
+
+
+@python_block_graph
+def invalid_mutable_state(kind: str) -> int:
+    values: list[list[int]] = unsafe_state(kind)
+    first = increment(value=1)
+    prepared: int = len(values) + first
+    result = increment(value=prepared)
+    return result
+
+
+def corrupt(values: list[int]) -> None:
+    t.cast(list[object], values).append('wrong')
+
+
+@python_block_graph
+def invalid_mutation(value: int) -> int:
+    values: list[int] = [value]
+    first = increment(value=value)
+    corrupt(values)
+    second = increment(value=first)
+    prepared: int = len(values) + second
+    result = increment(value=prepared)
+    return result
+
+
+@python_block_graph
+def mutable_worker(value: int, limit: int, path: str) -> int:
+    values: list[int] = [value]
+    alias: list[int] = values
+    captured: dict[str, list[int]] = {'values': values}
+    while value < limit:
+        if value % 2:
+            value = worker_child(value=value, path=path)
+        else:
+            value = increment(value=value)
+        captured['values'].append(value)
+        assert values is alias
+        assert captured['values'] is alias
+        worker_event(path, 'root', value)
+    prepared: int = sum(alias)
+    result = increment(value=prepared)
+    return result

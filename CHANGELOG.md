@@ -25,7 +25,16 @@ declared fields select from them. Python code sees convertible node
 bindings as natives, so field reads on those reject at build time with an
 actionable message; bindings without a native counterpart genuinely hold
 their node. Graph parameters accept the same port annotations, and graph
-returns accept a single node annotation besides scalars and their unions.
+returns accept any port-compatible annotation; structured returns are
+described below.
+
+### Graph structured returns
+
+Graphs may return a call directly, a whole namespace regrouping its
+declared leaves, or a mapping of quoted output names to task-created
+nodes, nested as needed; single leaves keep their scalar or node return
+hints. Returning a newly computed plain value, an input, or a duplicate
+or unquoted output name rejects at build time.
 
 ### Two-tier graph validation
 

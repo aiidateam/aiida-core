@@ -138,6 +138,42 @@ def scaled_graph(value: int, config: ScaleConfig) -> int:
 
 
 @graph
+def structured_return(x: int, y: int) -> dict[str, int]:
+    total, product = arithmetic_pair(x=x, y=y)
+    return {'total': total, 'product': product}  # type: ignore[dict-item]
+
+
+@graph
+def namespace_return(x: int, y: int) -> ArithmeticPair:
+    pair = arithmetic_pair(x=x, y=y)
+    return pair
+
+
+@graph
+def direct_call_return(value: int) -> int:
+    return add_natives(x=value, y=1)
+
+
+@graph
+def mixed_dict_return(value: int) -> dict[str, int]:
+    prepared: int = value + 1
+    total = add_natives(x=prepared, y=value)
+    return {'total': total, 'prepared': prepared}
+
+
+@graph
+def duplicate_dict_key(value: int) -> dict[str, int]:
+    first = add_natives(x=value, y=value)
+    return {'total': first, 'total': first}  # noqa: F601 - rejected shape
+
+
+@graph
+def unquoted_dict_key(value: int) -> dict[str, int]:
+    first = add_natives(x=value, y=value)
+    return {'not a name': first}
+
+
+@graph
 def scaled_default(value: int, amount: int = 3, *, scale: int = 2) -> int:
     first = add_natives(x=value, y=amount)
     result = add_natives(x=first, y=scale)

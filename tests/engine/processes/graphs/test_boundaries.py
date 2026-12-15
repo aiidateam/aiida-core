@@ -100,6 +100,7 @@ def test_docstring_compiles_to_no_block():
         pytest.param(programs.scaled_default, {'value': 1, 'scale': 10}, 14, 2, id='kwonly-overridden'),
         pytest.param(programs.parent_positional, {'value': 5}, 6, 1, id='positional-calls'),
         pytest.param(programs.parent_default, {'value': 2}, 5, 1, id='omitted-default'),
+        pytest.param(programs.direct_call_return, {'value': 5}, 6, 1, id='direct-call-return'),
     ],
 )
 def test_boundary_runs_and_returns_task_node(handle, inputs, expected, calls):
@@ -160,6 +161,22 @@ def test_data_live_value_restore_reuses_nodes(saved_after, aiida_localhost):
         process.close()
 
 
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_structured_return_regroups_task_outputs():
+    outputs, node = run_get_node(programs.structured_return, x=2, y=3)
+    assert node.is_finished_ok
+    assert outputs['total'].value == 5
+    assert outputs['product'].value == 6
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_namespace_return_regroups_task_outputs():
+    outputs, node = run_get_node(programs.namespace_return, x=2, y=3)
+    assert node.is_finished_ok
+    assert outputs['result']['sum'].value == 5
+    assert outputs['result']['product'].value == 6
+
+
 def test_graph_parameter_defaults_declare_optional_inputs():
     declaration = _ir(programs.scaled_default).input_declaration
     assert declaration.select('value').required
@@ -196,6 +213,13 @@ def test_graph_parameter_defaults_declare_optional_inputs():
         pytest.param('variadic_graph', 'variadic graph parameters are not supported', id='variadic'),
         pytest.param('kwargs_graph', 'variadic graph parameters are not supported', id='kwargs'),
         pytest.param('bad_default', 'graph parameter default for `value` must be a finite JSON value', id='default'),
+        pytest.param(
+            'mixed_dict_return',
+            'graph output `prepared` must return an existing task-created node',
+            id='mixed-dict',
+        ),
+        pytest.param('duplicate_dict_key', 'duplicate graph output `total`', id='duplicate-key'),
+        pytest.param('unquoted_dict_key', 'name each output with a quoted name', id='unquoted-key'),
     ],
 )
 def test_tracked_callee_misuse_rejects_at_build(name, message):

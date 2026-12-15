@@ -33,6 +33,7 @@ from aiida.engine.processes.graphs.ir import (
     GraphStep,
     LoopControl,
     OrderDependency,
+    OutputTree,
     ProcessCall,
     PythonBlock,
     Source,
@@ -885,12 +886,21 @@ def _bind_process_arguments(
     return arguments
 
 
-def _is_return_hint(hint: object) -> bool:
-    """Return whether an annotation fits a recorded graph return: scalars, their unions, or one node."""
+def _is_leaf_hint(hint: object) -> bool:
+    """Return whether an annotation describes one stored leaf: a scalar, their union, or one node."""
     if isinstance(hint, type):
         return issubclass(hint, _SCALARS) or issubclass(hint, Data)
     args: tuple[object, ...] = t.get_args(hint)
     return bool(args) and all(isinstance(arg, type) and issubclass(arg, _SCALARS) for arg in args)
+
+
+def _is_return_hint(hint: object) -> bool:
+    """Return whether an annotation fits a recorded graph return: any port-compatible contract."""
+    try:
+        _ = declaration_for_annotation(hint, include_defaults=False)
+    except (GraphTypeCheckError, GraphLanguageError, TypeError):
+        return False
+    return True
 
 
 def _has_default(parameter: inspect.Parameter) -> bool:
@@ -934,8 +944,10 @@ def _graph_inputs(compiler: _BlockCompiler) -> PortNamespaceDeclaration:
         fields.append((name, declaration))
         compiler.bindings[name] = Endpoint(name)
         compiler.declarations[name] = declaration
+    if 'return' not in compiler.hints:
+        _reject('graph returns require an annotation.')
     if not _is_return_hint(compiler.hints.get('return')):
-        _reject('the graph return boundary requires a scalar, scalar union, or single node annotation.')
+        _reject('the graph return boundary requires a supported port annotation.')
     compiler.inputs = PortNamespaceDeclaration(fields=tuple(fields))
     return compiler.inputs
 
@@ -977,6 +989,56 @@ def _compile_body(compiler: _BlockCompiler, body: list[ast.stmt], future: Sequen
     compiler.block(pending, future)
 
 
+def _output_tree(selection: _Selection) -> OutputTree:
+    """Expand a namespace selection into an endpoint tree regrouping its declared leaves.
+
+    Namespaces regroup their existing leaves instead of creating data; every leaf
+    keeps its stored node, so recorded graphs return but never create data.
+    """
+    if isinstance(selection.declaration, PortNamespaceDeclaration):
+        return {
+            name: _output_tree(_Selection(_field_endpoint(selection.endpoint, name), child))
+            for name, child in selection.declaration.fields
+        }
+    return selection.endpoint
+
+
+def _check_recorded_output(compiler: _BlockCompiler, path: str, endpoint: Endpoint) -> None:
+    """Reject output leaves that are not task-created nodes in graphs that record provenance."""
+    if endpoint.step is None or isinstance(compiler.steps[endpoint.step], PythonBlock):
+        if any(not isinstance(step, PythonBlock) for step in compiler.steps):
+            _reject(
+                f'graph output `{path}` must return an existing task-created node, not a newly computed plain value.'
+            )
+
+
+def _check_recorded_tree(compiler: _BlockCompiler, tree: OutputTree, path: str) -> None:
+    """Reject every output leaf that is not a task-created node in a recording graph."""
+    if isinstance(tree, dict):
+        for name, child in tree.items():
+            _check_recorded_tree(compiler, child, f'{path}.{name}')
+        return
+    _check_recorded_output(compiler, path, tree)
+
+
+def _return_mapping(compiler: _BlockCompiler, returned: ast.Dict) -> dict[str, OutputTree]:
+    """Lower a returned mapping to named endpoint trees, expanding nested namespaces."""
+    outputs: dict[str, OutputTree] = {}
+    for key, value in zip(returned.keys, returned.values, strict=True):
+        if not isinstance(key, ast.Constant) or not isinstance(key.value, str) or not key.value.isidentifier():
+            _reject('graph output names become port names; name each output with a quoted name.')
+        if key.value in outputs:
+            _reject(f'duplicate graph output `{key.value}`; name each output once.')
+        selection = compiler.reference(value) if isinstance(value, (ast.Name, ast.Attribute, ast.Subscript)) else None
+        if selection is None:
+            _reject(
+                f'graph output `{key.value}` must return an existing task-created node, '
+                'not a newly computed plain value.'
+            )
+        outputs[key.value] = _output_tree(selection)
+    return outputs
+
+
 def _compile_blocks(function: Callable[..., t.Any], *, inferred: Mapping[str, object] | None = None) -> GraphIR:
     """Compile a graph declaration into an immutable template.
 
@@ -999,6 +1061,19 @@ def _compile_blocks(function: Callable[..., t.Any], *, inferred: Mapping[str, ob
         # A docstring documents the declaration; executing it as a block would add a step and a checkpoint.
         if isinstance(body[0].value.value, str):
             body = body[1:]
+    if isinstance(body[-1], ast.Return) and isinstance(body[-1].value, ast.Call):
+        # A returned call is a boundary like any other: bind it first, then return its name.
+        taken = _names(body, ast.Store) | _names(body, ast.Load)
+        name = '_graph_return'
+        while name in taken:
+            name += '_'
+        call = body[-1].value
+        body = [
+            *body[:-1],
+            ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=call),
+            ast.Return(value=ast.Name(id=name, ctx=ast.Load())),
+        ]
+        body[-2:] = [ast.fix_missing_locations(statement) for statement in body[-2:]]
     locals_ = _names(body, ast.Store) | compiler.bindings.keys()
     if any(isinstance(function.__globals__.get(name), _TRACKED) for name in locals_):
         _reject('local bindings cannot shadow module-level task or graph handles.')
@@ -1010,24 +1085,37 @@ def _compile_blocks(function: Callable[..., t.Any], *, inferred: Mapping[str, ob
     _compile_body(compiler, body[:-1], body[-1:])
     returned = body[-1].value
     assert returned is not None
-    if isinstance(returned, ast.Name):
-        endpoint = compiler.bindings.get(returned.id)
-        if endpoint is None:
-            _reject('return a bound name.')
+    outputs: dict[str, OutputTree]
+    typehints: dict[str, tuple[type, ...]]
+    if isinstance(returned, ast.Dict):
+        outputs = _return_mapping(compiler, returned)
+        typehints = {}
     else:
-        selection = compiler.reference(returned)
-        if selection is None:
-            _reject('end with `return name` naming an existing task output, or one of its declared fields.')
-        endpoint = selection.endpoint
-    if (endpoint.step is None or isinstance(compiler.steps[endpoint.step], PythonBlock)) and any(
-        not isinstance(step, PythonBlock) for step in compiler.steps
-    ):
-        _reject('return an existing task-created node, not a newly computed plain value in a mixed graph.')
+        selection: _Selection | None
+        if isinstance(returned, ast.Name):
+            endpoint = compiler.bindings.get(returned.id)
+            if endpoint is None:
+                _reject('return a bound name.')
+            selection = _Selection(endpoint, compiler.declaration(returned.id))
+        else:
+            selection = compiler.reference(returned)
+            if selection is None:
+                _reject('end with `return name` naming an existing task output, or one of its declared fields.')
+        assert selection is not None
+        tree = _output_tree(selection)
+        if isinstance(tree, dict):
+            outputs, typehints = {'result': tree}, {}
+        else:
+            outputs = {'result': tree}
+            hint = compiler.hints['return']
+            typehints = {'result': (hint,)} if _is_leaf_hint(hint) else {}
+    for path, tree in outputs.items():
+        _check_recorded_tree(compiler, tree, path)
     return GraphIR(
         steps=tuple(compiler.steps),
         input_declaration=inputs,
         dependencies=tuple(compiler.edges),
-        outputs={'result': endpoint},
+        outputs=outputs,
         identifier=f'{function.__module__}.{function.__name__}',
-        output_typehints={'result': (compiler.hints['return'],)},
+        output_typehints=typehints,
     )

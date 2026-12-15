@@ -786,6 +786,7 @@ class _BlockCompiler:
                 module=self.function.__module__,
                 input_type=inputs,
                 output_declaration=outputs,
+                source_lines=_source_lines(self.function, body),
             ),
             effectful=effectful,
         )
@@ -901,9 +902,8 @@ class _BlockCompiler:
             name = self.fresh('python_block_argument')
             self.declarations[name] = runtime_declaration(inputs.select(port))
             computed[port] = name
-            statements.append(
-                ast.fix_missing_locations(ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=value))
-            )
+            assignment = ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=value)
+            statements.append(ast.fix_missing_locations(ast.copy_location(assignment, value)))
         uses = [ast.Expr(value=ast.Name(id=name, ctx=ast.Load())) for name in computed.values()]
         self.block(statements, uses)
         wired.update((port, self.bindings[name]) for port, name in computed.items())
@@ -982,7 +982,7 @@ class _BlockCompiler:
             value=ast.UnaryOp(op=ast.Not(), operand=ast.UnaryOp(op=ast.Not(), operand=test)),
             simple=1,
         )
-        _ = ast.fix_missing_locations(assignment)
+        _ = ast.fix_missing_locations(ast.copy_location(assignment, test))
         use = ast.Expr(value=ast.Name(id=name, ctx=ast.Load()))
         self.block([assignment], [*future, use])
         return name, assignment
@@ -1172,6 +1172,19 @@ def _merge_fixed_inputs(
     merged = _checked_fixed_merge({}, fixed, inputs, label)
     merged = _checked_fixed_merge(merged, explicit, inputs, label)
     return list(merged.items())
+
+
+def _source_lines(function: Callable[..., t.Any], body: Sequence[ast.stmt]) -> tuple[int, int]:
+    """Return the first and last line of block statements in the file declaring the graph.
+
+    Statements hold lines relative to the parsed declaration, which starts at the first
+    decorator line; synthesized argument and condition assignments carry the location of
+    the source expression they bind.
+    """
+    offset = function.__code__.co_firstlineno - 1
+    first = min(statement.lineno for statement in body)
+    last = max(statement.end_lineno or statement.lineno for statement in body)
+    return first + offset, last + offset
 
 
 def _block_local_jumps(statement: ast.stmt) -> set[ast.Break | ast.Continue]:
@@ -1671,7 +1684,7 @@ def _compile_blocks(function: Callable[..., t.Any], *, inferred: Mapping[str, ob
             ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=call),
             ast.Return(value=ast.Name(id=name, ctx=ast.Load())),
         ]
-        body[-2:] = [ast.fix_missing_locations(statement) for statement in body[-2:]]
+        body[-2:] = [ast.fix_missing_locations(ast.copy_location(statement, call)) for statement in body[-2:]]
     locals_ = _names(body, ast.Store) | compiler.bindings.keys()
     if any(isinstance(function.__globals__.get(name), _TRACKED) for name in locals_):
         _reject('local bindings cannot shadow module-level task or graph handles.')

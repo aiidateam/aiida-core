@@ -71,6 +71,13 @@ nested graphs validate missing and unexpected arguments at build time.
 Variadic parameters, unannotated parameters, and non-JSON defaults reject
 at build time.
 
+### Python blocks in graph visualizations
+
+`to_mermaid` labels each Python block with the lines of the graph body it
+runs in the declaring file, e.g. `python_block_0 (lines 32-35)`. Stored
+`PythonBlock` steps gain an optional `source_lines` pair; declarations
+stored without it load unchanged and render only the block name.
+
 ### Block-only handle API
 
 `GraphHandle.build()` now returns the validated handle itself (chainable) and

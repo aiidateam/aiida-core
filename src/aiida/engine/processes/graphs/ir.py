@@ -711,6 +711,17 @@ def _load_dependency(data: Mapping[str, t.Any]) -> Dependency | OrderDependency:
         raise GraphTypeCheckError(msg) from exception
 
 
+def _load_source_lines(data: object) -> tuple[int, int] | None:
+    """Rebuild the optional source line range of a stored Python block."""
+    if data is None:
+        return None
+    if not isinstance(data, list) or len(data) != 2 or not all(type(line) is int for line in data):
+        msg = f'a Python block source line range must be two line numbers, not {data!r}.'
+        raise GraphTypeCheckError(msg)
+    first, last = data
+    return first, last
+
+
 @dataclass(frozen=True, kw_only=True)
 class GraphStep(abc.ABC):
     """A named operation in a graph, with optional directly supplied inputs."""
@@ -786,6 +797,7 @@ class GraphStep(abc.ABC):
                     module=data['module'],
                     input_type=block_inputs,
                     output_declaration=block_outputs,
+                    source_lines=_load_source_lines(data.get('source_lines')),
                     **common,
                 )
             if kind == 'helper':
@@ -1052,7 +1064,9 @@ class PythonBlock(GraphStep):
     """Experimental atomic Python source with explicitly typed live-in/live-out state.
 
     Code is rebuilt from source. Globals resolve from an importable module, not
-    from a pickled code object or a captured Python frame.
+    from a pickled code object or a captured Python frame. `source_lines` holds the
+    first and last line, in the declaring file, of the graph body statements the
+    block runs; declarations stored without it load with `None`.
     """
 
     KIND: t.ClassVar[_StepKind] = 'python_block'
@@ -1060,6 +1074,7 @@ class PythonBlock(GraphStep):
     module: str
     input_type: PortNamespaceDeclaration
     output_declaration: PortNamespaceDeclaration
+    source_lines: tuple[int, int] | None = None
 
     @property
     @override
@@ -1079,6 +1094,7 @@ class PythonBlock(GraphStep):
             'module': self.module,
             'input_type': dump_declaration(self.input_type),
             'output_declaration': dump_declaration(self.output_declaration),
+            **({'source_lines': list(self.source_lines)} if self.source_lines is not None else {}),
         }
 
 

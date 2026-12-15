@@ -13,7 +13,7 @@ import typing as t
 
 from aiida import orm
 from aiida.engine import Forward, graph, task
-from tests.engine.processes.graphs.programs.results import DivisionErrors
+from tests.engine.processes.graphs.programs.parity_results import DivisionErrors
 from tests.engine.processes.graphs.programs.string_expressions import flag_ready
 from tests.engine.processes.graphs.programs.tasks import add
 

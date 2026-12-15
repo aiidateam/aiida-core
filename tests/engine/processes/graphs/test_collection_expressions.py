@@ -15,7 +15,7 @@ from aiida.common.exceptions import GraphTypeCheckError, GraphValidationError
 from aiida.engine import run_get_node
 from aiida.engine.processes.graphs.lowering import GraphHandle
 from tests.engine.processes.graphs.programs import collection_expressions, ill_typed, parameters
-from tests.engine.processes.graphs.programs.results import DivisionErrors, InputErrors
+from tests.engine.processes.graphs.programs.parity_results import DivisionErrors, InputErrors
 
 pytestmark = pytest.mark.presto
 

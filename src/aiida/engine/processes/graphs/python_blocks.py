@@ -110,24 +110,33 @@ class PythonBlockGraphHandle(GraphHandle[P, R]):
 
     @override
     def build(self) -> GraphIR:
-        """Parse and compile source without evaluating the graph body."""
+        """Validate and compile an immutable declaration once, without running its body.
+
+        Only a completely successful checker/build result is cached. Source,
+        dependencies, annotations, and checker configuration must remain unchanged
+        for this handle's lifetime; make a new declaration handle after edits.
+        """
         if self._template is None:
             if self._compiling:
                 _reject('recursive graph calls are not supported.')
             self._compiling = True
             try:
                 template = _compile_blocks(self.function)
+                self._check_source()
                 validate_process_boundary(template)
                 self._template = template
             finally:
                 self._compiling = False
         return self._template
 
-    def validate(self) -> None:
-        """Check the source module with installed mypy, then build its graph.
+    def validate(self) -> GraphIR:
+        """Return the same validated IR used by build and every launch.
 
         :raises GraphTypeCheckError: if mypy reports diagnostics.
         """
+        return self.build()
+
+    def _check_source(self) -> None:
         from mypy import api
 
         filename = inspect.getsourcefile(self.function)
@@ -147,7 +156,6 @@ class PythonBlockGraphHandle(GraphHandle[P, R]):
         if status:
             msg = f'Python block validation failed:\n{stdout}{stderr}'
             raise GraphTypeCheckError(msg)
-        _ = self.build()
 
 
 def python_block_graph(function: Callable[P, R]) -> PythonBlockGraphHandle[P, R]:

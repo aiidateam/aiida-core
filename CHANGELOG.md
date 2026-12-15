@@ -10,8 +10,10 @@ independent opt-in capability model. It compiles orchestration as atomic ordinar
 function-task calls, including nested task-containing `if`/`else` and `while`
 regions using the existing control scheduler. It reuses recorded graph/task
 processes and checkpoints live scalar state, not Python frames or code objects.
-`validate()` invokes installed mypy on the source module without executing the
-graph body. Nested experimental graphs remain explicit `GraphCall` process boundaries;
+`build()`, `validate()`, and experimental graph launches share one cached
+validated-IR path, invoking installed mypy before body execution or submission.
+Successful results are reused for the immutable declaration handle lifetime;
+failed checks do not cache success and actual launch inputs are always checked. Nested experimental graphs remain explicit `GraphCall` process boundaries;
 fresh-interpreter restoration covers unfinished children and iteration
 boundaries. Recursive calls, tracked calls inside `for`/exception handling, and
 arbitrary live-object transport are not supported. Scalar task/graph arguments

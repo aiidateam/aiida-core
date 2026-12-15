@@ -551,6 +551,20 @@ def test_block_local_cannot_fall_back_to_shadowed_module_global(tmp_path, monkey
         body='prepared: int = shadowed\nshadowed: int = value\nresult = increment(value=prepared)\nreturn result',
     )
     handle.function.__globals__['shadowed'] = 99
+    with pytest.raises(GraphTypeCheckError, match='used before definition'):
+        handle.get_launch_inputs(value=1)
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_conditional_unbound_local_cannot_read_module_global(tmp_path, monkeypatch):
+    handle = _validation_graph(
+        tmp_path,
+        monkeypatch,
+        'conditional_shadowed_global',
+        body='if value < 0:\n    shadowed: int = value\nprepared: int = shadowed\n'
+        'result = increment(value=prepared)\nreturn result',
+    )
+    handle.function.__globals__['shadowed'] = 99
     process = t.cast(GraphProcess, GraphProcess(inputs=handle.get_launch_inputs(value=1)))
     try:
         with pytest.raises(UnboundLocalError):
@@ -668,3 +682,96 @@ def test_unsupported_mutable_state_annotation(tmp_path, monkeypatch, annotation)
     )
     with pytest.raises(GraphLanguageError, match='live local `values` needs an explicit supported state annotation'):
         graph.build()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize('launcher', ['run', 'submit'])
+def test_cold_launch_checks_source_before_body_or_dispatch(tmp_path, monkeypatch, started_daemon_client, launcher):
+    from aiida import engine
+
+    handle = _validation_graph(
+        tmp_path,
+        monkeypatch,
+        f'cold_{launcher}',
+        body="prepared: int = prepare('wrong')\nresult = increment(value=prepared)\nreturn result",
+    )
+    before = QueryBuilder().append(ProcessNode).count()
+    with pytest.raises(GraphTypeCheckError, match='incompatible type'):
+        getattr(engine, launcher)(handle, value=1)
+    assert QueryBuilder().append(ProcessNode).count() == before
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_successful_validated_ir_is_shared_by_build_validate_and_launch(monkeypatch):
+    from mypy import api
+
+    from aiida.engine import run
+    from aiida.engine.processes.graphs import python_blocks
+
+    handle = PythonBlockGraphHandle(programs.straight.function)
+    checker_calls = []
+    build_calls = []
+    check_source = api.run
+    compile_blocks = python_blocks._compile_blocks
+
+    def checked(arguments):
+        checker_calls.append(arguments)
+        return check_source(arguments)
+
+    def compiled(function):
+        build_calls.append(function)
+        return compile_blocks(function)
+
+    monkeypatch.setattr(api, 'run', checked)
+    monkeypatch.setattr(python_blocks, '_compile_blocks', compiled)
+    template = handle.build()
+    assert handle.validate() is template
+    assert handle.build() is template
+    assert run(handle, value=1)['result'].value == 3
+    assert run(handle, value=4)['result'].value == 17
+    with pytest.raises(GraphError, match='value'):
+        run(handle, value='wrong')
+    assert len(checker_calls) == 1
+    assert build_calls == [programs.straight.function]
+    assert handle.validate() is template
+
+
+def test_checker_failure_does_not_cache_success(monkeypatch):
+    from mypy import api
+
+    handle = PythonBlockGraphHandle(programs.straight.function)
+    check_source = api.run
+    calls = []
+
+    def checked(arguments):
+        calls.append(arguments)
+        if len(calls) == 1:
+            return '', 'checker unavailable', 2
+        return check_source(arguments)
+
+    monkeypatch.setattr(api, 'run', checked)
+    with pytest.raises(GraphTypeCheckError, match='checker unavailable'):
+        handle.build()
+    template = handle.validate()
+    assert handle.build() is template
+    assert len(calls) == 2
+
+
+def test_nested_graph_uses_each_successful_declaration_cache(monkeypatch):
+    from mypy import api
+
+    child = PythonBlockGraphHandle(programs.child.function)
+    parent = PythonBlockGraphHandle(programs.parent.function)
+    monkeypatch.setattr(programs, 'child', child)
+    check_source = api.run
+    calls = []
+
+    def checked(arguments):
+        calls.append(arguments)
+        return check_source(arguments)
+
+    monkeypatch.setattr(api, 'run', checked)
+    template = parent.validate()
+    assert parent.build() is template
+    assert child.build() is child.validate()
+    assert len(calls) == 2

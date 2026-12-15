@@ -828,16 +828,34 @@ This is cooperative policy enforcement, **not a sandbox**: threads, subprocesses
 external services, module-global mutations, and helper side effects are not
 captured or made durable.
 
-``workflow.validate()`` invokes installed mypy on its **whole source module**,
-including helpers defined there, then builds the graph. It enables
+``workflow.build()``, ``workflow.validate()``, and launch through ``run`` or
+``submit`` share one canonical validated-build path. The first successful call
+compiles the declaration and invokes installed mypy on its **whole source
+module**, including helpers defined there, before any graph body or worker
+dispatch. It enables
 ``--disallow-untyped-calls`` and ``--disallow-any-expr`` so an untyped helper's
 ``Any`` cannot silently erase a boundary check. It checks Python internals
 without executing them; unrelated module errors also fail validation. No
 diagnostics are filtered out. Missing imports are not ignored. Imported modules
 are followed silently: their declared signatures inform checking, but this does
-not audit all imported helper bodies or prove their purity. ``build()`` does not
-run mypy; it validates the supported syntax and boundary declarations. Neither
-operation retrofits annotation requirements onto the existing API.
+not audit all imported helper bodies or prove their purity. Both ``build()``
+and ``validate()`` return the same cached IR. Only complete checker/build success
+is cached, so a checker failure can be retried. Each declaration handle owns its
+cache; nested graph handles reuse their own successful result. Launch inputs
+are still validated on every invocation and values/results are never cached.
+Stored IR restoration validates its structural/version contract without running
+mypy at every worker tick.
+
+The bounded cache assumes the declaration, annotations, referenced source and
+dependencies, and the fixed checker configuration remain unchanged during the
+handle's lifetime. Construct a new handle after editing that environment. This
+is not a comprehensive dependency fingerprint or a persistent checker cache.
+Automatic source checking is scoped to the experimental graph entry point;
+existing compiled graphs and standalone task launch APIs are not globally
+retrofitted. Task/subgraph calls inside the checked source retain their annotated
+callable signatures. Python condition truthiness is preserved, including
+non-boolean scalar conditions; static type checking does not require every
+``if``/``while`` test to have type ``bool``.
 
 Those whole-module strict flags are a provisional conservative approximation,
 not the target requirement to annotate every plain helper or forbid all

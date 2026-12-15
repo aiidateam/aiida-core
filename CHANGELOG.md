@@ -71,6 +71,15 @@ nested graphs validate missing and unexpected arguments at build time.
 Variadic parameters, unannotated parameters, and non-JSON defaults reject
 at build time.
 
+### Helpers in block-compiled graphs
+
+`@task(helper=True)` functions run as plain Python inside the Python block
+that calls them, also nested in task arguments, branch conditions, and loop
+bodies; block compilation no longer rejects them at boundaries. Calling a
+helper handle runs the declared function through its task ports, so it
+validates inputs and fills defaults, and it shares the live globals of its
+module. `runtime_config` reports a helper as an unknown placement.
+
 ### Python blocks in graph visualizations
 
 `to_mermaid` labels each Python block with the lines of the graph body it

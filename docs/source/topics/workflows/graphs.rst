@@ -172,21 +172,20 @@ Mark a task function with ``@task(helper=True)`` for a small computation the gra
     def heat(celsius: float) -> float:
         return simulate(temperature=to_kelvin(celsius=celsius))
 
-The graph calls a helper as a plain Python function within its own step, also inside a ``dataflow()`` block.
-A helper creates no process, no node, and no call link, and the graph writes no checkpoint for it.
+Calling a helper runs the function as plain Python, through its task ports, so the ports validate the inputs and fill defaults.
+In a graph body, a helper call is ordinary block code: it runs inside the Python block holding it, also in a branch condition, a loop body, or a task argument.
+A helper creates no process, no node, and no call link, and the graph writes no checkpoint of its own for it.
 The provenance graph therefore holds no record of the helper's computation: a task that receives a helper result records it as an input node without a creator.
 A helper result is a plain Python value.
 The return annotation must declare one value without ``Data`` types, also inside collections; named outputs, a ``Result``, and ``None`` are rejected.
-A helper that declares ``Any``, a bare ``list``, or a bare ``dict`` fails the graph when it returns a ``Data`` node.
-A helper parameter follows its annotation, so a parameter annotated with ``StructureData`` receives the node.
-A parameter annotated with a ``TypeVar`` receives a plain Python value: the graph converts a ``Bool``, ``Int``, ``Float``, ``Str``, ``List``, or ``Dict`` node to its value before the call, and solves the ``TypeVar`` against the plain type.
-Building the graph fails when another node type, such as ``StructureData``, is bound to a ``TypeVar`` parameter; annotate the parameter with the node type, or drop ``helper=True``.
+A parameter annotated with a ``TypeVar`` receives a plain Python value: a ``Bool``, ``Int``, ``Float``, ``Str``, ``List``, or ``Dict`` node converts to its value before the call.
 A graph cannot return a helper result directly; pass it to a task to store it.
-The graph holds helper results until its next checkpoint, so a graph that resumes from an earlier checkpoint calls its helpers again.
+A graph that resumes from a checkpoint taken before the block holding a helper ran runs that block, and the helper, again.
 Write helpers as pure, deterministic functions that return the same result for the same inputs and have no side effects.
 An exception in a helper fails the graph.
-``helper=True`` is part of the declaration because it changes the result type and the provenance of the call site; ``runtime_config`` rejects a helper call site.
+A helper call is no call site, so ``runtime_config`` cannot address it.
 Only task functions can be helpers; ``CalcJob``, ``WorkChain``, and ``@graph`` call sites always run as processes.
+A plain undecorated function works as a helper too; ``helper=True`` adds the port validation and the return contract.
 
 Naming call sites
 ^^^^^^^^^^^^^^^^^

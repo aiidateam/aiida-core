@@ -88,6 +88,13 @@ _PURE_BUILTINS: t.Final = frozenset(
 _SYNTHESIZED_NAMES: t.Final = frozenset({'__conditional_annotations__'})
 
 
+def _is_tracked(value: object) -> bool:
+    """Return whether a call of `value` is a task or graph boundary; helpers run as block code."""
+    if isinstance(value, FunctionTaskHandle):
+        return not value.helper
+    return isinstance(value, (CalcJobTaskHandle, WorkChainTaskHandle, GraphHandle))
+
+
 def _reject(detail: str) -> t.NoReturn:
     msg = f'Experimental Python blocks: {detail}'
     raise GraphLanguageError(msg)
@@ -351,7 +358,6 @@ def graph(function: Callable[..., t.Any] | None = None, *, helper: bool = False)
 _Boundary: t.TypeAlias = (
     'FunctionTaskHandle[..., t.Any] | CalcJobTaskHandle | WorkChainTaskHandle | PythonBlockGraphHandle[..., t.Any]'
 )
-_TRACKED: t.Final = (FunctionTaskHandle, CalcJobTaskHandle, WorkChainTaskHandle, GraphHandle)
 
 _ConditionTest: t.TypeAlias = t.Literal['is_none', 'is_not_none', 'is_member', 'is_not_member']
 """Branch tests the block compiler recognizes without evaluating Python."""
@@ -465,7 +471,7 @@ class _BlockCompiler:
 
     def is_tracked(self, expression: ast.expr) -> bool:
         """Return whether an expression statically refers to a task or graph handle."""
-        return isinstance(self.resolve(expression), _TRACKED)
+        return _is_tracked(self.resolve(expression))
 
     def _callee_name(self, func: ast.expr) -> str:
         """Return the call-site base name of a callee: the assigned name or final dotted part."""
@@ -486,6 +492,8 @@ class _BlockCompiler:
             if func.id in self.configured:
                 return self.configured[func.id]
             handle = self.resolve(func)
+            if isinstance(handle, FunctionTaskHandle) and handle.helper:
+                return None
             if isinstance(handle, (FunctionTaskHandle, CalcJobTaskHandle, WorkChainTaskHandle)):
                 return _Callee(handle, func.id, None, False, {})
             if isinstance(handle, PythonBlockGraphHandle):
@@ -502,6 +510,8 @@ class _BlockCompiler:
             return None
         if isinstance(func, ast.Attribute):
             handle = self.resolve(func)
+            if isinstance(handle, FunctionTaskHandle) and handle.helper:
+                return None
             if isinstance(handle, (FunctionTaskHandle, CalcJobTaskHandle, WorkChainTaskHandle)):
                 return _Callee(handle, func.attr, None, False, {})
             if isinstance(handle, PythonBlockGraphHandle):
@@ -535,6 +545,8 @@ class _BlockCompiler:
 
     def _resolve_callee_target(self, target: object, name: str) -> _Callee | None:
         """Resolve a partial target object to its handle with no options."""
+        if isinstance(target, FunctionTaskHandle) and target.helper:
+            return None
         if isinstance(target, (FunctionTaskHandle, CalcJobTaskHandle, WorkChainTaskHandle, PythonBlockGraphHandle)):
             return _Callee(target, name, None, False, {})
         if isinstance(target, _ConfiguredBoundary):
@@ -1295,7 +1307,7 @@ def _check_function_boundary(handle: FunctionTaskHandle[..., t.Any] | PythonBloc
     if any(name not in hints for name in (*inspect.signature(handle).parameters, 'return')):
         _reject('task boundaries require all parameter and return annotations.')
     if isinstance(handle, FunctionTaskHandle) and handle.helper:
-        _reject('helper tasks run inline without a node; call the plain function instead.')
+        _reject('helpers run as plain Python; call the helper without graph call-site options.')
 
 
 def _boundary_inputs(handle: _Boundary) -> PortNamespaceDeclaration:
@@ -1686,7 +1698,7 @@ def _compile_blocks(function: Callable[..., t.Any], *, inferred: Mapping[str, ob
         ]
         body[-2:] = [ast.fix_missing_locations(ast.copy_location(statement, call)) for statement in body[-2:]]
     locals_ = _names(body, ast.Store) | compiler.bindings.keys()
-    if any(isinstance(function.__globals__.get(name), _TRACKED) for name in locals_):
+    if any(_is_tracked(function.__globals__.get(name)) for name in locals_):
         _reject('local bindings cannot shadow module-level task or graph handles.')
     if not isinstance(body[-1], ast.Return) or body[-1].value is None:
         _reject('end with `return name` naming an existing task output, or one of its declared fields.')

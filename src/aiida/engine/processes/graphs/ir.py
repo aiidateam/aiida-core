@@ -403,7 +403,7 @@ class TaskIR:
             finally:
                 if ours:
                     cloudpickle.unregister_pickle_by_value(module_object)
-        return cls(
+        spec = cls(
             identifier=name,
             executor=ExecutorReference(module, name, payload),
             declared_inputs=inputs,
@@ -413,6 +413,12 @@ class TaskIR:
             exit_codes=dict(exit_codes or {}),
             error_enums=tuple(error_enums or ()),
         )
+        if process_class is not None:
+            # Seed the cached class: loading the payload in the interpreter that pickled it makes
+            # `cloudpickle` reuse the live class and overwrite its attributes, so the wrapped
+            # function would run with a detached copy of its module globals.
+            spec.__dict__['process_class'] = process_class
+        return spec
 
     @cached_property
     def process_class(self) -> type[Process]:

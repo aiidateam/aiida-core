@@ -516,7 +516,17 @@ class FunctionTaskHandle(t.Generic[P, R]):
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R: ...
 
     def __call__(self, *args: t.Any, **kwargs: t.Any) -> t.Any:
-        """Reject direct calls; tasks run at `@graph` call sites or through `run` and `run_get_node`."""
+        """Call a helper as plain Python; reject direct calls of every other task.
+
+        A helper runs inside the Python block that calls it, with its task ports preparing the
+        inputs. Every other task runs at a `@graph` call site or through `run` and `run_get_node`.
+
+        :raises GraphError: if the task is not a helper.
+        :raises GraphValidationError: if a helper receives inputs that violate its task ports.
+        """
+        if self.helper:
+            arguments = inspect.signature(self._function).bind(*args, **kwargs).arguments
+            return self.process_class.call_function(arguments)
         name = getattr(self._function, '__name__', 'task')
         msg = (
             f'`{name}` declares a task for `@graph` bodies and never runs standalone; '
@@ -908,10 +918,10 @@ def task(
     :param outputs: names and node types of the dynamic outputs of a process class.
     :param errors: an `ExitCodeEnum` subclass, or a union of them, mapping the exit
         statuses a `CalcJob` or `WorkChain` task may finish with onto declared failures.
-    :param helper: mark a task function as a helper. A graph calls a helper as a plain Python
-        function within its own step, without a process, a node, or a checkpoint, and holds its
-        plain result in the run state. A helper must be pure and deterministic, because a graph
-        that resumes from an earlier checkpoint calls it again.
+    :param helper: mark a task function as a helper. Calling a helper runs it as plain Python,
+        without a process, a node, or a checkpoint; in a graph body it runs inside the Python
+        block holding the call. A helper must be pure and deterministic, because a graph that
+        resumes from an earlier checkpoint runs that block again.
     :return: a callable, launchable task handle.
     :raises GraphValidationError: if `helper` is not a boolean.
     :raises GraphTypeCheckError: if `helper` is set for a process class, or for a function that returns

@@ -41,12 +41,23 @@ registries, `MappingItems`, and `snapshot_mapping_items`. Only the evaluation en
 implementations, the `Operation.execute` field) were removed. `_str_encode` keeps a direct body as
 a registry signature source. Nothing executes expression implementations anymore.
 
-## M7: helper placement rule tested at bind level
+## M7: `@task(helper=True)` runs as block-local Python
 
-The B compiler never creates `HelperCall` steps (helper=True tasks are rejected at boundaries;
-plain functions serve as block-local helpers). The `runtime_config`-on-helper rejection therefore
-only applies to stored graphs, so the parity test builds a minimal `GraphIR` with a `HelperCall`
-and calls `bind_runtime_config` directly instead of going through `run`.
+`helper=True` stays accepted. The block compiler treats a helper call as ordinary block code (no
+boundary, no `HelperCall` step), and calling a helper handle runs the declared function through its
+task ports (`TaskProcess.call_function`). This keeps A's observable contract (no process, node, call
+link, or own checkpoint; plain result; port validation; return contract) and lets existing helper
+declarations compile unchanged. A plain function works too; `helper=True` adds port validation and
+the return contract. Rejecting helpers with a migration message would break every A declaration for
+no B benefit. Differences from A: `runtime_config` reports a helper as an unknown placement, a
+non-`bool` branch condition follows Python truthiness, and the enclosing block checkpoints after it
+runs. Stored A graphs with `HelperCall` steps still execute, so the bind-level placement test stays.
+
+`TaskIR.from_process` seeds its cached `process_class` with the live class: loading the payload in
+the interpreter that pickled it makes `cloudpickle` overwrite the live class attributes, so `_func`
+ran with a detached copy of its module globals. Stored `TaskCall` specs loaded in the defining
+interpreter (any in-process `run()`) still trigger that overwrite for task classes; the fix belongs
+in `ExecutorReference.load` and is left to the executor owner.
 
 ## M8: `_require_template` private accessor
 
@@ -131,6 +142,7 @@ needs an explicit stored-format migration (not done here).
 
 - `Forward` export removal once unused (M12).
 - `python_block_graph` alias removal (M11).
+- `ExecutorReference.load` overwriting live task classes in the defining interpreter (M7).
 - `results.py` retention decision (M13).
 - `graphs.rst` full B-only rewrite (M9).
 - Stored `ExprStep` migration handling if the IR is ever removed (M14).

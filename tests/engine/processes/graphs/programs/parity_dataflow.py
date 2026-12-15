@@ -86,8 +86,10 @@ def loop_in_block(value: int, count: int, start: int, running: bool) -> int:
 def loop_in_branch_in_block(value: int, start: int, flag: bool) -> int:
     with dataflow():
         if flag:
-            while is_positive(value=value):
+            running = is_positive(value=value)
+            while running:
                 value = add(x=value, y=-1)
+                running = is_positive(value=value)
         else:
             value = add(x=value, y=1)
         other = add(x=start, y=10)

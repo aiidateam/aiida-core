@@ -45,7 +45,6 @@ def _done_names(process: GraphProcess) -> set[str]:
 @pytest.mark.parametrize(
     ('declaration', 'expected'), [(programs.sequential, ['chain']), (programs.parallel, ['chain', 'chain_2'])]
 )
-@pytest.mark.xfail(strict=True, reason='parity:dataflow')
 def test_initial_ready_call_sites(declaration, expected) -> None:
     graph = declaration.build()._require_template()
     restored = GraphIR.from_dict(json.loads(json.dumps(graph.to_dict())))
@@ -99,7 +98,7 @@ def _task_calls(body: GraphIR, prefix: str = '') -> dict[str, bool]:
         pytest.param(
             programs.loop_in_branch_in_block,
             {
-                'branch_1.if.loop_2_initial__is_positive': True,
+                'branch_1.if.is_positive': True,
                 'branch_1.if.loop_2.add': True,
                 'branch_1.if.loop_2.is_positive': True,
                 'branch_1.else.add': True,
@@ -147,7 +146,6 @@ def _task_calls(body: GraphIR, prefix: str = '') -> dict[str, bool]:
         ),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:dataflow')
 def test_dataflow_reaches_nested_bodies(declaration, expected) -> None:
     """Branch arms and loop bodies inside `dataflow()` belong to the block; called graph bodies do not."""
     graph = declaration.build()._require_template()
@@ -186,7 +184,6 @@ def test_dataflow_loop_body_keeps_only_value_dependencies() -> None:
         (programs.block_in_arm, {'value': 3, 'flag': False}, 6),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:dataflow')
 def test_dataflow_execution(declaration, inputs, expected) -> None:
     outputs, node = run_get_node(declaration, **inputs)
     assert node.is_finished_ok
@@ -194,7 +191,6 @@ def test_dataflow_execution(declaration, inputs, expected) -> None:
 
 
 @pytest.mark.parametrize('declaration', [programs.invalid_arguments, programs.invalid_binding, programs.invalid_return])
-@pytest.mark.xfail(strict=True, reason='parity:dataflow')
 def test_invalid_dataflow_blocks(declaration) -> None:
     with pytest.raises(GraphLanguageError, match='dataflow'):
         declaration.build()
@@ -237,7 +233,6 @@ def test_failed_graph_blocks_ordered_successor() -> None:
     assert node.called[0].is_failed
 
 
-@pytest.mark.xfail(strict=True, reason='parity:dataflow')
 def test_parallel_flag_roundtrip() -> None:
     body = programs.parallel_tasks.build()._require_template()
     restored = GraphIR.from_dict(json.loads(json.dumps(body.to_dict())))
@@ -248,7 +243,6 @@ def test_parallel_flag_roundtrip() -> None:
     assert not any(step.parallel for step in GraphIR.from_dict(legacy).steps)
 
 
-@pytest.mark.xfail(strict=True, reason='parity:dataflow')
 def test_stored_parallel_requires_boolean() -> None:
     data = programs.parallel_tasks.build()._require_template().to_dict()
     data['tasks'][0]['parallel'] = 1
@@ -257,7 +251,6 @@ def test_stored_parallel_requires_boolean() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:dataflow')
 def test_function_tasks_submit_inside_dataflow(monkeypatch: pytest.MonkeyPatch) -> None:
     from aiida.engine.processes.states import Wait
 
@@ -290,7 +283,6 @@ def test_function_tasks_submit_inside_dataflow(monkeypatch: pytest.MonkeyPatch) 
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:dataflow')
 def test_function_tasks_run_in_process_outside_dataflow() -> None:
     from aiida.engine.processes.states import Continue
 
@@ -305,7 +297,6 @@ def test_function_tasks_run_in_process_outside_dataflow() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:dataflow')
 def test_run_submits_dataflow_function_tasks(runner, monkeypatch: pytest.MonkeyPatch) -> None:
     """Under `run()`, dataflow function tasks launch as persisted children; the trailing task runs unpersisted."""
     saved: list[tuple[str, str]] = []
@@ -330,7 +321,6 @@ def test_run_submits_dataflow_function_tasks(runner, monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:dataflow')
 def test_run_interleaves_dataflow_graphs() -> None:
     """Under `run()`, called graphs of a dataflow stage yield to each other after every in-process task."""
     _, node = run_get_node(programs.parallel, value=3)

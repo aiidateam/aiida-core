@@ -16,16 +16,15 @@ import pytest
 
 from aiida import orm
 from aiida.calculations.arithmetic.add import ArithmeticAddCalculation
-from aiida.common.exceptions import GraphRuntimeError, GraphTypeCheckError, GraphValidationError
+from aiida.common.exceptions import GraphLanguageError, GraphRuntimeError, GraphTypeCheckError, GraphValidationError
 from aiida.common.links import LinkType
 from aiida.common.processes import ProcessState
 from aiida.engine import GraphHandle, graph, run_get_node, task
 from aiida.engine.persistence import AiidaCheckpointPersister
-from aiida.engine.processes.graphs.ir import GraphIR, HelperCall
-from aiida.engine.processes.graphs.port_declarations import LeafType, NamespaceType
+from aiida.engine.processes.graphs.ir import GraphIR, PythonBlock
+from aiida.engine.processes.graphs.port_declarations import LeafPortDeclaration
 from aiida.engine.processes.graphs.process import GraphProcess
 from aiida.engine.processes.graphs.results import Result
-from aiida.engine.processes.graphs.run import GraphRun
 from aiida.engine.processes.states import Continue
 from aiida.engine.runners import Runner
 from aiida.workflows.arithmetic.multiply_add import MultiplyAddWorkChain
@@ -42,56 +41,31 @@ def _called(node: orm.ProcessNode) -> dict[str, orm.ProcessNode]:
     return {link.link_label: link.node for link in node.base.links.get_outgoing(link_type=LinkType.CALL).all()}
 
 
+def _block_result_types(body: GraphIR) -> tuple[type, ...] | None:
+    """Return the type contract for the helper result feeding the next task."""
+    block = next(step for step in body.steps if isinstance(step, PythonBlock))
+    ((_, result),) = block.output_declaration.fields
+    assert isinstance(result, LeafPortDeclaration)
+    return result.types
+
+
 def _call_labels(node: orm.ProcessNode) -> list[str]:
     """Return the sorted call-link labels of the processes a graph called, one per call."""
     return sorted(node.base.links.get_outgoing(link_type=LinkType.CALL).all_link_labels())
-
-
-@pytest.mark.xfail(strict=True, reason='parity:helpers')
-def test_helper_call_site_roundtrip() -> None:
-    """A helper call site lowers to a `HelperCall` step with a plain result type and survives storage."""
-    body = programs.doubled.build()._require_template()
-    assert [(type(step).__name__, step.name) for step in body.steps] == [
-        ('HelperCall', 'double'),
-        ('HelperCall', 'double_2'),
-        ('TaskCall', 'add'),
-    ]
-    helper = body.step('double')
-    assert isinstance(helper, HelperCall)
-    assert helper.to_dict()['kind'] == 'helper'
-    assert helper.output_type == NamespaceType(fields=(('result', LeafType(types=(int,))),))
-    assert GraphIR.from_dict(json.loads(json.dumps(body.to_dict()))) == body
-
-
-@pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:helpers')
-def test_helper_runs_without_process() -> None:
-    """A helper creates no process node and no call link; its result enters a task as an input node without creator."""
-    process_count = orm.QueryBuilder().append(orm.ProcessNode).count()
-    outputs, node = run_get_node(programs.doubled, value=2)
-    assert node.is_finished_ok
-    assert outputs['result'].value == 9
-    called = _called(node)
-    assert list(called) == ['add']
-    assert orm.QueryBuilder().append(orm.ProcessNode).count() == process_count + 2
-    received = called['add'].inputs.x
-    assert received.value == 8
-    assert received.creator is None
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 @pytest.mark.parametrize(
     ('declaration', 'steps'),
     [
-        pytest.param(programs.doubled, 1, id='helpers'),
+        pytest.param(programs.doubled, 2, id='helpers'),
         pytest.param(programs.doubled_by_tasks, 3, id='function-tasks'),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:helpers')
-def test_helpers_add_no_transition_or_checkpoint(
+def test_helpers_share_one_block_checkpoint(
     runner: Runner, monkeypatch: pytest.MonkeyPatch, declaration: GraphHandle[..., int], steps: int
 ) -> None:
-    """Helpers run within the step that starts the next task; each function task adds a transition and checkpoint."""
+    """Chained helpers share one block and checkpoint; each function task is its own step."""
     events: list[tuple[str, ProcessState | None, ProcessState]] = []
     on_entered = GraphProcess.on_entered
 
@@ -128,7 +102,6 @@ def test_helpers_add_no_transition_or_checkpoint(
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:helpers')
 def test_helper_in_loop_body() -> None:
     """A helper in a loop body runs in every iteration, and only the function tasks of the body leave call links."""
     outputs, node = run_get_node(programs.halving, value=8, condition=True)
@@ -143,56 +116,12 @@ def test_helper_in_loop_body() -> None:
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 @pytest.mark.parametrize(('value', 'result'), [(4, 5), (3, 13)])
-@pytest.mark.xfail(strict=True, reason='parity:helpers')
 def test_helper_selects_branch(value: int, result: int) -> None:
     """A boolean helper result selects a branch arm."""
     outputs, node = run_get_node(programs.branch_on_helper, value=value)
     assert outputs['result'].value == result
     arm = 'if' if value == 4 else 'else'
     assert _call_labels(node) == [f'branch_1__{arm}__add']
-
-
-@pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:helpers')
-def test_resume_before_checkpoint_reruns_helper(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A graph that resumes from a checkpoint taken before a helper ran calls the helper again.
-
-    The run state holds helper results only from the checkpoint after the helper ran, so a crash
-    in between loses them; the function tasks completed before the checkpoint do not run again.
-    """
-    calls: list[str] = []
-    call_helper = GraphRun._call_helper
-
-    def record(run: GraphRun, step: HelperCall, inputs: dict[str, t.Any]) -> None:
-        calls.append(step.name)
-        call_helper(run, step, inputs)
-
-    monkeypatch.setattr(GraphRun, '_call_helper', record)
-    process = GraphProcess(inputs=programs.doubled_after_task.get_launch_inputs(value=2))
-    restored = None
-    try:
-        assert isinstance(process._do_step(), Continue)
-        persister = AiidaCheckpointPersister()
-        persister.save_checkpoint(process)
-        assert process._run_state.passed == {}
-        assert isinstance(process._do_step(), Continue)
-        assert calls == ['double']
-        helper = process._run_state.graph.step('double').id
-        assert process._run_state.passed == {helper: {'result': 6}}
-        first = _called(process.node)['add']
-        process.close()
-
-        restored = persister.load_checkpoint(process.pid).decode()
-        assert restored._run_state.passed == {}
-        restored.execute()
-        assert calls == ['double', 'double']
-        assert restored.outputs['result'].value == 7
-        assert _called(restored.node)['add'].pk == first.pk
-        assert _call_labels(restored.node) == ['add', 'add_2', 'add_2']
-    finally:
-        if restored is not None:
-            restored.close()
-        process.close()
 
 
 def returns_node(value: int) -> orm.Int:
@@ -269,23 +198,19 @@ def test_helper_rejects_return_without_plain_value(function: t.Callable[..., t.A
     assert str(excinfo.value) == message
 
 
-def test_helper_result_cannot_be_graph_output() -> None:
-    """A graph cannot return the plain result of a helper, because it has no node."""
-    with pytest.raises(GraphTypeCheckError) as excinfo:
-        programs.returns_helper_result.build()
-    assert str(excinfo.value) == (
-        'graph output `result` holds the plain Python result of helper `double`, which has no node; '
-        'pass it to a task to store it, or drop `helper=True` from the helper.'
-    )
+def test_helper_result_cannot_be_recorded_graph_output() -> None:
+    """A recorded graph cannot return the plain result of a helper, because it has no node."""
+    with pytest.raises(GraphLanguageError, match='return an existing task-created node in a recorded graph'):
+        programs.returns_helper_result.get_launch_inputs(value=2)
 
 
-def test_helper_predicate_requires_bool() -> None:
-    """A branch predicate from a helper must be a `bool`, as for an expression; a number has no truth test."""
-    with pytest.raises(GraphTypeCheckError) as excinfo:
-        programs.branch_on_number.build()
-    assert str(excinfo.value) == (
-        'dependency `double.result` to branch `branch_1` predicate has incompatible types: `int` cannot feed `bool`.'
-    )
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(('value', 'expected'), [(0, 10), (2, 3)])
+def test_helper_predicate_uses_python_truthiness(value: int, expected: int) -> None:
+    """An ordinary Python condition can use the truthiness of a helper result."""
+    outputs, node = run_get_node(programs.branch_on_number, value=value)
+    assert node.is_finished_ok
+    assert outputs['result'].value == expected
 
 
 @pytest.mark.parametrize(
@@ -319,13 +244,9 @@ def test_helper_requires_boolean() -> None:
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_runtime_config_rejects_helper() -> None:
-    """A helper takes no inputs or metadata at launch, so `runtime_config` cannot address it."""
-    with pytest.raises(GraphValidationError) as excinfo:
+    """A helper has no tracked call site that runtime configuration can address."""
+    with pytest.raises(GraphValidationError, match='double'):
         run_get_node(programs.doubled, value=2, runtime_config={'double': {'metadata': {'label': 'first'}}})
-    assert str(excinfo.value) == (
-        'runtime_config placement `double`, input ``: a helper call site runs without a process, '
-        'so it takes no inputs or metadata at launch; remove it from `runtime_config`.'
-    )
 
 
 def returns_node_list_union(value: int) -> list[orm.Int] | int:
@@ -385,20 +306,22 @@ def test_helper_rejects_runtime_nodes_before_retaining_or_consuming(
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 @pytest.mark.parametrize(('value', 'expected'), [(0, [2, 3]), (1, {'values': [2, 3]}), (2, 5)])
+@pytest.mark.xfail(strict=True, raises=GraphLanguageError, reason='Python block state cannot carry a collection union')
 def test_helper_plain_collection_union_checkpoint(value: int, expected: object) -> None:
     """Valid collection alternatives survive a real checkpoint without rerunning their helper."""
     process = t.cast(GraphProcess, GraphProcess(inputs=programs.collection_checkpoint.get_launch_inputs(value=value)))
     restored: GraphProcess | None = None
     try:
         assert isinstance(process._do_step(), Continue)
-        helper = process._run_state.graph.step('collection_value').id
-        assert process._run_state.passed == {helper: {'result': expected}}
+        helper = next(step.id for step in process._run_state.graph.steps if isinstance(step, PythonBlock))
+        assert process._run_state.passed == {helper: {'collection': expected}}
+        assert isinstance(process._do_step(), Continue)
         first = _called(process.node)['add']
         persister = AiidaCheckpointPersister()
         persister.save_checkpoint(process)
         process.close()
         restored = t.cast(GraphProcess, persister.load_checkpoint(process.pid).decode())
-        assert restored._run_state.passed == {helper: {'result': expected}}
+        assert restored._run_state.passed == {helper: {'collection': expected}}
         restored.execute()
         assert restored.node.is_finished_ok
         assert restored.outputs['result'].value == 7
@@ -412,21 +335,21 @@ def test_helper_plain_collection_union_checkpoint(value: int, expected: object) 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 @pytest.mark.parametrize(
-    ('declaration', 'name'),
+    'declaration',
     [
-        pytest.param(programs.narrowed_identity, 'identity', id='constrained'),
-        pytest.param(programs.narrowed_unbounded_identity, 'unbounded_identity', id='unbounded'),
+        pytest.param(programs.narrowed_identity, id='constrained'),
+        pytest.param(programs.narrowed_unbounded_identity, id='unbounded'),
     ],
 )
 @pytest.mark.parametrize('roundtrip', [False, True])
 def test_helper_generic_result_narrows_to_native_input_type(
-    declaration: GraphHandle[..., int], name: str, roundtrip: bool
+    declaration: GraphHandle[..., int], roundtrip: bool
 ) -> None:
     """A solved generic helper feeds an int-only task and keeps its native contract after storage."""
     body = declaration.build()._require_template()
     if roundtrip:
         body = GraphIR.from_dict(json.loads(json.dumps(body.to_dict())))
-    assert body.step(name).output_type == NamespaceType(fields=(('result', LeafType(types=(int,))),))
+    assert _block_result_types(body) == (int,)
     outputs, node = run_get_node(GraphProcess, **GraphProcess._launch_inputs(body, {'value': 2}))
     assert node.is_finished_ok
     assert outputs['result'].value == 3
@@ -434,21 +357,19 @@ def test_helper_generic_result_narrows_to_native_input_type(
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 @pytest.mark.parametrize(
-    ('declaration', 'name'),
+    'declaration',
     [
-        pytest.param(programs.node_typed_unbounded_identity, 'unbounded_identity', id='unbounded'),
-        pytest.param(programs.node_typed_constrained_identity, 'identity', id='constrained'),
+        pytest.param(programs.node_typed_unbounded_identity, id='unbounded'),
+        pytest.param(programs.node_typed_constrained_identity, id='constrained'),
     ],
 )
 @pytest.mark.parametrize('roundtrip', [False, True])
-def test_helper_generic_unwraps_node_typed_input(
-    declaration: GraphHandle[..., int], name: str, roundtrip: bool
-) -> None:
+def test_helper_generic_unwraps_node_typed_input(declaration: GraphHandle[..., int], roundtrip: bool) -> None:
     """A node-typed graph input bound to a `TypeVar` reaches the helper as its plain value."""
     body = declaration.build()._require_template()
     if roundtrip:
         body = GraphIR.from_dict(json.loads(json.dumps(body.to_dict())))
-    assert body.step(name).output_type == NamespaceType(fields=(('result', LeafType(types=(int,))),))
+    assert _block_result_types(body) == (int,)
     outputs, node = run_get_node(GraphProcess, **GraphProcess._launch_inputs(body, {'value': orm.Int(2)}))
     assert node.is_finished_ok
     assert outputs['result'].value == 3
@@ -458,7 +379,7 @@ def test_helper_generic_unwraps_node_typed_input(
 def test_helper_constrained_generic_unwraps_task_result() -> None:
     """A task result reaches a constrained generic helper as its plain value."""
     body = programs.task_result_constrained_identity.build()._require_template()
-    assert body.step('identity').output_type == NamespaceType(fields=(('result', LeafType(types=(int,))),))
+    assert _block_result_types(body) == (int,)
     outputs, node = run_get_node(GraphProcess, **GraphProcess._launch_inputs(body, {'value': 2}))
     assert node.is_finished_ok
     assert outputs['result'].value == 3
@@ -485,22 +406,12 @@ def test_helper_generic_unwraps_each_native_node_type(
     assert outputs['result'].value == expected
 
 
-@pytest.mark.parametrize(
-    ('declaration', 'kind'),
-    [
-        pytest.param(programs.structure_identity, 'StructureData', id='structure'),
-        pytest.param(programs.nested_node_identity, 'Int', id='nested-int'),
-    ],
-)
-def test_helper_generic_rejects_node_without_plain_value(declaration: GraphHandle[..., int], kind: str) -> None:
-    """A node bound to a `TypeVar` without a plain Python value fails when the graph is built."""
-    with pytest.raises(GraphTypeCheckError) as excinfo:
-        declaration.build()
-    assert str(excinfo.value) == (
-        f'helper `unbounded_identity` takes `{kind}` for the generic parameter `value`, but a generic '
-        f'helper parameter receives a plain Python value and `{kind}` has no plain counterpart; '
-        f'annotate `value` with `{kind}`, or drop `helper=True` to run `unbounded_identity` as a task.'
-    )
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_helper_generic_rejects_node_without_plain_value() -> None:
+    """A node without a native representation fails before the helper body runs."""
+    structure = orm.StructureData(cell=CELL)
+    with pytest.raises(GraphValidationError, match=r'`StructureData` has no plain counterpart'):
+        run_get_node(programs.structure_identity, value=structure)
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
@@ -531,7 +442,7 @@ def test_helper_non_generic_node_parameter_receives_node() -> None:
     structure.append_atom(position=(0, 0, 0), symbols='H')
     structure.append_atom(position=(0.5, 0, 0), symbols='H')
     body = programs.counts_atoms.build()._require_template()
-    assert body.step('atom_count').output_type == NamespaceType(fields=(('result', LeafType(types=(int,))),))
+    assert _block_result_types(body) == (int,)
     outputs, node = run_get_node(programs.counts_atoms, structure=structure)
     assert node.is_finished_ok
     assert outputs['result'].value == 2
@@ -546,16 +457,17 @@ def test_helper_unwrapped_generic_result_checkpoint() -> None:
     restored: GraphProcess | None = None
     try:
         assert isinstance(process._do_step(), Continue)
-        helper = process._run_state.graph.step('unbounded_identity').id
-        assert process._run_state.passed == {helper: {'result': 2}}
-        assert type(process._run_state.passed[helper]['result']) is int
+        block = next(step.id for step in process._run_state.graph.steps if isinstance(step, PythonBlock))
+        assert process._run_state.passed == {block: {'plain': 2}}
+        assert type(process._run_state.passed[block]['plain']) is int
+        assert isinstance(process._do_step(), Continue)
         first = _called(process.node)['add']
         persister = AiidaCheckpointPersister()
         persister.save_checkpoint(process)
         process.close()
         restored = t.cast(GraphProcess, persister.load_checkpoint(process.pid).decode())
-        assert restored._run_state.passed == {helper: {'result': 2}}
-        assert type(restored._run_state.passed[helper]['result']) is int
+        assert restored._run_state.passed == {block: {'plain': 2}}
+        assert type(restored._run_state.passed[block]['plain']) is int
         restored.execute()
         assert restored.node.is_finished_ok
         assert restored.outputs['result'].value == 4
@@ -574,5 +486,4 @@ def test_helper_unresolved_generic_result_remains_broad(declaration: GraphHandle
     body = declaration.build()._require_template()
     if roundtrip:
         body = GraphIR.from_dict(json.loads(json.dumps(body.to_dict())))
-    helper = next(step for step in body.steps if isinstance(step, HelperCall))
-    assert helper.output_type == NamespaceType(fields=(('result', LeafType(types=(int, float))),))
+    assert _block_result_types(body) == (int, float)

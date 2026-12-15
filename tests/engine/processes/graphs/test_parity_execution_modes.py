@@ -8,9 +8,7 @@
 ###########################################################################
 """Execution mode of each graph call site, per launcher and position relative to `dataflow()`.
 
-Relative to the graph that calls it, a call site runs in one of four modes:
-
-* `graph-step`: `GraphRun` calls a helper as a plain function within the calling graph's step, without a process.
+Relative to the graph that calls it, a tracked call site runs in one of three modes:
 * `in-process`: `GraphProcess._execute_in_process` runs it to completion inside the calling graph's `_do_step`.
 * `same-loop`: `Runner.submit` schedules it as a separate asyncio task on the calling graph's event loop.
 * `broker`: `Runner.submit` checkpoints it and sends it through the broker to a daemon worker.
@@ -21,7 +19,6 @@ relative to `dataflow()`:
 
 | Call site        | `run()` outside | `run()` inside | `submit()` outside | `submit()` inside |
 | ---------------- | --------------- | -------------- | ------------------ | ----------------- |
-| helper           | graph-step      | graph-step     | graph-step         | graph-step        |
 | `@task` function | in-process      | same-loop      | in-process         | broker            |
 | `@graph`         | same-loop       | same-loop      | broker             | broker            |
 | `CalcJob`        | same-loop       | same-loop      | broker             | broker            |
@@ -31,8 +28,8 @@ Each parametrization pins one cell; trailing function tasks outside `dataflow()`
 `@task` outside cell again. Call sites in branch arms and loop bodies inside `dataflow()`, at any
 nesting depth, are inside; call sites in the body of a called `@graph` are outside unless that body
 opens its own `dataflow()`. The graph's `completed inline task` report marks an in-process call site, and a
-spy on `Runner.submit` records the path each dispatched step took. The stored graph declaration
-marks a helper call site, which leaves neither a report nor a node.
+spy on `Runner.submit` records the path each dispatched step took. Helpers execute as Python
+block code, leaving neither a dispatch report nor a node.
 
 Each runner polls for terminated processes far less often than a test runs, so every scenario
 also pins that the finish notification of a called process resumes the waiting graph: a state
@@ -41,7 +38,6 @@ broadcast, or the local finish callback of a runner without a communicator.
 
 import asyncio
 import contextlib
-import logging
 import re
 import typing as t
 from collections.abc import Callable, Iterator
@@ -53,7 +49,6 @@ from aiida.common.links import LinkType
 from aiida.common.loaders import get_object_loader
 from aiida.engine.launch import run_get_node
 from aiida.engine.processes.events import get_or_create_event_loop
-from aiida.engine.processes.graphs.ir import GraphIR, HelperCall
 from aiida.engine.processes.graphs.process import GraphProcess
 from aiida.engine.processes.launcher import ProcessLauncher
 from aiida.engine.processes.persistence import CheckpointContext
@@ -107,7 +102,7 @@ def _nested_modes(mode: str) -> list[t.Any]:
         pytest.param('loop-inside-dataflow', {**loop, 'add': mode, 'add_2': 'in-process'}, id='loop-inside-dataflow'),
         pytest.param(
             'loop-in-branch-inside-dataflow',
-            {'branch_1__if__loop_2_initial__is_positive': mode, **nested_loop, 'add': mode, 'add_2': 'in-process'},
+            {'branch_1__if__is_positive': mode, **nested_loop, 'add': mode, 'add_2': 'in-process'},
             id='loop-in-branch-inside-dataflow',
         ),
         pytest.param(
@@ -129,12 +124,10 @@ def _nested_modes(mode: str) -> list[t.Any]:
 
 
 _INTERPRETER_MODES = [
-    pytest.param(
-        'helper-outside-dataflow', {'double': 'graph-step', 'add': 'in-process'}, id='helper-outside-dataflow'
-    ),
+    pytest.param('helper-outside-dataflow', {'add': 'in-process'}, id='helper-outside-dataflow'),
     pytest.param(
         'helper-inside-dataflow',
-        {'double': 'graph-step', 'add': 'same-loop', 'add_2': 'in-process'},
+        {'add': 'same-loop', 'add_2': 'in-process'},
         id='helper-inside-dataflow',
     ),
     pytest.param(
@@ -173,12 +166,10 @@ _INTERPRETER_MODES = [
 ]
 
 _DAEMON_MODES = [
-    pytest.param(
-        'helper-outside-dataflow', {'double': 'graph-step', 'add': 'in-process'}, id='helper-outside-dataflow'
-    ),
+    pytest.param('helper-outside-dataflow', {'add': 'in-process'}, id='helper-outside-dataflow'),
     pytest.param(
         'helper-inside-dataflow',
-        {'double': 'graph-step', 'add': 'broker', 'add_2': 'in-process'},
+        {'add': 'broker', 'add_2': 'in-process'},
         id='helper-inside-dataflow',
     ),
     pytest.param(
@@ -238,15 +229,10 @@ def _call_site_launches(node: ProcessNode) -> dict[str, tuple[str, int]]:
 
 
 def _call_site_modes(node: ProcessNode, routes: dict[int, list[str]]) -> dict[str, str]:
-    """Return the mode of each call site of a finished graph: `graph-step`, `in-process`, or its dispatch route."""
-    body = GraphIR.from_dict(node.inputs.graph.get_dict())
-    helper_modes = {step.name: 'graph-step' for step in body.steps if isinstance(step, HelperCall)}
+    """Return the mode of each call site of a finished graph: in-process or its dispatch route."""
     return {
-        **helper_modes,
-        **{
-            call_site: launch if launch == 'in-process' else ' + '.join(routes.get(pk, ['unrecorded']))
-            for call_site, (launch, pk) in _call_site_launches(node).items()
-        },
+        call_site: launch if launch == 'in-process' else ' + '.join(routes.get(pk, ['unrecorded']))
+        for call_site, (launch, pk) in _call_site_launches(node).items()
     }
 
 
@@ -441,7 +427,6 @@ def test_called_graph_ignores_caller_dataflow(
 
 
 @pytest.mark.usefixtures('aiida_profile_clean', 'hourly_polling')
-@pytest.mark.xfail(strict=True, reason='parity:dataflow')
 def test_run_workchain_keeps_interpreter_routing(submit_routes: dict[int, list[str]], add_code: Code) -> None:
     """Under `run()`, a top-level `WorkChain` schedules the processes it submits on the loop of the interpreter."""
     _, node = _before_deadline(lambda: run_get_node(MultiplyAddWorkChain, x=Int(1), y=Int(2), z=Int(3), code=add_code))
@@ -497,17 +482,13 @@ def test_submit_call_site_modes(submit_and_await, add_code: Code, scenario: str,
     assert node.outputs.result.value == result
     launches = {call_site: launch for call_site, (launch, _) in _call_site_launches(node).items()}
     assert launches == {
-        call_site: 'in-process' if mode == 'in-process' else 'dispatched'
-        for call_site, mode in modes.items()
-        if mode != 'graph-step'
+        call_site: 'in-process' if mode == 'in-process' else 'dispatched' for call_site, mode in modes.items()
     }
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:helpers')
-def test_local_and_inline_reports(caplog: pytest.LogCaptureFixture) -> None:
+def test_local_and_inline_reports() -> None:
     """Local launch acceptance differs from inline completion; helpers produce no reports."""
-    caplog.set_level(logging.DEBUG, logger='aiida.engine.processes.graphs.run')
     outputs, node = run_get_node(helpers.parallel_helpers, value=3)
     assert node.is_finished_ok
     assert outputs['result'].value == 10
@@ -515,13 +496,6 @@ def test_local_and_inline_reports(caplog: pytest.LogCaptureFixture) -> None:
         link.link_label: link.node for link in node.base.links.get_outgoing(link_type=LinkType.CALL)
     }
     assert set(called) == {'add', 'add_2'}
-    assert [
-        (record.levelno, record.getMessage())
-        for record in caplog.records
-        if record.name == 'aiida.engine.processes.graphs.run'
-    ] == [
-        (logging.DEBUG, 'evaluated helper `double`'),
-    ]
     reports: list[str] = [log.message.split(']: ', 1)[1] for log in Log.collection.get_logs_for(node)]
     assert reports == [
         f"scheduled step `add` as {called['add'].pk} on this runner's event loop",
@@ -555,7 +529,6 @@ def test_broker_dispatch_report(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:dataflow')
 def test_inline_failure_report() -> None:
     """A raising inline task keeps its failure reports and never reports success."""
     outputs, node = run_get_node(calls.failed, x=2)

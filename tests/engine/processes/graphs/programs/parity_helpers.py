@@ -42,8 +42,8 @@ def double_task(value: int) -> int:
 @graph
 def doubled(value: int) -> int:
     """Pass the result of two chained helpers to a task."""
-    first = double(value=value)
-    second = double(value=first)
+    first: int = double(value=value)
+    second: int = double(value=first)
     result = add(x=second, y=1)
     return result
 
@@ -61,7 +61,7 @@ def doubled_by_tasks(value: int) -> int:
 def doubled_after_task(value: int) -> int:
     """Call a helper between two function tasks."""
     first = add(x=value, y=1)
-    second = double(value=first)
+    second: int = double(value=first)
     result = add(x=second, y=1)
     return result
 
@@ -88,14 +88,14 @@ def branch_on_helper(value: int) -> int:
 @graph
 def returns_helper_result(value: int) -> int:
     """Return a helper result as a graph output."""
-    result = double(value=value)
+    result: int = double(value=value)
     return result
 
 
 @graph
 def sequential_helpers(value: int) -> int:
     """Call a helper outside `dataflow()`."""
-    first = double(value=value)
+    first: int = double(value=value)
     result = add(x=first, y=value)
     return result
 
@@ -104,7 +104,7 @@ def sequential_helpers(value: int) -> int:
 def parallel_helpers(value: int) -> int:
     """Call a helper inside `dataflow()`."""
     with dataflow():
-        first = double(value=value)
+        first: int = double(value=value)
         second = add(x=value, y=1)
     result = add(x=first, y=second)
     return result
@@ -145,9 +145,10 @@ def total(value: list[int] | dict[str, list[int]] | int) -> int:
 @graph
 def collection_checkpoint(value: int) -> int:
     """Keep a plain helper collection across the checkpoint after a function task."""
-    collection = collection_value(value=value)
+    collection: list[int] | dict[str, list[int]] | int = collection_value(value=value)
     first = add(x=1, y=1)
-    result = add(x=total(value=collection), y=first)
+    collection_total = total(value=collection)
+    result = add(x=collection_total, y=first)
     return result
 
 
@@ -252,7 +253,8 @@ def node_typed_constrained_identity(value: orm.Int) -> int:
 
 @graph
 def task_result_constrained_identity(value: int) -> int:
-    result = add(x=identity(value=add(x=value, y=0)), y=1)
+    initial = add(x=value, y=0)
+    result = add(x=identity(value=initial), y=1)
     return result
 
 
@@ -307,7 +309,7 @@ def counts_atoms(structure: orm.StructureData) -> int:
 @graph
 def unwrapped_checkpoint(value: orm.Int) -> int:
     """Keep an unwrapped generic helper result across the checkpoint after a function task."""
-    plain = unbounded_identity(value=value)
+    plain: int = unbounded_identity(value=value)
     first = add(x=1, y=1)
     result = add(x=plain, y=first)
     return result

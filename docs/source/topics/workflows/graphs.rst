@@ -576,8 +576,40 @@ A caught child finishing with a mapped status counts as completed, with its succ
 Retrying declared failures
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-A graph can branch on a declared failure, but retry loops that carry the optional ``value`` and ``error`` arms of a caught ``Result`` across iterations are not yet supported by the block compiler.
-Keep that retry policy in a task or a restart work chain for now.
+A ``while`` loop retries a fallible task: its body unpacks the ``Result`` on every iteration, and the condition reads the latest error arm.
+
+.. code:: python
+
+    from aiida.engine import RestartErrors
+    from aiida.orm import StructureData
+
+    class StepErrors(ExitCodeEnum):
+        UNSTABLE = ExitCode(410, 'Unstable step.')
+
+    @task
+    def run_step(structure: StructureData, attempt: int) -> Result[float, StepErrors]:
+        if attempt < 2:
+            return Err(StepErrors.UNSTABLE)
+        return Ok(1.5)
+
+    @task
+    def should_restart(error: StepErrors | None, attempt: int, max_attempts: int) -> bool:
+        return error is not None and attempt < max_attempts
+
+    @graph
+    def restartable(structure: StructureData, max_attempts: int) -> float:
+        attempt = zero()
+        value, error = run_step.bind(catch=True)(structure=structure, attempt=attempt)
+        retry = should_restart(error=error, attempt=attempt, max_attempts=max_attempts)
+        while retry:
+            attempt = step(attempt=attempt)
+            value, error = run_step.bind(catch=True)(structure=structure, attempt=attempt)
+            retry = should_restart(error=error, attempt=attempt, max_attempts=max_attempts)
+        return ensure(value=value, error=error)
+
+Here ``zero`` seeds the counter, ``step`` increments it, and ``ensure`` returns the value or fails when no attempt succeeded.
+Each iteration rebinds every unpacked name, so an arm the latest attempt left absent reads as ``None``.
+``_`` discards an arm without carrying it into the next iteration.
 ``RestartErrors`` names the failures of the restart machinery itself, with the statuses ``BaseRestartWorkChain`` uses (301, 302, 401, 402), so a task that gives up after the last attempt can return ``Err(RestartErrors.UNHANDLED_FAILURE)``.
 
 .. _topics:workflows:graphs:control_flow:
@@ -711,8 +743,8 @@ Under development
 
 These are gaps in the current implementation, expected to be closed with further development:
 
-* **Coarse error handling:** an undeclared task failure fails the graph, see `Failures and restarts`_. Graphs can branch on declared failures; see :ref:`topics:workflows:graphs:retries` for the current retry limit. Reusable error handlers and partial reruns are not yet available.
-* **Stored provenance only:** graphs and their tasks always store their nodes; unstored runs and unstored intermediate nodes are not supported.
+* **Coarse error handling:** an undeclared task failure fails the graph, see `Failures and restarts`_. Graphs can branch and retry on declared failures; see :ref:`topics:workflows:graphs:retries`. Reusable error handlers and partial reruns are not yet available.
+* **No mixed provenance:** graphs with tracked tasks record their provenance. Pure graphs can run without provenance, but a recorded graph cannot selectively omit provenance for individual tasks.
 * **No dry runs:** graph metadata rejects ``dry_run``.
 * **Local function tasks:** a function task runs in the interpreter that runs the graph, on a daemon worker when submitted. Running it on a remote computer is not yet supported.
 * **Serial loops:** a ``while`` runs one iteration at a time. Running a task over each item of a collection in parallel requires container data types, which are in development.
@@ -838,7 +870,8 @@ both run before any graph body or worker dispatch:
 * **Static type checking** runs ``mypy`` in-process on the declaring module
   when it is installed (``aiida-core[typecheck]``); without ``mypy`` only
   boundary checks run and live locals crossing a boundary need explicit
-  annotations. ``mypy`` diagnostics are scoped to the graph function, so a
+  annotations. ``mypy`` diagnostics show the original source line and underline
+  the reported range when available. Diagnostics are scoped to the graph function, so a
   bad graph in the same file does not fail a good one, while missing
   imports and analysis failures stay fatal. ``validate(*, strict=True)``
   additionally rejects unknown static types feeding a port as a build error.

@@ -30,7 +30,6 @@ def structure() -> StructureData:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:restart')
 def test_restartable_recovers_within_attempts(structure: StructureData) -> None:
     """Two declared failures retry, the third attempt succeeds, the graph exits zero."""
     outputs, node = run_get_node(restart.restartable, structure=structure, max_attempts=5)
@@ -45,7 +44,6 @@ def test_restartable_recovers_within_attempts(structure: StructureData) -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:restart')
 def test_restartable_fails_without_attempts(structure: StructureData) -> None:
     """No remaining attempt leaves the error unhandled, failing the graph."""
     outputs, node = run_get_node(restart.restartable, structure=structure, max_attempts=0)
@@ -54,7 +52,6 @@ def test_restartable_fails_without_attempts(structure: StructureData) -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:restart')
 def test_absent_arm_resets_between_iterations() -> None:
     """An iteration leaving no value arm reads as `None`, not the previous value."""
     outputs, node = run_get_node(restart.absent_arm_resets)
@@ -63,19 +60,17 @@ def test_absent_arm_resets_between_iterations() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:restart')
 def test_discarded_arm_stays_out_of_loop_state() -> None:
     """A `_` element discards its arm, so the loop carries only the named value arm."""
     spec = restart.discarded_arm.build()._require_template()
     loop = next(entry for entry in spec.steps if isinstance(entry, LoopControl))
-    assert sorted(loop.body.outputs) == ['attempt', 'retry', 'value']
+    assert set(loop.body.outputs) == {'attempt', 'retry', 'value', loop.condition_port}
     outputs, node = run_get_node(restart.discarded_arm)
     assert node.is_finished_ok
     assert outputs['result'].value == 2.0
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:restart')
 def test_report_unhandled_recovers_value() -> None:
     """A recovered value exits cleanly under the shared vocabulary."""
     outputs, node = run_get_node(restart.report_unhandled, value=1.5, error=None)
@@ -84,7 +79,6 @@ def test_report_unhandled_recovers_value() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:restart')
 def test_report_unhandled_exits_shared_status() -> None:
     """An unrecovered failure exits with the shared `UNHANDLED_FAILURE` status."""
     outputs, node = run_get_node(restart.report_unhandled, value=None, error=StepErrors.UNSTABLE)
@@ -129,7 +123,6 @@ def test_handlers_claim_or_decline(
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:restart')
 def test_chain_recovers_in_order() -> None:
     """Walltime then diagonalization each claim their code; the third attempt succeeds."""
     outputs, node = run_get_node(restart.chained_retry, parameters={}, max_attempts=5)

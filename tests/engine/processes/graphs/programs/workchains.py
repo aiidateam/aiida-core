@@ -109,7 +109,7 @@ def select_declared(x: Int, y: Int, flag: bool) -> int:
 def add_single(x: Int, y: Int) -> int:
     """Add two numbers through a single `WorkChain` call."""
     total = add_chain(x=x, y=y)
-    return total.result
+    return total
 
 
 @graph
@@ -118,7 +118,7 @@ def add_independent(x: Int, y: Int) -> int:
     with dataflow():
         first = add_chain(x=x, y=y)
         second = add_chain(x=y, y=x)
-    result = tasks.add(x=first.result, y=second.result)
+    result = tasks.add(x=first, y=second)
     return result
 
 
@@ -126,8 +126,8 @@ def add_independent(x: Int, y: Int) -> int:
 def add_twice(x: Int, y: Int) -> int:
     """Add two numbers through two chained `WorkChain` calls."""
     first = add_chain(x=x, y=y)
-    second = add_chain(x=first.result, y=y)
-    return second.result
+    second = add_chain(x=first, y=y)
+    return second
 
 
 @graph

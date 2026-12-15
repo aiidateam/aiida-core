@@ -80,7 +80,8 @@ def detect_postgres_config(
     postgres = Postgres(interactive=not non_interactive, quiet=False, dbinfo=dbinfo)
 
     if not postgres.is_connected:
-        msg = f'Failed to connect to the PostgreSQL server using parameters: {postgres.dsn}'
+        safe_dsn = {key: value for key, value in postgres.dsn.items() if key != 'password'}
+        msg = f'Failed to connect to the PostgreSQL server using parameters: {safe_dsn}'
         raise ConnectionError(msg)
 
     database_name = f'aiida-{profile_name}'

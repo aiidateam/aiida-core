@@ -223,7 +223,7 @@ def test_detect_postgres_config_uses_updated_dsn(monkeypatch, dsn_host, expected
 
 
 def test_detect_postgres_config_error_reports_updated_dsn(monkeypatch):
-    """Test ``detect_postgres_config`` error message includes updated ``postgres.dsn`` on failure."""
+    """Test ``detect_postgres_config`` error message includes updated ``postgres.dsn`` without password."""
     from aiida.manage.external import postgres as postgres_mod
 
     class FakePostgres:
@@ -233,13 +233,13 @@ def test_detect_postgres_config_error_reports_updated_dsn(monkeypatch):
                 'host': 'localhost',
                 'port': 5433,
                 'user': 'postgres',
-                'password': None,
+                'password': 'secret-password',
                 'dbname': 'template1',
             }
 
     monkeypatch.setattr(postgres_mod, 'Postgres', FakePostgres)
 
-    with pytest.raises(ConnectionError, match=r"'port': 5433"):
+    with pytest.raises(ConnectionError, match=r"'port': 5433") as exc_info:
         detect_postgres_config(
             profile_name='presto-custom',
             postgres_hostname='localhost',
@@ -248,3 +248,6 @@ def test_detect_postgres_config_error_reports_updated_dsn(monkeypatch):
             postgres_password='',
             non_interactive=False,
         )
+
+    assert 'secret-password' not in str(exc_info.value)
+    assert 'password' not in str(exc_info.value)

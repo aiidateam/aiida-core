@@ -37,6 +37,7 @@ pytestmark = pytest.mark.presto
 )
 def test_ill_typed_string_source_fails_during_build(isolated_graph, declaration: GraphHandle, message: str) -> None:
     """Bad member arguments fail before execution through the type checker."""
+    pytest.importorskip('mypy')
     with pytest.raises(GraphTypeCheckError, match=message):
         isolated_graph(declaration).build()
 
@@ -51,7 +52,6 @@ def test_ill_typed_string_source_fails_during_build(isolated_graph, declaration:
             {'value': 'READY'},
             True,
             id='nullable-receiver',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(string_expressions.dynamic_spec, {'value': 'ab', 'spec': '>4'}, '  ab', id='dynamic-format'),
         pytest.param(
@@ -79,7 +79,6 @@ def test_ill_typed_string_source_fails_during_build(isolated_graph, declaration:
             {'values': {'a': 0, 'b': 1}},
             0x6162 + 1,
             id='encoded-keys',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             string_expressions.formatted_wire,
@@ -119,7 +118,6 @@ def test_string_members_run_natively(declaration: GraphHandle, given: dict, expe
             {'values': [1, 2]},
             TypeError,
             id='join-element-type',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
     ],
 )

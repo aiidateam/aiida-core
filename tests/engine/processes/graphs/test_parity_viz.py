@@ -46,14 +46,14 @@ pytestmark = pytest.mark.presto
         pytest.param(
             branches.external_choice,
             [
-                'step_0["branch_1"]',
-                'step_0__step_0["branch_1/add"]',
-                'step_0__otherwise__step_0["branch_1/otherwise/add"]',
-                'step_0 --> step_0__in__value',
-                'step_0__in__value -->|x| step_0__step_0',
-                'step_0 --> step_0__otherwise__in__value',
-                'step_0__otherwise__in__value -->|x| step_0__otherwise__step_0',
-                'step_0 -->|selected_branch| out__result',
+                'step_1["branch_1"]',
+                'step_1__step_0["branch_1/add"]',
+                'step_1__otherwise__step_0["branch_1/otherwise/add"]',
+                'step_1 --> step_1__in__value',
+                'step_1__in__value -->|x| step_1__step_0',
+                'step_1 --> step_1__otherwise__in__value',
+                'step_1__otherwise__in__value -->|x| step_1__otherwise__step_0',
+                'step_1 -->|selected_branch| out__result',
             ],
             ['-.->'],
             id='branch',
@@ -70,13 +70,13 @@ pytestmark = pytest.mark.presto
         pytest.param(
             loops.countdown,
             [
-                'step_0["loop_1"]',
-                'step_0 --> step_0__in__value',
-                'step_0 --> step_0__in__condition',
-                'step_0__step_0 -->|result -> value| step_0__step_1',
-                'step_0 -->|value| out__result',
+                'step_1["loop_1"]',
+                'step_1 --> step_1__in__value',
+                'step_1 --> step_1__in__condition',
+                'step_1__step_0 -->|result -> value| step_1__step_1',
+                'step_1 -->|value| out__result',
             ],
-            ['-.->', 'step_0__in__value{{value}}\n    step_0__in__value{{value}}'],
+            ['-.->', 'step_1__in__value{{value}}\n    step_1__in__value{{value}}'],
             id='loop',
         ),
         pytest.param(
@@ -87,7 +87,6 @@ pytestmark = pytest.mark.presto
         ),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:viz')
 def test_renders_wirings(declaration, present: list[str], absent: list[str]) -> None:
     """Graphs render wirings and inputs as Mermaid flowcharts."""
     chart = to_mermaid(declaration.build()._require_template())

@@ -406,7 +406,6 @@ def _run_or_submit(request: pytest.FixtureRequest, launcher: str, inputs: dict[s
     ('launcher', 'mode'),
     [pytest.param('run', 'same-loop', id='run'), pytest.param('submit', 'broker', id='submit')],
 )
-@pytest.mark.xfail(strict=True, reason='parity:dataflow')
 def test_called_graph_ignores_caller_dataflow(
     request: pytest.FixtureRequest, submit_routes: dict[int, list[str]], launcher: str, mode: str
 ) -> None:

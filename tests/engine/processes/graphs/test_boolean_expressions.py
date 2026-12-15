@@ -51,6 +51,7 @@ def test_deferred_task_calls_fail_during_build(declaration: GraphHandle) -> None
 )
 def test_ill_typed_logic_fails_during_build(isolated_graph, declaration: GraphHandle, message: str) -> None:
     """The type checker rejects ill-typed logic before execution."""
+    pytest.importorskip('mypy')
     with pytest.raises(GraphTypeCheckError, match=message):
         isolated_graph(declaration).build()
 

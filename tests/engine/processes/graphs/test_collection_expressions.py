@@ -28,7 +28,6 @@ pytestmark = pytest.mark.presto
             {'values': [1, 2, 3], 'mapping': {'x': -4}, 'text': 'abcde'},
             12,
             id='aggregate',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(collection_expressions.displays, {'value': 2}, 7, id='displays'),
         pytest.param(collection_expressions.encoded, {'text': 'A', 'encoding': 'ascii'}, 65, id='encoded'),
@@ -53,84 +52,72 @@ pytestmark = pytest.mark.presto
             {'values': [1, 2], 'value': 2},
             True,
             id='member-test',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             collection_expressions.untyped,
             {'values': [3]},
             3,
             id='untyped',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             collection_expressions.non_boolean_filter,
             {'values': [1, 0, 2]},
             3,
             id='int-filter',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             collection_expressions.wrong_member,
             {'values': [1], 'value': 'a'},
             False,
             id='str-in-ints',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             collection_expressions.mapping_keys,
             {'mapping': {'a': 1, 'b': 2}},
             2,
             id='dict-keys',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             collection_expressions.mapping_values,
             {'mapping': {'a': 1, 'b': 2}},
             3,
             id='dict-values',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             collection_expressions.scoped,
             {'values': [1, -2, 3], 'value': 5, 'flag': True},
             9,
             id='scoped-target',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             collection_expressions.bind_mapping_item,
             {'mapping': {'a': 1, 'b': 2}},
             3,
             id='item-name',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             collection_expressions.unpack_nested_item,
             {'mapping': {'a': [1], 'b': [2]}},
             3,
             id='nested-target',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             collection_expressions.unpack_starred_item,
             {'mapping': {'a': 1}},
             1,
             id='starred-target',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             collection_expressions.unpack_list_target,
             {'mapping': {'a': 1, 'b': 2}},
             3,
             id='list-target',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             collection_expressions.direct,
             {'value': 3},
             4,
             id='computed-dict-leaf',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
     ],
 )
@@ -200,11 +187,11 @@ def test_collection_expressions(declaration: GraphHandle, given: dict[str, objec
 )
 def test_ill_typed_collections_fail_during_build(isolated_graph, declaration: GraphHandle, message: str) -> None:
     """The type checker rejects unsound indexing, builtins, and member types before execution."""
+    pytest.importorskip('mypy')
     with pytest.raises(GraphTypeCheckError, match=message):
         isolated_graph(declaration).build()
 
 
-@pytest.mark.xfail(strict=True, reason='parity:data-ports')
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_collection_input_validates_nested_members() -> None:
     valid = orm.List([{'x': 9}]).store()
@@ -225,7 +212,6 @@ def test_native_collection_input_validates_members(value: object, kind: str) -> 
         run_get_node(collection_expressions.reverse, values=[value])
 
 
-@pytest.mark.xfail(strict=True, reason='parity:data-ports')
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_nullable_collection_still_validates_members() -> None:
     with pytest.raises(GraphValidationError, match=r'values\[0\]: expected int, got str'):
@@ -242,7 +228,6 @@ def test_task_rejects_invalid_output_members() -> None:
     assert 'result[0]: expected int, got str' in producer.exception
 
 
-@pytest.mark.xfail(strict=True, reason='parity:data-ports')
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_branch_selection_returns_collection_member() -> None:
     outputs, node = run_get_node(collection_expressions.select_in_branch, flag=True, values=[9], result=0)
@@ -276,7 +261,6 @@ def test_enum_member_in_expression() -> None:
     assert negative['result'].value is False
 
 
-@pytest.mark.xfail(strict=True, reason='parity:data-ports')
 @pytest.mark.usefixtures('aiida_profile_clean')
 def test_element_type_through_graph_boundary() -> None:
     """An outer graph can read the typed member of a subgraph's result."""

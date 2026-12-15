@@ -33,15 +33,29 @@ def _branch(declaration: GraphHandle) -> BranchControl:
     ('declaration', 'names'),
     [
         pytest.param(branches.two_statement_arms, ['total'], id='arm-local-temporary'),
-        pytest.param(branches.three_statement_arms, ['first', 'second', 'third'], id='assigned-in-all-arms'),
+        pytest.param(
+            branches.three_statement_arms,
+            ['first', 'second', 'third'],
+            id='assigned-in-all-arms',
+            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
+        ),
         pytest.param(branches.partial_prior_binding, ['count', 'total'], id='prior-binding'),
         pytest.param(branches.elif_chain, ['total'], id='elif-chain'),
         pytest.param(branches.unpack_in_arm, ['total'], id='unpack'),
-        pytest.param(branches.nested_in_arm, ['total'], id='nested-loop-and-branch'),
-        pytest.param(branches.loop_arm_two_names, ['step', 'total'], id='loop-rebinds-two-names'),
+        pytest.param(
+            branches.nested_in_arm,
+            ['total'],
+            id='nested-loop-and-branch',
+            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
+        ),
+        pytest.param(
+            branches.loop_arm_two_names,
+            ['step', 'total'],
+            id='loop-rebinds-two-names',
+            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
+        ),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_branch_outputs(declaration: GraphHandle, names: list[str]) -> None:
     """A branch exposes each name every arm assigns or a prior binding holds, and no arm-local name."""
     branch = _branch(declaration)
@@ -51,7 +65,6 @@ def test_branch_outputs(declaration: GraphHandle, names: list[str]) -> None:
     assert GraphIR.from_dict(spec.to_dict()).to_dict() == spec.to_dict()
 
 
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_branch_output_types_join_across_arms() -> None:
     """The type of a branch output joins the types the arms assign."""
     assert _branch(branches.joined_arm_types).output_declaration.select('total').types == (Int, Float)
@@ -95,6 +108,7 @@ def test_branch_output_types_join_across_arms() -> None:
             {'total': 13, 'count': 3},
             ['add', 'add_2', 'branch_1__if__add', 'branch_1__if__add_2'],
             id='prior-binding-rebound',
+            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             branches.partial_prior_binding,
@@ -102,6 +116,7 @@ def test_branch_output_types_join_across_arms() -> None:
             {'total': 3, 'count': 4},
             ['add', 'add_2', 'branch_1__else__add'],
             id='prior-binding-kept',
+            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             branches.unpack_in_arm,
@@ -146,6 +161,7 @@ def test_branch_output_types_join_across_arms() -> None:
                 ),
             ],
             id='nested-flip',
+            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             branches.nested_in_arm,
@@ -153,6 +169,7 @@ def test_branch_output_types_join_across_arms() -> None:
             {'result': 103},
             ['add', 'branch_1__else__add'],
             id='nested-otherwise',
+            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             branches.loop_arm_two_names,
@@ -169,10 +186,10 @@ def test_branch_output_types_join_across_arms() -> None:
                 ),
             ],
             id='loop-rebinds-two-names',
+            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_multi_statement_arms_run(
     declaration: GraphHandle, inputs: dict[str, object], outputs: dict[str, int], labels: list[str]
 ) -> None:

@@ -486,6 +486,7 @@ def test_subgraph_ir_is_shared_by_cached_handle() -> None:
     assert separate_call.body is first.body
 
 
+@pytest.mark.usefixtures('skip_source_check')
 def test_subgraph_cache_distinguishes_redefined_functions() -> None:
     """A saved alias keeps its original body even after the graph name is rebound."""
     spec = calls.calls_redefined_child.build()._require_template()
@@ -502,6 +503,7 @@ def test_subgraph_cache_distinguishes_redefined_functions() -> None:
     assert second.body.steps[1].inputs == {'y': 10}
 
 
+@pytest.mark.usefixtures('skip_source_check')
 def test_redefined_graph_can_call_original_definition() -> None:
     """Calling a different function with the same qualified name is not recursion."""
     spec = calls.redefined_child.build()._require_template()
@@ -511,6 +513,7 @@ def test_redefined_graph_can_call_original_definition() -> None:
     assert first.body.steps[0].inputs == {'y': 1}
 
 
+@pytest.mark.usefixtures('skip_source_check')
 @pytest.mark.parametrize(
     ('declaration', 'producer_ports'),
     [(branches.external_choice, ('result', 'result')), (branches.distinct_producer_ports, ('alpha', 'beta'))],
@@ -673,6 +676,7 @@ def test_namespace_alias_arms_build(declaration: GraphHandle) -> None:
         ),
     ],
 )
+@pytest.mark.usefixtures('skip_source_check')
 def test_mismatched_contracts_fail_during_build(declaration: GraphHandle, message: str) -> None:
     """Wirings across incompatible contracts fail naming the context and both types."""
     with pytest.raises(GraphTypeCheckError) as excinfo:

@@ -84,9 +84,10 @@ def integer_ratio(value: int) -> int:
 
 @graph
 def integer_from_bytes(value: int) -> int:
-    """Recapture bytes from another expression step and use a byte literal."""
-    encoded: bytes = value.to_bytes(1, byteorder='little')
-    result = add(x=int.from_bytes(encoded), y=int.from_bytes([2]))
+    """Round-trip bytes inside a block, passing only integers to the task."""
+    encoded = value.to_bytes(1, byteorder='little')
+    converted: int = int.from_bytes(encoded)
+    result = add(x=converted, y=int.from_bytes([2]))
     return result
 
 

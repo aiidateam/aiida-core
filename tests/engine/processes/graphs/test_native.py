@@ -132,6 +132,7 @@ def test_cold_native_launch_rejects_static_type_error_before_dispatch(
 ):
     import importlib
 
+    pytest.importorskip('mypy')
     module_name = f'native_invalid_{launcher.__name__}'
     (tmp_path / f'{module_name}.py').write_text(
         'from aiida.engine.processes.graphs.python_blocks import python_block_graph\n'

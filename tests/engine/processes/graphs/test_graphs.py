@@ -79,28 +79,24 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
             {'x': 2, 'y': 3, 'z': 4},
             {'result': 10},
             id='multiply-add',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             call_programs.nested_multiply_add,
             {'x': 2, 'y': 3, 'z': 4},
             {'result': 11},
             id='nested-graph',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             call_programs.diamond,
             {'x': 2},
             {'result': 7},
             id='diamond',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             call_programs.chain,
             {'x': 2, 'y': 3},
             {'result': 8},
             id='chain',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             call_programs.spread_bundle,
@@ -156,28 +152,24 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
             {'x': 2, 'y': 2.5},
             {'result': 4.5},
             id='generic-mixed',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             call_programs.namespaced_call,
             {'x': 1, 'y': 2},
             {'result': 3},
             id='namespaced',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             call_programs.positional_task_arguments,
             {'value': 2},
             {'result': 3},
             id='positional-arguments',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             call_programs.reused_partial,
             {'x': 2},
             {'result': 8},
             id='reused-partial',
-            marks=pytest.mark.xfail(strict=True, reason='parity:partial'),
         ),
         pytest.param(
             call_programs.partial_computed_input,
@@ -191,14 +183,12 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
             {'x': 2, 'z': 5},
             {'result': 11},
             id='partial-subgraph',
-            marks=pytest.mark.xfail(strict=True, reason='parity:partial'),
         ),
         pytest.param(
             call_programs.partial_namespace,
             {'count': 5},
             {'result': 5},
             id='partial-namespace',
-            marks=pytest.mark.xfail(strict=True, reason='parity:partial'),
         ),
         pytest.param(
             call_programs.partial_in_loop,
@@ -226,49 +216,42 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
             {'x': 2, 'y': 3},
             {'total': 5, 'product': 6},
             id='named-outputs',
-            marks=pytest.mark.xfail(strict=True, reason='parity:structured-outputs'),
         ),
         pytest.param(
             ports.selected,
             {'config': {'settings': {'count': 2, 'nullable': None}}},
             {'result': 3},
             id='namespace-field',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             ports.selected_field,
             {'settings': {}},
             {'result': 3},
             id='namespace-field-default',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             ports.flat_model,
             {'config': {'nullable': None}},
             {'result': 6},
             id='pydantic-flat-model',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             ports.point_model,
             {'config': {'label': 'ab'}},
             {'result': 4},
             id='namedtuple-flat-model',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             ports.flat_model_defaulted,
             {},
             {'result': 13},
             id='pydantic-instance-default',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             ports.wired,
             {'config': {'settings': {'count': 5, 'nullable': None}, 'label': 'ab'}},
             {'result': 6},
             id='wired-namespace',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             ports.config_leaves,
@@ -282,21 +265,18 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
             {},
             {'result': 42},
             id='dictionary-literal',
-            marks=pytest.mark.xfail(strict=True, reason='parity:structured-outputs'),
         ),
         pytest.param(
             ports.computed_dict_value,
             {'value': 42},
             {'result': 42},
             id='dictionary-computed',
-            marks=pytest.mark.xfail(strict=True, reason='parity:structured-outputs'),
         ),
         pytest.param(
             ports.dictionary_input,
             {'values': {'answer': 42}},
             {'result': 42},
             id='dictionary-leaf',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             ports.summarize,
@@ -310,56 +290,48 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
             {'value': 4},
             {'result': 4},
             id='input-passthrough',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             ports.single_named_scalar,
             {'value': 2},
             {'only': 2},
             id='single-named-scalar',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             ports.single_named_mapping,
             {'value': 2},
             {'only': 2},
             id='single-named-mapping',
-            marks=pytest.mark.xfail(strict=True, reason='parity:structured-outputs'),
         ),
         pytest.param(
             branches.external_choice,
             {'value': 2, 'condition': True},
             {'result': 3},
             id='external-true',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             branches.external_choice,
             {'value': 2, 'condition': False},
             {'result': 4},
             id='external-false',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             branches.nested_plain,
             {'value': 2, 'flag': True, 'flip': True},
             {'result': 11},
             id='nested-plain-both',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             branches.nested_plain,
             {'value': 2, 'flag': True, 'flip': False},
             {'result': 3},
             id='nested-plain-inner',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             branches.nested_plain,
             {'value': 2, 'flag': False, 'flip': True},
             {'result': 4},
             id='nested-plain-outer',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             branches.nested_alias_call,
@@ -387,63 +359,54 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
             {'value': 2, 'flag': True, 'flip': False},
             {'result': 4},
             id='nested-namespace-inner',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             branches.nested_namespace,
             {'value': 2, 'flag': False, 'flip': True},
             {'result': 5},
             id='nested-namespace-outer',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             branches.nested_overwrite_missing_inner_else,
             {'value': 2, 'flag': True, 'flip': True},
             {'result': 4},
             id='nested-overwrite-taken',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             branches.nested_overwrite_missing_inner_else,
             {'value': 2, 'flag': True, 'flip': False},
             {'result': 3},
             id='nested-overwrite-inner-skipped',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             branches.nested_overwrite_missing_inner_else,
             {'value': 2, 'flag': False, 'flip': True},
             {'result': 3},
             id='nested-overwrite-outer-skipped',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             branches.namespaced_choice,
             {'value': 2, 'condition': True},
             {'result': 3},
             id='namespaced-true',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             branches.namespaced_choice,
             {'value': 2, 'condition': False},
             {'result': 4},
             id='namespaced-false',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             branches.computed_choice,
             {'value': 2},
             {'result': 3},
             id='computed-true',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             branches.computed_choice,
             {'value': -2},
             {'result': 0},
             id='computed-false',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             branches.direct_condition,
@@ -464,7 +427,6 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
             {'value': 3, 'condition': True},
             {'result': 0},
             id='loop',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             loops.countdown_call,
@@ -520,7 +482,6 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
             {'value': 2},
             {'result': 11},
             id='branch-namespace-forward',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             branches.alias_namespace_single,
@@ -584,14 +545,12 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
             {'x': 2, 'y': 3},
             {'result': 1},
             id='tuple-unpacking',
-            marks=pytest.mark.xfail(strict=True, reason='parity:unpacking'),
         ),
         pytest.param(
             assignments.aliased_assignment,
             {'value': 2},
             {'result': 6},
             id='aliased-assignment',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(parameters.signed_literals, {}, {'result': -2}, id='signed-literals'),
         pytest.param(
@@ -599,35 +558,30 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
             {'values': [1, 2]},
             {'result': 3},
             id='optional-list',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             parameters.optional_collection,
             {'values': None},
             {'result': 0},
             id='optional-none',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             parameters.factory_defaults,
             {'settings': {}},
             {'result': 0},
             id='factory-defaults',
-            marks=pytest.mark.xfail(strict=True, reason='parity:graph-defaults'),
         ),
         pytest.param(
             parameters.default_parameter,
             {},
             {'result': 3},
             id='parameter-default-filled',
-            marks=pytest.mark.xfail(strict=True, reason='parity:graph-defaults'),
         ),
         pytest.param(
             parameters.default_parameter,
             {'value': 5},
             {'result': 6},
             id='parameter-default-overridden',
-            marks=pytest.mark.xfail(strict=True, reason='parity:graph-defaults'),
         ),
         pytest.param(parameters.keyword_only_parameter, {'value': 2}, {'result': 3}, id='keyword-only'),
         pytest.param(
@@ -635,14 +589,12 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
             {'value': 2},
             {'result': 3},
             id='keyword-only-default-filled',
-            marks=pytest.mark.xfail(strict=True, reason='parity:graph-defaults'),
         ),
         pytest.param(
             parameters.keyword_only_after_default,
             {'count': 5, 'value': 2},
             {'result': 7},
             id='keyword-only-default-overridden',
-            marks=pytest.mark.xfail(strict=True, reason='parity:graph-defaults'),
         ),
         pytest.param(parameters.positional_only_parameter, {'value': 2}, {'result': 3}, id='positional-only'),
         pytest.param(
@@ -650,42 +602,36 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
             {'value': 3},
             {'result': 3},
             id='return-nullable-value',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             ports.nullable_return,
             {},
             {},
             id='return-nullable-none',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             ports.nullable_forward,
             {'value': 3},
             {'result': 3},
             id='forward-nullable-value',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             ports.nullable_forward,
             {},
             {},
             id='forward-nullable-none',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             ports.nullable_chain,
             {'value': 3},
             {'result': 3},
             id='chain-nullable-value',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             ports.nullable_chain,
             {},
             {},
             id='chain-nullable-none',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             workchains.forward_optional_field,
@@ -727,14 +673,12 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
             {'value': 3},
             {'result': 3},
             id='return-unrestricted-value',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             ports.unrestricted_return,
             {'value': None},
             {},
             id='return-unrestricted-none',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             workchains.select_declared,
@@ -755,7 +699,6 @@ def _roundtrip(declaration: GraphHandle) -> GraphIR:
             {'x': 2, 'y': 3},
             {'result': 11},
             id='forward-declared',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
     ],
 )
@@ -764,6 +707,10 @@ def test_supported_graph_syntax_executes(
     declaration: GraphHandle, inputs: dict[str, t.Any], expected: dict[str, int], serialized: bool
 ) -> None:
     """Supported declarations and their JSON representations return exact named values."""
+    if not serialized and declaration in (ports.input_passthrough, ports.nullable_return, ports.unrestricted_return):
+        with pytest.raises(GraphLanguageError, match='for a pure native graph'):
+            run_get_node(declaration, **inputs)
+        return
     if serialized:
         spec = _roundtrip(declaration)
         outputs, node = run_get_node(GraphProcess, **GraphProcess._launch_inputs(spec, inputs))
@@ -774,7 +721,6 @@ def test_supported_graph_syntax_executes(
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_call_site_aliases_become_provenance_labels() -> None:
     spec = _roundtrip(call_programs.named_calls)
     outputs, node = run_get_node(GraphProcess, **GraphProcess._launch_inputs(spec, {'x': 3}))
@@ -787,7 +733,6 @@ def test_call_site_aliases_become_provenance_labels() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:data-ports')
 def test_orm_typed_inputs_arrive_as_nodes() -> None:
     outputs, node = run_get_node(ports.orm_passthrough, value=Int(4))
     assert node.is_finished_ok
@@ -839,7 +784,6 @@ def test_task_return_links_are_not_cached() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:data-ports')
 def test_task_can_publish_an_explicitly_edited_copy() -> None:
     original = orm.List([1])
     container = orm.DataList([original]).store()
@@ -863,7 +807,6 @@ def test_task_can_publish_an_explicitly_edited_copy() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_on_wait_registers_each_pending_task_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Repeated wake-ups register one finish callback per pending task."""
     process = GraphProcess(inputs=call_programs.chain.get_launch_inputs(x=Int(2), y=3))
@@ -877,7 +820,6 @@ def test_on_wait_registers_each_pending_task_once(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_load_waiting_checkpoint_rearms_child_callbacks(runner, monkeypatch: pytest.MonkeyPatch) -> None:
     """Restoring a checkpoint while tasks pend re-registers their finish callbacks."""
     from aiida.engine.processes.persistence import CheckpointPayload
@@ -897,7 +839,6 @@ def test_load_waiting_checkpoint_rearms_child_callbacks(runner, monkeypatch: pyt
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_branch_condition_accepts_bool_nodes() -> None:
     """Branch conditions read `Bool` nodes by value like plain booleans."""
     outputs, node = run_get_node(branches.external_choice, value=2, condition=Bool(True))
@@ -918,8 +859,13 @@ def test_branch_condition_rejects_non_bool() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.parametrize(('flag', 'expected'), [(True, 12), (False, 3)], ids=['overwrite', 'keep'])
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
+@pytest.mark.parametrize(
+    ('flag', 'expected'),
+    [
+        pytest.param(True, 12, id='overwrite', marks=pytest.mark.xfail(strict=True, reason='parity:typecheck')),
+        pytest.param(False, 3, id='keep'),
+    ],
+)
 def test_missing_else_keeps_prior_binding(flag: bool, expected: int) -> None:
     """Only the implicit else needs the previous binding."""
     state = GraphRun(branches.overwrite_if.build()._require_template(), given={'value': Int(2), 'flag': flag})
@@ -957,7 +903,6 @@ def test_loop_in_missing_else_runs() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_overwrite_both_runs() -> None:
     """Both arms overwriting one name resolve to the taken side."""
     outputs, node = run_get_node(branches.overwrite_both, value=2, flag=True)
@@ -981,8 +926,13 @@ def test_alias_both_runs() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.parametrize(('flag', 'expected'), [(True, 12), (False, 3)], ids=['call', 'alias'])
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
+@pytest.mark.parametrize(
+    ('flag', 'expected'),
+    [
+        pytest.param(True, 12, id='call', marks=pytest.mark.xfail(strict=True, reason='parity:typecheck')),
+        pytest.param(False, 3, id='alias'),
+    ],
+)
 def test_alias_call_runs(flag: bool, expected: int) -> None:
     """Only the alias arm waits for the upstream result; both arms expose the same output."""
     state = GraphRun(branches.alias_call.build()._require_template(), given={'condition': Int(2), 'flag': flag})
@@ -996,7 +946,6 @@ def test_alias_call_runs(flag: bool, expected: int) -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_alias_input_runs() -> None:
     """An alias to a graph input merges under the task port."""
     outputs, node = run_get_node(branches.alias_input, value=2, other=10, flag=True)
@@ -1048,7 +997,6 @@ def test_namespace_return_runs(nullable: int | None) -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:structured-outputs')
 def test_nested_outputs_run() -> None:
     """A nested dict return groups one task output without creating data."""
     outputs, node = run_get_node(ports.nested_outputs, x=2)
@@ -1058,7 +1006,6 @@ def test_nested_outputs_run() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:output-access')
 def test_return_pair_runs() -> None:
     """A whole task-outputs namespace returns the task's own nodes."""
     outputs, node = run_get_node(ports.return_pair, x=2, y=3)
@@ -1083,10 +1030,14 @@ def test_forward_namespace_omits_absent_field() -> None:
 @pytest.mark.usefixtures('aiida_profile_clean')
 @pytest.mark.parametrize(
     'declaration',
-    [pytest.param(branches.alias_namespace_mixed, id='mixed'), pytest.param(branches.alias_namespace_both, id='both')],
+    [
+        pytest.param(branches.alias_namespace_mixed, id='mixed'),
+        pytest.param(
+            branches.alias_namespace_both, id='both', marks=pytest.mark.xfail(strict=True, reason='parity:data-ports')
+        ),
+    ],
 )
 @pytest.mark.parametrize('flag', [pytest.param(True, id='true'), pytest.param(False, id='false')])
-@pytest.mark.xfail(strict=True, reason='parity:data-ports')
 def test_namespace_alias_arms_run(declaration: GraphHandle, flag: bool) -> None:
     """Whole-namespace alias arms return the taken side's existing nodes."""
     outputs, node = run_get_node(declaration, value=2, flag=flag)
@@ -1171,16 +1122,13 @@ def test_nested_loops_run() -> None:
         pytest.param(
             1,
             id='once',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             2,
             id='twice',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:data-ports')
 def test_loop_pair_sum_runs(rounds: int) -> None:
     """A namespace rebound across iterations carries fresh state into each pass."""
     outputs, node = run_get_node(loops.loop_pair_sum, value=2, rounds=rounds)
@@ -1197,16 +1145,13 @@ def test_loop_pair_sum_runs(rounds: int) -> None:
         pytest.param(
             1,
             id='once',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             2,
             id='twice',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:data-ports')
 def test_loop_into_dynamic_input_runs(rounds: int) -> None:
     """A loop-carried namespace feeds an optional dynamic process input."""
     outputs, node = run_get_node(workchains.loop_into_dynamic_input, text=Dict({'text': 'hello'}), rounds=rounds)
@@ -1215,18 +1160,7 @@ def test_loop_into_dynamic_input_runs(rounds: int) -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.parametrize(
-    'flag',
-    [
-        pytest.param(True, id='true'),
-        pytest.param(
-            False,
-            id='false',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
-        ),
-    ],
-)
-@pytest.mark.xfail(strict=True, reason='parity:data-ports')
+@pytest.mark.parametrize('flag', [pytest.param(True, id='true'), pytest.param(False, id='false')])
 def test_call_namespace_arms_run(flag: bool) -> None:
     """A field selected after namespace graph calls on both arms reads the branch root."""
     outputs, node = run_get_node(branches.call_namespace_both, value=2, flag=flag)
@@ -1247,7 +1181,6 @@ def test_task_can_run_without_retrievable_source(monkeypatch: pytest.MonkeyPatch
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_zero_iteration_loop_returns_initial_state() -> None:
     """A never-entered loop returns its initial state like the equivalent Python loop."""
     value = Int(3).store()
@@ -1258,7 +1191,6 @@ def test_zero_iteration_loop_returns_initial_state() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_downstream_task_consumes_zero_iteration_loop_output() -> None:
     """A task consuming a never-entered loop's output reads its passed-through state."""
     outputs, node = run_get_node(loops.countdown_then_add, value=3, condition=False)
@@ -1267,7 +1199,6 @@ def test_downstream_task_consumes_zero_iteration_loop_output() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_downstream_task_consumes_loop_output() -> None:
     """A task consuming a finished loop's output reads the last iteration's state."""
     outputs, node = run_get_node(loops.countdown_then_add, value=3, condition=True)
@@ -1405,7 +1336,6 @@ def test_failed_loop_iteration_dispatches_no_next_iteration(monkeypatch: pytest.
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_failed_body_task_names_its_call_site() -> None:
     """A task failing inside a loop body fails the graph with the task's call-link label."""
     _, node = run_get_node(loops.failing_body, value=3, condition=True)
@@ -1417,7 +1347,6 @@ def test_failed_body_task_names_its_call_site() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:bind')
 def test_task_alias_can_match_loop_iteration_label() -> None:
     """The task still runs and produces its own result after a loop body task with the same label."""
     outputs, node = run_get_node(loops.countdown_with_iteration_alias, value=2, condition=True)
@@ -1454,7 +1383,6 @@ def test_nested_graph_has_child_workflow_provenance() -> None:
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 @pytest.mark.parametrize(('condition', 'expected'), [(True, 3), (False, 4)], ids=['body', 'otherwise'])
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_branch_arm_tasks_are_called_by_graph(condition: bool, expected: int) -> None:
     """The taken arm's task is called by the graph under the branch address; no child graph runs."""
     _, node = run_get_node(branches.external_choice, value=2, condition=condition)
@@ -1476,7 +1404,6 @@ def test_branch_arm_tasks_are_called_by_graph(condition: bool, expected: int) ->
             'branch_1__else__branch_1__if__add',
             4,
             id='elif',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             False,
@@ -1484,11 +1411,9 @@ def test_branch_arm_tasks_are_called_by_graph(condition: bool, expected: int) ->
             'branch_1__else__branch_1__else__add',
             5,
             id='else',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_elif_arm_call_labels(first: bool, second: bool, label: str, expected: int) -> None:
     outputs, node = run_get_node(branches.elif_choice, value=2, first=first, second=second)
     assert outputs['result'].value == expected
@@ -1506,7 +1431,6 @@ def test_elif_arm_call_labels(first: bool, second: bool, label: str, expected: i
             'branch_1__if__branch_1__else__add',
             4,
             id='nested-else',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             False,
@@ -1514,11 +1438,9 @@ def test_elif_arm_call_labels(first: bool, second: bool, label: str, expected: i
             'branch_1__else__add',
             5,
             id='outer-else',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_nested_branch_arm_call_labels(outer: bool, inner: bool, label: str, expected: int) -> None:
     outputs, node = run_get_node(branches.nested_choice, value=2, outer=outer, inner=inner)
     assert outputs['result'].value == expected
@@ -1526,7 +1448,6 @@ def test_nested_branch_arm_call_labels(outer: bool, inner: bool, label: str, exp
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_loop_iteration_tasks_are_called_by_graph() -> None:
     """Each iteration's tasks are called by the graph under the iteration address; no child graph runs."""
     _, node = run_get_node(loops.countdown, value=2, condition=True)
@@ -1595,7 +1516,6 @@ def test_nested_body_addresses_compose() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_identifierless_top_level_falls_back_to_class_name() -> None:
     """A parentless graph without identifier keeps the default process label."""
     import dataclasses
@@ -1607,7 +1527,6 @@ def test_identifierless_top_level_falls_back_to_class_name() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_multiply_add_preserves_named_outputs_and_original_input() -> None:
     """The arithmetic graph retains input identity and returns the addition output."""
     original: Int = Int(2)
@@ -1632,7 +1551,6 @@ def test_multiply_add_preserves_named_outputs_and_original_input() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_chain_has_no_created_outputs() -> None:
     """Graphs return existing nodes instead of creating data."""
     outputs, node = run_get_node(call_programs.chain, x=2, y=3)
@@ -1642,7 +1560,6 @@ def test_chain_has_no_created_outputs() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:data-ports')
 def test_dictionary_leaf_is_a_single_node() -> None:
     """Dictionary leaves store as one node shared by caller and task."""
     outputs, node = run_get_node(ports.dictionary_input, values={'answer': 42})
@@ -1665,7 +1582,6 @@ def test_input_reference_feeds_alias_and_computed_collection() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:data-ports')
 def test_missing_inputs_are_aggregated() -> None:
     with pytest.raises(MissingRequiredInputsError) as caught:
         ports.whole.get_launch_inputs(config={'settings': {}})
@@ -1685,14 +1601,12 @@ def test_dynamic_leaf_stores_as_node() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_unexpected_inputs_are_rejected() -> None:
     with pytest.raises(TypeError, match='unexpected keyword argument'):
         call_programs.chain.get_launch_inputs(x=1, y=2, surprise=3)
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_task_failure_does_not_dispatch_downstream() -> None:
     outputs, node = run_get_node(call_programs.failed, x=2)
     assert node.exit_status == 400
@@ -1701,7 +1615,6 @@ def test_task_failure_does_not_dispatch_downstream() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_raw_graph_launch_uses_fixed_boundary_contract() -> None:
     outputs, node = run_get_node(
         GraphProcess,
@@ -1721,7 +1634,6 @@ def test_raw_graph_launch_uses_fixed_boundary_contract() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_checkpoint_preserves_boundary_node_and_runtime_values() -> None:
     from aiida.engine.persistence import AiidaCheckpointPersister
 
@@ -1748,7 +1660,6 @@ def test_checkpoint_preserves_boundary_node_and_runtime_values() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_checkpointed_scheduler_does_not_repeat_completed_tasks() -> None:
     state = GraphRun(call_programs.chain.build()._require_template(), given={'x': Int(2), 'y': Int(3)})
     [start] = state.step().starts
@@ -1762,7 +1673,6 @@ def test_checkpointed_scheduler_does_not_repeat_completed_tasks() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_run_state_versions_its_checkpoints() -> None:
     """Scheduler checkpoints require the current version."""
     from aiida.engine.processes.graphs.run import _STATE_VERSION
@@ -1830,7 +1740,6 @@ def test_task_container_member_dependencies_use_input_links() -> None:
     assert descendants == [task_node.pk]
 
 
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_graph_link_archive_round_trip(aiida_profile_clean, tmp_path) -> None:
     """Exporting a graph follows its INPUT and CALL links and restores their types."""
     from aiida.tools.archive import create_archive, import_archive
@@ -1861,7 +1770,6 @@ def test_task_handle_call_raises() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_tasks_are_cached() -> None:
     from aiida.manage.caching import enable_caching
 
@@ -1971,7 +1879,6 @@ def test_nested_typevar_rejected() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:data-ports')
 def test_optional_task_output_value_arm_runs() -> None:
     """An optional task output returning a value executes normally."""
     outputs, node = run_get_node(call_programs.optional_result, x=2, flag=True)
@@ -1980,7 +1887,6 @@ def test_optional_task_output_value_arm_runs() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:data-ports')
 def test_optional_task_output_none_arm_rejected() -> None:
     """A task returning `None` for a declared output fails like any missing output."""
     outputs, node = run_get_node(call_programs.optional_result, x=2, flag=False)
@@ -1990,7 +1896,6 @@ def test_optional_task_output_none_arm_rejected() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:data-ports')
 def test_omitted_defaulted_namespace_fills() -> None:
     """Omitting a required namespace whose children all default still launches."""
     launch = ports.selected_field.get_launch_inputs()
@@ -2013,7 +1918,6 @@ def test_task_process_checkpoint_round_trips() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:calcjob-task')
 def test_calcjob_task_runs_straight_line_graph(aiida_code_installed) -> None:
     """A `CalcJob` task wires non-metadata inputs and returns the parsed sum."""
     code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')
@@ -2034,7 +1938,6 @@ def test_calcjob_task_runs_straight_line_graph(aiida_code_installed) -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:calcjob-task')
 def test_calcjob_runtime_config_uses_call_site_alias(aiida_code_installed) -> None:
     code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')
     outputs, node = run_get_node(
@@ -2052,7 +1955,6 @@ def test_calcjob_runtime_config_uses_call_site_alias(aiida_code_installed) -> No
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:calcjob-task')
 def test_nested_calcjob_graph_forwards_runtime_config(aiida_code_installed) -> None:
     """Scoped configuration reaches `CalcJob` tasks in nested graphs."""
     code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')
@@ -2092,7 +1994,6 @@ def test_loop_body_calcjob_reads_runtime_config(aiida_code_installed) -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:calcjob-task')
 def test_calcjob_task_chains_values(aiida_code_installed) -> None:
     """A downstream `CalcJob` call consumes the parsed output of another."""
     code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')
@@ -2112,7 +2013,6 @@ def test_calcjob_task_chains_values(aiida_code_installed) -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:calcjob-task')
 def test_calcjob_task_omitted_runtime_config_uses_defaults(aiida_code_installed) -> None:
     """No ceremonial metadata entry is needed when the process contract is satisfied."""
     code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')
@@ -2122,7 +2022,6 @@ def test_calcjob_task_omitted_runtime_config_uses_defaults(aiida_code_installed)
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_graph_level_metadata_reaches_process() -> None:
     """Standard `metadata` reaches the graph process instead of the stash."""
     outputs, node = run_get_node(call_programs.multiply_add, x=1, y=2, z=3, metadata={'label': 'given-label'})
@@ -2133,7 +2032,6 @@ def test_graph_level_metadata_reaches_process() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_graph_metadata_forwards_to_launch_inputs() -> None:
     """Standard `metadata` forwards to the launch instead of vanishing into the stash."""
     launch_inputs = call_programs.multiply_add.get_launch_inputs(x=1, y=2, z=3, metadata={'store_provenance': False})
@@ -2142,7 +2040,6 @@ def test_graph_metadata_forwards_to_launch_inputs() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_graph_metadata_with_nested_mapping_rejects() -> None:
     """A mapping under `metadata` names `runtime_config` instead of passing silently."""
     with pytest.raises(GraphValidationError, match='under `runtime_config`'):
@@ -2150,7 +2047,6 @@ def test_graph_metadata_with_nested_mapping_rejects() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_standard_metadata_options_pass_through() -> None:
     """The standard `options` key under `metadata` is not mistaken for call site options."""
     launch_inputs = call_programs.chain.get_launch_inputs(x=1, y=2, metadata={'options': {'resources': {}}})
@@ -2167,7 +2063,6 @@ def test_calcjob_handle_registers_static_leaf_outputs() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:workchain-task')
 def test_workchain_task_runs_straight_line_graph() -> None:
     """A `WorkChain` task wires non-metadata inputs and returns the child output."""
     outputs, node = run_get_node(workchains.add_single, x=Int(2), y=Int(3))
@@ -2180,7 +2075,6 @@ def test_workchain_task_runs_straight_line_graph() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:workchain-task')
 def test_workchain_task_chains_values() -> None:
     """A downstream `WorkChain` call consumes the output of another."""
     outputs, node = run_get_node(workchains.add_twice, x=Int(2), y=Int(3))
@@ -2245,7 +2139,6 @@ def test_continue_loop_missing_condition_port_names_loop(monkeypatch: pytest.Mon
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_is_finished_ok_caches_per_node(monkeypatch: pytest.MonkeyPatch) -> None:
     """Repeated finished checks load each node once."""
     import aiida.engine.processes.graphs.run as run_module
@@ -2351,7 +2244,6 @@ def text_file():
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:shelljob-task')
 def test_shelljob_task_wires_declared_dynamic_ports(shell_code, text_file) -> None:
     """Declared `ShellJob` ports wire a dynamic output into a dynamic input namespace."""
     outputs, node = run_get_node(
@@ -2371,7 +2263,6 @@ def test_shelljob_task_wires_declared_dynamic_ports(shell_code, text_file) -> No
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:shelljob-task')
 def test_shelljob_task_missing_declared_output_fails_task(shell_code, text_file) -> None:
     """A finished task without a declared output fails the graph, naming the output."""
     _, node = run_get_node(
@@ -2401,7 +2292,6 @@ def test_shelljob_task_missing_declared_output_fails_task(shell_code, text_file)
             'one two three\n',
             0,
             id='success',
-            marks=pytest.mark.xfail(strict=True, reason='parity:shelljob-task'),
         ),
         pytest.param(
             'sh',
@@ -2409,11 +2299,9 @@ def test_shelljob_task_missing_declared_output_fails_task(shell_code, text_file)
             None,
             400,
             id='unmapped-failure',
-            marks=pytest.mark.xfail(strict=True, reason='parity:shelljob-task'),
         ),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:shelljob-task')
 def test_shelljob_task_declared_failure_branches(shell_code, text_file, command, arguments, expected, status) -> None:
     """A mapped calculation failure recovers; an unmapped one fails the graph."""
     outputs, node = run_get_node(
@@ -2432,7 +2320,6 @@ def test_shelljob_task_declared_failure_branches(shell_code, text_file, command,
         assert outputs['result'].value == expected
 
 
-@pytest.mark.xfail(strict=True, reason='parity:shelljob-task')
 def test_shelljob_task_declarations_round_trip() -> None:
     """Declared ports survive serialization, and the shared class spec stays dynamic."""
     from aiida.calculations.shell import ShellJob
@@ -2497,13 +2384,18 @@ def test_function_task_rejects_port_declarations() -> None:
 @pytest.mark.parametrize(
     'declaration, linked, launch',
     [
-        pytest.param(shelljobs.run_remote_none_in_task_call, False, {}, id='unwired'),
+        pytest.param(
+            shelljobs.run_remote_none_in_task_call,
+            False,
+            {},
+            id='unwired',
+            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
+        ),
         pytest.param(
             shelljobs.run_remote_from_previous_task,
             True,
             {},
             id='wired',
-            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
         ),
         pytest.param(
             shelljobs.run_remote_none_in_graph_signature,
@@ -2521,7 +2413,6 @@ def test_function_task_rejects_port_declarations() -> None:
         ),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:data-ports')
 def test_declared_optional_input_runs(
     shell_code, text_file, declaration: GraphHandle, linked: bool, launch: dict[str, t.Any]
 ) -> None:
@@ -2593,41 +2484,41 @@ def test_branch_with_optional_arm_cannot_feed_expression(declaration: GraphHandl
             {'remaining': 3, 'running': True},
             0,
             id='plain-state',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             loops.plain_state,
             {'remaining': 3, 'running': False},
             3,
             id='skipped-state',
+        ),
+        pytest.param(
+            loops.plain_condition,
+            {'value': 3},
+            0,
+            id='plain-condition',
             marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
-        pytest.param(loops.plain_condition, {'value': 3}, 0, id='plain-condition'),
         pytest.param(
             branches.expression_arm,
             {'value': 2, 'flag': True},
             3,
             id='expression-arm',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             branches.expression_arm,
             {'value': 2, 'flag': False},
             2,
             id='skipped-arm',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
         pytest.param(
             branches.captured_input_member,
             {'value': 7, 'flag': True},
             7,
             id='captured-member',
-            marks=pytest.mark.xfail(strict=True, reason='parity:typecheck'),
         ),
     ],
 )
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_regions_carry_plain_values(
     declaration: GraphHandle[t.Any, t.Any], inputs: dict[str, t.Any], expected: int
 ) -> None:
@@ -2650,7 +2541,6 @@ def test_regions_carry_plain_values(
         ),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_region_plain_values_cannot_be_graph_outputs(declaration: GraphHandle[t.Any, t.Any], producer: str) -> None:
     """A process boundary still requires a stored node after a region completes."""
     with pytest.raises(GraphTypeCheckError) as caught:
@@ -2776,7 +2666,6 @@ def plain_output_template() -> GraphIR:
     return GraphIR.from_dict(region.to_dict())
 
 
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_stored_graph_rejects_plain_outputs(plain_output_template: GraphIR) -> None:
     """A stored declaration must satisfy the process output contract when built."""
     with pytest.raises(GraphTypeCheckError) as caught:
@@ -2787,7 +2676,6 @@ def test_stored_graph_rejects_plain_outputs(plain_output_template: GraphIR) -> N
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_graph_process_rejects_plain_outputs(plain_output_template: GraphIR) -> None:
     """Direct process launch validates the output boundary of serialized templates."""
     with pytest.raises(GraphTypeCheckError) as caught:
@@ -2842,13 +2730,11 @@ def test_consumer_accepts_python_and_orm_loop_values(condition: bool, expected: 
     assert outputs['result'].value == expected
 
 
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_loop_rejects_feedback_outside_initial_contract() -> None:
     with pytest.raises(GraphTypeCheckError, match=r'loop `loop_1` state `value` has incompatible types'):
         loops.undeclared_loop_alternative.build()
 
 
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_loop_rejects_missing_required_feedback() -> None:
     with pytest.raises(GraphTypeCheckError, match=r'loop .* state `value` may omit a required value on feedback'):
         loops.missing_required_feedback.build()
@@ -2866,7 +2752,6 @@ def test_loop_accepts_feedback_within_declared_union(rounds: int, expected: str 
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_in_process_tasks_do_not_write_checkpoints(runner, monkeypatch: pytest.MonkeyPatch) -> None:
     from aiida.engine.persistence import AiidaCheckpointPersister
 
@@ -2891,7 +2776,6 @@ def test_in_process_tasks_do_not_write_checkpoints(runner, monkeypatch: pytest.M
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:dataflow')
 def test_dataflow_function_tasks_submit_with_pending_child(monkeypatch: pytest.MonkeyPatch) -> None:
     """Function tasks inside a dataflow block submit alongside an independent child."""
     from aiida.engine.processes.states import Wait
@@ -2910,7 +2794,6 @@ def test_dataflow_function_tasks_submit_with_pending_child(monkeypatch: pytest.M
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_nested_graph_wait_preserves_order_and_checkpoint(monkeypatch: pytest.MonkeyPatch) -> None:
     """A pending GraphCall blocks an order-only successor and survives checkpoint restoration."""
     from aiida.engine.processes.graphs.ir import OrderDependency

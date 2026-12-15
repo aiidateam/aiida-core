@@ -194,5 +194,6 @@ def test_plain_output_is_rejected() -> None:
 )
 def test_ill_typed_expressions_fail_during_build(isolated_graph, declaration: GraphHandle, message: str) -> None:
     """The type checker rejects invalid members, receivers, and operands before execution."""
+    pytest.importorskip('mypy')
     with pytest.raises(GraphTypeCheckError, match=message):
         isolated_graph(declaration).build()

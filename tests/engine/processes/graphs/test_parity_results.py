@@ -190,7 +190,6 @@ def test_invalid_error_values_rejected_at_definition(value: object, message: str
         ExitCodeEnum('Errors', {'BAD': value})
 
 
-@pytest.mark.xfail(strict=True, reason='parity:results')
 def test_ok_err_carry_declared_values() -> None:
     """`Ok` holds outputs and `Err` holds a member or a formatted exit code."""
     assert Ok(0.5).value == 0.5
@@ -207,7 +206,6 @@ def test_ok_err_carry_declared_values() -> None:
         pytest.param(results.tuple_success, 'name multiple task outputs', id='tuple-success'),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:results')
 def test_result_declaration_rejected(declaration: t.Any, match: str) -> None:
     """Success types outside single leaves fail at decoration."""
     with pytest.raises(GraphTypeCheckError, match=match):
@@ -226,7 +224,6 @@ def test_result_declaration_rejected(declaration: t.Any, match: str) -> None:
         ),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:results')
 def test_result_task_declares_value_and_error_ports(declaration: t.Any, labels: set[str]) -> None:
     """A `Result` task stores its arms under `value` and `error`, registering each exit code."""
     spec = declaration.spec()
@@ -244,7 +241,6 @@ def test_result_task_declares_value_and_error_ports(declaration: t.Any, labels: 
         pytest.param(results.divide_signed, {'numerator': 3.0, 'denominator': 2.0}, 1.5, id='union-value-arm'),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:results')
 def test_ok_result_stores_value_arm(declaration: t.Any, inputs: dict[str, t.Any], expected: float) -> None:
     """A declared success exits cleanly with its value output."""
     outputs, node = run_get_node(declaration, **inputs)
@@ -272,7 +268,6 @@ def test_ok_result_stores_value_arm(declaration: t.Any, inputs: dict[str, t.Any]
         ),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:results')
 def test_err_result_stores_error_arm(
     declaration: t.Any, inputs: dict[str, t.Any], status: int, member: ExitCodeEnum
 ) -> None:
@@ -285,7 +280,6 @@ def test_err_result_stores_error_arm(
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:results')
 def test_error_member_feeds_recovery_input() -> None:
     """The stored error member arrives at the recovery task unwrapped."""
     outputs, node = run_get_node(results.recover_zero, error=DivisionErrors.ZERO_DENOMINATOR)
@@ -294,7 +288,6 @@ def test_error_member_feeds_recovery_input() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:results')
 def test_error_member_carries_member_label() -> None:
     """The stored error member is labeled with its dotted enum name."""
     outputs, node = run_get_node(results.divide, numerator=1.0, denominator=0.0)
@@ -312,7 +305,6 @@ def test_error_member_carries_member_label() -> None:
         pytest.param(results.extra_field, {'value': 1.0}, 'undeclared outputs', id='extra-field'),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:results')
 def test_result_task_misuse_fails_task(declaration: t.Any, inputs: dict[str, t.Any], match: str) -> None:
     """Undeclared errors and unwrapped returns fail the task itself."""
     with pytest.raises(GraphValidationError, match=match):
@@ -320,7 +312,6 @@ def test_result_task_misuse_fails_task(declaration: t.Any, inputs: dict[str, t.A
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:results')
 def test_legacy_exit_code_preserved() -> None:
     """A task without `Result` keeps exiting with a returned `ExitCode`."""
     _, node = run_get_node(results.legacy_exit, value=1)
@@ -341,10 +332,10 @@ def test_legacy_exit_code_preserved() -> None:
             results.divide_signed,
             {'DivisionErrors_ZERO_DENOMINATOR', 'InputErrors_NEGATIVE_NUMERATOR'},
             id='signed-ratio',
+            marks=pytest.mark.xfail(strict=True, reason='parity:results'),
         ),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:results')
 def test_contract_in_ir(declaration: t.Any, handle: t.Any, labels: set[str]) -> None:
     """The declared exit codes and the presence test survive an IR round trip."""
     spec = declaration.build()._require_template()
@@ -367,7 +358,6 @@ def test_contract_in_ir(declaration: t.Any, handle: t.Any, labels: set[str]) -> 
         pytest.param(results.matched_negated, 'is_not_member', id='negated'),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:results')
 def test_matched_condition_in_ir(declaration: t.Any, test: str) -> None:
     """A member test stores its enum identifier and member name through a round trip."""
     spec = declaration.build()._require_template()
@@ -414,7 +404,6 @@ def test_matched_condition_rejected(declaration: t.Any, match: str) -> None:
         pytest.param(results.caller_reassignment, 'cannot be reassigned', id='reassignment'),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:results')
 def test_invalid_catch_modifier(declaration: GraphHandle, match: str) -> None:
     with pytest.raises(GraphLanguageError, match=match):
         declaration.build()
@@ -432,7 +421,6 @@ def test_catch_can_be_combined_with_alias() -> None:
 
 @pytest.mark.usefixtures('aiida_profile_clean')
 @pytest.mark.parametrize('declaration', [results.bare_ratio, results.uncaught_ratio], ids=['default', 'explicit-false'])
-@pytest.mark.xfail(strict=True, reason='parity:results')
 def test_uncaught_result_exposes_only_success(declaration: GraphHandle) -> None:
     call = declaration.build()._require_template().step('divide')
     assert isinstance(call, ProcessTask)
@@ -451,7 +439,6 @@ def test_uncaught_result_exposes_only_success(declaration: GraphHandle) -> None:
     assert child.exit_status == DivisionErrors.ZERO_DENOMINATOR.value.status
 
 
-@pytest.mark.xfail(strict=True, reason='parity:results')
 def test_legacy_task_ir_without_exit_codes() -> None:
     """Task declarations stored before exit codes default to no declared failures."""
     divide = results.ratio_signed.build()._require_template().step('divide_signed')
@@ -491,6 +478,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             'error',
             'branch_1__else__branch_1__if__recover_zero',
             id='ratio-zero-denominator',
+            marks=pytest.mark.xfail(strict=True, reason='parity:results'),
         ),
         pytest.param(
             results.ratio_signed,
@@ -500,6 +488,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             'error',
             'branch_1__else__branch_1__else__recover_negative',
             id='ratio-negative-numerator',
+            marks=pytest.mark.xfail(strict=True, reason='parity:results'),
         ),
         pytest.param(
             results.ratio_signed, {'numerator': 1.0, 'denominator': 2.0}, 0.5, 0, 'value', None, id='ratio-ok'
@@ -512,6 +501,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             'error',
             'branch_1__if__union_fallback',
             id='signed-zero-denominator',
+            marks=pytest.mark.xfail(strict=True, reason='parity:results'),
         ),
         pytest.param(
             results.ratio_fallback,
@@ -521,6 +511,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             'error',
             'branch_1__if__union_fallback',
             id='signed-negative-numerator',
+            marks=pytest.mark.xfail(strict=True, reason='parity:results'),
         ),
         pytest.param(
             results.ratio_fallback,
@@ -530,6 +521,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             'value',
             None,
             id='signed-ok',
+            marks=pytest.mark.xfail(strict=True, reason='parity:results'),
         ),
         pytest.param(
             results.matched_signed,
@@ -539,6 +531,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             'error',
             'branch_1__else__branch_1__if__recover_zero',
             id='matched-zero-denominator',
+            marks=pytest.mark.xfail(strict=True, reason='parity:results'),
         ),
         pytest.param(
             results.matched_signed,
@@ -548,6 +541,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             'error',
             'branch_1__else__branch_1__else__union_fallback',
             id='matched-negative-numerator',
+            marks=pytest.mark.xfail(strict=True, reason='parity:results'),
         ),
         pytest.param(
             results.matched_signed,
@@ -566,6 +560,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             'error',
             'branch_1__else__branch_1__else__recover_zero',
             id='negated-zero-denominator',
+            marks=pytest.mark.xfail(strict=True, reason='parity:results'),
         ),
         pytest.param(
             results.matched_negated,
@@ -575,6 +570,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             'error',
             'branch_1__else__branch_1__if__union_fallback',
             id='negated-negative-numerator',
+            marks=pytest.mark.xfail(strict=True, reason='parity:results'),
         ),
         pytest.param(
             results.matched_negated,
@@ -593,6 +589,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             'error',
             'branch_1__else__branch_1__else__recover_zero',
             id='distinct-zero-denominator',
+            marks=pytest.mark.xfail(strict=True, reason='parity:results'),
         ),
         pytest.param(
             results.matched_distinct_enum,
@@ -605,7 +602,6 @@ def test_legacy_task_ir_without_exit_codes() -> None:
         ),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:results')
 def test_declared_failure_branches(
     declaration: t.Any,
     inputs: dict[str, t.Any],
@@ -625,7 +621,6 @@ def test_declared_failure_branches(
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:results')
 def test_ok_none_stores_no_arm() -> None:
     """A `None` success stores nothing; the value arm is simply absent."""
     outputs, node = run_get_node(results.noop)
@@ -634,7 +629,6 @@ def test_ok_none_stores_no_arm() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:results')
 def test_formatted_error_keeps_message_on_child() -> None:
     """A formatted `ExitCode` keeps its message on the child; the member stays canonical."""
     outputs, node = run_get_node(results.divide_reported, numerator=-2.0, denominator=4.0)
@@ -644,7 +638,6 @@ def test_formatted_error_keeps_message_on_child() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:results')
 def test_nullable_model_field_stores_nothing() -> None:
     """A `None` model field stores nothing; the empty struct reads as an absent arm."""
     outputs, node = run_get_node(results.divide_maybe, numerator=0.0, denominator=2.0)
@@ -661,7 +654,6 @@ def test_nullable_model_field_stores_nothing() -> None:
         pytest.param(results.divide_tuple, id='named-tuple'),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:results')
 def test_structured_success_stores_fields(declaration: t.Any) -> None:
     """Every structured success type stores field by field under `value`."""
     outputs, node = run_get_node(declaration, numerator=1.0, denominator=2.0)
@@ -679,7 +671,6 @@ def test_structured_success_stores_fields(declaration: t.Any) -> None:
         pytest.param(results.direct_field, {'numerator': 1.0, 'denominator': 0.0}, None, False, id='field-absent'),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:results')
 def test_graph_returns_only_present_arm(
     declaration: t.Any, inputs: dict[str, t.Any], expected: float | None, present: bool
 ) -> None:
@@ -699,7 +690,6 @@ def test_graph_returns_only_present_arm(
         pytest.param(results.engine_clash_label, 'conflicts with an engine exit code', id='reserved-label'),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:results')
 def test_engine_exit_code_conflicts(declaration: t.Any, match: str) -> None:
     """Error codes clashing with engine codes fail at decoration."""
     with pytest.raises(GraphTypeCheckError, match=match):
@@ -720,7 +710,6 @@ def test_engine_exit_code_conflicts(declaration: t.Any, match: str) -> None:
         ),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:results')
 def test_single_name_binding_selects_arms(
     inputs: dict[str, t.Any], expected: float, task_status: int, handler: str
 ) -> None:
@@ -744,7 +733,6 @@ def _split_calls(node: t.Any) -> tuple[CalculationNode, set[str]]:
     return fallible, {label for label in calls if PORT_NAMESPACE_SEPARATOR in label}
 
 
-@pytest.mark.xfail(strict=True, reason='parity:results')
 def test_result_task_handle_call_raises() -> None:
     """A `Result` task handle declares work like any other task, so a direct call raises."""
     with pytest.raises(GraphError, match='declares a task'):
@@ -768,7 +756,6 @@ def test_result_task_handle_call_raises() -> None:
         pytest.param(False, 'result:1.0', id='success'),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:workchain-task')
 def test_workchain_mapped_failure_recovers_without_outputs(declaration: t.Any, fail: bool, expected: str) -> None:
     """Mapped failures without declared outputs complete; absent arms read as `None`."""
     outputs, node = run_get_node(declaration, fail=fail)
@@ -784,7 +771,6 @@ def test_workchain_mapped_failure_recovers_without_outputs(declaration: t.Any, f
         pytest.param(1.0, 0.0, 0.0, id='recovered-field'),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:results')
 def test_field_selection_arm_merges(numerator: float, denominator: float, expected: float) -> None:
     """A field-select arm merges with a recovery call arm on one wire."""
     outputs, node = run_get_node(results.field_ratio, numerator=numerator, denominator=denominator)

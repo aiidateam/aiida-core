@@ -51,7 +51,6 @@ def test_required_output_rejects_none() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:structured-outputs')
 def test_plain_port_model_output_wires_into_input() -> None:
     """A structured task output wires field by field into a structured task input."""
     outputs, node = run_get_node(structured_outputs.quotient_double, numerator=1.0, denominator=2.0)
@@ -60,7 +59,6 @@ def test_plain_port_model_output_wires_into_input() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:structured-outputs')
 def test_nested_namespace_selects_two_levels() -> None:
     """A two-level namespace select wires into a structured task input."""
     outputs, node = run_get_node(structured_outputs.nested_select)
@@ -69,7 +67,6 @@ def test_nested_namespace_selects_two_levels() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:structured-outputs')
 def test_task_returning_structured_input_stores_fields() -> None:
     """A structured input returned unchanged arrives as a mapping and stores field by field."""
     outputs, node = run_get_node(structured_outputs.nested_passthrough)
@@ -85,7 +82,6 @@ def test_task_returning_structured_input_stores_fields() -> None:
         pytest.param(False, 0.25, id='call-arm'),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:structured-outputs')
 def test_dotted_field_alias_in_branch_arm(flag: bool, expected: float) -> None:
     """A branch arm aliasing a two-level field bound before the branch exposes it under the assigned name."""
     outputs, node = run_get_node(structured_outputs.dotted_alias_arm, flag=flag, ratio=0.25)
@@ -101,7 +97,6 @@ def test_dotted_field_alias_in_branch_arm(flag: bool, expected: float) -> None:
         pytest.param(structured_outputs.selected_plain, {'value': 2}, 11, id='select-fields'),
     ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:structured-outputs')
 def test_whole_outputs_wire_and_select(declaration: t.Any, inputs: dict[str, int], expected: int) -> None:
     """A whole task outputs namespace wires into a model input, or selects fields after one binding."""
     outputs, node = run_get_node(declaration, **inputs)
@@ -143,6 +138,5 @@ def pass_value(value: int) -> DefaultedOutput:
     return {'value': value}
 
 
-@pytest.mark.xfail(strict=True, reason='parity:structured-outputs')
 def test_graph_return_annotation_does_not_evaluate_factory() -> None:
     assert pass_value.build()._require_template().outputs.keys() == {'value'}

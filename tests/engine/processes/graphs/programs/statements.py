@@ -56,7 +56,8 @@ def raise_statement(value: int) -> int:
 
     Declare fallible results instead.
     """
-    raise ValueError('graphs signal errors as values')
+    if value < 1:
+        raise ValueError('graphs signal errors as values')
     return add(x=value, y=1)
 
 

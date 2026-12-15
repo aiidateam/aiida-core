@@ -220,7 +220,6 @@ def test_resume_after_loop_preserves_plain_state() -> None:
 
 
 @pytest.mark.usefixtures('aiida_profile_clean')
-@pytest.mark.xfail(strict=True, reason='parity:typecheck')
 def test_resume_rejects_plain_graph_outputs() -> None:
     """Loading a persisted process validates its graph's process output boundary."""
     template: GraphIR = loops.plain_state.build()._require_template()

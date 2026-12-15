@@ -38,9 +38,16 @@ def test_inference(aiida_profile):
 
 @pytest.mark.parametrize(
     'workflow, given, path',
-    [(runtime.configured, {'x': 1}, 'executable'), (runtime.unconfigured_add, {'x': 1, 'y': 2}, 'code')],
+    [
+        pytest.param(
+            runtime.configured,
+            {'x': 1},
+            'executable',
+            marks=pytest.mark.xfail(strict=True, reason='parity:runtime-config'),
+        ),
+        (runtime.unconfigured_add, {'x': 1, 'y': 2}, 'code'),
+    ],
 )
-@pytest.mark.xfail(strict=True, reason='parity:runtime-config')
 def test_required_config_preflight(aiida_profile, workflow, given, path):
     """Missing required execution inputs fail before a graph process starts."""
     with pytest.raises(GraphValidationError, match=rf'input `{path}`'):
@@ -173,7 +180,6 @@ def test_branch_config(aiida_profile_clean, aiida_code_installed, flag):
     assert outputs['result'].value == 7
 
 
-@pytest.mark.xfail(strict=True, reason='parity:runtime-config')
 def test_configured_calcjob_run(aiida_profile_clean, aiida_code_installed):
     """An unwired `CalcJob` executable and options arrive at launch with plain provenance."""
     code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')

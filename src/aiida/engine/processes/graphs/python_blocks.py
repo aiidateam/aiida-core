@@ -961,9 +961,11 @@ class _BlockCompiler:
 
     def declaration(self, name: str) -> PortDeclaration:
         endpoint = self.bindings[name]
-        if endpoint.step is None:
-            return self.inputs.select(endpoint.port)
-        declaration = output_binding_at(self.steps[endpoint.step], endpoint.port)
+        declaration = (
+            declaration_at(self.inputs, endpoint.port)
+            if endpoint.step is None
+            else output_binding_at(self.steps[endpoint.step], endpoint.port)
+        )
         if isinstance(declaration, (LeafType, NamespaceType)):
             declaration = required_declaration(declaration)
         assert isinstance(declaration, (PortNamespaceDeclaration, LeafPortDeclaration))

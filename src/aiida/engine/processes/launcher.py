@@ -1,14 +1,26 @@
 """Process launcher with AiiDA-specific process-node handling."""
 
+from __future__ import annotations
+
 import asyncio
 import logging
 import traceback
 import typing as t
+from collections.abc import Hashable
+from uuid import UUID
 
 from aiida.brokers import exceptions as broker_exceptions
 from aiida.brokers import futures as broker_futures
+from aiida.engine.persistence import ExecutionCheckpointPersister
 from aiida.engine.processes.communications import ProcessLauncher as BaseProcessLauncher
-from aiida.engine.processes.exceptions import KilledError
+from aiida.engine.processes.communications import create_continue_body, wrap_communicator
+from aiida.engine.processes.exceptions import KilledError, PersistenceError
+from aiida.engine.processes.execution import EXECUTION_PREFIX, execution_id_from_reference
+
+if t.TYPE_CHECKING:
+    from aiida.brokers.communicator import Communicator
+    from aiida.engine.processes.persistence import CheckpointContext
+    from aiida.orm import ProcessNode
 
 LOGGER = logging.getLogger(__name__)
 
@@ -41,8 +53,46 @@ class ProcessLauncher(BaseProcessLauncher):
             node.set_process_state(ProcessState.EXCEPTED)
             node.seal()
 
+    async def _continue_execution(
+        self, communicator: Communicator, reference: str, *, nowait: bool, tag: str | None
+    ) -> object:
+        """Route an explicit execution reference without resolving scientific nodes."""
+        from aiida.orm.utils import serialize
+
+        execution_id: UUID = execution_id_from_reference(reference)
+        if 'execution_persister' not in self._load_context:
+            msg: str = 'Worker is not configured with a profile-owned execution checkpoint persister.'
+            raise PersistenceError(msg)
+        persister: ExecutionCheckpointPersister = t.cast(
+            ExecutionCheckpointPersister, self._load_context.execution_persister
+        )
+        context: CheckpointContext = self._load_context.copyextend(
+            communicator=wrap_communicator(communicator, self._loop), loop=self._loop
+        )
+        launcher: BaseProcessLauncher = BaseProcessLauncher(
+            loop=self._loop,
+            persister=persister,
+            load_context=context,
+            loader=self._loader,
+        )
+        try:
+            result = await launcher(communicator, create_continue_body(execution_id, tag=tag, nowait=nowait))
+        except broker_exceptions.DuplicateSubscriberIdentifier:
+            LOGGER.warning(
+                'Execution %s already has a subscriber on this worker; ignoring duplicate task', execution_id
+            )
+            return False
+        return serialize.serialize(result)
+
     async def _continue(self, communicator, pid, nowait, tag=None):
-        """Continue the task.
+        if isinstance(pid, str) and pid.startswith(EXECUTION_PREFIX):
+            return await self._continue_execution(communicator, pid, nowait=nowait, tag=tag)
+        return await self._continue_node(communicator, pid, nowait=nowait, tag=tag)
+
+    async def _continue_node(
+        self, communicator: Communicator, pid: Hashable, *, nowait: bool, tag: str | None
+    ) -> object:
+        """Continue the node-backed task.
 
         Note that the task may already have been completed, as indicated from the corresponding the node, in which
         case it is not continued, but the corresponding future is reconstructed and returned. This scenario may
@@ -57,7 +107,6 @@ class ProcessLauncher(BaseProcessLauncher):
         from aiida.common import exceptions
         from aiida.engine.exceptions import PastException
         from aiida.orm import Data, load_node
-        from aiida.orm.utils import serialize
 
         try:
             node = load_node(pk=pid)
@@ -88,6 +137,14 @@ class ProcessLauncher(BaseProcessLauncher):
                 future.set_exception(KilledError())
 
             return future.result()
+
+        return await self._continue_live_node(communicator, t.cast('ProcessNode', node), pid, nowait=nowait, tag=tag)
+
+    async def _continue_live_node(
+        self, communicator: Communicator, node: ProcessNode, pid: Hashable, *, nowait: bool, tag: str | None
+    ) -> object:
+        """Delegate recreation and preserve node-backed failure/transport handling."""
+        from aiida.orm.utils import serialize
 
         try:
             result = await super()._continue(communicator, pid, nowait, tag)

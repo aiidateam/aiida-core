@@ -1198,3 +1198,29 @@ per-placement inheritance, launch-handle/result APIs, and unrecorded producer to
 recorded consumer policy are separate integration contracts. In particular,
 outer ``metadata.store_provenance=False`` is not a transitive instruction to
 change every child's placement configuration.
+
+The internal continuation route ``execution:<canonical-UUID>`` now delegates to
+AiiDA's existing generic process launcher, configured with the UUID persister
+and the worker's loop communicator. It never falls back to ORM node lookup;
+ordinary numeric process IDs and node UUID strings keep their existing route.
+Malformed references or missing checkpoints are errors, not a request to create
+replacement scientific nodes. The worker's loaded profile selects the storage
+namespace; a message cannot select an arbitrary path/profile.
+
+``aiida.engine.processes.execution.ExecutionProcess`` adds checkpoint commits to
+the existing generic state-entry and pause/play hooks, not a parallel state
+machine. Its RPC address is the execution UUID, distinct from the prefixed
+continuation reference. Native outputs and terminal states remain checkpointed
+for explicit result retrieval/deletion. Existing broker task ownership and
+same-worker duplicate-subscriber handling apply. No new cross-worker lease or
+split-brain guarantee is introduced.
+
+``tests/engine/processes/test_execution.py`` exercises this route on isolated
+real AiiDA daemon workers: a pure-Python sequence without children completes
+with native ``[1, ..., 20]`` and **zero Node rows**. It pauses after a committed
+counter, gracefully restarts or SIGKILLs its fixture-owned worker, waits for
+automatic redelivery, and explicitly plays the saved execution. The original
+UUID resolves advancing and completed state; committed effects remain present
+without duplication in this tested paused window. A completed redelivery does
+not rerun the body. This is not yet the user-facing graph/task launch metadata
+adapter, per-placement policy, or a general arbitrary-crash exactly-once claim.

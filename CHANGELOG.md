@@ -46,8 +46,12 @@ resolve the latest atomically committed checkpoint in the additive versioned
 `checkpoints/executions-v1` profile namespace. Existing profile backup includes
 it; node-based GC does not delete it. Completed results are explicitly retained
 until caller cleanup. No database schema migration or reinterpretation of
-existing node checkpoints is required. This foundation does not yet change
-ordinary graph/task submission, child placement policy, or provenance defaults.
+existing node checkpoints is required. An internal `execution:<UUID>`
+continuation route now runs checkpointed native `ExecutionProcess` instances
+through the existing AiiDA launcher and loop communicator, including automatic
+paused-checkpoint worker recovery. Profile-owned persistence is injected by the
+runner, not serialized as a backend. This does not yet change ordinary
+graph/task submission, child placement policy, or provenance defaults.
 
 ### Data containers
 

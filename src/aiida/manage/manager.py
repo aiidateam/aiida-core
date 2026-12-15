@@ -487,6 +487,7 @@ class Manager:
 
         """
         from aiida.common.loaders import get_object_loader
+        from aiida.engine.persistence import ExecutionCheckpointPersister
         from aiida.engine.processes.launcher import ProcessLauncher
         from aiida.engine.processes.persistence import CheckpointContext
 
@@ -497,7 +498,9 @@ class Manager:
         task_receiver = ProcessLauncher(
             loop=runner_loop,
             persister=self.get_persister(),
-            load_context=CheckpointContext(runner=runner),
+            load_context=CheckpointContext(
+                runner=runner, execution_persister=ExecutionCheckpointPersister(self.get_profile_storage())
+            ),
             loader=get_object_loader(),
         )
 

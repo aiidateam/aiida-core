@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Block-only handle API
+
+`GraphHandle.build()` now returns the validated handle itself (chainable) and
+`GraphHandle.validate()` returns nothing, raising `GraphTypeCheckError` on failure.
+No public API returns `GraphIR`; the compiled template stays private to the handle.
+Internal callers and engine tests use the private cached template. Stored `GraphIR`
+documents and checkpoints are unchanged.
+
 ### Block-only graph surface
 
 The restricted source compiler is removed: `aiida.engine.graph` now declares

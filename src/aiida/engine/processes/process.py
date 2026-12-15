@@ -34,6 +34,7 @@ from aiida.common.lang import classproperty, override
 from aiida.common.links import LinkType
 from aiida.common.log import LOG_LEVEL_REPORT
 from aiida.common.processes import ProcessState
+from aiida.engine._process_creation import check_process_creation
 from aiida.engine.processes import exceptions as process_exceptions
 from aiida.engine.processes import persistence as process_persistence
 from aiida.engine.processes import states as process_states
@@ -191,6 +192,7 @@ class Process(ProcessBase):
         """
         from aiida.manage import manager
 
+        check_process_creation()
         self._runner = runner if runner is not None else manager.get_manager().get_runner()
         self._input_sources: AttributesFrozendict = AttributesFrozendict({})
         self._provenance_inputs: dict[str, t.Any] | None = None

@@ -6,18 +6,18 @@
 # For further information on the license, see the LICENSE.txt file        #
 # For further information please visit http://www.aiida.net               #
 ###########################################################################
-"""Local definitions shared by the graph behavior suites; rejected at lowering."""
+"""Hidden launch policy precedes backend-specific submission checks."""
 
-from aiida.engine.processes.graphs.lowering import graph
-from tests.engine.processes.graphs.programs.tasks import add
+import pytest
+
+from aiida.common.exceptions import GraphRuntimeError
+from aiida.engine import submit
+from aiida.engine._process_creation import python_block_scope
+from aiida.engine.processes.graphs.process import GraphProcess
 
 
-# rejected at lowering: nested declarations have no importable source.
-@graph
-def local_class(value: int) -> int:
-    """Reject class definitions inside the body."""
-
-    class LocalHelper:
-        pass
-
-    return add(x=value, y=1)
+@pytest.mark.presto
+def test_hidden_submit_rejects_before_profile_or_daemon_lookup():
+    with python_block_scope('guard-regression'):
+        with pytest.raises(GraphRuntimeError, match=r'hidden engine launch.*guard-regression'):
+            submit(GraphProcess)

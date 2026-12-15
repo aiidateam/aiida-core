@@ -8,7 +8,7 @@
 ###########################################################################
 """Branches declarations shared by the graph behavior suites."""
 
-from aiida.engine.processes.graphs.lowering import graph
+from aiida.engine import graph
 from tests.engine.processes.graphs.programs import ports as ports_module
 from tests.engine.processes.graphs.programs import tasks as task_module
 from tests.engine.processes.graphs.programs.port_models import Configuration, PartialBundle
@@ -23,6 +23,7 @@ from tests.engine.processes.graphs.programs.tasks import (
     is_positive,
     mismatched_alpha,
     mismatched_beta,
+    read_answer,
     read_sum,
 )
 
@@ -35,6 +36,42 @@ def external_choice(value: int, condition: bool) -> int:
     else:
         selected_branch = add(x=value, y=2)
     return selected_branch
+
+
+@graph
+def elif_choice(value: int, first: bool, second: bool) -> int:
+    """Keep the nested else/if structure of an elif distinct from a final else."""
+    if first:
+        result = add(x=value, y=1)
+    elif second:
+        result = add(x=value, y=2)
+    else:
+        result = add(x=value, y=3)
+    return result
+
+
+@graph
+def sequential_branches(value: int, first: bool, second: bool) -> int:
+    """Number branches independently of the surrounding task calls."""
+    result = add(x=value, y=1)
+    if first:
+        result = add(x=result, y=1)
+    if second:
+        result = add(x=result, y=2)
+    return result
+
+
+@graph
+def nested_choice(value: int, outer: bool, inner: bool) -> int:
+    """A genuinely nested branch retains its own nested arm address."""
+    if outer:
+        if inner:
+            result = add(x=value, y=1)
+        else:
+            result = add(x=value, y=2)
+    else:
+        result = add(x=value, y=3)
+    return result
 
 
 @graph
@@ -203,7 +240,8 @@ def chained_field_select_arm(value: int, flag: bool) -> int:
 def forward_pair(value: int) -> int:
     """Wire a whole task outputs namespace into a whole task input namespace."""
     produced = arithmetic_pair(x=value, y=3)
-    return combine_model(pair=produced)
+    result = combine_model(pair=produced)
+    return result
 
 
 # rejected at lowering: a whole namespace feeds only a namespace port.
@@ -211,7 +249,8 @@ def forward_pair(value: int) -> int:
 def forward_mismatch(value: int) -> int:
     """Wire a whole namespace into a leaf port; a namespace must land in a namespace."""
     produced = arithmetic_pair(x=value, y=3)
-    return add(x=produced, y=1)
+    result = add(x=produced, y=1)
+    return result
 
 
 # rejected at lowering: a static namespace must declare every forwarded field.
@@ -219,7 +258,8 @@ def forward_mismatch(value: int) -> int:
 def forward_extra_field(value: int) -> int:
     """Wire a pair into a namespace declaring only `sum`; `product` has no port to land in."""
     produced = arithmetic_pair(x=value, y=3)
-    return read_sum(pair=produced)
+    result = read_sum(pair=produced)
+    return result
 
 
 @graph
@@ -287,8 +327,10 @@ def walrus_condition(value: int, flag: bool) -> int:
 def early_return(value: int, flag: bool) -> int:
     """Return from a branch; graphs declare one output at the end."""
     if flag:
-        return add(x=value, y=1)
-    return add(x=value, y=2)
+        result_2 = add(x=value, y=1)
+        return result_2
+    result = add(x=value, y=2)
+    return result
 
 
 # rejected at lowering: branch on conditions instead.
@@ -297,9 +339,11 @@ def match_statement(value: int) -> int:
     """Match structurally; branch on conditions instead."""
     match value:
         case 0:
-            return add(x=value, y=1)
+            result = add(x=value, y=1)
+            return result
         case _:
-            return add(x=value, y=2)
+            result_2 = add(x=value, y=2)
+            return result_2
 
 
 # rejected at lowering: a missing else arm needs a prior binding.
@@ -323,10 +367,9 @@ def nested_missing_else_unbound(value: int, flag: bool, flip: bool) -> int:
     return selected
 
 
-# rejected at lowering: a loop arm exposes one wire.
 @graph
 def loop_arm_two_names(value: int, flag: bool) -> int:
-    """Loop arm rebinding two names; arms expose one wire."""
+    """Rebind two names in a loop arm; both leave the branch."""
     total = add(x=value, y=1)
     step = decrement(value=total)
     if flag:
@@ -445,6 +488,43 @@ def loop_arm_namespace(value: int, flag: bool) -> int:
 
 
 @graph
+def expression_arm(value: int, flag: bool) -> int:
+    """Rebind a name to an expression result in a branch arm."""
+    if flag:
+        value = value + 1
+    result = add(x=value, y=0)
+    return result
+
+
+@graph
+def expression_arm_output(value: int, flag: bool) -> int:
+    """Return a value that a branch arm may bind to an expression result."""
+    if flag:
+        value = value + 1
+    return value
+
+
+@graph
+def captured_input_member(value: int, flag: bool) -> int:
+    """Read a captured graph input natively as a collection member in a branch arm."""
+    total = add(x=0, y=0)
+    if flag:
+        total = read_answer(values={'answer': value})
+    return total
+
+
+@graph
+def expression_state_loop_arm(value: int, flag: bool) -> int:
+    """Carry a native expression result into a loop nested inside a branch arm."""
+    remaining = value - 1
+    if flag:
+        while is_positive(value=remaining):
+            remaining = remaining - 1
+    result = add(x=remaining, y=0)
+    return result
+
+
+@graph
 def nested_plain(value: int, flag: bool, flip: bool) -> int:
     """Branch inside a branch arm; the inner dispatch stays in the body."""
     if flag:
@@ -499,7 +579,8 @@ def optional_second(flag: bool, value: int) -> int:
         chosen = add(x=value, y=0)
     else:
         chosen = task_module.maybe_add(x=value, flag=False)
-    return add(x=chosen + 1, y=0)
+    result = add(x=chosen + 1, y=0)
+    return result
 
 
 @graph
@@ -508,4 +589,118 @@ def optional_first(flag: bool, value: int) -> int:
         chosen = task_module.maybe_add(x=value, flag=False)
     else:
         chosen = add(x=value, y=0)
-    return add(x=chosen + 1, y=0)
+    result = add(x=chosen + 1, y=0)
+    return result
+
+
+@graph
+def two_statement_arms(value: int, refine: bool) -> int:
+    """Refine in two calls on one arm; `coarse` stays local to that arm."""
+    if refine:
+        coarse = add(x=value, y=1)
+        total = add(x=coarse, y=10)
+    else:
+        total = add(x=value, y=2)
+    return total
+
+
+@graph
+def three_statement_arms(value: int, flag: bool) -> dict[str, int]:
+    """Assign three names in three statements on each arm; all three leave the branch."""
+    if flag:
+        first = add(x=value, y=1)
+        second = add(x=first, y=1)
+        third = add(x=second, y=1)
+    else:
+        first = add(x=value, y=10)
+        second = add(x=first, y=10)
+        third = add(x=second, y=10)
+    return {'first': first, 'third': third}
+
+
+@graph
+def partial_prior_binding(value: int, flag: bool) -> dict[str, int]:
+    """Rebind a prior name on one arm only; the other arm keeps the prior binding."""
+    total = add(x=value, y=1)
+    count = add(x=value, y=0)
+    if flag:
+        total = add(x=total, y=10)
+        count = add(x=count, y=1)
+    else:
+        count = add(x=count, y=2)
+    return {'total': total, 'count': count}
+
+
+@graph
+def joined_arm_types(value: int, flag: bool) -> int | float:
+    """Assign an integer on one arm and a float on the other, each after a temporary."""
+    if flag:
+        scratch = add(x=value, y=1)
+        total = add(x=scratch, y=1)
+    else:
+        scratch = add(x=value, y=2)
+        total = half(x=scratch)
+    return total
+
+
+@graph
+def elif_chain(value: int, low: bool, high: bool) -> int:
+    """Apply the arm rule across an `elif` chain."""
+    if low:
+        scratch = add(x=value, y=1)
+        total = add(x=scratch, y=1)
+    elif high:
+        total = add(x=value, y=10)
+        total = add(x=total, y=10)
+    else:
+        total = add(x=value, y=100)
+    return total
+
+
+@graph
+def nested_in_arm(value: int, flag: bool, flip: bool) -> int:
+    """Run a loop and then a branch in one arm."""
+    total = add(x=value, y=1)
+    if flag:
+        while is_positive(value=total):
+            total = decrement(value=total)
+        if flip:
+            total = add(x=total, y=10)
+        else:
+            total = add(x=total, y=20)
+    else:
+        total = add(x=total, y=100)
+    return total
+
+
+@graph
+def unpack_in_arm(value: int, flag: bool) -> int:
+    """Unpack a namespace result in one arm; its fields stay inside that arm."""
+    if flag:
+        pair_sum, pair_product = arithmetic_pair(x=value, y=3)
+        total = add(x=pair_sum, y=pair_product)
+    else:
+        total = add(x=value, y=2)
+    return total
+
+
+# rejected at lowering: `total` has no value when the `else` arm runs.
+@graph
+def partial_unbound(value: int, flag: bool) -> int:
+    """Assign `total` on one arm only, without a prior binding, and use it after the branch."""
+    if flag:
+        total = add(x=value, y=1)
+    else:
+        _other = add(x=value, y=2)
+    return total
+
+
+# rejected at lowering: `total` has no value when no arm of the `elif` chain runs.
+@graph
+def elif_unbound(value: int, low: bool, high: bool) -> int:
+    """End an `elif` chain without `else`, without a prior binding, and use the name after it."""
+    if low:
+        total = add(x=value, y=1)
+    elif high:
+        total = add(x=value, y=2)
+    return total

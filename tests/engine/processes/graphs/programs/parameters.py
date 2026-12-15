@@ -10,20 +10,21 @@
 
 from dataclasses import field
 
-from aiida.engine import PortModel
-from aiida.engine.processes.graphs.lowering import graph, task
+from aiida.engine import PortModel, graph, task
 from tests.engine.processes.graphs.programs.tasks import add
 
 
 @graph
 def default_parameter(value: int = 2) -> int:
     """Declare a parameter default, filled when absent."""
-    return add(x=value, y=1)
+    result = add(x=value, y=1)
+    return result
 
 
 @graph
 def signed_literals() -> int:
-    return add(x=-3, y=+1)
+    result = add(x=-3, y=+1)
+    return result
 
 
 @task
@@ -33,7 +34,8 @@ def sum_optional(values: list[int] | None) -> int:
 
 @graph
 def optional_collection(values: list[int] | None) -> int:
-    return sum_optional(values=values)
+    result = sum_optional(values=values)
+    return result
 
 
 class FactorySettings(PortModel):
@@ -43,41 +45,48 @@ class FactorySettings(PortModel):
 @task
 def count_settings(settings: FactorySettings) -> int:
     # Subscript is required here: the `values` field shadows `Mapping.values` under attribute access.
-    return len(settings['values'])
+    result = len(settings['values'])
+    return result
 
 
 @graph
 def factory_defaults(settings: FactorySettings) -> int:
-    return count_settings(settings=settings)
+    result = count_settings(settings=settings)
+    return result
 
 
 @graph
 def keyword_only_parameter(*, value: int) -> int:
     """Declare a keyword-only parameter, treated as ordinary."""
-    return add(x=value, y=1)
+    result = add(x=value, y=1)
+    return result
 
 
 @graph
 def keyword_only_after_default(count: int = 1, *, value: int) -> int:
     """Declare a default before a keyword-only parameter; launching binds by name."""
-    return add(x=count, y=value)
+    result = add(x=count, y=value)
+    return result
 
 
 @graph
 def positional_only_parameter(value: int, /) -> int:
     """Declare a positional-only parameter, treated as ordinary."""
-    return add(x=value, y=1)
+    result = add(x=value, y=1)
+    return result
 
 
 # rejected at lowering: a varying number of inputs cannot wire to fixed ports.
 @graph
 def variadic_parameters(*values: int) -> int:
     """Declare variadic parameters; a varying number of inputs cannot wire to fixed ports."""
-    return add(*values)
+    result = add(*values)
+    return result
 
 
 # rejected at lowering: defaults must be finite JSON values.
 @graph
 def infinite_default(value: float = 1e999) -> int:
     """Declare a non-finite default; defaults must be finite JSON values."""
-    return add(x=1, y=1)
+    result = add(x=1, y=1)
+    return result

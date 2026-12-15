@@ -11,7 +11,7 @@
 import typing as t
 
 from aiida.engine import calcfunction
-from aiida.engine.processes.graphs.lowering import graph, task
+from aiida.engine.processes.graphs.tasks import task
 from aiida.engine.processes.port_model import PortModel
 from aiida.orm import DataList, load_node
 from aiida.orm.nodes.data.int import Int
@@ -144,12 +144,6 @@ def return_first_list(values: DataList) -> List:
     member = values[0]
     assert isinstance(member, List)
     return member
-
-
-@graph
-def append_to_returned_list(values: DataList) -> List:
-    returned = return_first_list(values=values)
-    return append_to_copy(values=returned, value=2)
 
 
 @task
@@ -336,16 +330,3 @@ def generic_open(a: U, b: U) -> U:
 def to_float(a: T) -> T:
     """Break the narrowed contract; the task fails instead of the graph."""
     return float(a)  # type: ignore[return-value]
-
-
-@graph
-def generic_breaks(a: int) -> int:
-    """Wire an int into a generic task that returns a float."""
-    return to_float(a=a)
-
-
-@graph
-def generic_breaks_downstream(a: int) -> int:
-    """Feed the broken generic output into another task, which must never start."""
-    converted = to_float(a=a)
-    return add(x=converted, y=1)

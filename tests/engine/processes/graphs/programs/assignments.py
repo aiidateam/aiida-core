@@ -8,7 +8,7 @@
 ###########################################################################
 """Assignments declarations shared by the graph behavior suites."""
 
-from aiida.engine.processes.graphs.lowering import graph
+from aiida.engine import graph
 from tests.engine.processes.graphs.programs.tasks import add, arithmetic_pair, subtract
 
 
@@ -16,7 +16,8 @@ from tests.engine.processes.graphs.programs.tasks import add, arithmetic_pair, s
 def tuple_assignment(x: int, y: int) -> int:
     """Bind two names at once from multiple outputs, order-sensitively."""
     total, product = arithmetic_pair(x=x, y=y)
-    return subtract(x=product, y=total)
+    result = subtract(x=product, y=total)
+    return result
 
 
 @graph
@@ -24,7 +25,8 @@ def aliased_assignment(value: int) -> int:
     """Alias one call result under a second name on its own line."""
     first = add(x=value, y=1)
     second = first
-    return add(x=first, y=second)
+    result = add(x=first, y=second)
+    return result
 
 
 # rejected at lowering: each assignment binds one name.
@@ -32,7 +34,8 @@ def aliased_assignment(value: int) -> int:
 def chained_assignment(value: int) -> int:
     """Assign two names in one statement to one call result."""
     first = second = add(x=value, y=1)
-    return add(x=first, y=second)
+    result = add(x=first, y=second)
+    return result
 
 
 # rejected at lowering: each name binds one result.
@@ -48,7 +51,8 @@ def reassigned_name(value: int) -> int:
 @graph
 def unbound(value: int) -> int:
     """Reference an unbound name; every name must bind first."""
-    return add(x=value, y=missing)  # noqa: F821 - unbound names must fail at lowering
+    result = add(x=value, y=missing)  # noqa: F821
+    return result
 
 
 # rejected at lowering: bind a new name instead of mutating an existing value.

@@ -11,8 +11,7 @@
 from dataclasses import field
 
 from aiida import orm
-from aiida.engine import PortModel
-from aiida.engine.processes.graphs.lowering import graph, task
+from aiida.engine import PortModel, graph, task
 from tests.engine.processes.graphs.programs.tasks import add, arithmetic_pair
 
 

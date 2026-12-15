@@ -10,17 +10,18 @@
 
 import typing as t
 
-from aiida.engine import Forward, WorkChain, calcfunction, task
+from aiida.engine import Forward, WorkChain, calcfunction, dataflow, graph, task
 from aiida.engine.processes.exit_code import ExitCode, ExitCodeEnum
-from aiida.engine.processes.graphs.lowering import graph
 from aiida.orm import Bool, Dict, Float, Int
+from tests.engine.processes.graphs.programs import tasks
 from tests.engine.processes.graphs.programs.tasks import combine_model, decrement, is_positive
 
 
 @calcfunction
 def add(x: Int, y: Int) -> Int:
     """Add two integers; creating nodes belongs in a `calcfunction`, not the `WorkChain` body."""
-    return Int(x.value + y.value)
+    result = Int(x.value + y.value)
+    return result
 
 
 class AddWorkChain(WorkChain):
@@ -108,22 +109,33 @@ def select_declared(x: Int, y: Int, flag: bool) -> int:
 def add_single(x: Int, y: Int) -> int:
     """Add two numbers through a single `WorkChain` call."""
     total = add_chain(x=x, y=y)
-    return total.result
+    return total
+
+
+@graph
+def add_independent(x: Int, y: Int) -> int:
+    """Add two numbers through two independent `WorkChain` calls in a dataflow block."""
+    with dataflow():
+        first = add_chain(x=x, y=y)
+        second = add_chain(x=y, y=x)
+    result = tasks.add(x=first, y=second)
+    return result
 
 
 @graph
 def add_twice(x: Int, y: Int) -> int:
     """Add two numbers through two chained `WorkChain` calls."""
     first = add_chain(x=x, y=y)
-    second = add_chain(x=first.result, y=y)
-    return second.result
+    second = add_chain(x=first, y=y)
+    return second
 
 
 @graph
 def forward_declared(x: Int, y: Int) -> int:
     """Wire a dynamic namespace whole; only its declared outputs reach the static input."""
     pair = bonus_pair_chain(x=x, y=y)
-    return combine_model(pair=pair)
+    result = combine_model(pair=pair)
+    return result
 
 
 @graph
@@ -151,7 +163,7 @@ consume_dynamic_input = task(DynamicInputWorkChain)
 
 
 @graph
-def pack_text(text: Dict):
+def pack_text(text: Dict) -> dict[str, dict[str, Dict]]:
     """Expose a single field as a namespace rather than as a leaf result."""
     return {'bundle': {'text': text}}
 
@@ -160,10 +172,13 @@ def pack_text(text: Dict):
 def loop_into_dynamic_input(text: Dict, rounds: int) -> Dict:
     """Wire a namespace carried by a loop to a dynamic process input."""
     items = pack_text(text=text)
-    while is_positive(value=rounds):
+    running = is_positive(value=rounds)
+    while running:
         items = pack_text(text=text)
         rounds = decrement(value=rounds)
-    return consume_dynamic_input(items=items)
+        running = is_positive(value=rounds)
+    result = consume_dynamic_input(items=items)
+    return result
 
 
 class ChainErrors(ExitCodeEnum):
@@ -175,7 +190,8 @@ class ChainErrors(ExitCodeEnum):
 @calcfunction
 def make_result() -> Float:
     """Store the successful result."""
-    return Float(1.0)
+    result = Float(1.0)
+    return result
 
 
 class FlakyChain(WorkChain):
@@ -235,7 +251,8 @@ def recover_unproduced(fail: bool) -> str:
 def read_absent_arm(fail: bool) -> str:
     """Read both arms unconditionally; the absent success arm arrives as `None`."""
     ran = flaky_chain.bind(catch=True)(fail=fail)
-    return ensure_result(value=ran.value, error=ran.error)
+    result = ensure_result(value=ran.value, error=ran.error)
+    return result
 
 
 class FlakyStaticChain(WorkChain):
@@ -286,4 +303,14 @@ def recover_static(fail: bool) -> str:
 def read_absent_static(fail: bool) -> str:
     """Read a static success arm unconditionally; absence arrives as `None`."""
     ran = flaky_static_chain.bind(catch=True)(fail=fail)
-    return ensure_result(value=ran.value, error=ran.error)
+    result = ensure_result(value=ran.value, error=ran.error)
+    return result
+
+
+@graph
+def independent_workchain_and_function_chain(value: int) -> int:
+    with dataflow():
+        _pending = add_chain(x=value, y=value)
+        first = decrement(value=value)
+        result = decrement(value=first)
+    return result

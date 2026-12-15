@@ -14,12 +14,12 @@ Covers eager evaluation of ``+,-,*,//,%,/`` on finite numerics, ``+`` between st
 ordering and equality, boolean equality, string equality, and ``is``/``is not``
 against ``None``. Every graph feeds its expression result into a task so the graph
 returns a stored node; expression results never cross the boundary directly. The
-remaining declarations are rejected at build time: general ``bool`` arithmetic,
-mismatched operand categories, matrix multiplication, chained comparisons,
-short-circuit ``and``/``or``, and non-``None`` identity tests.
+remaining declarations use operators outside that set; they run as ordinary Python
+inside a block, so valid operations return their Python value and invalid operand
+types raise Python's own `TypeError` at runtime.
 """
 
-from aiida.engine.processes.graphs.lowering import graph, task
+from aiida.engine import graph, task
 from tests.engine.processes.graphs.programs.tasks import add
 
 
@@ -62,74 +62,88 @@ def flag_ready(flag: bool) -> bool:
 @graph
 def unary_signs(value: int) -> int:
     """Apply unary signs to a wire before wiring into a task."""
-    return add(x=-value, y=+value)
+    result = add(x=-value, y=+value)
+    return result
 
 
 @graph
 def unary_float(value: float) -> float:
     """Apply a unary sign to a float wire."""
-    return consume_float(value=-value)
+    result = consume_float(value=-value)
+    return result
 
 
 @graph
 def add_sub_mul(value: int) -> int:
     """Combine addition, subtraction, and multiplication eagerly."""
-    return add(x=value + 1 - 2, y=value * 3)
+    result = add(x=value + 1 - 2, y=value * 3)
+    return result
 
 
 @graph
 def floor_mod(value: int) -> int:
     """Compute floor division and modulo eagerly."""
-    return add(x=value // 3, y=value % 3)
+    result = add(x=value // 3, y=value % 3)
+    return result
 
 
 @graph
 def true_divide(value: int) -> float:
     """Divide integers; the result is always a float."""
-    return consume_float(value=value / 2)
+    result = consume_float(value=value / 2)
+    return result
 
 
 @graph
 def string_concat(first: str, second: str) -> str:
     """Concatenate two strings."""
-    return consume_str(label=first + second)
+    result = consume_str(label=first + second)
+    return result
 
 
 @graph
 def bool_int_add(flag: bool, count: int) -> int:
     """Add a boolean flag and an integer in both orders."""
-    combined = flag + count
-    return add(x=combined, y=count + flag)
+    combined: int = flag + count
+    result = add(x=combined, y=count + flag)
+    return result
 
 
 @graph
 def task_operand(value: int) -> int:
     """Use a task result as an operand without speculative execution."""
-    return add(x=add(x=value, y=1) + 1, y=2)
+    first = add(x=value, y=1)
+    combined: int = first + 1
+    result = add(x=combined, y=2)
+    return result
 
 
 @graph
 def bitwise_ops(value: int) -> int:
     """Combine bitwise and, or, and xor eagerly."""
-    return add(x=(value & 6) | (value ^ 1), y=0)
+    result = add(x=(value & 6) | (value ^ 1), y=0)
+    return result
 
 
 @graph
 def shift_ops(value: int) -> int:
     """Shift a wire left and right, then combine the results."""
-    return add(x=(value << 1) + (value >> 1), y=0)
+    result = add(x=(value << 1) + (value >> 1), y=0)
+    return result
 
 
 @graph
 def power_op(value: int) -> int:
     """Raise a wire to a nonnegative literal power."""
-    return add(x=value**2, y=0)
+    result = add(x=value**2, y=0)
+    return result
 
 
 @graph
 def numeric_order(value: int) -> bool:
     """Compare an integer wire against a literal bound."""
-    return consume_bool(flag=value > 0)
+    result = consume_bool(flag=value > 0)
+    return result
 
 
 @graph
@@ -153,25 +167,29 @@ def numeric_inequality(value: float) -> bool:
 @graph
 def bool_equality(first: bool, second: bool) -> bool:
     """Compare two booleans for equality."""
-    return consume_bool(flag=first == second)
+    result = consume_bool(flag=first == second)
+    return result
 
 
 @graph
 def string_equality(first: str, second: str) -> bool:
     """Compare two strings for equality."""
-    return consume_bool(flag=first == second)
+    result = consume_bool(flag=first == second)
+    return result
 
 
 @graph
 def is_none_check(value: int | None) -> bool:
     """Test a nullable wire against `None`."""
-    return consume_bool(flag=value is None)
+    result = consume_bool(flag=value is None)
+    return result
 
 
 @graph
 def is_not_none_check(value: int | None) -> bool:
     """Test a nullable wire for presence."""
-    return consume_bool(flag=value is not None)
+    result = consume_bool(flag=value is not None)
+    return result
 
 
 @graph
@@ -192,83 +210,97 @@ def add_wire(value: int) -> int:
 
 @graph
 def bool_bool_add(first: bool, second: bool) -> int:
-    """Reject boolean with boolean addition."""
-    return add(x=first + second, y=0)
+    """Add two booleans natively; Python promotes them to `int`."""
+    result = add(x=first + second, y=0)
+    return result
 
 
 @graph
 def bool_float_add(flag: bool, value: float) -> float:
-    """Reject boolean with float addition: only `bool + int` is supported."""
-    return consume_float(value=flag + value)  # type: ignore[operator]
+    """Add a boolean and a float natively."""
+    result = consume_float(value=flag + value)
+    return result
 
 
 @graph
 def bool_subtract(flag: bool, count: int) -> int:
-    """Reject boolean operands outside `+`."""
-    return add(x=flag - count, y=0)  # type: ignore[operator]
+    """Subtract from a boolean natively."""
+    result = add(x=flag - count, y=0)
+    return result
 
 
 @graph
 def str_int_add(label: str) -> int:
-    """Reject string with integer addition."""
-    return add(x=label + 1, y=0)  # type: ignore[operator]
+    """Add an integer to a string; Python raises `TypeError` at runtime."""
+    result = add(x=label + 1, y=0)  # type: ignore[operator]
+    return result
 
 
 @graph
 def str_subtract(first: str, second: str) -> str:
-    """Reject subtraction on strings."""
-    return consume_str(label=first - second)  # type: ignore[operator]
+    """Subtract strings; Python raises `TypeError` at runtime."""
+    result = consume_str(label=first - second)  # type: ignore[operator]
+    return result
 
 
 @graph
 def float_power(value: float) -> float:
-    """Reject powers with float operands: powers are integer-only."""
-    return consume_float(value=value**2)  # type: ignore[operator]
+    """Raise a float to an integer power natively."""
+    result = consume_float(value=value**2)
+    return result
 
 
 @graph
 def float_bitwise(value: float) -> int:
-    """Reject bitwise operators on floats."""
-    return add(x=value & 1, y=0)  # type: ignore[operator]
+    """Apply a bitwise operator to a float; Python raises `TypeError` at runtime."""
+    result = add(x=value & 1, y=0)  # type: ignore[operator]
+    return result
 
 
 @graph
 def int_str_compare(value: int) -> bool:
-    """Reject equality across numeric and string operands."""
-    return consume_bool(flag=value == 'two')  # type: ignore[comparison-overlap]
+    """Compare a number with a string natively."""
+    result = consume_bool(flag=value == 'two')
+    return result
 
 
 @graph
 def int_bool_compare(value: int, flag: bool) -> bool:
-    """Reject equality across numeric and boolean operands."""
-    return consume_bool(flag=value == flag)  # type: ignore[comparison-overlap]
+    """Compare a number with a boolean natively."""
+    result = consume_bool(flag=value == flag)
+    return result
 
 
 @graph
 def matrix_multiply(value: int) -> int:
-    """Try the unsupported matrix multiplication operator."""
-    return add(x=value @ 2, y=0)  # type: ignore[operator]
+    """Apply matrix multiplication to an integer; Python raises `TypeError` at runtime."""
+    result = add(x=value @ 2, y=0)  # type: ignore[operator]
+    return result
 
 
 @graph
 def chained_compare(value: int) -> bool:
-    """Reject chained comparisons that would need deferred operands."""
-    return consume_bool(flag=0 < value < 10)  # type: ignore[comparison-overlap]
+    """Evaluate a chained comparison natively."""
+    result = consume_bool(flag=0 < value < 10)
+    return result
 
 
 @graph
 def boolean_and(first: bool, second: bool) -> bool:
-    """Reject short-circuit `and`: operands decide whether they run."""
-    return consume_bool(flag=first and second)
+    """Evaluate short-circuit `and` natively."""
+    result = consume_bool(flag=first and second)
+    return result
 
 
 @graph
 def boolean_or(first: bool, second: bool) -> bool:
-    """Reject short-circuit `or`: operands decide whether they run."""
-    return consume_bool(flag=first or second)
+    """Evaluate short-circuit `or` natively."""
+    result = consume_bool(flag=first or second)
+    return result
 
 
 @graph
 def identity_member(value: int, other: int) -> bool:
-    """Reject `is` against a non-`None` operand outside branch conditions."""
-    return consume_bool(flag=value is other)
+    """Evaluate `is` between two values natively."""
+    result = consume_bool(flag=value is other)
+    return result

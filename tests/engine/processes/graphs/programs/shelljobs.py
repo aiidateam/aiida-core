@@ -9,8 +9,8 @@
 """`ShellJob` tasks with declared dynamic ports, shared by the graph behavior suites."""
 
 from aiida.calculations.shell import ShellJob
+from aiida.engine import graph, task
 from aiida.engine.processes.exit_code import ExitCode, ExitCodeEnum
-from aiida.engine.processes.graphs.lowering import graph, task
 from aiida.orm import Code, SinglefileData
 
 cat = task(ShellJob, inputs={'nodes': {'text': SinglefileData}}, outputs={'stdout': SinglefileData})
@@ -106,7 +106,8 @@ def recover_shell(error: ShellErrors) -> str:
 @task
 def read_stdout(content: SinglefileData) -> str:
     """Read command output."""
-    return content.get_content()
+    result = content.get_content()
+    return result
 
 
 @graph

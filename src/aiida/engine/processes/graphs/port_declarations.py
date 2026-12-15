@@ -21,7 +21,7 @@ from aiida.common.exceptions import GraphLanguageError, GraphTypeCheckError
 from aiida.common.loaders import get_object_loader
 from aiida.engine.processes.generic.ports import UNSPECIFIED
 from aiida.engine.processes.port_model import _fields_of, _namespace_value, _port_field, _unwrap_annotated
-from aiida.engine.processes.ports import _infer_node_types, _infer_runtime_types, _is_union
+from aiida.engine.processes.ports import _NATIVE_TYPES, _infer_node_types, _infer_runtime_types, _is_union
 from aiida.orm.nodes.data.container import DataDict, DataList
 from aiida.orm.nodes.data.data import Data
 
@@ -138,6 +138,18 @@ def stored_declaration(declaration: PortDeclaration) -> PortDeclaration:
         for node_type in ((type(None),) if kind is type(None) else _infer_node_types(kind) or (Data,))
     )
     return replace(declaration, types=tuple(dict.fromkeys(kinds)) or (Data,))
+
+
+def runtime_declaration(declaration: PortDeclaration) -> PortDeclaration:
+    """Describe the value Python code reads: native counterparts for base-type nodes, other nodes unchanged."""
+    if isinstance(declaration, PortNamespaceDeclaration):
+        return replace(
+            declaration, fields=tuple((name, runtime_declaration(value)) for name, value in declaration.fields)
+        )
+    if declaration.types is None:
+        return declaration
+    kinds = tuple(dict.fromkeys(_NATIVE_TYPES.get(kind, kind) for kind in declaration.types))
+    return replace(declaration, types=kinds)
 
 
 @t.overload
@@ -319,7 +331,7 @@ def _forwarded_declaration(
     from aiida.engine.processes.graphs.lowering import GraphHandle
 
     if isinstance(task, GraphHandle):
-        declaration = task.build().input_declaration
+        declaration = task._require_template().input_declaration
     else:
         spec = getattr(task, '_task_spec', None)
         if spec is None:

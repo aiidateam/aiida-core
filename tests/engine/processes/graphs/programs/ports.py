@@ -10,7 +10,7 @@
 
 import typing as t
 
-from aiida.engine.processes.graphs.lowering import graph
+from aiida.engine import graph
 from aiida.orm.nodes.data.int import Int
 from tests.engine.processes.graphs.programs.port_models import (
     Configuration,
@@ -63,26 +63,30 @@ def single_named_mapping(value: int) -> dict[str, int]:
 @graph
 def whole(config: Configuration) -> int:
     """Pass a whole namespace through."""
-    return read_nested_count(config=config)
+    result = read_nested_count(config=config)
+    return result
 
 
 @graph
 def selected(config: Configuration) -> int:
     """Select one namespace field."""
-    return add(x=config.settings.count, y=1)
+    result = add(x=config.settings.count, y=1)
+    return result
 
 
 @graph
 def selected_field(settings: DefaultedSettings) -> int:
     """Select a defaulted namespace field, without passing any inputs."""
-    return add(x=settings.count, y=1)
+    result = add(x=settings.count, y=1)
+    return result
 
 
 @graph
 def wired(config: Configuration) -> int:
     """Wire constructed namespaces between tasks."""
     chosen = add(x=config.settings.count, y=1)
-    return read_nested_count(config={'settings': {'count': chosen, 'nullable': config.settings.nullable}})
+    result = read_nested_count(config={'settings': {'count': chosen, 'nullable': config.settings.nullable}})
+    return result
 
 
 @graph
@@ -95,19 +99,28 @@ def config_leaves(config: Configuration) -> dict[str, int | str]:
 @graph
 def dictionary_input(values: dict[str, int]) -> int:
     """Read a passed mapping."""
-    return read_answer(values=values)
+    result = read_answer(values=values)
+    return result
 
 
 @graph
 def literal_dictionary() -> int:
     """Read a dictionary literal, without passing any inputs."""
-    return read_answer(values={'answer': 42})
+    result = read_answer(values={'answer': 42})
+    return result
+
+
+@graph
+def alias_and_computed(value: int) -> dict[str, int]:
+    """Return the same input as an alias and as a computed collection member."""
+    return {'alias': value, 'computed': read_answer(values={'answer': value})}
 
 
 @graph
 def orm_passthrough(value: Int) -> int:
     """Pass an ORM node through a task."""
-    return read_orm_node(value=value)
+    result = read_orm_node(value=value)
+    return result
 
 
 @graph
@@ -132,19 +145,22 @@ def summarize(values: list[float]):
 @graph
 def flat_model(config: FlatSettings) -> int:
     """Select a field from a flat pydantic model."""
-    return read_flat_count(config=config)
+    result = read_flat_count(config=config)
+    return result
 
 
 @graph
 def point_model(config: PointSettings) -> int:
     """Select a field from a flat named-tuple model."""
-    return read_point_count(config=config)
+    result = read_point_count(config=config)
+    return result
 
 
 @graph
 def flat_model_defaulted() -> int:
     """Run an adapted model task on its instance default."""
-    return read_flat_count_defaulted()
+    result = read_flat_count_defaulted()
+    return result
 
 
 @graph
@@ -156,14 +172,16 @@ def nullable_return(value: int | None = None) -> int | None:
 @graph
 def nullable_forward(value: int | None = None) -> int | None:
     """Forward the optional output of a child graph; an absent value emits no output."""
-    return nullable_return(value=value)
+    result = nullable_return(value=value)
+    return result
 
 
 @graph
 def nullable_chain(value: int | None = None) -> int | None:
     """Wire the optional output of a child graph; an absent value leaves the next input unwired."""
     forwarded = nullable_return(value=value)
-    return nullable_return(value=forwarded)
+    result = nullable_return(value=forwarded)
+    return result
 
 
 @graph
@@ -210,14 +228,16 @@ def missing_final_return(value: int) -> int:
 @graph
 def wrong_type(x: str) -> int:
     """Feed a mistyped value; contracts fail fast at validation."""
-    return add(x=x, y=1)
+    result = add(x=x, y=1)
+    return result
 
 
 # rejected at lowering: collections travel whole.
 @graph
 def subscript_load(values: list[int]) -> int:
     """Read one element; collections travel whole."""
-    return add(x=values[0], y=1)
+    result = add(x=values[0], y=1)
+    return result
 
 
 # rejected at lowering: namespaces construct in tasks, not graphs.
@@ -225,17 +245,20 @@ def subscript_load(values: list[int]) -> int:
 def make_config(x: int) -> Configuration:
     """Build a namespace from task data; wrap construction in a task instead."""
     total = add(x=x, y=1)
-    return Configuration(settings=Settings(count=total, nullable=None), label='test')
+    result = Configuration(settings=Settings(count=total, nullable=None), label='test')
+    return result
 
 
 # rejected at lowering: values must be finite JSON.
 @graph
 def nonfinite_dict_value() -> int:
     """Dictionary literal values must be finite JSON."""
-    return read_answer(values={'answer': 1e999})
+    result = read_answer(values={'answer': 1e999})
+    return result
 
 
 @graph
 def computed_dict_value(value: int) -> int:
     """A dictionary-valued leaf accepts computed entries."""
-    return read_answer(values={'answer': value})
+    result = read_answer(values={'answer': value})
+    return result

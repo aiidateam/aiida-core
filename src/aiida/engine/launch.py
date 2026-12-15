@@ -16,15 +16,18 @@ import typing as t
 from aiida.common import InvalidOperation
 from aiida.common.lang import type_check
 from aiida.common.log import AIIDA_LOGGER
+from aiida.common.processes import ProcessState
+from aiida.engine._process_creation import check_process_creation
 from aiida.engine.processes.builder import ProcessBuilder
+from aiida.engine.processes.execution import ExecutionHandle, ExecutionLaunchable, is_execution_launch
 from aiida.engine.processes.functions import FunctionProcess
 from aiida.engine.processes.process import Process
-from aiida.engine.runners import TYPE_RUN_PROCESS, TYPE_SUBMIT_PROCESS, ResultAndPk
+from aiida.engine.runners import TYPE_RUN_PROCESS, TYPE_SUBMIT_PROCESS, ResultAndPk, Runner
 from aiida.engine.utils import instantiate_process, is_process_scoped, prepare_inputs
 from aiida.manage import manager
 from aiida.orm import ProcessNode
 
-__all__ = ('await_processes', 'run', 'run_get_node', 'run_get_pk', 'submit')
+__all__ = ('ExecutionHandle', 'await_processes', 'run', 'run_get_node', 'run_get_pk', 'submit')
 
 LOGGER = AIIDA_LOGGER.getChild('engine.launch')
 
@@ -86,7 +89,7 @@ def submit(
     wait: bool = False,
     wait_interval: int = 5,
     **kwargs: t.Any,
-) -> ProcessNode:
+) -> ProcessNode | ExecutionHandle:
     """Submit the process with the supplied inputs to the daemon immediately returning control to the interpreter.
 
     .. warning: this should not be used within another process. Instead, there one should use the ``submit`` method of
@@ -100,10 +103,9 @@ def submit(
         point the function returns the calculation node.
     :param wait_interval: the number of seconds to wait between checking the state of the process when ``wait=True``.
     :param kwargs: inputs to be passed to the process. This is an alternative to the positional ``inputs`` argument.
-    :return: the calculation node of the process
+    :return: the calculation node, or an ``ExecutionHandle`` for an explicitly unrecorded experimental graph.
     """
-    from aiida.common.docs import URL_NO_BROKER
-
+    check_process_creation()
     inputs = prepare_inputs(inputs, **kwargs)
 
     # Submitting from within another process requires ``self.submit``, unless the current process is a legacy
@@ -115,47 +117,17 @@ def submit(
     # If a dry run is requested, simply forward to `run`, because it is not compatible with `submit`. We choose for this
     # instead of raising, because in this way the user does not have to change the launcher when testing. The same goes
     # for if `remote_folder` is present in the inputs, which means we are importing an already completed calculation.
-    # Builder inputs need to be merged so that detection works for ``submit(builder)`` too. Other launchables carry
-    # no stored inputs, so the passed inputs alone decide.
-    if isinstance(process, ProcessBuilder):
-        merged_inputs = {**inputs, **process._inputs(prune=True)}
-    else:
-        merged_inputs = inputs
-    if (merged_inputs.get('metadata') or {}).get('dry_run', False) or 'remote_folder' in merged_inputs:
+    if _is_local_submission(process, inputs):
         _, node = run_get_node(process, inputs)
         return node
 
-    current_manager = manager.get_manager()
-    profile = current_manager.get_profile()
+    runner = _submission_runner()
 
-    if profile is not None and profile.process_control_backend == 'core.zeromq':
-        daemon_client = current_manager.get_daemon_client()
-        # Note: ``is_daemon_running`` only checks for a PID file, so a stale PID from a crashed daemon will let this
-        # check pass.
-        if not daemon_client.is_daemon_running:
-            msg = (
-                'Cannot submit because the daemon is not running. The ZeroMQ broker is bundled into the daemon for '
-                'this profile, so submission requires `verdi daemon start`. To run the process locally without the '
-                'daemon instead, '
-                'use `aiida.engine.run` (or `run_get_node`).'
-            )
-            raise InvalidOperation(msg)
-
-    runner = current_manager.get_runner()
-
-    if runner.controller is None:
-        msg = (
-            'Cannot submit because the runner does not have a process controller, probably because the profile does '
-            'not define a broker like RabbitMQ. If a RabbitMQ server is available, the profile can be configured to '
-            'use it with `verdi profile configure-broker core.rabbitmq`. Otherwise, use '
-            ':meth:`aiida.engine.launch.run` instead to run the process in the local Python interpreter instead of '
-            'submitting it to the daemon. '
-            f'See {URL_NO_BROKER} for more details.'
-        )
-        raise InvalidOperation(msg)
+    if is_execution_launch(process, inputs):
+        return _submit_execution(runner, process, inputs, wait=wait, wait_interval=wait_interval)
 
     assert runner.persister is not None, 'runner does not have a persister'
-
+    assert runner.controller is not None, 'runner does not have a controller'
     process_inited = instantiate_process(runner, process, **inputs)
 
     if not process_inited.metadata.store_provenance:
@@ -179,6 +151,62 @@ def submit(
         time.sleep(wait_interval)
 
     return node
+
+
+def _is_local_submission(process: TYPE_SUBMIT_PROCESS, inputs: dict[str, t.Any]) -> bool:
+    """Keep builder dry-run/import detection before broker dispatch and process creation."""
+    if isinstance(process, ProcessBuilder):
+        merged_inputs = {**inputs, **process._inputs(prune=True)}
+    else:
+        merged_inputs = inputs
+    return bool((merged_inputs.get('metadata') or {}).get('dry_run', False) or 'remote_folder' in merged_inputs)
+
+
+def _submission_runner() -> Runner:
+    """Check broker availability once before selecting recorded or native dispatch."""
+    from aiida.common.docs import URL_NO_BROKER
+
+    current_manager = manager.get_manager()
+    profile = current_manager.get_profile()
+    if profile is not None and profile.process_control_backend == 'core.zeromq':
+        daemon_client = current_manager.get_daemon_client()
+        # A stale PID file can still pass this inexpensive running check.
+        if not daemon_client.is_daemon_running:
+            msg = (
+                'Cannot submit because the daemon is not running. The ZeroMQ broker is bundled into the daemon for '
+                'this profile, so submission requires `verdi daemon start`. To run the process locally without the '
+                'daemon instead, use `aiida.engine.run` (or `run_get_node`).'
+            )
+            raise InvalidOperation(msg)
+    runner = current_manager.get_runner()
+    if runner.controller is None:
+        msg = (
+            'Cannot submit because the runner does not have a process controller, probably because the profile does '
+            'not define a broker like RabbitMQ. If a RabbitMQ server is available, the profile can be configured to '
+            'use it with `verdi profile configure-broker core.rabbitmq`. Otherwise, use '
+            ':meth:`aiida.engine.launch.run` instead to run the process in the local Python interpreter instead of '
+            'submitting it to the daemon. '
+            f'See {URL_NO_BROKER} for more details.'
+        )
+        raise InvalidOperation(msg)
+    assert runner.persister is not None, 'runner does not have a persister'
+    return runner
+
+
+def _submit_execution(
+    runner: Runner,
+    declaration: ExecutionLaunchable,
+    inputs: dict[str, t.Any],
+    *,
+    wait: bool,
+    wait_interval: int,
+) -> ExecutionHandle:
+    handle: ExecutionHandle = runner.submit_execution(declaration, **inputs)
+    if wait:
+        terminal: tuple[ProcessState, ...] = (ProcessState.FINISHED, ProcessState.EXCEPTED, ProcessState.KILLED)
+        while handle.status(persister=runner.execution_persister) not in terminal:
+            time.sleep(wait_interval)
+    return handle
 
 
 def await_processes(nodes: t.Sequence[ProcessNode], wait_interval: int = 1) -> None:

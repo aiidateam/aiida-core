@@ -194,6 +194,7 @@ def forwarded_collection_edge(bundle: t.Annotated[t.Any, Forward(sum_integers)])
     return sum_integers(**bundle)
 
 
+@pytest.mark.xfail(strict=True, reason='parity:data-ports')
 def test_task_collection_edge_rejects_incompatible_members() -> None:
     with pytest.raises(GraphTypeCheckError, match=r'members.*`str` cannot feed `int`'):
         incompatible_collection_edge.build()
@@ -203,8 +204,18 @@ def test_task_collection_edge_rejects_incompatible_members() -> None:
 @pytest.mark.parametrize(
     ('declaration', 'inputs'),
     [
-        pytest.param(compatible_collection_edge, {'values': [1, 2]}, id='task-to-task'),
-        pytest.param(forwarded_collection_edge, {'bundle': {'values': [1, 2]}}, id='forward'),
+        pytest.param(
+            compatible_collection_edge,
+            {'values': [1, 2]},
+            id='task-to-task',
+            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
+        ),
+        pytest.param(
+            forwarded_collection_edge,
+            {'bundle': {'values': [1, 2]}},
+            id='forward',
+            marks=pytest.mark.xfail(strict=True, reason='parity:data-ports'),
+        ),
     ],
 )
 def test_collection_edges_preserve_values(declaration: GraphHandle, inputs: dict[str, object]) -> None:

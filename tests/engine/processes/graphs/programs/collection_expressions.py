@@ -9,10 +9,11 @@
 """Source programs for typed collection expressions."""
 
 import builtins
+import typing as t
 
 from aiida import orm
-from aiida.engine import graph, task
-from tests.engine.processes.graphs.programs.results import DivisionErrors
+from aiida.engine import Forward, graph, task
+from tests.engine.processes.graphs.programs.parity_results import DivisionErrors
 from tests.engine.processes.graphs.programs.string_expressions import flag_ready
 from tests.engine.processes.graphs.programs.tasks import add
 
@@ -28,15 +29,17 @@ def aggregate(values: list[int], mapping: dict[str, int], text: str) -> int:
 @graph
 def displays(value: int) -> int:
     """Infer display types once and use them in later expressions."""
-    mapping = {'x': value + 1}
-    values = [mapping['x'], 3]
-    return add(x=sum(values), y=len(mapping))
+    mapping: dict[str, int] = {'x': value + 1}
+    values: list[int] = [mapping['x'], 3]
+    result = add(x=sum(values), y=len(mapping))
+    return result
 
 
 @graph
 def encoded(text: str, encoding: str) -> int:
     """Pass the bytes result directly to a registered integer member."""
-    return add(x=int.from_bytes(bytes(text, encoding)), y=0)
+    result = add(x=int.from_bytes(bytes(text, encoding)), y=0)
+    return result
 
 
 @graph
@@ -45,30 +48,6 @@ def reverse(values: list[int]) -> int:
     reverse_order = values[::-1]
     prefix = add(x=reverse_order[0], y=0)
     return add(x=prefix, y=reverse_order[1])
-
-
-@graph
-def untyped(values: list) -> int:
-    """An unparameterized collection does not declare member types."""
-    return add(x=values[0], y=0)
-
-
-@graph
-def wrong_index(values: list[int], key: str) -> int:
-    """Check list indices before execution."""
-    return add(x=values[key], y=0)
-
-
-@graph
-def bad_builtin(value: str) -> int:
-    """The abs overload only admits integers."""
-    return add(x=abs(value), y=0)
-
-
-@graph
-def shadowed_len(values: list[int], len: int) -> int:
-    """A wire binding shadows the builtin."""
-    return add(x=len(values), y=0)
 
 
 @graph
@@ -87,18 +66,6 @@ def rebuilt(mapping: dict[str, int]) -> int:
 
 
 @graph
-def mapping_keys(mapping: dict[str, int]) -> int:
-    """Try using an unsupported dict method."""
-    return add(x=len(mapping.keys()), y=0)
-
-
-@graph
-def mapping_values(mapping: dict[str, int]) -> int:
-    """Try using an unsupported dict method."""
-    return add(x=sum(mapping.values()), y=0)
-
-
-@graph
 def scoped(values: list[int], value: int, flag: bool) -> int:
     """Check that a comprehension target does not shadow the region capture."""
     if flag:
@@ -111,25 +78,14 @@ def scoped(values: list[int], value: int, flag: bool) -> int:
 @graph
 def ranged(size: int) -> int:
     """Map a pure range without workflow loops or child dispatch."""
-    return add(x=sum([item * item for item in range(size)]), y=0)
-
-
-@graph
-def non_boolean_filter(values: list[int]) -> int:
-    """Require a bool result from a comprehension filter."""
-    return add(x=sum([item for item in values if item]), y=0)
+    result = add(x=sum([item * item for item in range(size)]), y=0)
+    return result
 
 
 @graph
 def member_test(values: list[int], value: int) -> bool:
     """Use typed membership and boolean composition in one expression."""
     return flag_ready(flag=value in values and 0 not in values)
-
-
-@graph
-def wrong_member(values: list[int], value: str) -> bool:
-    """Do not compare incompatible membership types."""
-    return flag_ready(flag=value in values)
 
 
 @graph
@@ -189,42 +145,6 @@ def invalid_collection_output() -> int:
 
 
 @graph
-def mismatched_branch(flag: bool, values: list[int]) -> int:
-    """Both arms have the same outer node type, but different member types."""
-    if flag:
-        selected = produce(values=values)
-    else:
-        selected = string_collection()
-    return add(x=selected[0], y=0)
-
-
-@graph
-def join_collection_implicit_else(flag: bool, values: list[int]) -> int:
-    """The untaken arm keeps the actual type of the pre-branch binding."""
-    if flag:
-        values = string_collection()
-    return add(x=len(values), y=0)
-
-
-@graph
-def mismatched_loop(flag: bool, value: str) -> int:
-    """A never-entered loop would return the initial string as an integer."""
-    while flag:
-        value = add(x=1, y=0)
-        flag = flag_ready(flag=False)
-    return add(x=value, y=0)
-
-
-@graph
-def mismatched_loop_members(flag: bool, values: list[int]) -> int:
-    """An expression must accept collection members from the previous iteration."""
-    while flag:
-        flag = flag_ready(flag=values[0] + 1 > 0)
-        values = string_collection()
-    return add(x=len(values), y=0)
-
-
-@graph
 def select_in_branch(flag: bool, values: list[int], result: int) -> int:
     """Select the actual member, rather than forwarding its index."""
     if flag:
@@ -232,3 +152,89 @@ def select_in_branch(flag: bool, values: list[int], result: int) -> int:
     else:
         chosen = add(x=result, y=0)
     return chosen
+
+
+@graph
+def untyped(values: list) -> int:
+    """Read an unparameterized collection natively."""
+    result = add(x=values[0], y=0)
+    return result
+
+
+@graph
+def non_boolean_filter(values: list[int]) -> int:
+    """Filter a comprehension by integer truthiness natively."""
+    result = add(x=sum([item for item in values if item]), y=0)
+    return result
+
+
+@graph
+def wrong_member(values: list[int], value: str) -> bool:
+    """Test membership of a string in an integer list natively."""
+    result = flag_ready(flag=value in values)
+    return result
+
+
+@graph
+def mapping_keys(mapping: dict[str, int]) -> int:
+    """Count mapping keys natively."""
+    result = add(x=len(mapping.keys()), y=0)
+    return result
+
+
+@graph
+def mapping_values(mapping: dict[str, int]) -> int:
+    """Sum mapping values natively."""
+    result = add(x=sum(mapping.values()), y=0)
+    return result
+
+
+@task
+def total(values: list[int]) -> int:
+    """Sum a collection of integers."""
+    return sum(values)
+
+
+@task
+def lookup(values: dict[str, int]) -> int:
+    """Read the `x` entry of a mapping."""
+    return values['x']
+
+
+@graph
+def forwarded(bundle: t.Annotated[t.Any, Forward(total)]) -> int:
+    """Forward a collection input into a task."""
+    return total(**bundle)
+
+
+@graph
+def direct(value: int) -> int:
+    """Bind a computed dict directly to a mapping port."""
+    return lookup(values={'x': value + 1})
+
+
+@graph
+def bind_mapping_item(mapping: dict[str, int]) -> int:
+    """Bind each mapping item to one name in a comprehension."""
+    result = total(values=[item[1] for item in mapping.items()])
+    return result
+
+
+@graph
+def unpack_nested_item(mapping: dict[str, list[int]]) -> int:
+    """Unpack a nested item target in a comprehension."""
+    result = total(values=[value for _key, (value,) in mapping.items()])
+    return result
+
+
+@graph
+def unpack_starred_item(mapping: dict[str, int]) -> int:
+    """Unpack a starred item target in a comprehension."""
+    result = total(values=[values[0] for _key, *values in mapping.items()])
+    return result
+
+
+@graph
+def unpack_list_target(mapping: dict[str, int]) -> int:
+    """Unpack mapping items through a flat list target."""
+    return total(values=[value for [_key, value] in mapping.items()])

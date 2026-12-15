@@ -22,20 +22,62 @@ from aiida.engine.processes.exit_code import ExitCode
 from aiida.engine.processes.graphs.inputs import _at, _prepare_graph_inputs
 from aiida.engine.processes.graphs.ir import Dependency, GraphCall, GraphIR, Source, TaskCall, _input_ports_at
 from aiida.engine.processes.graphs.run import GraphRun, InstanceKey, _Start
-from aiida.engine.processes.graphs.runtime_config import (
-    bind_runtime_config,
-    copy_config,
-    merge_runtime_inputs,
-    subconfig_for_body,
-)
+from aiida.engine.processes.graphs.runtime_config import bind_runtime_config, copy_config, merge_runtime_inputs
+from aiida.engine.processes.graphs.tasks import TaskProcess
+from aiida.engine.processes.graphs.validate import validate_process_boundary
 from aiida.engine.processes.ports import PortNamespace
 from aiida.engine.processes.process import Process
 from aiida.engine.processes.process_spec import GraphProcessSpec, ProcessSpec
-from aiida.engine.processes.states import Wait
+from aiida.engine.processes.states import Continue, Wait
 from aiida.orm import Dict, GraphNode, Node
 from aiida.orm.utils.serialize import serialize_data
 
-__all__ = ('GraphProcess',)
+__all__ = ('GraphProcess', 'GraphSchedulingDriver')
+
+
+class GraphSchedulingDriver:
+    """Own the canonical ``GraphRun`` tick loop shared by recorded and unrecorded shells.
+
+    ``GraphProcess`` is the canonical owner: it dispatches child processes, waits on them,
+    and finishes with provenance links and exit codes. The unrecorded shell reuses this loop
+    so task dispatch, continuation signaling, checkpoint boundaries, and output assembly follow
+    one path. Shells supply only the provenance policy: how to dispatch one start, how to wait
+    for pending dispatches, and how to finish the run.
+    """
+
+    @property
+    def _driver_run(self) -> GraphRun:
+        """Return the scheduling progress driven by `_do_step`."""
+        raise NotImplementedError
+
+    def _dispatch_start(self, start: _Start) -> None:
+        """Dispatch one scheduled step instance under its explicit call link."""
+        raise NotImplementedError
+
+    def _wait_for_pending(self) -> t.Any:
+        """Yield the engine until the pending dispatches finish."""
+        raise NotImplementedError
+
+    def _finish_run(self) -> t.Any:
+        """Assemble the run outputs once every dispatch settled."""
+        raise NotImplementedError
+
+    def _do_step(self) -> t.Any:
+        """Dispatch the ready steps, then yield, wait, or finish the graph."""
+        run = self._driver_run
+        tick = run.step()
+        # Sample after the tick: advancement may forget collapsed-body records,
+        # so only growth during dispatch below counts as inline progress.
+        completed = len(run.done)
+        for start in tick.starts:
+            self._dispatch_start(start)
+        # Yield before scheduling successors of inline tasks or atomic Python blocks,
+        # so the completed-block state commits to the checkpoint first.
+        if len(run.done) > completed or tick.checkpoint_requested:
+            return Continue(self._do_step)
+        if run.pending:
+            return self._wait_for_pending()
+        return self._finish_run()
 
 
 def _store_run_nodes(data: t.Any) -> None:
@@ -52,7 +94,8 @@ def _store_run_nodes(data: t.Any) -> None:
 
 
 def _serialize_graph_inputs(graph: GraphIR, given: Mapping[str, t.Any]) -> dict[str, t.Any]:
-    """Validate the graph's launch inputs and inputs routed directly to process calls."""
+    """Validate the process boundary and inputs routed directly to process calls."""
+    validate_process_boundary(graph)
     namespace = graph.build_input_namespace()
     prepared = _prepare_graph_inputs(namespace, given, graph.identifier)
     serialized = namespace.serialize(prepared)
@@ -87,7 +130,7 @@ def _serialize_graph_inputs(graph: GraphIR, given: Mapping[str, t.Any]) -> dict[
     return serialized
 
 
-class GraphProcess(Process):
+class GraphProcess(GraphSchedulingDriver, Process):
     """Dispatch the runs chosen by GraphRun and return their existing data nodes."""
 
     _node_class = GraphNode
@@ -161,6 +204,11 @@ class GraphProcess(Process):
         return self._run
 
     @property
+    @override
+    def _driver_run(self) -> GraphRun:
+        return self._run_state
+
+    @property
     def _graph(self) -> GraphIR:
         """Return the static graph this process executes."""
         return self._run_state.graph
@@ -206,27 +254,27 @@ class GraphProcess(Process):
         """Dispatch one scheduling step; the engine re-enters `_do_step` until no steps pend."""
         return self._do_step()
 
-    def _do_step(self) -> t.Any:
-        """Dispatch the ready steps, then wait for them or finish the graph."""
-        step = self._run_state.step()
-        for start in step.starts:
-            self._submit(start)
-        if self._run_state.pending:
-            return Wait(self._do_step, 'waiting for dispatched steps')
+    @override
+    def _dispatch_start(self, start: _Start) -> None:
+        """Submit one step instance as a child process with an explicit call link."""
+        self._submit(start)
+
+    @override
+    def _wait_for_pending(self) -> t.Any:
+        return Wait(self._do_step, 'waiting for dispatched steps')
+
+    @override
+    def _finish_run(self) -> ExitCode | None:
         return self._finish()
 
     def _submit(self, start: _Start) -> None:
-        """Submit one step instance as a child process with an explicit call link."""
         process_class: type[Process]
         configured = self.inputs.get(self._RUNTIME_CONFIG, {})
-        if start.body is not None:
+        if isinstance(start.step, GraphCall):
             process_class = GraphProcess
-            if isinstance(start.step, GraphCall):
-                configured = configured.get(start.step.name, {})
-            else:
-                configured = subconfig_for_body(start.body, configured)
-            inputs = self._launch_inputs(start.body, start.inputs, runtime_config=configured)
-            inputs[self._GRAPH] = self._stored_body(start.body, inputs[self._GRAPH])
+            body = start.step.body
+            inputs = self._launch_inputs(body, start.inputs, runtime_config=configured.get(start.step.name, {}))
+            inputs[self._GRAPH] = self._stored_body(body, inputs[self._GRAPH])
         elif isinstance(start.step, TaskCall):
             process_class, inputs = start.step.spec.process_class, start.inputs
             if bindings := configured.get(start.step.name):
@@ -235,17 +283,58 @@ class GraphProcess(Process):
             msg = f'unsupported step `{start.step.name}`.'
             raise GraphTypeCheckError(msg)
         metadata = {**inputs.get('metadata', {}), 'call_link_label': start.call_link_label}
+        if issubclass(process_class, TaskProcess) and not start.step.parallel:
+            self._execute_in_process(start, process_class, inputs, metadata)
+            return
         node = self.submit(process_class, **{**inputs, 'metadata': metadata})
         assert node.pk is not None
         self._run_state.started(start.key, node.pk)
-        self.report(f'dispatched step `{start.call_link_label}` as {node.pk}')
+        if self.runner.is_daemon_runner:
+            self.report(f'broker-dispatched step `{start.call_link_label}` as {node.pk} to a daemon worker')
+        else:
+            self.report(f"scheduled step `{start.call_link_label}` as {node.pk} on this runner's event loop")
+
+    def _execute_in_process(
+        self,
+        start: _Start,
+        process_class: type[TaskProcess],
+        inputs: dict[str, t.Any],
+        metadata: dict[str, t.Any],
+    ) -> None:
+        """Execute one function task synchronously, recording its node like a finished child.
+
+        The task runs on this runner with this graph as its parent, so its node carries
+        the same input, output, and call links a submitted child would. A raising task
+        excepts its node instead of the graph, so the run records the failure and exits
+        with `ERROR_TASK_FAILED` like any unsuccessful task run. The task runs atomically
+        to completion, so persistence is disabled: a checkpoint written here would be
+        deleted in the same call and could never be resumed.
+        """
+        assert self.node.pk is not None
+        process = process_class(
+            inputs={**inputs, 'metadata': metadata},
+            runner=self.runner,
+            parent_pid=self.node.pk,
+            enable_persistence=False,
+        )
+        try:
+            process.execute()
+        except Exception as exception:
+            msg = f'task `{start.call_link_label}` raised {type(exception).__name__}: {exception}'
+            self.report(msg)
+        else:
+            self.report(f'completed inline task `{start.call_link_label}` as {process.node.pk}')
+        node = process.node
+        assert node.pk is not None
+        self._run_state.started(start.key, node.pk)
+        self._run_state.completed(start.key, node.pk)
 
     def _stored_body(self, body: GraphIR, declaration: Dict) -> Dict:
-        """Return the stored declaration node for a body, storing it on first dispatch.
+        """Return the stored declaration node for a called graph, storing it on first dispatch.
 
-        Loop iterations redispatch the same body object, so they share one node. Bodies stay
-        alive on the run graph, so `id` keys cannot be reused. A restored process resets the
-        cache and stores one extra copy at most.
+        A graph call inside a loop body redispatches the same body object every iteration,
+        so the calls share one node. Bodies stay alive on the run graph, so `id` keys cannot
+        be reused. A restored process resets the cache and stores one extra copy at most.
         """
         key: int = id(body)
         if key not in self._body_nodes:
@@ -276,25 +365,18 @@ class GraphProcess(Process):
 
     def _finish(self) -> ExitCode | None:
         """Return the step failure exit code, or expose the graph outputs."""
-        state = self._run_state
-        if failures := state.failed:
-            failed = failures[0]
-            label = state.graph.step(failed).name
-            if missing := state.missing_outputs(failed):
+        if (failure := self._run_state.first_failure()) is not None:
+            run, failed = failure
+            label = run.call_link_label(failed)
+            if missing := run.missing_outputs(failed):
                 self.report(f'step `{label}` finished without its declared outputs {missing}')
-            for message in state.mistyped_outputs(failed):
+            for message in run.mistyped_outputs(failed):
                 self.report(f'step `{label}` {message}')
             return self.exit_codes.ERROR_TASK_FAILED.format(task=label)
-        for name, value in state.outputs().items():
+        for name, value in self._run_state.outputs().items():
             self.out(name, value)
         return None
 
     @override
     def _build_process_label(self) -> str:
-        if self._graph.identifier:
-            return self._graph.identifier
-        # Control-flow children carry no identifier; they take the step name they were dispatched under.
-        label = (self.inputs.get('metadata', {}) or {}).get('call_link_label')
-        if self.get_parent_calc() is not None and isinstance(label, str) and label:
-            return label
-        return super()._build_process_label()
+        return self._graph.identifier or super()._build_process_label()

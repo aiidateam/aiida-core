@@ -13,11 +13,17 @@ from __future__ import annotations
 import functools
 import inspect
 import typing as t
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import replace
 from types import UnionType
 
-from aiida.common.exceptions import GraphError, GraphTypeCheckError, GraphValidationError
+from aiida.common.exceptions import (
+    GraphError,
+    GraphLanguageError,
+    GraphRuntimeError,
+    GraphTypeCheckError,
+    GraphValidationError,
+)
 from aiida.common.lang import override
 from aiida.common.links import validate_link_label
 from aiida.common.loaders import get_object_loader
@@ -26,7 +32,7 @@ from aiida.engine.processes.exit_code import ExitCode, ExitCodeEnum
 from aiida.engine.processes.functions import FunctionProcessBase, P, ProcessFunctionType, process_function
 from aiida.engine.processes.generic.ports import UNSPECIFIED, Port
 from aiida.engine.processes.graphs.inputs import TaskProcessSpec
-from aiida.engine.processes.graphs.ir import TaskIR, TypevarPositions
+from aiida.engine.processes.graphs.ir import TaskIR, TypevarPositions, helper_result_type
 from aiida.engine.processes.graphs.port_declarations import (
     LeafPortDeclaration,
     PortNamespaceDeclaration,
@@ -44,12 +50,12 @@ from aiida.engine.processes.port_model import (
     _namespace_value,
     _unwrap_annotated,
 )
-from aiida.engine.processes.ports import PortNamespace, _infer_node_types
+from aiida.engine.processes.ports import _NATIVE_TYPES, PortNamespace, _infer_node_types
 from aiida.engine.processes.process import Process
 from aiida.engine.processes.process_spec import ProcessSpec
 from aiida.engine.processes.workchains.workchain import WorkChain
 from aiida.engine.utils import is_process_function
-from aiida.orm import CalcJobNode, Data, EnumData, TaskNode, WorkChainNode, to_aiida_type
+from aiida.orm import CalcJobNode, Data, EnumData, TaskNode, WorkChainNode, from_aiida_type, to_aiida_type
 
 __all__ = (
     'CalcJobTaskHandle',
@@ -57,6 +63,7 @@ __all__ = (
     'PortDeclarationMapping',
     'TaskProcess',
     'WorkChainTaskHandle',
+    'task',
 )
 
 
@@ -220,6 +227,58 @@ class TaskProcess(FunctionProcessBase):
             spec.bind_output(declaration_for_annotation(return_annotation, include_defaults=False), name=name)
         spec.outputs.dynamic = False
 
+    @classmethod
+    def call_function(cls, inputs: Mapping[str, t.Any], *, helper_name: str | None = None) -> t.Any:
+        """Call the wrapped function with the given inputs, without creating a process or a node.
+
+        The input ports fill defaults, validate the inputs, and convert stored nodes to the runtime
+        values that the function declares, as at the launch of a task process. A parameter annotated
+        with a `TypeVar` receives the plain Python value of a stored node.
+
+        :param inputs: the inputs of the function, keyed by parameter name.
+        :param helper_name: the call-site name for an error if a helper returns a node.
+        :return: the plain value that the helper returns.
+        :raises GraphRuntimeError: if the result contains a stored or unstored data node.
+        :raises GraphValidationError: if the inputs violate the input ports of the function, or a
+            `TypeVar` parameter receives a node without a plain Python value.
+        """
+        ports = cls.spec().inputs
+        runtime = ports.prepare(ports.pre_process(dict(inputs))).runtime
+        assert isinstance(runtime, Mapping)
+        if (error := ports.validate(runtime)) is not None:
+            msg = f'`{cls._func.__name__}` received invalid inputs: {error}'
+            raise GraphValidationError(msg)
+        typevar_inputs, _ = _typevar_positions(cls._func)
+        generic = {name for names in typevar_inputs.values() for name in names}
+        arguments: dict[str, object] = {
+            name: cls._plain_value(name, value) if name in generic else value for name, value in runtime.items()
+        }
+        args, kwargs = cls._arguments_from(arguments)
+        result = cls._func(*args, **kwargs)
+        if kind := _helper_node_type(result, set()):
+            name = helper_name if helper_name is not None else cls._func.__name__
+            msg = (
+                f'helper `{name}` returned a `Data` node (`{kind.__name__}`), possibly nested in a collection; '
+                'return only plain Python values, or drop `helper=True` to store the result as a task output.'
+            )
+            raise GraphRuntimeError(msg)
+        return result
+
+    @classmethod
+    def _plain_value(cls, name: str, value: object) -> object:
+        """Convert a node bound to a `TypeVar` parameter to its plain Python value."""
+        if not isinstance(value, Data):
+            return value
+        if not isinstance(value, tuple(_NATIVE_TYPES)):
+            kind = type(value).__name__
+            msg = (
+                f'helper `{cls._func.__name__}` received `{kind}` for the generic parameter `{name}`, but a '
+                f'generic helper parameter receives a plain Python value and `{kind}` has no plain counterpart; '
+                f'annotate `{name}` with `{kind}`, or drop `helper=True` to run `{cls._func.__name__}` as a task.'
+            )
+            raise GraphValidationError(msg)
+        return from_aiida_type(value)
+
     @override
     def _prepare_result(self, result: t.Any) -> t.Any:
         annotation = t.get_type_hints(self._func, include_extras=True).get('return')
@@ -359,6 +418,84 @@ class TaskProcess(FunctionProcessBase):
         super()._out_result(stored)
 
 
+def _checked_bind_options(alias: str | None, catch: bool) -> tuple[str | None, bool]:
+    """Validate call-site options shared by every handle `bind()`."""
+    if alias is not None and not isinstance(t.cast(object, alias), str):
+        msg = f'`alias` requires a literal string name, not `{alias!r}`.'
+        raise GraphTypeCheckError(msg)
+    if alias is not None:
+        try:
+            validate_link_label(alias)
+        except ValueError as exception:
+            msg = f'invalid call-site name {alias!r}: {exception}'
+            raise GraphTypeCheckError(msg) from exception
+    if not isinstance(t.cast(object, catch), bool):
+        msg = f'`catch` requires a literal boolean, not `{catch!r}`.'
+        raise GraphTypeCheckError(msg)
+    return alias, catch
+
+
+def _catchable(handle: object) -> bool:
+    """Return whether a handle declares failures a `catch=True` call may trap."""
+    spec = getattr(handle, '_task_spec', None)
+    return bool(spec is not None and spec.exit_codes)
+
+
+@t.final
+class _ConfiguredBoundary(t.Generic[P, R]):
+    """A task or graph handle with call-site options applied, awaiting invocation in a graph body.
+
+    Call the result in a `@graph` body; it never runs standalone. Arguments keep the
+    handle signature, so type checkers still validate them, while the result types as
+    `Any`: the compiler rebinds it to the declared task outputs.
+    """
+
+    def __init__(
+        self,
+        handle: FunctionTaskHandle[P, R] | CalcJobTaskHandle | WorkChainTaskHandle | t.Any,
+        *,
+        alias: str | None = None,
+        catch: bool = False,
+    ) -> None:
+        self._handle = handle
+        self._alias = alias
+        self._catch = catch
+
+    @property
+    def handle(
+        self,
+    ) -> FunctionTaskHandle[P, R] | CalcJobTaskHandle | WorkChainTaskHandle | t.Any:
+        """Return the underlying task or graph handle."""
+        return self._handle
+
+    @property
+    def alias(self) -> str | None:
+        """Return the explicit call-site name, if one was bound."""
+        return self._alias
+
+    @property
+    def catch(self) -> bool:
+        """Return whether a call through this boundary traps declared failures."""
+        return self._catch
+
+    def bind(self, alias: str | None = None, catch: bool | None = None) -> _ConfiguredBoundary[P, R]:
+        """Overlay call-site options, keeping what this boundary already binds."""
+        checked_alias, checked_catch = _checked_bind_options(alias, False if catch is None else catch)
+        if checked_catch and not _catchable(self._handle):
+            msg = '`catch=True` requires a task with declared failures.'
+            raise GraphTypeCheckError(msg)
+        return _ConfiguredBoundary(
+            self._handle,
+            alias=checked_alias if alias is not None else self._alias,
+            catch=checked_catch if catch is not None else self._catch,
+        )
+
+    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> t.Any:
+        """Reject direct calls; configured boundaries run at `@graph` call sites."""
+        msg = 'a configured boundary declares a call for `@graph` bodies and never runs standalone.'
+        raise GraphError(msg)
+
+
 class FunctionTaskHandle(t.Generic[P, R]):
     """A callable process function carrying its graph declaration."""
 
@@ -371,7 +508,9 @@ class FunctionTaskHandle(t.Generic[P, R]):
         typevar_inputs: TypevarPositions | None = None,
         typevar_output: t.Any | None = None,
         exit_codes: Mapping[str, ExitCode] | None = None,
+        helper: bool = False,
     ) -> None:
+        self.helper: bool = helper
         self._function: ProcessFunctionType[P, R, TaskNode] = function
         self._task_spec: TaskIR = TaskIR.from_process(
             function,
@@ -379,6 +518,8 @@ class FunctionTaskHandle(t.Generic[P, R]):
             typevar_output=typevar_output,
             exit_codes=exit_codes,
         )
+        if helper:
+            helper_result_type(self._task_spec)
         # Copy name and docstring, not the function state: the handle owns its task spec.
         functools.update_wrapper(self, function, updated=())
 
@@ -391,13 +532,37 @@ class FunctionTaskHandle(t.Generic[P, R]):
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R: ...
 
     def __call__(self, *args: t.Any, **kwargs: t.Any) -> t.Any:
-        """Reject direct calls; tasks run at `@graph` call sites or through `run` and `run_get_node`."""
+        """Call a helper as plain Python; reject direct calls of every other task.
+
+        A helper runs inside the Python block that calls it, with its task ports preparing the
+        inputs. Every other task runs at a `@graph` call site or through `run` and `run_get_node`.
+
+        :raises GraphError: if the task is not a helper.
+        :raises GraphValidationError: if a helper receives inputs that violate its task ports.
+        :raises GraphRuntimeError: if a helper returns a data node.
+        """
+        if self.helper:
+            arguments = inspect.signature(self._function).bind(*args, **kwargs).arguments
+            return self.process_class.call_function(arguments)
         name = getattr(self._function, '__name__', 'task')
         msg = (
             f'`{name}` declares a task for `@graph` bodies and never runs standalone; '
             + 'launch it with `run` or `run_get_node`, or place the call in a graph.'
         )
         raise GraphError(msg)
+
+    def bind(self, alias: str | None = None, catch: bool | None = None) -> _ConfiguredBoundary[P, R]:
+        """Apply call-site options without invoking; call the result in a `@graph` body.
+
+        :param alias: an explicit call-site name, unique within the graph.
+        :param catch: trap declared failures into `value`/`error` arms instead of failing.
+        :return: a configured boundary awaiting invocation.
+        """
+        checked_alias, checked_catch = _checked_bind_options(alias, False if catch is None else catch)
+        if checked_catch and not _catchable(self):
+            msg = '`catch=True` requires a task with declared failures.'
+            raise GraphTypeCheckError(msg)
+        return _ConfiguredBoundary(self, alias=checked_alias, catch=checked_catch)
 
     @property
     def process_class(self) -> type[TaskProcess]:
@@ -470,6 +635,19 @@ class CalcJobTaskHandle:
         _, node = run_get_node(self._process_class, **kwargs)
         return node
 
+    def bind(self, alias: str | None = None, catch: bool | None = None) -> _ConfiguredBoundary[t.Any, t.Any]:
+        """Apply call-site options without invoking; call the result in a `@graph` body.
+
+        :param alias: an explicit call-site name, unique within the graph.
+        :param catch: trap declared failures into `value`/`error` arms instead of failing.
+        :return: a configured boundary awaiting invocation.
+        """
+        checked_alias, checked_catch = _checked_bind_options(alias, False if catch is None else catch)
+        if checked_catch and not _catchable(self):
+            msg = '`catch=True` requires a task with declared failures.'
+            raise GraphTypeCheckError(msg)
+        return _ConfiguredBoundary(self, alias=checked_alias, catch=checked_catch)
+
     @property
     def process_class(self) -> type[CalcJob]:
         """Return the task process class behind the handle."""
@@ -523,6 +701,19 @@ class WorkChainTaskHandle:
 
         _, node = run_get_node(self._process_class, **kwargs)
         return node
+
+    def bind(self, alias: str | None = None, catch: bool | None = None) -> _ConfiguredBoundary[t.Any, t.Any]:
+        """Apply call-site options without invoking; call the result in a `@graph` body.
+
+        :param alias: an explicit call-site name, unique within the graph.
+        :param catch: trap declared failures into `value`/`error` arms instead of failing.
+        :return: a configured boundary awaiting invocation.
+        """
+        checked_alias, checked_catch = _checked_bind_options(alias, False if catch is None else catch)
+        if checked_catch and not _catchable(self):
+            msg = '`catch=True` requires a task with declared failures.'
+            raise GraphTypeCheckError(msg)
+        return _ConfiguredBoundary(self, alias=checked_alias, catch=checked_catch)
 
     @property
     def process_class(self) -> type[WorkChain]:
@@ -611,12 +802,54 @@ def _snapshot_task_default(default: object) -> object:
     return json_serialize_port_default(default) if callable(default) else default
 
 
+def _helper_node_type(value: object, seen: set[int]) -> type[Data] | None:
+    """Find nested Data without repeatedly visiting shared or cyclic containers."""
+    if isinstance(value, Data):
+        return type(value)
+    if id(value) in seen:
+        return None
+    members: Iterable[object]
+    if isinstance(value, Mapping):
+        members = (item for pair in value.items() for item in pair)
+    elif isinstance(value, Collection) and not isinstance(value, (str, bytes, bytearray)):
+        members = value
+    else:
+        return None
+    seen.add(id(value))
+    for member in members:
+        if kind := _helper_node_type(member, seen):
+            return kind
+    return None
+
+
+def _helper_node_types(annotation: object) -> tuple[type[Data], ...]:
+    """Inspect return annotations before port unions discard collection member information."""
+    annotation = _unwrap_annotated(_expanded_annotation(annotation))
+    if isinstance(annotation, type) and issubclass(annotation, Data):
+        return (annotation,)
+    return tuple(dict.fromkeys(kind for child in t.get_args(annotation) for kind in _helper_node_types(child)))
+
+
+def _check_helper_return(function: Callable[..., t.Any], annotation: object) -> None:
+    """Reject Data in a helper return before unions erase collection member types."""
+    if not (stored := _helper_node_types(annotation)):
+        return
+    names: str = ', '.join(f'`{kind.__name__}`' for kind in stored)
+    msg: str = (
+        f'helper `{function.__name__}` returns the stored node type {names}, but a helper result is a plain '
+        'Python value without a node; return the native value, or drop `helper=True` to store the result '
+        'as a task output.'
+    )
+    raise GraphTypeCheckError(msg)
+
+
 def _build_task(
     function: type[CalcJob] | type[WorkChain] | Callable[P, R],
     *,
     inputs: PortDeclarationMapping | None = None,
     outputs: PortDeclarationMapping | None = None,
     errors: type[ExitCodeEnum] | UnionType | None = None,
+    helper: bool = False,
 ) -> CalcJobTaskHandle | WorkChainTaskHandle | FunctionTaskHandle[P, R]:
     """Construct a task handle with static outputs and fixed graph inputs."""
     _check_task_contract(function, declares_ports=bool(inputs or outputs), outputs=outputs, errors=errors)
@@ -631,13 +864,123 @@ def _build_task(
             function, inputs=inputs, outputs=outputs, exit_codes=exit_codes, error_enums=error_enums
         )
     assert not inspect.isclass(function)
+    returned = t.get_type_hints(function, include_extras=True).get('return')
+    if helper:
+        _check_helper_return(function, returned)
     decorated = process_function(node_class=TaskNode, base_class=TaskProcess)(function)
     typevar_inputs, typevar_output = _typevar_positions(function)
-    returned = t.get_type_hints(function, include_extras=True).get('return')
     _, exit_codes = _result_contract(returned)
     return FunctionTaskHandle(
         decorated,
         typevar_inputs=typevar_inputs,
         typevar_output=typevar_output,
         exit_codes=exit_codes,
+        helper=helper,
     )
+
+
+def _function_identifier(function: Callable[..., t.Any]) -> str:
+    """Return the function identifier; unimportable modules persist through pickled executors."""
+    if not inspect.isfunction(function):
+        raise GraphLanguageError('Registered declarations must be Python functions, not process classes or builders')
+    if function.__qualname__ != function.__name__:
+        raise GraphLanguageError('Registered functions must be defined at module scope, not nested in other code')
+    try:
+        validate_link_label(function.__name__)
+    except ValueError as exception:
+        msg = (
+            f'declaration name `{function.__name__}` is invalid as a link label ({exception}); '
+            + 'use alphanumerics and underscores without leading or trailing underscores instead'
+        )
+        raise GraphLanguageError(msg) from exception
+    return f'{function.__module__}:{function.__name__}'
+
+
+# `type[CalcJob]`/`type[WorkChain]` intentionally precede `Callable`: classes are
+# callable, so the general overload would swallow them (binding `R` to the instance).
+# Overload resolution tries these first, which both checkers honor at call sites;
+# the `overload-overlap` ignores below record that this overlap is deliberate.
+@t.overload
+def task(  # type: ignore[overload-overlap]
+    function: type[CalcJob],
+    *,
+    inputs: PortDeclarationMapping | None = None,
+    outputs: PortDeclarationMapping | None = None,
+    errors: type[ExitCodeEnum] | UnionType | None = None,
+) -> CalcJobTaskHandle: ...
+
+
+@t.overload
+def task(  # type: ignore[overload-overlap]
+    function: type[WorkChain],
+    *,
+    inputs: PortDeclarationMapping | None = None,
+    outputs: PortDeclarationMapping | None = None,
+    errors: type[ExitCodeEnum] | UnionType | None = None,
+) -> WorkChainTaskHandle: ...
+
+
+@t.overload
+def task(function: Callable[P, R], *, helper: bool = False) -> FunctionTaskHandle[P, R]: ...
+
+
+@t.overload
+def task(
+    function: None = None,
+    *,
+    helper: bool = False,
+) -> Callable[
+    [Callable[P, R] | type[CalcJob] | type[WorkChain]],
+    FunctionTaskHandle[P, R] | CalcJobTaskHandle | WorkChainTaskHandle,
+]: ...
+
+
+def task(
+    function: Callable[..., t.Any] | type[CalcJob] | type[WorkChain] | None = None,
+    *,
+    inputs: PortDeclarationMapping | None = None,
+    outputs: PortDeclarationMapping | None = None,
+    errors: type[ExitCodeEnum] | UnionType | None = None,
+    helper: bool = False,
+) -> t.Any:
+    """Register an importable task with static ports and fixed graph inputs.
+
+    Accepts a task function, a `CalcJob` subclass, or a `WorkChain` subclass.
+    Task inputs can come from graph inputs or earlier task outputs.
+    Execution inputs for `CalcJob` and `WorkChain` tasks may also come from `runtime_config` at launch.
+
+    :param function: the function, `CalcJob` subclass, or `WorkChain` subclass to decorate.
+    :param inputs: names and node types inside dynamic input namespaces of a process class,
+        e.g. ``{'nodes': {'text': SinglefileData}}``.
+    :param outputs: names and node types of the dynamic outputs of a process class.
+    :param errors: an `ExitCodeEnum` subclass, or a union of them, mapping the exit
+        statuses a `CalcJob` or `WorkChain` task may finish with onto declared failures.
+    :param helper: mark a task function as a helper. Calling a helper runs it as plain Python,
+        without a process, a node, or a checkpoint; in a graph body it runs inside the Python
+        block holding the call. A helper must be pure and deterministic, because a graph that
+        resumes from an earlier checkpoint runs that block again.
+    :return: a callable, launchable task handle.
+    :raises GraphValidationError: if `helper` is not a boolean.
+    :raises GraphTypeCheckError: if `helper` is set for a process class, or for a function that returns
+        no single plain value.
+    """
+    if not isinstance(t.cast(object, helper), bool):
+        msg = f'`helper` must be a boolean, not {helper!r}.'
+        raise GraphValidationError(msg)
+
+    def decorate(target: Callable[..., t.Any] | type[CalcJob] | type[WorkChain]) -> t.Any:
+        """Validate the importable task reference and construct its process wrapper."""
+        if not inspect.isclass(target):
+            _function_identifier(target)
+        elif helper:
+            msg = (
+                f'`helper=True` applies to task functions; `{target.__name__}` is a process class, '
+                'which always runs as a process; drop `helper=True`.'
+            )
+            raise GraphTypeCheckError(msg)
+        return _build_task(target, inputs=inputs, outputs=outputs, errors=errors, helper=helper)
+
+    if function is not None:
+        return decorate(function)
+
+    return decorate

@@ -2,12 +2,216 @@
 
 ## Unreleased
 
+### Graph task boundaries
+
+`@graph` bodies now compile calls of `CalcJob` and `WorkChain` tasks, and
+module-qualified calls such as `tasks.add(x=x)`, into task-call boundaries.
+Previously these calls compiled into Python blocks and failed only at run
+time. Process-class tasks take named inputs; positional arguments, unknown
+inputs, and missing required inputs reject at build time. A task or graph
+referenced outside a top-level call assignment, for example an alias or
+`add.run(...)`, rejects at build time.
+A leading graph docstring no longer compiles into a Python block step.
+Task-call results bind to one name, or unpack a multi-output namespace
+positionally with `first, second = pair_task(...)`, discarding with `_`.
+Attribute and item reads such as `total.sum` or `pair['sum']` select
+declared output fields; reading a whole namespace in Python code, or a
+field it does not declare, rejects at build time. A graph may return a
+declared output field directly with `return total.sum`. Task functions
+no longer need scalar-only annotations at block boundaries. Task and
+graph boundaries accept `Data`, namespace (`PortModel`, pydantic, named
+tuple), and collection ports: whole namespaces wire task to task, and
+declared fields select from them. Python code sees convertible node
+bindings as natives, so field reads on those reject at build time with an
+actionable message; bindings without a native counterpart genuinely hold
+their node. Graph parameters accept the same port annotations, and graph
+returns accept any port-compatible annotation; structured returns are
+described below.
+
+### Graph structured returns
+
+Graphs may return a call directly, a whole namespace regrouping its
+declared leaves, or a mapping of quoted output names to task-created
+nodes, nested as needed; single leaves keep their scalar or node return
+hints. Returning a newly computed plain value, an input, or a duplicate
+or unquoted output name rejects at build time.
+
+### Two-tier graph validation
+
+Graph `build()`, `validate()`, `run()`, and `submit()` no longer require
+`mypy`. Boundary and structural checks always run, in milliseconds.
+Static type checking is optional: when `mypy` is installed, `validate()`
+also runs it in-process (never a subprocess), scoped to the graph body,
+and infers live-local types so only genuinely uninferable locals still
+need annotations. `validate(*, strict=True)` additionally rejects unknown
+static types feeding a port as a build error. `mypy` moves to the new
+`aiida-core[typecheck]` extra, keeps a persistent cache under `<AiiDA
+config folder>/cache/mypy`, and resolves its configuration by explicit
+`config_file` argument, then the `graphs.mypy_config` option, then project
+discovery from the declaring module, then its defaults.
+
+### Graph call-site options
+
+Task and graph handles expose `bind(alias=..., catch=...)`, and graph
+bodies accept `functools.partial(...)` targets, to configure individual
+calls. An alias names the call and its provenance links; `catch=True`
+traps declared failures into `value`/`error` arms instead of failing,
+which `is None` and enum-identity branch tests can route on. Calls may
+unpack `Result` outputs positionally, and pure `name = value` rebindings
+alias endpoints without computing. Unknown inputs, duplicate options,
+and non-literal aliases reject at build time.
+
+### Graph parameter defaults and forms
+
+Graph parameters accept positional-only, positional-or-keyword, and
+keyword-only forms with finite JSON defaults, declared as optional inputs
+with their defaults. Omitted defaulted arguments stay unwired at call
+sites so the callee fills them at launch; calls may pass positionals and
+nested graphs validate missing and unexpected arguments at build time.
+Variadic parameters, unannotated parameters, and non-JSON defaults reject
+at build time.
+
+### Helpers in block-compiled graphs
+
+`@task(helper=True)` functions run as plain Python inside the Python block
+that calls them, also nested in task arguments, branch conditions, and loop
+bodies; block compilation no longer rejects them at boundaries. Calling a
+helper handle runs the declared function through its task ports, so it
+validates inputs and fills defaults, and it shares the live globals of its
+module. `runtime_config` reports a helper as an unknown placement.
+
+### Python blocks in graph visualizations
+
+`to_mermaid` labels each Python block with the lines of the graph body it
+runs in the declaring file, e.g. `python_block_0 (lines 32-35)`. Stored
+`PythonBlock` steps gain an optional `source_lines` pair; declarations
+stored without it load unchanged and render only the block name.
+
+### Block-only handle API
+
+`GraphHandle.build()` now returns the validated handle itself (chainable) and
+`GraphHandle.validate()` returns nothing, raising `GraphTypeCheckError` on failure.
+No public API returns `GraphIR`; the compiled template stays private to the handle.
+Internal callers and engine tests use the private cached template. Stored `GraphIR`
+documents and checkpoints are unchanged.
+
+### Block-only graph surface
+
+The restricted source compiler is removed: `aiida.engine.graph` now declares
+block-compiled graphs (ordinary Python blocks between explicit task
+boundaries) instead of lowering a restricted expression subset. This is a
+breaking behavior change for `@graph` bodies that relied on inline
+expressions: rewrite them as Python blocks between task calls. `task`
+relocates to `aiida.engine.processes.graphs.tasks` with the `aiida.engine.task`
+import unchanged. The `Forward` marker is retained until no declaration
+uses it. Stored `GraphIR` documents and checkpoints keep their
+format; expression steps restore for inspection but raise an actionable
+error on execution.
+
+### Block-only graph execution
+
+Expression-step execution is retired: the scheduler raises an actionable
+error for stored graphs containing expression steps instead of evaluating
+them, and the expression evaluation entry points are removed. Expression
+types, inference, and dump/load helpers remain so stored graphs and
+checkpoints restore for inspection and migration. The approach-A graph
+tests and programs are removed in-series; they remain available on the
+prior branch for comparison. Recorded and unrecorded Python-block graphs,
+their provenance, checkpoint, and worker semantics are unchanged.
+
+### Block-compiled `dataflow()`
+
+`with dataflow():` is accepted again in `@graph` bodies. Steps inside the
+block are ordered by their data dependencies and function tasks inside it are
+submitted, so independent task and graph calls run concurrently; steps before
+and after the block wait for the whole block, as before the block-only switch.
+Python blocks that import, reference module-level names other than
+side-effect-free builtins, or touch `list`/`dict` live values keep source
+order among themselves inside the block. Graphs without `dataflow()` keep
+running every step in source order.
+
+### Experimental Python-block graphs
+
+The provisional `aiida.engine.processes.graphs.python_blocks.python_block_graph`
+entry point evaluates a durable-orchestration mechanism, not the complete
+independent opt-in capability model. It compiles orchestration as atomic ordinary-Python blocks between explicit
+function-task calls, including nested task-containing `if`/`else` and `while`
+regions using the existing control scheduler. It reuses recorded graph/task
+processes and checkpoints live scalar state, not Python frames or code objects.
+`build()`, `validate()`, and experimental graph launches share one cached
+validated-IR path, invoking installed mypy before body execution or submission.
+Successful results are reused for the immutable declaration handle lifetime;
+failed checks do not cache success and actual launch inputs are always checked.
+Default source checking uses available annotations without rejecting untyped
+helpers or internal `Any`; actual typed task/graph boundary values remain
+runtime-validated. Explicit live-local transport annotations remain a PoC
+limitation, not a requirement of the target ordinary-Python API.
+Nested experimental graphs remain explicit `GraphCall` process boundaries;
+fresh-interpreter restoration covers unfinished children and iteration
+boundaries. Recursive calls, tracked calls inside `for`/exception handling, and
+arbitrary live-object transport are not supported. Scalar task/graph arguments
+now accept positional calls and expressions evaluated as Python before dispatch;
+omitted task defaults remain defaults. Starred arguments, argument assignment
+expressions, graph defaults, and variadic boundaries still reject. Cross-boundary abrupt exits and
+`while/else` reject at build time; saved nested loop/branch state restores
+without replaying completed blocks and tasks. The existing `@graph` is unchanged.
+See the experimental section of the graph workflow documentation for a
+save/restore examples and the exact recovery, execution, and provenance limits.
+Isolated real ZeroMQ workers now exercise nested recorded graphs and graceful
+paused-state recovery after graceful worker restart or worker SIGKILL, without
+explicit process revival. This covers committed paused checkpoints with no
+pending children and a live broker/supervisor, not arbitrary crash windows.
+Ordinary synchronous Python intentionally blocks its executing runner until
+control returns; no per-block offload or preemption is implied.
+Blocks use ordinary function scope so reads before local assignment cannot
+silently fall back to same-named module globals; unbound cross-block closure
+reads reject at build time. Live local state now also supports exact builtin
+`list[T]` and `dict[str, T]`, recursively over scalar types. Aliases within an
+enclosing graph survive actual checkpoint save/load and nested regions;
+cycles, subclasses, and mistyped members reject before the next task dispatch.
+Task/subgraph parameter and return boundaries remain scalar.
+
+### UUID-addressed execution checkpoint foundation
+
+`aiida.engine.persistence.ExecutionCheckpointPersister` stores generic process
+state and native results independently of scientific nodes. Stable UUID addresses
+resolve the latest atomically committed checkpoint in the additive versioned
+`checkpoints/executions-v1` profile namespace. Existing profile backup includes
+it; node-based GC does not delete it. Completed results are explicitly retained
+until caller cleanup. No database schema migration or reinterpretation of
+existing node checkpoints is required. An internal `execution:<UUID>`
+continuation route now runs checkpointed native `ExecutionProcess` instances
+through the existing AiiDA launcher and loop communicator, including automatic
+paused-checkpoint worker recovery. Profile-owned persistence is injected by the
+runner, not serialized as a backend. Pure experimental Python-block graphs now
+select this route with outer `metadata={'store_provenance': False}` through
+`run`, `submit`, and canonical Runner APIs. They return native scalars with no
+scientific nodes. Submitted executions return provisional identity-only
+`aiida.engine.ExecutionHandle` objects with explicitly bound status/result/cleanup
+operations; node/PK-returning launch APIs reject before execution. Completed
+submitted results remain retained until explicit deletion. Mixed task/subgraph
+placements reject before creation pending inheritance/value-flow policy; outer
+metadata is not silently inherited by children. Recorded graph/task defaults
+remain unchanged. The pure body remains one inline, nonpreemptible atomic block.
+
 ### Data containers
 
 `aiida.orm.DataList` and `aiida.orm.DataDict` store data nodes in ordered sequences and string-keyed mappings, respectively, and can be used as process inputs and outputs.
 See [Data containers](https://aiida-core.readthedocs.io/en/stable/topics/data_containers.html) for details.
 
+### Helper tasks in graphs
+
+Mark a task function with `@task(helper=True)` for a small computation that a graph body cannot express. The graph calls a helper as a plain Python function within its own step, also inside `dataflow()`, without a process, a node, a call link, or a checkpoint. A helper returns one plain Python value without `Data` types. A helper parameter annotated with a `TypeVar` receives the plain value of a `Bool`, `Int`, `Float`, `Str`, `List`, or `Dict` node, and a graph that binds another node type to it fails to build. A task that receives a helper result records an input node without a creator, and the graph cannot return it directly. A graph that resumes from a checkpoint taken before a helper ran calls the helper again, so helpers must be pure and deterministic. `runtime_config` rejects helper call sites, and only task functions can be helpers.
+
+### Several statements per branch arm in graphs
+
+A branch arm in a `@graph` body holds any sequence of assignments, branches, loops, and `dataflow()` blocks. A name assigned in every arm, or bound before the `if`, is available after the branch; its type joins the types the arms assign. Other names stay inside their arm, and building the graph fails, naming the arm that leaves it unassigned, if code after the branch reads one. `elif` chains follow the same rule across all their arms.
+
 ### Breaking changes
+
+#### Branch call links name the selected arm
+
+Branch control steps now number branches independently of preceding task calls: a first `if` previously named `branch_2` after one task is now `branch_1`. Branch task `CALL` labels previously used `branch_2__add` for either arm; they now identify the selected arm, e.g. `branch_1__if__add` or `branch_1__else__add`. An `elif` remains a nested `if` in the outer `else` region: its label is `branch_1__else__branch_1__if__add`. Update code that reads `CALL` labels; branch numbering also changes static branch identifiers.
 
 #### Function-backed tasks have a dedicated node type
 
@@ -15,6 +219,18 @@ New function-backed `@task` runs are recorded as `aiida.orm.TaskNode` instead of
 Query `TaskNode` for new task runs or `CalculationNode` to include both calculation types.
 Existing records retain their original type. `@calcfunction` runs and wrapped `CalcJob`s and `WorkChain`s are unchanged.
 Function-backed `@task` runs record `CREATE` links for unstored output nodes and `RETURN` links for stored output nodes, including nodes loaded at runtime rather than passed as inputs.
+
+#### Function tasks run in their owning graph process
+
+Function-backed graph tasks execute synchronously on their owning `GraphProcess` runner with task checkpoint persistence disabled. Their task nodes and provenance links remain unchanged. The graph yields through the engine state machine and checkpoints after each in-process scheduling batch. Nested graphs remain independently scheduled `GraphProcess`es, with their own checkpoints; `CalcJob` and `WorkChain` tasks are also submitted normally.
+
+#### Branch arms and loop iterations run in the graph that contains them
+
+A selected branch arm and each loop iteration run as steps of the containing `GraphProcess` and no longer launch a separate `GraphProcess` with its own `GraphNode`.
+Their call sites follow the usual rules: function tasks run in-process (submitted inside `dataflow()`), while `CalcJob` and `WorkChain` tasks and nested graphs are submitted.
+A branch or loop inside a `dataflow()` block belongs to the block at any nesting depth: its function tasks are submitted, and its steps wait only for their value dependencies. The body of a called graph declares its own `dataflow()` blocks. Lowering rejects a `dataflow()` block opened inside another block of the same graph body.
+The containing graph calls the body tasks directly, under call-link labels that prefix the task name with the body address, e.g. `loop_2_iteration_1__add` or `loop_2_iteration_1__branch_1__if__add`.
+The graph checkpoint keeps the progress of running bodies and only the carried state and iteration count of finished loops; its layout changes while the version stays `0.1`.
 
 `verdi quicksetup` and its Python entry point `aiida.cmdline.commands.cmd_setup.quicksetup` have been removed.
 Use `verdi presto --use-postgres` for automated PostgreSQL setup, `verdi profile setup core.psql_dos` for manual configuration, or `aiida.manage.configuration.create_profile()` to create a profile from Python.

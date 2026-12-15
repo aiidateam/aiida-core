@@ -8,7 +8,7 @@
 ###########################################################################
 """Statements declarations shared by the graph behavior suites."""
 
-from aiida.engine.processes.graphs.lowering import graph
+from aiida.engine import graph
 from tests.engine.processes.graphs.programs.tasks import add
 
 
@@ -56,7 +56,8 @@ def raise_statement(value: int) -> int:
 
     Declare fallible results instead.
     """
-    raise ValueError('graphs signal errors as values')
+    if value < 1:
+        raise ValueError('graphs signal errors as values')
     return add(x=value, y=1)
 
 
@@ -68,4 +69,14 @@ def assert_statement(value: int) -> int:
     Declare the contract on the ports instead.
     """
     assert value > 0
+    return add(x=value, y=1)
+
+
+@graph
+def local_class(value: int) -> int:
+    """Attempt to define a class in a graph block."""
+
+    class Local:
+        pass
+
     return add(x=value, y=1)

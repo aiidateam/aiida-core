@@ -256,8 +256,7 @@ notebook = [
 # the versions of the actual packages see:
 # https://github.com/python/typeshed?tab=readme-ov-file#package-versioning-for-third-party-stubs
 pre-commit = [
-  'aiida-core[tests]',
-  'mypy~=2.4.0',
+  'aiida-core[tests,typecheck]',
   'packaging~=23.0',
   'pre-commit~=3.5',
   'sqlalchemy[mypy]~=2.0',
@@ -309,6 +308,9 @@ tui = [
 ]
 tutorials = [
   'gsrd>=0.2.0'
+]
+typecheck = [
+  'mypy~=2.4.0'
 ]
 
 [project.scripts]

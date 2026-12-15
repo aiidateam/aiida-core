@@ -15,9 +15,11 @@ from aiida.engine.processes.graphs.ir import (
     Endpoint,
     GraphCall,
     GraphIR,
+    GraphStep,
     LoopControl,
     OrderDependency,
     OutputTree,
+    PythonBlock,
     Source,
 )
 
@@ -34,6 +36,16 @@ def _label(text: str) -> str:
     return text.replace('\\', '\\\\').replace('"', "'").replace('|', '/')
 
 
+def _step_label(step: GraphStep, path: tuple[str, ...]) -> str:
+    """Return the label of one step: its path, plus the source lines a Python block runs."""
+    name = '/'.join(path)
+    if not isinstance(step, PythonBlock) or step.source_lines is None:
+        return name
+    first, last = step.source_lines
+    lines = f'line {first}' if first == last else f'lines {first}-{last}'
+    return f'{name} ({lines})'
+
+
 def _edge(source: str, target: str, label: str) -> str:
     """Return one flowchart edge, without a label for region inputs."""
     if label:
@@ -47,7 +59,8 @@ def to_mermaid(spec: GraphIR) -> str:
     Steps render flat with path-prefixed ids, so nested regions need no
     subgraph semantics: region inputs hang off their control step, and nested
     outputs render one node per leaf. Literal step inputs do not create
-    dependencies, so they do not render.
+    dependencies, so they do not render. A Python block renders as one node
+    labeled with the declaring-file lines of the graph body it runs.
 
     :param spec: the graph template to draw.
     :return: the flowchart source, pasteable into issues, reviews, and docs.
@@ -80,7 +93,7 @@ def _render_body(
         step_prefix = (*prefix, f'step_{step.id}')
         step_labels = (*labels, step.name)
         ident = _node_id(*step_prefix)
-        name_label = _label('/'.join(step_labels))
+        name_label = _label(_step_label(step, step_labels))
         lines.append(f'    {ident}["{name_label}"]')
         if isinstance(step, BranchControl):
             if isinstance(predicate := step.predicate, Endpoint):

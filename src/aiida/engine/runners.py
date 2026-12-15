@@ -24,10 +24,18 @@ from aiida.brokers import communicator as broker_communicator
 from aiida.brokers.filters import BroadcastFilter
 from aiida.common import exceptions
 from aiida.engine import transports, utils
+from aiida.engine.persistence import ExecutionCheckpointPersister
 from aiida.engine.processes import FunctionProcess, Process, ProcessState, futures
 from aiida.engine.processes.calcjobs import manager
 from aiida.engine.processes.communications import RemoteProcessThreadController, wrap_communicator
 from aiida.engine.processes.events import get_or_create_event_loop
+from aiida.engine.processes.execution import (
+    EXECUTION_PREFIX,
+    ExecutionHandle,
+    ExecutionLaunchable,
+    ExecutionProcess,
+    is_execution_launch,
+)
 from aiida.engine.processes.greenback import run_until_complete
 from aiida.engine.processes.persistence import CheckpointPersister
 from aiida.engine.utils import Launchable
@@ -53,6 +61,14 @@ TYPE_RUN_PROCESS = Process | type[Process] | Launchable
 TYPE_SUBMIT_PROCESS = Process | type[Process] | Launchable
 
 
+def _validate_broker_target(process: TYPE_SUBMIT_PROCESS) -> None:
+    # Instantiation may store a node, so reject inline-only functions beforehand.
+    target = process.process_class if isinstance(process, Launchable) else process
+    if isinstance(target, FunctionProcess) or (isinstance(target, type) and issubclass(target, FunctionProcess)):
+        msg = 'cannot submit a process function to the daemon; run it in this process instead.'
+        raise exceptions.InvalidOperation(msg)
+
+
 class Runner:
     """Class that can launch processes by running in the current interpreter or by submitting them to the daemon."""
 
@@ -68,6 +84,7 @@ class Runner:
         communicator: broker_communicator.Communicator | None = None,
         broker_submit: bool = False,
         persister: CheckpointPersister | None = None,
+        execution_persister: ExecutionCheckpointPersister | None = None,
     ):
         """Construct a new runner.
 
@@ -88,6 +105,7 @@ class Runner:
         self._transport = transports.TransportQueue(self._loop)
         self._job_manager = manager.JobManager(self._transport)
         self._persister = persister
+        self._execution_persister: ExecutionCheckpointPersister | None = execution_persister
         self._plugin_version_provider = PluginVersionProvider()
         self._process_tasks: set[asyncio.Task[t.Any]] = set()
         self._process_finish_callbacks: dict[int, list[Callable[[], t.Any]]] = {}
@@ -118,6 +136,54 @@ class Runner:
     def persister(self) -> CheckpointPersister | None:
         """Get the persister used by this runner."""
         return self._persister
+
+    @property
+    def execution_persister(self) -> ExecutionCheckpointPersister:
+        """Return profile-owned execution persistence, or fail before native process creation."""
+        if self._execution_persister is None:
+            msg = 'This runner has no profile-owned execution persister; construct it with execution persistence.'
+            raise exceptions.InvalidOperation(msg)
+        return self._execution_persister
+
+    def instantiate_execution(self, declaration: ExecutionLaunchable, **inputs: t.Any) -> ExecutionProcess:
+        """Use one native declaration-validation and runtime-input path for every launch."""
+        assert not self._closed
+        persister: ExecutionCheckpointPersister = self.execution_persister
+        prepared: dict[str, object] = declaration.get_execution_inputs(**inputs)
+        process = declaration.execution_process_class(inputs=prepared, persister=persister, loop=self.loop)
+        assert isinstance(process, ExecutionProcess)
+        return process
+
+    def submit_execution(self, declaration: ExecutionLaunchable, **inputs: t.Any) -> ExecutionHandle:
+        """Submit a native execution to this runner's broker, returning a retained-result handle."""
+        if self.controller is None:
+            msg = 'Cannot submit an execution without a broker controller; use run for local execution.'
+            raise exceptions.InvalidOperation(msg)
+        process: ExecutionProcess = self.instantiate_execution(declaration, **inputs)
+        handle: ExecutionHandle = ExecutionHandle(uuid.UUID(str(process.pid)), self.execution_persister.profile_uuid)
+        process.close()
+        self.controller.continue_process(f'{EXECUTION_PREFIX}{handle.execution_id}', nowait=False, no_reply=True)
+        return handle
+
+    def _schedule_execution(self, declaration: ExecutionLaunchable, inputs: dict[str, t.Any]) -> ExecutionHandle:
+        process: ExecutionProcess = self.instantiate_execution(declaration, **inputs)
+        handle: ExecutionHandle = ExecutionHandle(uuid.UUID(str(process.pid)), self.execution_persister.profile_uuid)
+        task: asyncio.Task[None] = self.loop.create_task(process.step_until_terminated())
+        self._process_tasks.add(task)
+        task.add_done_callback(self._process_tasks.discard)
+        return handle
+
+    def _run_execution(self, declaration: ExecutionLaunchable, inputs: dict[str, t.Any]) -> dict[str, object]:
+        process: ExecutionProcess = self.instantiate_execution(declaration, **inputs)
+        handle: ExecutionHandle = ExecutionHandle(uuid.UUID(str(process.pid)), self.execution_persister.profile_uuid)
+        try:
+            process.execute()
+            result: dict[str, object] = handle.result(persister=self.execution_persister)
+        finally:
+            process.close()
+        # A successful blocking run retrieves its result; no detached execution needs retention.
+        handle.delete(persister=self.execution_persister)
+        return result
 
     @property
     def communicator(self) -> broker_communicator.Communicator | None:
@@ -187,14 +253,12 @@ class Runner:
         assert not self._closed
 
         inputs = utils.prepare_inputs(inputs, **kwargs)
+        if is_execution_launch(process, inputs):
+            if self._broker_submit:
+                return self.submit_execution(process, **inputs)
+            return self._schedule_execution(process, inputs)
         if self._broker_submit:
-            # Resolve the `Launchable` first: instantiating stores the node, so a rejected submit must fail beforehand.
-            target = process.process_class if isinstance(process, Launchable) else process
-            if isinstance(target, FunctionProcess) or (
-                isinstance(target, type) and issubclass(target, FunctionProcess)
-            ):
-                msg = 'cannot submit a process function to the daemon; run it in this process instead.'
-                raise exceptions.InvalidOperation(msg)
+            _validate_broker_target(process)
         process_inited = self.instantiate_process(process, **inputs)
 
         if not process_inited.metadata.store_provenance:
@@ -254,6 +318,9 @@ class Runner:
         assert not self._closed
 
         inputs = utils.prepare_inputs(inputs, **kwargs)
+        if is_execution_launch(process, inputs):
+            msg = 'Unrecorded executions have no process node or PK; use run or submit and its ExecutionHandle.'
+            raise exceptions.InvalidOperation(msg)
 
         if utils.is_process_function(process):
             # Inline shortcut: a process function always runs in-process, so resolving it through
@@ -296,7 +363,10 @@ class Runner:
         :param inputs: the inputs to be passed to the process
         :return: the outputs of the process
         """
-        result, _ = self._run(process, inputs, **kwargs)
+        inputs = utils.prepare_inputs(inputs, **kwargs)
+        if is_execution_launch(process, inputs):
+            return self._run_execution(process, inputs)
+        result, _ = self._run(process, inputs)
         return result
 
     def run_get_node(

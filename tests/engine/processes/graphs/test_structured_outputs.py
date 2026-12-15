@@ -139,4 +139,4 @@ def pass_value(value: int) -> DefaultedOutput:
 
 
 def test_graph_return_annotation_does_not_evaluate_factory() -> None:
-    assert pass_value.build().outputs.keys() == {'value'}
+    assert pass_value.build()._require_template().outputs.keys() == {'value'}

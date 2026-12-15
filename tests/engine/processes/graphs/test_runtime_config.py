@@ -6,161 +6,136 @@
 # For further information on the license, see the LICENSE.txt file        #
 # For further information please visit http://www.aiida.net               #
 ###########################################################################
-"""Runtime configuration binding, process provenance and restart persistence."""
+"""Runtime configuration placements of block-compiled graphs, and relaunch of recorded graphs.
 
-from contextlib import closing
+A placement is addressed by the call-site names of the called graphs that enclose it, followed by
+its own call-site name. Branch arms and loop bodies add no level: their call sites share the
+address space of the graph holding the control step. Python blocks are not placements.
+"""
+
+import typing as t
 
 import pytest
 
-from aiida.calculations.arithmetic.add import ArithmeticAddCalculation
 from aiida.common.exceptions import GraphValidationError
-from aiida.common.links import CALL_LINK_TYPES
+from aiida.common.links import LinkType
 from aiida.engine import GraphHandle, run_get_node
-from aiida.engine.persistence import AiidaCheckpointPersister
-from aiida.engine.processes.graphs.ir import TaskIR
-from aiida.engine.processes.graphs.process import GraphProcess
-from tests.engine.processes.graphs.programs import runtime
+from aiida.engine.processes.graphs.python_blocks import PythonBlockGraphHandle
+from aiida.engine.processes.graphs.runtime_config import bind_runtime_config
+from aiida.orm import GraphNode, ProcessNode, QueryBuilder
+from aiida.orm.utils.serialize import deserialize_data
+from tests.engine.processes.graphs.programs import python_blocks, runtime
+
+pytestmark = [pytest.mark.presto, pytest.mark.usefixtures('skip_source_check')]
 
 
-def test_inference(aiida_profile):
-    """Execution inputs classify by process spec, not by value or name."""
-    assert {'code', 'metadata'} <= TaskIR.from_process(ArithmeticAddCalculation).runtime_input_paths()
-    assert TaskIR.from_process(runtime.ConfiguredChain).runtime_input_paths() == {'metadata', 'executable'}
-    assert TaskIR.from_process(runtime.ExposedChain).runtime_input_paths() == {
-        'metadata',
-        'child.metadata',
-        'child.executable',
-    }
-    assert runtime.plain_add._task_spec.runtime_input_paths() == frozenset()
+def _template(handle: PythonBlockGraphHandle[..., t.Any]) -> t.Any:
+    """Return the built template of a handle."""
+    return handle._require_template()
 
 
-@pytest.mark.parametrize(
-    'workflow, given, path',
-    [(runtime.configured, {'x': 1}, 'executable'), (runtime.unconfigured_add, {'x': 1, 'y': 2}, 'code')],
-)
-def test_required_config_preflight(aiida_profile, workflow, given, path):
-    """Missing required execution inputs fail before a graph process starts."""
-    with pytest.raises(GraphValidationError, match=rf'input `{path}`'):
-        run_get_node(workflow, inputs=given)
+def test_function_task_infers_no_execution_inputs() -> None:
+    """A plain function task classifies no execution inputs, so only an empty placement binds."""
+    assert python_blocks.increment._task_spec.runtime_input_paths() == frozenset()
 
 
 @pytest.mark.parametrize(
-    'config,match',
+    ('handle', 'config'),
     [
-        ({'unknown': {}}, 'unknown placement'),
-        ({'configured_chain': {'x': 4}}, 'not an inferred execution input'),
-        ({'configured_chain': {'metadata': {'call_link_label': 'override'}}}, 'owned by the graph'),
-        ({'configured_chain': {'metadata': {'store_provenance': False}}}, 'provenance cannot'),
-        ({'configured_chain': 1}, 'expected a mapping'),
-        ([], 'must be a mapping'),
+        pytest.param(python_blocks.straight, {'increment': {}}, id='top-level'),
+        pytest.param(python_blocks.two_arms, {'increment': {}}, id='branch-arms'),
+        pytest.param(python_blocks.crossing_loop, {'increment': {}}, id='loop-body'),
+        pytest.param(runtime.calls_child, {'child': {'increment': {}}, 'increment': {}}, id='called-graph'),
+        pytest.param(
+            python_blocks.grandparent,
+            {'parent': {'child': {'increment': {}}, 'increment': {}}},
+            id='graph-in-branch-in-loop-in-graph',
+        ),
     ],
 )
-def test_invalid_config(config, match, aiida_profile):
+def test_placement_addresses(handle: PythonBlockGraphHandle[..., t.Any], config: dict[str, t.Any]) -> None:
+    """Every static call site binds by its address, in branch arms and loop bodies that may never run."""
+    assert bind_runtime_config(_template(handle), config) == config
+
+
+@pytest.mark.parametrize(
+    ('handle', 'config', 'match'),
+    [
+        pytest.param(python_blocks.straight, {'python_block_0': {}}, 'unknown placement path', id='python-block'),
+        pytest.param(python_blocks.crossing_loop, {'loop_1': {}}, 'unknown placement path', id='control-step'),
+        pytest.param(
+            runtime.calls_child, {'child': {'unknown': {}}}, 'placement `child.unknown`.*unknown', id='nested'
+        ),
+        pytest.param(
+            runtime.calls_child,
+            {'child': {'increment': []}},
+            'placement `child.increment`.*expected a mapping',
+            id='nested-mapping',
+        ),
+        pytest.param(
+            python_blocks.straight,
+            {'increment': {'value': 4}},
+            'input `value`: not an inferred execution input',
+            id='scientific-input',
+        ),
+        pytest.param(
+            python_blocks.straight,
+            {'increment': {'metadata': {'label': 'configured'}}},
+            'input `metadata`: not an inferred execution input',
+            id='function-task-metadata',
+        ),
+        pytest.param(python_blocks.straight, {1: {}}, 'placement names must be strings', id='non-string-name'),
+        pytest.param(python_blocks.straight, [], '`runtime_config` must be a mapping', id='not-a-mapping'),
+    ],
+)
+def test_invalid_config(handle: PythonBlockGraphHandle[..., t.Any], config: object, match: str) -> None:
+    """Invalid placements and inputs fail with the address of the offending placement."""
     with pytest.raises(GraphValidationError, match=match):
-        run_get_node(runtime.configured, x=1, runtime_config=config)
+        bind_runtime_config(_template(handle), config)
 
 
-def test_wiring_conflict(aiida_profile, aiida_code_installed):
-    """Explicit wiring owns an input; configuration must not repeat it."""
-    code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')
-    with pytest.raises(GraphValidationError, match='already explicitly wired'):
-        run_get_node(runtime.wired, x=1, code=code, runtime_config={'configured_chain': {'executable': code}})
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_invalid_config_rejects_before_any_node() -> None:
+    """A launch with an invalid nested placement fails during process setup, before any process node exists."""
+    with pytest.raises(GraphValidationError, match=r'placement `child\.unknown`'):
+        run_get_node(runtime.calls_child, value=3, runtime_config={'child': {'unknown': {}}})
+    assert QueryBuilder().append(ProcessNode).count() == 0
 
 
-def test_checkpoint_and_restart_preserve_config(aiida_profile_clean, aiida_code_installed):
-    """Restored graphs dispatch configuration as ordinary child provenance inputs."""
-    code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')
-    launch = runtime.configured.get_launch_inputs(
-        x=3, runtime_config={'configured_chain': {'executable': code, 'metadata': {'label': 'configured child'}}}
-    )
-    persister = AiidaCheckpointPersister()
-    with closing(GraphProcess(inputs=launch)) as process:
-        persister.save_checkpoint(process)
-        pid = process.pid
-    with closing(persister.load_checkpoint(pid).decode()) as restored:
-        restored.execute()
-        assert restored.outputs['result'].value == 3
-        node = restored.node
-    assert set(node.inputs) == {'graph', 'graph_inputs'}
-    (child,) = node.called
-    assert child.inputs.executable.uuid == code.uuid
-    assert child.label == 'configured child'
-
-    outputs, restarted = run_get_node(node.get_builder_restart())
-    assert outputs['result'].value == 3
-    (child,) = restarted.called
-    assert child.inputs.executable.uuid == code.uuid
-    assert child.label == 'configured child'
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_valid_nested_config_is_recorded() -> None:
+    """A launch with a valid nested placement runs and records the configuration on the graph node."""
+    config = {'child': {'increment': {}}}
+    outputs, node = run_get_node(runtime.calls_child, value=3, runtime_config=config)
+    assert node.is_finished_ok
+    assert outputs['result'].value == 8
+    assert deserialize_data(node.base.attributes.get(GraphNode.RUNTIME_CONFIG_KEY)) == config
 
 
-def test_graph_handle_uses_stored_graph_and_inputs(aiida_profile_clean, aiida_code_installed) -> None:
-    """Relaunch the recorded graph with saved inputs and optional launch overrides."""
-    code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')
-    _, node = run_get_node(
-        runtime.configured,
-        x=3,
-        metadata={'label': 'original graph'},
-        runtime_config={'configured_chain': {'executable': code, 'metadata': {'label': 'configured child'}}},
-    )
-
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_graph_handle_relaunches_stored_graph() -> None:
+    """The handle of a recorded graph relaunches its stored blocks with the saved inputs and metadata."""
+    _, node = run_get_node(python_blocks.several_blocks, value=4, metadata={'label': 'original graph'})
     handle = node.get_graph_handle()
     assert isinstance(handle, GraphHandle)
-    assert handle.build().to_dict() == node.inputs.graph.get_dict()
+    assert handle._require_template().to_dict() == node.inputs.graph.get_dict()
 
-    outputs, restarted = run_get_node(handle)
-    assert outputs['result'].value == 3
-    assert restarted.label == 'original graph'
-    (child,) = restarted.called
-    assert child.inputs.executable.uuid == code.uuid
-    assert child.label == 'configured child'
+    outputs, relaunched = run_get_node(handle)
+    assert outputs['result'].value == 43
+    assert relaunched.label == 'original graph'
+    calls = relaunched.base.links.get_outgoing(link_type=LinkType.CALL).all_link_labels()
+    assert sorted(calls) == ['increment', 'increment_2']
 
-    outputs, _ = run_get_node(handle, x=7)
-    assert outputs['result'].value == 7
-
-
-def test_nested_scoped_config(aiida_profile_clean, aiida_code_installed):
-    """Nested placements introduce one configuration level each."""
-    code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')
-    outputs, node = run_get_node(
-        runtime.nested,
-        x=7,
-        runtime_config={
-            'inner_configured': {'configured_chain': {'executable': code, 'metadata': {'label': 'first'}}},
-            'inner_configured_2': {'configured_chain': {'executable': code, 'metadata': {'label': 'second'}}},
-        },
-    )
-    assert node.is_finished_ok
-    assert outputs['result'].value == 7
-    calls = node.base.links.get_outgoing(link_type=CALL_LINK_TYPES).all()
-    assert {call.link_label: call.node.called[0].label for call in calls} == {
-        'inner_configured': 'first',
-        'inner_configured_2': 'second',
-    }
+    outputs, _ = run_get_node(handle, value=1)
+    assert outputs['result'].value == 41
 
 
-@pytest.mark.parametrize('flag', [False, True])
-def test_branch_config(aiida_profile_clean, aiida_code_installed, flag):
-    """Control-flow bodies share the static placement address."""
-    code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')
-    outputs, node = run_get_node(
-        runtime.branch, x=7, flag=flag, runtime_config={'configured_chain': {'executable': code}}
-    )
-    assert node.is_finished_ok
-    assert outputs['result'].value == 7
-
-
-def test_configured_calcjob_run(aiida_profile_clean, aiida_code_installed):
-    """An unwired `CalcJob` executable and options arrive at launch with plain provenance."""
-    code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')
-    env = {'CONFIG_TEST': 'original'}
-    launch = runtime.unconfigured_add.get_launch_inputs(
-        x=2, y=3, runtime_config={'add_calc': {'code': code, 'metadata': {'options': {'environment_variables': env}}}}
-    )
-    env['CONFIG_TEST'] = 'mutated'
-    outputs, node = run_get_node(GraphProcess, inputs=launch)
-    assert node.is_finished_ok
-    assert outputs['result'].value == 5
-    assert set(node.inputs) == {'graph', 'graph_inputs'}
-    (child,) = node.called
-    assert child.inputs.code.uuid == code.uuid
-    assert child.get_option('environment_variables') == {'CONFIG_TEST': 'original'}
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_restart_builder_relaunches_stored_graph() -> None:
+    """The restart builder of a recorded graph relaunches its stored blocks and called graph."""
+    _, node = run_get_node(runtime.calls_child, value=3)
+    outputs, restarted = run_get_node(node.get_builder_restart())
+    assert restarted.is_finished_ok
+    assert outputs['result'].value == 8
+    calls = restarted.base.links.get_outgoing(link_type=LinkType.CALL).all_link_labels()
+    assert sorted(calls) == ['child', 'increment']

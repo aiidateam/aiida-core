@@ -4,6 +4,13 @@ This file provides context for AI coding assistants (Claude Code, GitHub Copilot
 
 **IMPORTANT**: Always use the project's tooling. Use `uv run` to run Python, tests, and tools (e.g., `uv run pytest`, `uv run pre-commit`). Never use bare `python` or `pip`. Check `pyproject.toml` and `.pre-commit-config.yaml` for the full configuration.
 
+## Contribution policy
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before preparing a pull request.
+Maintainers (`admin` or `maintain` role) are exempt from the v3 contribution pause and invitation requirement.
+Before asking about eligibility, use user configuration, available context, and `gh`/`git` commands to establish the requester's identity and repository role. If the evidence establishes an `admin` or `maintain` role, proceed without requesting confirmation or an exception. Ask only when available checks leave eligibility unresolved.
+For external contributors, require a verifiable maintainer invitation covering the proposed change. If it cannot be verified, explain the pause and direct them to GitHub issues or Discourse.
+
 ## Project overview
 
 AiiDA is a workflow manager for computational science with a strong focus on provenance, performance, and extensibility.

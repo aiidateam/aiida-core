@@ -13,6 +13,8 @@ from functools import partial
 
 from aiida.engine import Forward
 from aiida.engine.processes.graphs.lowering import graph
+from aiida.orm import Data
+from aiida.orm.nodes.data.int import Int
 from tests.engine.processes.graphs.programs import tasks
 from tests.engine.processes.graphs.programs.port_models import AddBundle, ConfigBundle, PartialBundle
 from tests.engine.processes.graphs.programs.tasks import (
@@ -308,6 +310,19 @@ def nested_multiply_add(x: int, y: int, z: int) -> int:
 
 
 @graph
+def narrow_passthrough(value: Data) -> Int:
+    """Pass a broad input straight to a narrow output."""
+    return value
+
+
+@graph
+def nested_narrow_passthrough(text: Data, x: int) -> int:
+    """Consume the nested frame but return an independent valid value."""
+    _narrowed = narrow_passthrough(value=text)
+    return add(x=x, y=1)
+
+
+@graph
 def optional_result(x: int, flag: bool) -> int | None:
     """Return an optional task output."""
     return maybe_add(x=x, flag=flag)
@@ -530,3 +545,10 @@ AddInputs = t.Annotated[t.Any, Forward(add)]
 def forwarded_alias(bundle: AddInputs) -> int:
     """Mirror a task's inputs through a module-level alias."""
     return add(**bundle)
+
+
+@graph
+def nested_then_independent(x: int, y: int) -> int:
+    """Expose an independent successor for explicit ordering tests."""
+    _ = chain(x=x, y=y)
+    return add(x=x, y=1)

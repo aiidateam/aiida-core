@@ -12,7 +12,7 @@ from aiida.engine.processes.graphs.lowering import graph, task
 from tests.engine.processes.graphs.programs import tasks as task_module
 from tests.engine.processes.graphs.programs.port_models import Settings
 from tests.engine.processes.graphs.programs.ports import nullable_return
-from tests.engine.processes.graphs.programs.tasks import add, arithmetic_pair, decrement, is_positive
+from tests.engine.processes.graphs.programs.tasks import add, arithmetic_pair, decrement, fail_always, is_positive
 
 
 @graph
@@ -44,17 +44,25 @@ def countdown_then_add(value: int, condition: bool) -> int:
 
 @graph
 def countdown_with_iteration_alias(value: int, condition: bool) -> int:
-    """Use a task alias equal to a loop iteration's call-link label."""
+    """Use a task alias equal to the call-link label of a task in a loop iteration."""
     while condition:
         value = decrement(value=value)
         condition = is_positive(value=value)
-    return add.bind('loop_1_iteration_0')(x=value, y=1)
+    return add.bind('loop_1_iteration_0__decrement')(x=value, y=1)
 
 
 @graph
 def countdown_call(value: int) -> int:
     """Loop on a direct predicate call, re-evaluated every iteration."""
     while is_positive(value=value):
+        value = decrement(value=value)
+    return value
+
+
+@graph
+def countdown_call_with_alias(value: int) -> int:
+    """An explicitly named initial predicate keeps its chosen call-link label."""
+    while is_positive.bind('start_check')(value=value):
         value = decrement(value=value)
     return value
 
@@ -78,6 +86,26 @@ def nested_branch_in_loop(value: int) -> int:
             total = decrement(value=total)
         total = decrement(value=total)
     return total
+
+
+@graph
+def loop_in_branch_in_loop(value: int) -> int:
+    """Count down in a loop inside a branch inside a loop, composing the body addresses."""
+    while is_positive(value=value):
+        if is_positive(value=value):
+            while is_positive(value=value):
+                value = decrement(value=value)
+        value = decrement(value=value)
+    return value
+
+
+@graph
+def failing_body(value: int, condition: bool) -> int:
+    """Fail the first task of the first loop iteration."""
+    while condition:
+        value = fail_always(x=value)
+        condition = is_positive(value=value)
+    return value
 
 
 @graph
@@ -212,6 +240,44 @@ def consume_native_initial_state(value: int, condition: bool) -> int:
         state = decrement(value=state)
         condition = is_positive(value=state)
     return add(x=state, y=2)
+
+
+@graph
+def plain_state(remaining: int, running: bool) -> int:
+    """Carry an expression result as loop state, starting from a stored graph input."""
+    while running:
+        remaining = remaining - 1
+        running = is_positive(value=remaining)
+    return add(x=remaining, y=0)
+
+
+@graph
+def plain_condition(value: int) -> int:
+    """Recompute the loop condition with an expression in every iteration."""
+    running = value > 0
+    while running:
+        value = decrement(value=value)
+        running = value > 0
+    return value
+
+
+@graph
+def plain_state_output(remaining: int, running: bool) -> int:
+    """Return loop state that may hold an expression result."""
+    while running:
+        remaining = remaining - 1
+        running = is_positive(value=remaining)
+    return remaining
+
+
+@graph
+def plain_state_reread(remaining: int, running: bool) -> int:
+    """Read the plain state of a finished loop in two consecutive tasks."""
+    while running:
+        remaining = remaining - 2
+        running = is_positive(value=remaining)
+    total = add(x=remaining, y=10)
+    return add(x=total, y=remaining)
 
 
 @task

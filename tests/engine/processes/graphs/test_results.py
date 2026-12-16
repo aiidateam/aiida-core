@@ -22,7 +22,8 @@ from aiida.engine.launch import run_get_node
 from aiida.engine.processes.graphs.ir import BranchControl, GraphIR, ProcessTask, TaskIR
 from aiida.engine.processes.graphs.lowering import GraphHandle
 from aiida.engine.processes.graphs.results import RestartErrors, _error_types, _result_contract
-from aiida.orm import CalculationNode, Int, SinglefileData, WorkflowNode
+from aiida.engine.processes.ports import PORT_NAMESPACE_SEPARATOR
+from aiida.orm import CalculationNode, Int, SinglefileData
 from tests.engine.processes.graphs.programs import results, shelljobs, workchains
 from tests.engine.processes.graphs.programs.results import DivisionErrors, InputErrors
 
@@ -453,7 +454,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             0.0,
             410,
             'error',
-            'recover_zero',
+            'branch_1__if__recover_zero',
             id='quotient-zero-denominator',
         ),
         pytest.param(
@@ -462,7 +463,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             0.5,
             0,
             'value',
-            'read_quotient',
+            'branch_1__else__read_quotient',
             id='quotient-ok',
         ),
         pytest.param(
@@ -471,7 +472,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             0.0,
             410,
             'error',
-            'recover_zero',
+            'branch_1__else__branch_1__if__recover_zero',
             id='ratio-zero-denominator',
         ),
         pytest.param(
@@ -480,7 +481,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             1.0,
             411,
             'error',
-            'recover_negative',
+            'branch_1__else__branch_1__else__recover_negative',
             id='ratio-negative-numerator',
         ),
         pytest.param(
@@ -492,7 +493,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             0.0,
             410,
             'error',
-            'union_fallback',
+            'branch_1__if__union_fallback',
             id='signed-zero-denominator',
         ),
         pytest.param(
@@ -501,7 +502,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             0.0,
             411,
             'error',
-            'union_fallback',
+            'branch_1__if__union_fallback',
             id='signed-negative-numerator',
         ),
         pytest.param(
@@ -519,7 +520,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             0.0,
             410,
             'error',
-            'recover_zero',
+            'branch_1__else__branch_1__if__recover_zero',
             id='matched-zero-denominator',
         ),
         pytest.param(
@@ -528,7 +529,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             0.0,
             411,
             'error',
-            'union_fallback',
+            'branch_1__else__branch_1__else__union_fallback',
             id='matched-negative-numerator',
         ),
         pytest.param(
@@ -546,7 +547,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             0.0,
             410,
             'error',
-            'recover_zero',
+            'branch_1__else__branch_1__else__recover_zero',
             id='negated-zero-denominator',
         ),
         pytest.param(
@@ -555,7 +556,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             0.0,
             411,
             'error',
-            'union_fallback',
+            'branch_1__else__branch_1__if__union_fallback',
             id='negated-negative-numerator',
         ),
         pytest.param(
@@ -573,7 +574,7 @@ def test_legacy_task_ir_without_exit_codes() -> None:
             0.0,
             410,
             'error',
-            'recover_zero',
+            'branch_1__else__branch_1__else__recover_zero',
             id='distinct-zero-denominator',
         ),
         pytest.param(
@@ -599,16 +600,9 @@ def test_declared_failure_branches(
     outputs, node = run_get_node(declaration, **inputs)
     assert node.is_finished_ok
     assert outputs['result'].value == expected
-    calls = node.base.links.get_outgoing(node_class=CalculationNode, link_type=LinkType.CALL).nested()
-    assert len(calls) == 1
-    (fallible,) = calls.values()
+    fallible, placed = _split_calls(node)
     assert fallible.exit_status == task_status
     assert set(fallible.outputs) == {task_arm}
-    branches = node.base.links.get_outgoing(node_class=WorkflowNode, link_type=LinkType.CALL).nested()
-    assert len(branches) == 1
-    (branch,) = branches.values()
-    assert branch.is_finished_ok
-    placed = _placed_call_labels(branch)
     assert placed == ({branch_child} if branch_child is not None else set())
 
 
@@ -692,8 +686,14 @@ def test_engine_exit_code_conflicts(declaration: t.Any, match: str) -> None:
 @pytest.mark.parametrize(
     ('inputs', 'expected', 'task_status', 'handler'),
     [
-        pytest.param({'numerator': 1.0, 'denominator': 2.0}, 0.5, 0, 'read_quotient', id='selected-ok'),
-        pytest.param({'numerator': 1.0, 'denominator': 0.0}, 0.0, 410, 'recover_zero', id='selected-zero-denominator'),
+        pytest.param({'numerator': 1.0, 'denominator': 2.0}, 0.5, 0, 'branch_1__if__read_quotient', id='selected-ok'),
+        pytest.param(
+            {'numerator': 1.0, 'denominator': 0.0},
+            0.0,
+            410,
+            'branch_1__else__recover_zero',
+            id='selected-zero-denominator',
+        ),
     ],
 )
 def test_single_name_binding_selects_arms(
@@ -703,23 +703,20 @@ def test_single_name_binding_selects_arms(
     outputs, node = run_get_node(results.selected_ratio, **inputs)
     assert node.is_finished_ok
     assert outputs['result'].value == expected
-    calls = node.base.links.get_outgoing(node_class=CalculationNode, link_type=LinkType.CALL).nested()
-    assert len(calls) == 1
-    (fallible,) = calls.values()
+    fallible, placed = _split_calls(node)
     assert fallible.exit_status == task_status
-    branches = node.base.links.get_outgoing(node_class=WorkflowNode, link_type=LinkType.CALL).nested()
-    assert len(branches) == 1
-    (branch,) = branches.values()
-    assert _placed_call_labels(branch) == {handler}
+    assert placed == {handler}
 
 
-def _placed_call_labels(node: t.Any) -> set[str]:
-    """Return the calc labels placed below a branch, descending into nested branches."""
-    labels = set(node.base.links.get_outgoing(node_class=CalculationNode, link_type=LinkType.CALL).nested())
-    nested = node.base.links.get_outgoing(node_class=WorkflowNode, link_type=LinkType.CALL).nested()
-    for child in nested.values():
-        labels.update(_placed_call_labels(child))
-    return labels
+def _split_calls(node: t.Any) -> tuple[CalculationNode, set[str]]:
+    """Return the one task called at the graph level and the call labels of the branch arm tasks.
+
+    Arm tasks are called by the graph itself, under labels behind the branch address.
+    """
+    calls = {link.link_label: link.node for link in node.base.links.get_outgoing(link_type=LinkType.CALL).all()}
+    assert all(isinstance(child, CalculationNode) for child in calls.values())
+    (fallible,) = [child for label, child in calls.items() if PORT_NAMESPACE_SEPARATOR not in label]
+    return fallible, {label for label in calls if PORT_NAMESPACE_SEPARATOR in label}
 
 
 def test_result_task_handle_call_raises() -> None:

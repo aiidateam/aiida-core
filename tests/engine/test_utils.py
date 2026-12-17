@@ -10,6 +10,7 @@
 
 import asyncio
 import contextlib
+import logging
 
 import pytest
 
@@ -57,7 +58,7 @@ class TestExponentialBackoffRetry:
         max_attempts = MAX_ITERATIONS + 1
         loop.run_until_complete(exponential_backoff_retry(coro, initial_interval=0.1, max_attempts=max_attempts))
 
-    def test_exp_backoff_max_attempts_exceeded(self):
+    def test_exp_backoff_max_attempts_exceeded(self, caplog):
         """Test that exponential backoff will finally raise if max_attempts is exceeded"""
         global ITERATION  # noqa: PLW0603
         ITERATION = 0
@@ -71,8 +72,43 @@ class TestExponentialBackoffRetry:
                 raise RuntimeError
 
         max_attempts = MAX_ITERATIONS - 1
-        with pytest.raises(RuntimeError):
-            loop.run_until_complete(exponential_backoff_retry(coro, initial_interval=0.1, max_attempts=max_attempts))
+        with caplog.at_level(logging.WARNING, logger='aiida.engine.utils'):
+            with pytest.raises(RuntimeError):
+                loop.run_until_complete(
+                    exponential_backoff_retry(coro, initial_interval=0.1, max_attempts=max_attempts)
+                )
+
+        records = [record for record in caplog.records if 'iteration' in record.message]
+        assert len(records) == 2
+        assert records[0].levelno == logging.WARNING
+        assert records[0].exc_info is None
+        assert records[1].levelno == logging.ERROR
+        assert records[1].exc_info is not None
+
+
+def test_exp_backoff_retry_logs_retries_without_traceback(caplog):
+    """Test that a recovered exception is logged as a warning without a traceback."""
+    attempts = 0
+    loop = get_or_create_event_loop()
+
+    async def coro():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError('temporary failure')
+        return 'success'
+
+    with caplog.at_level(logging.WARNING, logger='aiida.engine.utils'):
+        result = loop.run_until_complete(exponential_backoff_retry(coro, initial_interval=0, max_attempts=2))
+
+    assert result == 'success'
+    records = [record for record in caplog.records if 'excepted (' in record.getMessage()]
+    assert len(records) == 1
+    assert records[0].levelno == logging.WARNING
+    assert records[0].getMessage() == (
+        'iteration 1 of coro excepted (RuntimeError: temporary failure), retrying after 0 seconds'
+    )
+    assert records[0].exc_info is None
 
 
 def test_instantiate_process_invalid(manager):

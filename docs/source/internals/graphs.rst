@@ -36,6 +36,115 @@ Dependencies refer to persisted graph-local step IDs, not to the labels used for
 
 The runner consumes only the finished ``GraphIR``, without needing the Python AST.
 
+From source to GraphIR
+----------------------
+
+This example uses all five step kinds: a task call, a subgraph call, an expression step, a branch, and a loop.
+Save the supporting declarations and the graph in the same Python module.
+
+.. dropdown:: Supporting task and subgraph declarations
+
+    .. code:: python
+
+        from aiida.engine import graph, task
+
+
+        @task
+        def add(x: int, y: int) -> int:
+            return x + y
+
+
+        @task
+        def above_zero(value: int) -> bool:
+            return value > 0
+
+
+        @graph
+        def decrement(value: int) -> int:
+            return add(x=value, y=-1)
+
+**Python source**
+
+.. code:: python
+
+    @graph
+    def example(value: int, fallback: int, running: bool):
+        initial = add(x=value * 2, y=1)
+        if initial > 2:
+            current = decrement(value=initial)
+        else:
+            current = fallback
+        while running:
+            current = decrement(value=current)
+            running = above_zero(value=current)
+        return {
+            'summary': {'initial': initial, 'final': current},
+            'fallback': fallback,
+        }
+
+
+    template = example.build()
+
+**GraphIR with nested templates**
+
+.. The diagram source comes from to_mermaid(example.build()).
+
+.. mermaid:: includes/graph-lowering.mmd
+   :alt: Graph inputs feed expression, task, branch, and loop steps, including the nested decrement calls and the loop body.
+
+Step labels join the enclosing names with slashes, so ``branch_3/decrement/add`` is the ``add`` call inside the ``decrement`` subgraph in the branch's true arm.
+Unlabeled edges enter region inputs; labeled edges pass a value between steps.
+
+``build()`` declares the three required graph inputs and lowers the body without running any tasks or subgraphs.
+The top-level ``steps`` tuple contains these steps in lowering order; the IDs identify steps but do not indicate execution order.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 8 21 20 51
+
+   * - ID
+     - Label
+     - IR type
+     - Contents
+   * - ``1``
+     - ``expression``
+     - ``ExprStep``
+     - Computes ``value * 2`` and supplies its ``result`` to ``add.x``.
+   * - ``0``
+     - ``add``
+     - ``TaskCall``
+     - Holds the task spec for ``add`` and stores the literal ``y=1`` directly in its inputs.
+       The name ``initial`` refers to this call's ``result``; the assignment does not create a step.
+   * - ``3``
+     - ``expression_2``
+     - ``ExprStep``
+     - Compares ``initial`` with ``2``.
+   * - ``2``
+     - ``branch_3``
+     - ``BranchControl``
+     - Holds both arm templates and a ``predicate`` that points to step ``3``.
+       The predicate is not a value dependency into either arm.
+   * - ``4``
+     - ``loop_5``
+     - ``LoopControl``
+     - Holds a body template and uses ``running`` as its ``condition_port``.
+
+The graph input ``value`` feeds ``expression.operand_0`` through a dependency with ``source=Source.GRAPH_INPUT``.
+The literal ``2`` in ``value * 2`` is part of the expression tree and needs neither an input dependency nor its own step.
+
+The branch arms are separate ``GraphIR`` templates with their own scopes and step IDs.
+The true arm captures ``initial`` and contains a ``GraphCall`` whose nested ``decrement`` template calls ``add``.
+The false arm captures ``fallback`` and exposes it directly without a step.
+Only the selected arm runs; either way, the outer scope binds ``current`` to the branch's output.
+
+The loop starts with ``current`` from the branch and ``running`` from the graph input.
+Its body calls ``decrement`` and feeds the updated ``current`` to ``above_zero`` to produce the next ``running`` value.
+The loop passes through its initial values if it never runs; otherwise it exposes the values from its last iteration.
+
+The return statement creates a tree of output endpoints, not another step.
+``summary.initial`` refers to step ``0``'s ``result``, ``summary.final`` to step ``4``'s ``current``, and ``fallback`` directly to the graph input, represented by an endpoint with no step ID.
+The ``summary`` dictionary groups existing nodes; it does not create a data node.
+
 .. _internal_architecture:graphs:inspecting:
 
 Inspecting the intermediate representation

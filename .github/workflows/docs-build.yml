@@ -33,18 +33,28 @@ jobs:
     - name: Build HTML docs
       id: linkcheck
       run: |
-        make -C docs html linkcheck 2>&1 | tee check.log
-        echo "::set-output name=broken::$(grep '(line\s*[0-9]*)\(\s\)broken\(\s\)' check.log)"
+        set -o pipefail
+        make_status=0
+        make -C docs html linkcheck 2>&1 | tee check.log || make_status=$?
+        {
+          echo "make_status=${make_status}"
+          echo "broken<<EOF"
+          grep -E '\(.*line[[:space:]]+[0-9]+\)[[:space:]]+broken\b' check.log || true
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
       env:
         SPHINXOPTS: -nW --keep-going
 
     - name: Show docs build check results
       run: |
-        if [ -z "${{ steps.linkcheck.outputs.broken }}" ]; then
-            echo "No broken links found."
-            exit 0
-        else
+        if [ -n "${{ steps.linkcheck.outputs.broken }}" ]; then
             echo "Broken links found:"
             echo "${{ steps.linkcheck.outputs.broken }}"
             exit 1
+        elif [ "${{ steps.linkcheck.outputs.make_status }}" -ne 0 ]; then
+            echo "Docs build/linkcheck failed with exit code ${{ steps.linkcheck.outputs.make_status }}."
+            exit "${{ steps.linkcheck.outputs.make_status }}"
+        else
+            echo "No broken links found."
+            exit 0
         fi

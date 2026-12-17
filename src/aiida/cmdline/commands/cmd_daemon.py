@@ -209,6 +209,26 @@ def status(ctx, all_profiles, timeout):
         lines.append('Use `verdi daemon [incr | decr] [num]` to increase / decrease the number of workers')
         echo.echo('\n'.join(lines))
 
+        if workers and profile == ctx.obj.profile:
+            from aiida.manage import get_manager
+            from aiida.orm import ProcessNode, QueryBuilder
+
+            slots_per_worker = ctx.obj.config.get_option('daemon.worker_process_slots', scope=profile.name)
+            available_slots = len(workers) * slots_per_worker
+            if available_slots > 0:
+                get_manager().load_profile(profile.name)
+                active_processes = (
+                    QueryBuilder()
+                    .append(ProcessNode, filters={'attributes.process_state': {'in': ('created', 'waiting', 'running')}})
+                    .count()
+                )
+                percent_load = active_processes / available_slots
+                if percent_load > 0.9:
+                    echo.echo_warning(f'{percent_load * 100:.0f}% of the available daemon worker slots have been used!')
+                    echo.echo_warning('Increase the number of workers with `verdi daemon incr`.')
+                else:
+                    echo.echo_report(f'Using {percent_load * 100:.0f}% of the available daemon worker slots.')
+
     if not all(daemons_running):
         sys.exit(3)
 

@@ -145,10 +145,10 @@ def test_foreground_multiple_workers(run_cli_command):
 def test_daemon_status(run_cli_command):
     """Test ``verdi daemon status``."""
     result = run_cli_command(cmd_daemon.status)
-    last_line = result.output_lines[-1]
 
     assert f'Profile: {get_profile().name}' in result.output
-    assert last_line == 'Use `verdi daemon [incr | decr] [num]` to increase / decrease the number of workers'
+    assert 'Use `verdi daemon [incr | decr] [num]` to increase / decrease the number of workers' in result.output
+    assert 'available daemon worker slots' in result.output
 
 
 @pytest.mark.usefixtures('empty_config')
@@ -192,10 +192,10 @@ def test_daemon_status_timeout(run_cli_command):
     will actually timeout if provided a small number, but that is difficult to make reproducible in a test environment.
     """
     result = run_cli_command(cmd_daemon.status, ['--timeout', '5'])
-    last_line = result.output_lines[-1]
 
     assert f'Profile: {get_profile().name}' in result.output
-    assert last_line == 'Use `verdi daemon [incr | decr] [num]` to increase / decrease the number of workers'
+    assert 'Use `verdi daemon [incr | decr] [num]` to increase / decrease the number of workers' in result.output
+    assert 'available daemon worker slots' in result.output
 
 
 def get_daemon_info(_):
@@ -354,3 +354,17 @@ def test_daemon_status_package_state_warning(run_cli_command):
     result = run_cli_command(cmd_daemon.status)
     assert 'different package versions' in result.output
     assert 'Added packages: aiida-plugin (1.2.3)' in result.output
+
+
+@patch.object(DaemonClient, 'get_status', lambda *_, **__: {'status': 'running'})
+@patch.object(DaemonClient, 'get_daemon_info', get_daemon_info)
+@patch.object(
+    DaemonClient,
+    'get_worker_info',
+    lambda self: {'info': {12345: {'mem': 1.0, 'cpu': 0.5, 'create_time': 0.0}}},
+)
+@patch('aiida.cmdline.utils.common.format_local_time', format_local_time)
+def test_daemon_status_worker_slots(run_cli_command):
+    """Test ``verdi daemon status`` reports available daemon worker slots usage."""
+    result = run_cli_command(cmd_daemon.status, use_subprocess=False)
+    assert 'Using 0% of the available daemon worker slots.' in result.output

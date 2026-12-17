@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import logging
 import signal
@@ -89,6 +90,7 @@ class Runner:
         self._persister = persister
         self._plugin_version_provider = PluginVersionProvider()
         self._process_tasks: set[asyncio.Task[t.Any]] = set()
+        self._process_finish_callbacks: dict[int, list[Callable[[], t.Any]]] = {}
 
         if communicator is not None:
             self._communicator = wrap_communicator(communicator, self._loop)
@@ -208,9 +210,7 @@ class Runner:
             process_inited.close()
             self.controller.continue_process(process_inited.pid, nowait=False, no_reply=True)
         else:
-            task = self.loop.create_task(process_inited.step_until_terminated())
-            self._process_tasks.add(task)
-            task.add_done_callback(self._process_tasks.discard)
+            self._start_process_task(process_inited)
 
         return process_inited.node
 
@@ -227,10 +227,18 @@ class Runner:
 
         inputs = utils.prepare_inputs(inputs, **kwargs)
         process_inited = self.instantiate_process(process, **inputs)
-        task = self.loop.create_task(process_inited.step_until_terminated())
+        self._start_process_task(process_inited)
+        return process_inited.node
+
+    def _start_process_task(self, process: Process) -> None:
+        """Step the process to termination in a task on the runner's event loop.
+
+        The task notifies the finish callbacks registered for the process once it ends.
+        """
+        task = self.loop.create_task(process.step_until_terminated())
         self._process_tasks.add(task)
         task.add_done_callback(self._process_tasks.discard)
-        return process_inited.node
+        task.add_done_callback(functools.partial(self._notify_process_finish, process))
 
     def _run(
         self, process: TYPE_RUN_PROCESS, inputs: dict[str, t.Any] | None = None, **kwargs: t.Any
@@ -348,6 +356,9 @@ class Runner:
                 event.set()
                 if self.communicator:
                     self.communicator.remove_broadcast_subscriber(subscriber_identifier)
+                self._discard_process_finish_callback(pk, finish_callback)
+
+        finish_callback = functools.partial(inline_callback, event)
 
         broadcast_filter = BroadcastFilter(functools.partial(inline_callback, event), sender=pk)
         for state in [ProcessState.FINISHED, ProcessState.KILLED, ProcessState.EXCEPTED]:
@@ -356,7 +367,27 @@ class Runner:
         if self.communicator:
             LOGGER.info('adding subscriber for broadcasts of %d', pk)
             self.communicator.add_broadcast_subscriber(broadcast_filter, subscriber_identifier)
-        self._poll_process(node, functools.partial(inline_callback, event))
+        elif not self._broker_submit and not node.is_terminated:
+            # Local runners have no broadcast to learn about the terminal state of a scheduled
+            # process; the process notifies the registered callbacks as soon as it finishes.
+            self._process_finish_callbacks.setdefault(pk, []).append(finish_callback)
+        self._poll_process(node, finish_callback)
+
+    def _notify_process_finish(self, process: Process, _task: asyncio.Task[t.Any]) -> None:
+        """Call the finish callbacks of a locally scheduled process once it reaches a terminal state."""
+        node = process.node
+        if node.pk is None or not node.is_terminated:
+            return
+        for callback in self._process_finish_callbacks.pop(node.pk, ()):
+            self._loop.call_soon(callback)
+
+    def _discard_process_finish_callback(self, pk: int, callback: Callable[[], t.Any]) -> None:
+        """Remove a finish callback that already fired through another path, such as the polling fallback."""
+        callbacks = self._process_finish_callbacks.get(pk, [])
+        with contextlib.suppress(ValueError):
+            callbacks.remove(callback)
+        if not callbacks:
+            self._process_finish_callbacks.pop(pk, None)
 
     def get_process_future(self, pk: int) -> futures.ProcessFuture:
         """Return a future for a process.

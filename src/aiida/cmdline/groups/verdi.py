@@ -141,7 +141,7 @@ class VerdiCommandGroup(click.Group):
             opts, _, _ = parser.parse_args(list(args))
 
             # Apply `--verbosity` / `-v` even when passed after a subcommand, before loading the profile.
-            verbosity = self._extract_verbosity_from_args(args) or opts.get('verbosity')
+            verbosity = self._extract_verbosity_from_args(self, ctx, args) or opts.get('verbosity')
             if verbosity is not None:
                 log_level = verbosity.upper()
                 if log_level in log.LOG_LEVELS:
@@ -162,25 +162,27 @@ class VerdiCommandGroup(click.Group):
 
         return super().parse_args(ctx, args)
 
-    @staticmethod
-    def _extract_verbosity_from_args(args: list[str]) -> str | None:
-        """Extract the ``-v``/``--verbosity`` value from raw CLI arguments, if present."""
-        verbosity = None
-        i = 0
-        while i < len(args):
-            arg = args[i]
-            if arg == '--':
-                break
-            if arg in ('-v', '--verbosity'):
-                if i + 1 < len(args):
-                    verbosity = args[i + 1]
-                    i += 2
-                    continue
-            elif arg.startswith('--verbosity='):
-                verbosity = arg.split('=', 1)[1]
-            elif arg.startswith('-v') and len(arg) > 2:
-                verbosity = arg[2:]
-            i += 1
+    @classmethod
+    def _extract_verbosity_from_args(cls, cmd: click.Command, ctx: click.Context, args: list[str]) -> str | None:
+        """Extract the ``-v``/``--verbosity`` value across command and subcommand contexts using Click's parser."""
+        parser = cmd.make_parser(ctx)
+        try:
+            opts, remaining, _ = parser.parse_args(list(args))
+        except click.ClickException:
+            return None
+
+        verbosity = opts.get('verbosity')
+
+        if isinstance(cmd, click.Group) and remaining:
+            subcmd_name, *subcmd_args = remaining
+            with ctx.scope(cleanup=False):
+                subcmd = cmd.get_command(ctx, subcmd_name)
+                if subcmd is not None:
+                    sub_ctx = click.Context(subcmd, info_name=subcmd_name, parent=ctx, resilient_parsing=True)
+                    sub_verbosity = cls._extract_verbosity_from_args(subcmd, sub_ctx, subcmd_args)
+                    if sub_verbosity is not None:
+                        verbosity = sub_verbosity
+
         return verbosity
 
     @staticmethod

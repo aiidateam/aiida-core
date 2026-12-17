@@ -405,7 +405,9 @@ def clean_array(array: np.ndarray) -> list:
         )
         return output.tolist()
 
-    if any(np.issubdtype(array.dtype, dtype) for dtype in (np.integer, np.bool_, np.str_)):
+    if not np.issubdtype(array.dtype, np.timedelta64) and any(
+        np.issubdtype(array.dtype, dtype) for dtype in (np.integer, np.bool_, np.str_)
+    ):
         return array.tolist()
 
     if np.issubdtype(array.dtype, np.bytes_):

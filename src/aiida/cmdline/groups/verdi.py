@@ -139,6 +139,15 @@ class VerdiCommandGroup(click.Group):
 
             parser = self.make_parser(ctx)
             opts, _, _ = parser.parse_args(list(args))
+
+            # Apply `--verbosity` / `-v` even when passed after a subcommand, before loading the profile.
+            verbosity = self._extract_verbosity_from_args(self, ctx, args) or opts.get('verbosity')
+            if verbosity is not None:
+                log_level = verbosity.upper()
+                if log_level in log.LOG_LEVELS:
+                    log.CLI_LOG_LEVEL = log_level
+                    log.configure_logging()
+
             # Use the canonical parameter name of the top-level `verdi --profile` option. The option itself only
             # resolves the requested profile; actual loading is centralized here so eager Click exit paths behave the
             # same as normal command execution.
@@ -152,6 +161,29 @@ class VerdiCommandGroup(click.Group):
                     raise
 
         return super().parse_args(ctx, args)
+
+    @classmethod
+    def _extract_verbosity_from_args(cls, cmd: click.Command, ctx: click.Context, args: list[str]) -> str | None:
+        """Extract the ``-v``/``--verbosity`` value across command and subcommand contexts using Click's parser."""
+        parser = cmd.make_parser(ctx)
+        try:
+            opts, remaining, _ = parser.parse_args(list(args))
+        except click.ClickException:
+            return None
+
+        verbosity = opts.get('verbosity')
+
+        if isinstance(cmd, click.Group) and remaining:
+            subcmd_name, *subcmd_args = remaining
+            with ctx.scope(cleanup=False):
+                subcmd = cmd.get_command(ctx, subcmd_name)
+                if subcmd is not None:
+                    sub_ctx = click.Context(subcmd, info_name=subcmd_name, parent=ctx, resilient_parsing=True)
+                    sub_verbosity = cls._extract_verbosity_from_args(subcmd, sub_ctx, subcmd_args)
+                    if sub_verbosity is not None:
+                        verbosity = sub_verbosity
+
+        return verbosity
 
     @staticmethod
     def add_verbosity_option(cmd: click.Command) -> click.Command:

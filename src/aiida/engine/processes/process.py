@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import copy
 import enum
 import inspect
@@ -54,6 +55,8 @@ if t.TYPE_CHECKING:
     from aiida.engine.runners import Runner
 
 __all__ = ('Process', 'ProcessState')
+
+LOGGER = logging.getLogger(__name__)
 
 
 def _with_runtime_values(port: InputPort | PortNamespace | None, original: t.Any, runtime: t.Any) -> t.Any:
@@ -500,6 +503,30 @@ class Process(ProcessBase):
         """
         for key, value in out_dict.items():
             self.out(key, value)
+
+    @classmethod
+    def _prepare(cls, inputs: dict[str, t.Any], *, runner: Runner) -> _PreparedProcess:
+        """Prepare a process without creating its node or entering its initial state.
+
+        Engine-internal and not part of the user API. If preparation fails, the constructed process
+        is closed and the original failure propagates unchanged.
+
+        :param inputs: the process inputs.
+        :param runner: the runner the process is submitted to.
+        :return: a context manager owning the process until it is submitted, closing it otherwise.
+        """
+        process = cls._construct(inputs=inputs, runner=runner)
+        assert isinstance(process, Process)
+        try:
+            process._prepare_inputs()
+            process._serialize_provenance_inputs()
+        except BaseException:
+            # The failing object never reaches a caller-owned handle, so close it here
+            # and let the original preparation failure propagate unchanged.
+            with contextlib.suppress(Exception):
+                process.close()
+            raise
+        return _PreparedProcess(process)
 
     @override
     def _pre_process_inputs(self, inputs: dict[str, t.Any]) -> AttributesFrozendict:
@@ -1038,10 +1065,15 @@ class Process(ProcessBase):
         :return: flat dictionary of provenance inputs.
 
         """
+        self._serialize_provenance_inputs()
+        assert self._provenance_inputs is not None
+        return dict(self._provenance_inputs)
+
+    def _serialize_provenance_inputs(self) -> None:
+        """Serialize the provenance inputs once, after runtime validation."""
         if self._provenance_inputs is None:
             inputs = self.spec().inputs.serialize(dict(self._input_sources))
             self._provenance_inputs = dict(self._flatten_inputs(self.spec().inputs, inputs))
-        return dict(self._provenance_inputs)
 
     def _flatten_inputs(
         self,
@@ -1244,6 +1276,48 @@ class Process(ProcessBase):
             return not cls.spec().exit_codes(exit_status).invalidates_cache
         except ValueError:
             return True
+
+
+@t.final
+class _PreparedProcess:
+    """A process with validated inputs that is owned by its holder until it is submitted.
+
+    Leaving the context closes a process that was not submitted.
+    """
+
+    def __init__(self, process: Process) -> None:
+        self._process = process
+        self._submitted = False
+
+    def submit(self) -> orm.ProcessNode:
+        """Enter the initial state and submit the process to its runner, which owns it from then on.
+
+        :return: the process node.
+        """
+        self._process._initialize_state_machine()
+        node: orm.ProcessNode = self._process.runner.submit(self._process)
+        self._submitted = True
+        return node
+
+    def close(self) -> None:
+        """Close the process unless it was submitted."""
+        if not self._submitted:
+            self._process.close()
+
+    def __enter__(self) -> _PreparedProcess:
+        return self
+
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None
+    ) -> None:
+        if exc_type is None:
+            self.close()
+            return
+        try:
+            self.close()
+        except Exception:
+            # A cleanup failure must not replace the failure being unwound; report it instead.
+            LOGGER.exception('Closing a prepared process failed while unwinding another failure.')
 
 
 def get_query_string_from_process_type_string(process_type_string: str) -> str:

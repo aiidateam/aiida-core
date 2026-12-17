@@ -8,6 +8,7 @@
 ###########################################################################
 """Tests for `aiida.engine.processes.process.Process` runtime inputs."""
 
+import logging
 import typing as t
 from dataclasses import field
 from unittest.mock import Mock
@@ -15,10 +16,12 @@ from unittest.mock import Mock
 import pytest
 
 from aiida import orm
+from aiida.common.exceptions import InputValidationError
 from aiida.common.extendeddicts import AttributesFrozendict
 from aiida.common.links import LinkType
 from aiida.engine import PortField, PortModel, WorkChain, run_get_node
 from aiida.engine.processes.persistence import CheckpointPayload
+from aiida.manage import get_manager
 
 pytestmark = pytest.mark.presto
 
@@ -237,3 +240,92 @@ def test_invalid_runtime_value_is_rejected_before_serialization(monkeypatch: pyt
     with pytest.raises(ValueError, match=r"validating port 'inputs.count'"):
         RuntimeWorkChain(inputs=given)
     serializer.assert_not_called()
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_prepare_rejects_inputs_before_creating_a_node() -> None:
+    """Preparing a process with invalid inputs raises the validation error and stores no node."""
+    given: dict[str, object] = {**plain_inputs(), 'count': 'wrong'}
+    with pytest.raises(InputValidationError, match=r"validating port 'inputs.count'") as excinfo:
+        RuntimeWorkChain._prepare(given, runner=get_manager().get_runner())
+    assert isinstance(excinfo.value, ValueError)
+    assert orm.QueryBuilder().append(orm.ProcessNode).count() == 0
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_prepared_process_closes_when_unsubmitted() -> None:
+    """A prepared process has no node, and leaving the context without submitting closes it."""
+    closed: list[RuntimeWorkChain] = []
+
+    class TrackedWorkChain(RuntimeWorkChain):
+        def close(self) -> None:
+            closed.append(self)
+            super().close()
+
+    with TrackedWorkChain._prepare(plain_inputs(), runner=get_manager().get_runner()):
+        assert orm.QueryBuilder().append(orm.ProcessNode).count() == 0
+    assert len(closed) == 1
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_prepare_failure_closes_constructed_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failure before a handle exists closes the constructed process and keeps the original error."""
+    closed: list[RuntimeWorkChain] = []
+
+    class TrackedWorkChain(RuntimeWorkChain):
+        def close(self) -> None:
+            closed.append(self)
+            msg = 'close unavailable'
+            raise RuntimeError(msg)
+
+    def unavailable(self: RuntimeWorkChain) -> None:
+        msg = 'serializer unavailable'
+        raise OSError(msg)
+
+    monkeypatch.setattr(TrackedWorkChain, '_serialize_provenance_inputs', unavailable)
+    with pytest.raises(OSError, match=r'^serializer unavailable$'):
+        TrackedWorkChain._prepare(plain_inputs(), runner=get_manager().get_runner())
+    assert len(closed) == 1
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_prepared_process_unwind_preserves_active_failure(caplog: pytest.LogCaptureFixture) -> None:
+    """Closing a prepared process during unwind reports its failure without replacing the active one."""
+    closed: list[RuntimeWorkChain] = []
+
+    class TrackedWorkChain(RuntimeWorkChain):
+        def close(self) -> None:
+            closed.append(self)
+            super().close()
+            msg = 'cleanup failed'
+            raise OSError(msg)
+
+    with (
+        caplog.at_level(logging.ERROR, logger='aiida.engine.processes.process'),
+        pytest.raises(ValueError, match=r'^primary failure$'),
+    ):
+        with TrackedWorkChain._prepare(plain_inputs(), runner=get_manager().get_runner()):
+            msg = 'primary failure'
+            raise ValueError(msg)
+    assert len(closed) == 1
+    assert 'cleanup failed' in caplog.text
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_prepared_process_close_failure_propagates_without_active_failure() -> None:
+    """A close failure on an otherwise successful exit propagates unchanged."""
+    closed: list[RuntimeWorkChain] = []
+
+    class TrackedWorkChain(RuntimeWorkChain):
+        def close(self) -> None:
+            closed.append(self)
+            super().close()
+            msg = 'cleanup failed'
+            raise OSError(msg)
+
+    with (
+        pytest.raises(OSError, match=r'^cleanup failed$'),
+        TrackedWorkChain._prepare(plain_inputs(), runner=get_manager().get_runner()),
+    ):
+        pass
+    assert len(closed) == 1

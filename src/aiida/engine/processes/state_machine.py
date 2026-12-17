@@ -205,10 +205,13 @@ class StateMachineMeta(type):
         :param kwargs: Any keyword arguments to be passed to the constructor
         :return: An instance of the state machine
         """
-        inst: StateMachine = super().__call__(*args, **kwargs)
-        inst.transition_to(inst.create_initial_state())
-        call_with_super_check(inst.init)
+        inst: StateMachine = cls._construct(*args, **kwargs)
+        inst._initialize_state_machine()
         return inst
+
+    def _construct(cls, *args: t.Any, **kwargs: t.Any) -> StateMachine:
+        """Construct an instance without entering the initial state."""
+        return super().__call__(*args, **kwargs)
 
 
 class StateMachine(metaclass=StateMachineMeta):
@@ -271,9 +274,14 @@ class StateMachine(metaclass=StateMachineMeta):
         self._transitioning = False
         self._event_callbacks: dict[Hashable, list[EVENT_CALLBACK_TYPE]] = {}
 
+    def _initialize_state_machine(self) -> None:
+        """Enter the initial state and run the post-creation `init` hook."""
+        self.transition_to(self.create_initial_state())
+        call_with_super_check(self.init)
+
     @super_check
     def init(self) -> None:
-        """Called after entering initial state in `__call__` method of `StateMachineMeta`"""
+        """Called after entering the initial state."""
 
     def __str__(self) -> str:
         return f'<{self.__class__.__name__}> ({self.state})'

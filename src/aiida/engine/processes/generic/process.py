@@ -40,6 +40,7 @@ from aiida.brokers import communicator as broker_communicator
 from aiida.brokers import exceptions as broker_exceptions
 from aiida.brokers import futures as broker_futures
 from aiida.brokers.filters import BroadcastFilter
+from aiida.common import exceptions as common_exceptions
 from aiida.common.extendeddicts import AttributesFrozendict
 from aiida.common.lang import call_with_super_check, super_check
 from aiida.common.processes import ProcessState
@@ -778,6 +779,17 @@ class Process(StateMachine, persistence.CheckpointSerializable, metaclass=Proces
     def on_create(self) -> None:
         """Entering the CREATED state."""
         self._creation_time = time.time()
+        # A process prepared before launch already holds its validated inputs.
+        if self._parsed_inputs is None:
+            self._prepare_inputs()
+
+        # Set up a process ID
+        self._uuid = uuid.uuid4()
+        if self._pid is None:
+            self._pid = self._uuid
+
+    def _prepare_inputs(self) -> None:
+        """Parse the raw inputs against the spec and validate them."""
 
         def recursively_copy_dictionaries(value: t.Any) -> t.Any:
             """Recursively copy the mapping but only create copies of the dictionaries not the values."""
@@ -795,12 +807,7 @@ class Process(StateMachine, persistence.CheckpointSerializable, metaclass=Proces
         result = self.spec().inputs.validate(self._parsed_inputs)
 
         if result is not None:
-            raise ValueError(result)
-
-        # Set up a process ID
-        self._uuid = uuid.uuid4()
-        if self._pid is None:
-            self._pid = self._uuid
+            raise common_exceptions.InvalidProcessInputsError(result)
 
     def _pre_process_inputs(self, inputs: dict[str, t.Any]) -> AttributesFrozendict:
         """Prepare runtime inputs before validation, applying declared defaults."""

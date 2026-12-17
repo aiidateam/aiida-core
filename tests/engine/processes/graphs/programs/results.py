@@ -74,12 +74,6 @@ def stray_ok(value: int) -> int:
     return Ok(value)  # type: ignore[return-value] - misuse: Ok without Result
 
 
-@task
-def legacy_exit(value: int) -> ExitCode:
-    """Return a bare `ExitCode`, preserved from before `Result` existed."""
-    return ExitCode(500, 'Legacy failure.')
-
-
 # rejected at runtime: task errors must come from the declared exit-code enum.
 @task
 def undeclared_error(value: int) -> Result[int, DivisionErrors]:
@@ -133,7 +127,7 @@ def uncaught_ratio(numerator: float, denominator: float) -> float:
 
 @graph
 def catch_without_declared_failures(value: int) -> ExitCode:
-    return legacy_exit.bind(catch=True)(value=value)
+    return stray_ok.bind(catch=True)(value=value)
 
 
 @graph

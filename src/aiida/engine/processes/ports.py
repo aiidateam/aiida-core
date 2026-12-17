@@ -170,13 +170,22 @@ def _is_union(annotation: t.Any) -> bool:
     return t.get_origin(annotation) in (t.Union, UnionType)
 
 
+def _invalid_member_type(declared: object) -> object | None:
+    """Return the first member declaration that cannot describe a data node, or `None` when all can."""
+    if _is_union(declared) or t.get_origin(declared) in (DataList, DataDict):
+        return next(
+            (invalid for member in t.get_args(declared) if (invalid := _invalid_member_type(member)) is not None),
+            None,
+        )
+    if not isinstance(declared, type) or not issubclass(declared, Data):
+        return declared
+    return None
+
+
 def _check_member_type(declared: object) -> None:
     """Reject member declarations that cannot describe a data node."""
-    if _is_union(declared) or t.get_origin(declared) in (DataList, DataDict):
-        for member in t.get_args(declared):
-            _check_member_type(member)
-    elif not isinstance(declared, type) or not issubclass(declared, Data):
-        msg = f'container member types must be Data classes or nested container types, not {declared!r}'
+    if (invalid := _invalid_member_type(declared)) is not None:
+        msg = f'container member types must be Data classes or nested container types, not {invalid!r}'
         raise TypeError(msg)
 
 
@@ -515,6 +524,8 @@ def _has_conversion(annotation: type) -> bool:
 
 def _origin_storable(origin: t.Any, annotation: t.Any) -> bool:
     """Return whether a generic alias stores through its origin or its members."""
+    if origin in (DataList, DataDict):
+        return _invalid_member_type(annotation) is None
     if origin in (list, dict, t.Union, UnionType):
         return all(_is_storable(argument) for argument in t.get_args(annotation))
     return False
@@ -570,7 +581,7 @@ def _infer_runtime_types(annotation: t.Any) -> tuple[t.Any, ...]:
     origin = t.get_origin(annotation)
     inferred: tuple[t.Any, ...] = ()
 
-    if _is_a_plain_class(annotation) or origin in (list, dict):
+    if _is_a_plain_class(annotation) or origin in (list, dict, DataList, DataDict):
         inferred = (_runtime_type(annotation),)
     elif origin is t.Union or origin is UnionType:
         inferred = tuple(_runtime_type(item) for item in t.get_args(annotation))
@@ -616,12 +627,18 @@ _NATIVE_TYPES: t.Final[Mapping[type[Data], type]] = {
 
 
 def _runtime_type(annotation: t.Any) -> t.Any | None:
-    """Return the runtime type for one annotation, or None when it declares none."""
+    """Return the runtime type for one annotation, or None when it declares none.
+
+    Parameterized `DataList` and `DataDict` keep their member types, which ports check per member.
+    """
     annotation = _unwrap_annotated(annotation)
     if annotation is t.Any:
         return None
-    if t.get_origin(annotation) in (list, dict):
-        return t.get_origin(annotation)
+    origin = t.get_origin(annotation)
+    if origin in (DataList, DataDict):
+        return annotation
+    if origin in (list, dict):
+        return origin
     if _is_a_plain_class(annotation):
         return annotation
     return None

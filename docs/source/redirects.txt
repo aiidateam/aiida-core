@@ -33,6 +33,9 @@ datatypes/bands.rst topics/data_types.rst
 backup/index.rst howto/installation.rst
 
 querying/querybuilder/usage.rst howto/data.rst
+querying/querybuilder/intro.rst topics/database.rst
+concepts/provenance.rst topics/provenance/concepts.rst
+concepts/calculations.rst topics/calculations/concepts.rst
 # datatypes/index.rst TO BE ADDED IN #4469
 
 # in most viewed but no longer part of the documentation

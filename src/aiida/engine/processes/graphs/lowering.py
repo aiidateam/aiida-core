@@ -1575,8 +1575,8 @@ def _lower_region_body(state: _LoweringState, outputs: dict[str, _Reference]) ->
     )
 
 
-def _split_dotted(expression: ast.Attribute) -> tuple[str, list[str]] | None:
-    """Split a dotted expression into its base name and attributes in lookup order."""
+def _split_dotted(expression: ast.expr) -> tuple[str, list[str]] | None:
+    """Split a plain or dotted name into its base and attributes in lookup order."""
     node: ast.expr = expression
     parts: list[str] = []
     while isinstance(node, ast.Attribute):
@@ -1588,25 +1588,31 @@ def _split_dotted(expression: ast.Attribute) -> tuple[str, list[str]] | None:
     return node.id, parts
 
 
+def _unshadowed_module_path(state: _LoweringState, expression: ast.expr) -> object:
+    """Return the global a name or module attribute path resolves to, or `None` when shadowed or not a path.
+
+    Attributes resolve only on modules, so an attribute of any other object returns `None`.
+    """
+    dotted: tuple[str, list[str]] | None = _split_dotted(expression)
+    if dotted is None:
+        return None
+    base, parts = dotted
+    if state.has_name(base) or base in state.locals or state.find_caller(base) is not None:
+        return None
+    target: object = state.definition.function.__globals__.get(base)
+    for part in parts:
+        if not inspect.ismodule(target):
+            return None
+        target = getattr(target, part, None)
+    return target
+
+
 def _call_options_receiver(state: _LoweringState, expression: ast.expr) -> ast.expr | None:
     """Recognize modifier syntax without intercepting a module's declaration."""
     if not isinstance(expression, ast.Attribute) or expression.attr != 'bind':
         return None
-    base, parts = _attribute_path(expression.value)
-    if (
-        isinstance(base, ast.Name)
-        and not state.has_name(base.id)
-        and base.id not in state.locals
-        and state.find_caller(base.id) is None
-    ):
-        target = state.definition.function.__globals__.get(base.id)
-        for part in parts:
-            if not inspect.ismodule(target):
-                break
-            target = getattr(target, part, None)
-        else:
-            if inspect.ismodule(target):
-                return None
+    if inspect.ismodule(_unshadowed_module_path(state, expression.value)):
+        return None
     return expression.value
 
 

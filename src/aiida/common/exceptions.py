@@ -262,6 +262,10 @@ class InputValidationError(ValidationError):
     """
 
 
+class InvalidProcessInputsError(InputValidationError, ValueError):
+    """The inputs of a process were rejected by its spec."""
+
+
 class FeatureNotAvailable(AiidaException):
     """Raised when a feature is requested from a plugin, that is not available."""
 

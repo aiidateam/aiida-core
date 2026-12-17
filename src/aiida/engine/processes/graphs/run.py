@@ -32,15 +32,18 @@ from aiida.engine.processes.graphs.ir import (
     GraphStep,
     HelperCall,
     LoopControl,
+    MapCall,
     OutputTree,
     ProcessCall,
     Source,
     StepId,
     TaskCall,
+    TaskIR,
     _input_ports_at,
     _require_version,
     input_declarations_at,
 )
+from aiida.engine.processes.graphs.maps import collector_inputs
 from aiida.engine.processes.graphs.port_declarations import (
     LeafPortDeclaration,
     LeafType,
@@ -49,7 +52,14 @@ from aiida.engine.processes.graphs.port_declarations import (
 )
 from aiida.engine.processes.graphs.tasks import TaskProcess
 from aiida.engine.processes.ports import PORT_NAMESPACE_SEPARATOR, _runtime_value
-from aiida.orm import Data, EnumData, Node, from_aiida_type, load_node, to_aiida_type
+from aiida.orm import (
+    Data,
+    EnumData,
+    Node,
+    from_aiida_type,
+    load_node,
+    to_aiida_type,
+)
 from aiida.orm.nodes.data.bool import Bool
 
 __all__ = ('GraphRun', 'InstanceKey')
@@ -212,6 +222,26 @@ class _Start:
     inputs: dict[str, t.Any]
 
 
+class _MapItem(t.NamedTuple):
+    """One map item call together with its `dict` key, if the map iterates a mapping."""
+
+    start: _Start
+    key: str | None
+
+
+@dataclass(frozen=True)
+class _MapBatch:
+    """The item calls of one map, which are all prepared before any is dispatched."""
+
+    placement: str
+    items: tuple[_MapItem, ...]
+
+    def describe(self, item: _MapItem) -> str:
+        """Return the placement, label, and `dict` key naming one item in a message."""
+        position = f' (key `{item.key}`)' if item.key is not None else ''
+        return f'map `{self.placement}` item `{item.start.call_link_label}`{position}'
+
+
 def _drops_none(step: GraphStep, path: str) -> bool:
     """Return whether a `None` value leaves an input unwired instead of failing validation."""
     contracts = _input_ports_at(step, path) if isinstance(step, ProcessCall) else input_declarations_at(step, path)
@@ -222,11 +252,24 @@ def _drops_none(step: GraphStep, path: str) -> bool:
 class _Step:
     """The dispatches decided by one scheduling step."""
 
-    starts: list[_Start] = field(default_factory=list)
+    dispatches: list[_Start | _MapBatch] = field(default_factory=list)
+
+    @property
+    def starts(self) -> list[_Start]:
+        """Return every process call to dispatch, with map items in place; a test-only flattened view."""
+        batches = (
+            (item.start for item in entry.items) if isinstance(entry, _MapBatch) else (entry,)
+            for entry in self.dispatches
+        )
+        return [start for batch in batches for start in batch]
 
     def begin(self, key: InstanceKey, call_link_label: str, step: ProcessCall, inputs: dict[str, t.Any]) -> None:
         """Record one process call to dispatch."""
-        self.starts.append(_Start(key=key, call_link_label=call_link_label, step=step, inputs=inputs))
+        self.dispatches.append(_Start(key=key, call_link_label=call_link_label, step=step, inputs=inputs))
+
+    def begin_map(self, batch: _MapBatch) -> None:
+        """Record the item calls of one map to dispatch together."""
+        self.dispatches.append(batch)
 
 
 class _ScopeState(t.TypedDict):
@@ -236,6 +279,8 @@ class _ScopeState(t.TypedDict):
     passed: dict[str, dict[str, t.Any]]
     iterations: dict[str, int]
     bodies: dict[str, _BodyState]
+    maps: dict[str, list[InstanceKey]]
+    map_keys: dict[str, list[str]]
 
 
 class _BodyState(_ScopeState, total=False):
@@ -257,6 +302,32 @@ class _GraphRunState(_ScopeState):
     call_labels: list[tuple[str, InstanceKey, str]]
 
 
+class _ItemProblem(t.NamedTuple):
+    """Why one completed map item has no usable result."""
+
+    index: int  # type: ignore[assignment]  # pyright: ignore[reportIncompatibleMethodOverride]
+    pk: int
+    problem: str
+
+
+@dataclass(frozen=True)
+class _MapRun:
+    """The dispatched items of one map step, which read their progress from the shared `done` records."""
+
+    step: MapCall
+    items: tuple[InstanceKey, ...]
+    keys: tuple[str, ...] | None = None
+
+    def settled(self, done: Mapping[InstanceKey, int]) -> bool:
+        """Return whether every item completed."""
+        return all(instance in done for instance in self.items)
+
+    def collected(self, done: Mapping[InstanceKey, int]) -> dict[str, t.Any]:
+        """Return the collector inputs holding the result of every item, in item order."""
+        port = self.step.callee.result_port
+        return collector_inputs([_at(load_node(done[instance]).outputs, port) for instance in self.items], self.keys)
+
+
 @dataclass
 class GraphRun:
     """How far a graph has progressed; dispatch itself belongs to GraphProcess.
@@ -269,6 +340,9 @@ class GraphRun:
     keyed by those unique keys. A body run that finishes successfully collapses into
     the `passed` outputs of its control step, so finished iterations leave only the
     carried state and the iteration count.
+
+    A map step dispatches one call per element, recorded in `maps`, and once every item
+    succeeded a collector call, recorded in `instances` like any other process call.
     """
 
     graph: GraphIR
@@ -283,7 +357,9 @@ class GraphRun:
     passed: dict[StepId, dict[str, t.Any]] = field(default_factory=dict)
     iterations: dict[StepId, int] = field(default_factory=dict)
     bodies: dict[StepId, GraphRun] = field(default_factory=dict)
+    maps: dict[StepId, _MapRun] = field(default_factory=dict)
     _ok: dict[int, bool] = field(default_factory=dict, repr=False, compare=False)
+    _map_problems_cache: dict[StepId, tuple[_ItemProblem, ...]] = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def pending(self) -> dict[InstanceKey, int]:
@@ -297,18 +373,64 @@ class GraphRun:
         Scheduling begins every ready step before this is checked, so a settled run
         cannot progress any further.
         """
-        return all(instance in self.done for instance in self.instances.values()) and all(
-            body.settled for body in self.bodies.values()
+        return (
+            all(instance in self.done for instance in self.instances.values())
+            and all(run.settled(self.done) for run in self.maps.values())
+            and all(body.settled for body in self.bodies.values())
         )
 
     @property
     def finished(self) -> set[StepId]:
-        """Return the steps that completed, passed state through, or hold a settled failed body run."""
+        """Return the steps that completed, passed state through, or hold a settled failed body or map run."""
         return (
             {name for name, instance in self.instances.items() if instance in self.done}
             | self.passed.keys()
             | {name for name, body in self.bodies.items() if body.settled and body.failed}
+            | {
+                name
+                for name in self.maps
+                if (run := self._uncollected_map(name)) is not None
+                and run.settled(self.done)
+                and self._map_problems(run)
+            }
         )
+
+    def _uncollected_map(self, name: StepId) -> _MapRun | None:
+        """Return the run of a map step whose collector has not begun, or `None` for any other step."""
+        return None if name in self.instances else self.maps.get(name)
+
+    def _map_problems(self, run: _MapRun) -> tuple[_ItemProblem, ...]:
+        """Return the index, pk, and problem of each completed item of a map without a usable result.
+
+        An item that did not finish successfully reports only that, never its absent outputs. Completed items
+        never change, so settled problems are cached here, keyed by step: a fresh map begun for the same step
+        (a new loop iteration) or restored from a checkpoint replaces the entry, and the cache is derived
+        progress, never checkpointed itself.
+        """
+        if (cached := self._map_problems_cache.get(run.step.id)) is not None:
+            return cached
+        port = run.step.callee.result_port
+        declared = run.step.callee.declared_outputs if isinstance(run.step.callee, TaskIR) else None
+        problems: list[_ItemProblem] = []
+        for index, instance in enumerate(run.items):
+            if instance not in self.done:
+                continue
+            pk = self.done[instance]
+            if not self._is_finished_ok(pk):
+                problems.append(_ItemProblem(index=index, pk=pk, problem='did not finish successfully'))
+                continue
+            node = load_node(pk)
+            if _at_or_default(node.outputs, port) is None:
+                problems.append(
+                    _ItemProblem(index=index, pk=pk, problem=f'finished without its declared outputs {[port]}')
+                )
+            if declared is not None:
+                mistyped = _mistyped_declared_outputs(declared, node)
+                problems.extend(_ItemProblem(index=index, pk=pk, problem=message) for message in mistyped)
+        settled = tuple(problems)
+        if run.settled(self.done):
+            self._map_problems_cache[run.step.id] = settled
+        return settled
 
     def _is_finished_ok(self, pk: int) -> bool:
         """Return whether a finished node succeeded, caching the answer per node."""
@@ -387,6 +509,30 @@ class GraphRun:
             return []
         return _mistyped_declared_outputs(task.spec.declared_outputs, self._produced_by(name))
 
+    def failure_reports(self, name: StepId) -> list[str]:
+        """Return a report line per reason a failed step has no usable result.
+
+        A failed map names each item without a usable result by its label, its key for a
+        `dict` map, and its pk; a task call names its missing and mistyped outputs.
+        """
+        label = self.call_link_label(name)
+        if (run := self._uncollected_map(name)) is not None:
+            return [f'map `{label}` {message}' for message in self._map_item_reports(run)]
+        reports: list[str] = []
+        if missing := self.missing_outputs(name):
+            reports.append(f'step `{label}` finished without its declared outputs {missing}')
+        reports.extend(f'step `{label}` {message}' for message in self.mistyped_outputs(name))
+        return reports
+
+    def _map_item_reports(self, run: _MapRun) -> list[str]:
+        """Return a message per completed map item without a usable result, naming its label, key, and pk."""
+        messages: list[str] = []
+        for item in self._map_problems(run):
+            position = f'key `{run.keys[item.index]}`, pk {item.pk}' if run.keys is not None else f'pk {item.pk}'
+            label = self._qualify(self._map_label(run.step, str(item.index)))
+            messages.append(f'item `{label}` ({position}) {item.problem}')
+        return messages
+
     def mistyped_frame_outputs(self, outputs: Mapping[str, t.Any]) -> list[str]:
         """Return a message per resolved frame output holding another node type.
 
@@ -425,7 +571,7 @@ class GraphRun:
         self.done[instance] = pk
 
     def call_link_label(self, name: StepId) -> str:
-        """Return the provenance call-link label of one process call of this run."""
+        """Return the name of one step qualified by this run's scope, the call-link label of a process call."""
         return self._qualify(self.graph.step(name).name)
 
     def outputs(self) -> dict[str, t.Any]:
@@ -469,6 +615,8 @@ class GraphRun:
             'passed': {str(name): dict(outputs) for name, outputs in self.passed.items()},
             'iterations': {str(name): count for name, count in self.iterations.items()},
             'bodies': {str(name): self._body_dict(name, body) for name, body in self.bodies.items()},
+            'maps': {str(name): list(run.items) for name, run in self.maps.items()},
+            'map_keys': {str(name): list(run.keys) for name, run in self.maps.items() if run.keys is not None},
         }
 
     def _body_dict(self, name: StepId, body: GraphRun) -> _BodyState:
@@ -480,6 +628,8 @@ class GraphRun:
             'passed': scope['passed'],
             'iterations': scope['iterations'],
             'bodies': scope['bodies'],
+            'maps': scope['maps'],
+            'map_keys': scope['map_keys'],
         }
         control = self.graph.step(name)
         if isinstance(control, BranchControl):
@@ -512,6 +662,14 @@ class GraphRun:
         }
         self.passed = {self._step_id(key): dict(outputs) for key, outputs in data.get('passed', {}).items()}
         self.iterations = {self._step_id(key): count for key, count in data.get('iterations', {}).items()}
+        self.maps = {}
+        self._map_problems_cache = {}
+        map_keys: Mapping[str, list[str]] = data.get('map_keys', {})
+        for key, items in data.get('maps', {}).items():
+            graph_step = self.graph.step(self._step_id(key))
+            assert isinstance(graph_step, MapCall)
+            keys = tuple(map_keys[key]) if key in map_keys else None
+            self.maps[graph_step.id] = _MapRun(graph_step, tuple(_instance_key(instance) for instance in items), keys)
         for key, state in data.get('bodies', {}).items():
             control = self.graph.step(self._step_id(key))
             if isinstance(control, LoopControl):
@@ -535,7 +693,7 @@ class GraphRun:
 
     def _is_begun(self, name: StepId) -> bool:
         """Return whether a step started a call, passed state through, or entered a body run."""
-        return name in self.instances or name in self.passed or name in self.bodies
+        return name in self.instances or name in self.passed or name in self.bodies or name in self.maps
 
     def _advance(self, step: _Step) -> None:
         """Begin ready steps and settle body runs until no step changes without a dispatch.
@@ -548,11 +706,16 @@ class GraphRun:
             advanced = False
             ready = self.succeeded | self.passed.keys()
             for graph_step in self.graph.steps:
-                if graph_step.id in self.bodies:
-                    assert isinstance(graph_step, (BranchControl, LoopControl))
-                    advanced |= self._advance_body(graph_step, step)
-                elif not self._is_begun(graph_step.id) and self._try_begin(graph_step, ready, step):
-                    advanced = True
+                advanced |= self._advance_step(graph_step, ready, step)
+
+    def _advance_step(self, graph_step: GraphStep, ready: Set[StepId], step: _Step) -> bool:
+        """Advance one step's body run or map, or begin the step; return whether it progressed."""
+        if graph_step.id in self.bodies:
+            assert isinstance(graph_step, (BranchControl, LoopControl))
+            return self._advance_body(graph_step, step)
+        if (run := self._uncollected_map(graph_step.id)) is not None:
+            return self._continue_map(run, step)
+        return not self._is_begun(graph_step.id) and self._try_begin(graph_step, ready, step)
 
     def _advance_body(self, graph_step: BranchControl | LoopControl, step: _Step) -> bool:
         """Advance one body run and collapse it once it settles successfully.
@@ -574,7 +737,7 @@ class GraphRun:
 
     def _forget(self) -> None:
         """Drop the call records of this run and its body runs from the shared progress."""
-        for instance in self.instances.values():
+        for instance in (*self.instances.values(), *(item for run in self.maps.values() for item in run.items)):
             self.dispatched.pop(instance, None)
             self.done.pop(instance, None)
         for body in self.bodies.values():
@@ -667,6 +830,8 @@ class GraphRun:
             self._evaluate_expression(graph_step, inputs)
         elif isinstance(graph_step, HelperCall):
             self._call_helper(graph_step, inputs)
+        elif isinstance(graph_step, MapCall):
+            self._begin_map(graph_step, inputs, step)
         else:
             assert isinstance(graph_step, ProcessCall)
             key = (*self.scope, (step_id, 0))
@@ -675,6 +840,68 @@ class GraphRun:
             self.instances[step_id] = key
             step.begin(key, label, graph_step, inputs)
         return True
+
+    def _map_label(self, step: MapCall, suffix: str) -> str:
+        """Return the label of a map item or collector, avoiding every step label of this graph.
+
+        Item suffixes are indices and the collector suffix is `collect`, so they cannot clash with each other.
+        The label derives from the graph alone, so a restored run finds the same calls.
+        """
+        taken = set(self.graph.step_names)
+        candidate = f'{step.name}_{suffix}'
+        while candidate in taken:
+            candidate = f'{candidate}_map'
+        return candidate
+
+    def _map_members(self, step: MapCall, inputs: Mapping[str, t.Any]) -> tuple[list[t.Any], tuple[str, ...] | None]:
+        """Return the members one map iterates with their keys for a mapping, failing loudly on any other kind."""
+        given = inputs.get('collection')
+        try:
+            return step.container.members(given)
+        except TypeError as exception:
+            *others, last = (f'`{kind.__name__}`' for kind in step.container.collection_types)
+            msg = (
+                f'map `{step.name}` iterates a {step.container.value} collection ({", ".join(others)} or {last}) '
+                f'but received `{type(given).__name__}`.'
+            )
+            raise GraphRuntimeError(msg) from exception
+
+    def _begin_map(self, graph_step: MapCall, inputs: dict[str, t.Any], step: _Step) -> None:
+        """Dispatch one call per element in a single step, collecting an empty container at once."""
+        members, keys = self._map_members(graph_step, inputs)
+        call = graph_step.item_call()
+        items: list[_MapItem] = []
+        for index, element in enumerate(members):
+            key = (*self.scope, (graph_step.id, index))
+            label = self._qualify(self._map_label(graph_step, str(index)))
+            self._claim_call_label(label, key, call)
+            start = _Start(key=key, call_link_label=label, step=call, inputs={graph_step.item_input_name: element})
+            items.append(_MapItem(start=start, key=keys[index] if keys is not None else None))
+        run = _MapRun(graph_step, tuple(item.start.key for item in items), keys)
+        self.maps[graph_step.id] = run
+        # A fresh map for this step supersedes any cached problems of a previous run of it.
+        self._map_problems_cache.pop(graph_step.id, None)
+        if items:
+            step.begin_map(_MapBatch(placement=self._qualify(graph_step.name), items=tuple(items)))
+        else:
+            self._begin_collect(run, step)
+
+    def _continue_map(self, run: _MapRun, step: _Step) -> bool:
+        """Dispatch the collector of a map once every item finished successfully."""
+        if not run.settled(self.done) or self._map_problems(run):
+            return False
+        self._begin_collect(run, step)
+        return True
+
+    def _begin_collect(self, run: _MapRun, step: _Step) -> None:
+        """Dispatch the collector creating the result container from every item output."""
+        graph_step = run.step
+        collected = run.collected(self.done)
+        key = (*self.scope, (graph_step.id, len(run.items)))
+        label = self._qualify(self._map_label(graph_step, 'collect'))
+        self._claim_call_label(label, key, graph_step)
+        self.instances[graph_step.id] = key
+        step.begin(key, label, graph_step, collected)
 
     def _evaluate_expression(self, step: ExprStep, inputs: dict[str, t.Any]) -> None:
         """Evaluate an expression without dispatching a process or storing an output node."""

@@ -195,7 +195,7 @@ def forwarded_collection_edge(bundle: t.Annotated[t.Any, Forward(sum_integers)])
 
 
 def test_task_collection_edge_rejects_incompatible_members() -> None:
-    with pytest.raises(GraphTypeCheckError, match=r'members.*`str` cannot feed `int`'):
+    with pytest.raises(GraphTypeCheckError, match=r'each member of .*`str` cannot feed `int`'):
         incompatible_collection_edge.build()
 
 

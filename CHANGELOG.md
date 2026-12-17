@@ -109,6 +109,14 @@ Loading a node whose storage has not been migrated now raises `IncompatibleStora
 
 ### New features
 
+#### Parallel maps in graphs
+
+Use `aiida.engine.parallel_map` inside a `@graph` to run a unary task or graph for each element of a `list[T]` or `DataList`, or each value of a `dict[str, T]` or `DataDict`.
+A native collection mapped to a callable with a native return gives a native `list[U]` or `dict[str, U]` result, stored as an `orm.List` or `orm.Dict`; owned collections and ORM-valued returns give a `DataList` or `DataDict`.
+The result preserves list order or dictionary keys and is created by a dedicated collector task.
+All items of a map share one `runtime_config` entry keyed by the map name, such as `{'map_relax': {'relax_calc': {'code': code}}}` for a mapped graph that calls a `CalcJob`.
+Every item is validated before any item is launched, so an invalid item leaves no child running.
+
 #### Processes defined in a notebook cell
 
 A `calcfunction`, `workfunction`, `CalcJob` or `WorkChain` defined in a Jupyter notebook, or in any script run as `__main__`, can now be submitted to the daemon.

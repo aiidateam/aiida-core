@@ -14,6 +14,7 @@ import pytest
 
 from aiida import orm
 from aiida.common.extendeddicts import AttributesFrozendict
+from aiida.engine import PortModel
 from aiida.engine.processes.ports import InputPort, PortNamespace
 from aiida.engine.processes.process_spec import ProcessSpec
 
@@ -176,6 +177,69 @@ def test_container_valid_type_rejects_non_node_members() -> None:
     """A malformed member declaration fails when the port is defined."""
     with pytest.raises(TypeError, match='container member types must be Data classes'):
         InputPort('batches', valid_type=orm.DataDict[orm.DataList[int]])
+
+
+class _ListBatch(PortModel):
+    values: orm.DataList[orm.Int]
+
+
+class _DictBatch(PortModel):
+    values: orm.DataDict[orm.Int]
+
+
+class _NativeMemberBatch(PortModel):
+    values: orm.DataList[int]  # type: ignore[type-var]
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize(
+    'model, container, good, bad, error',
+    [
+        pytest.param(
+            _ListBatch,
+            orm.DataList,
+            lambda: orm.DataList([orm.Int(1)]),
+            lambda: orm.DataList([orm.Str('x')]),
+            "Error occurred validating port 'inputs.batch.values': values[0]: expected Int, got Str",
+            id='data-list',
+        ),
+        pytest.param(
+            _DictBatch,
+            orm.DataDict,
+            lambda: orm.DataDict({'a': orm.Int(1)}),
+            lambda: orm.DataDict({'a': orm.Str('x')}),
+            "Error occurred validating port 'inputs.batch.values': values['a']: expected Int, got Str",
+            id='data-dict',
+        ),
+    ],
+)
+def test_typed_container_model_field_checks_members(
+    model: type[PortModel],
+    container: type[orm.Data],
+    good: t.Callable[[], orm.Data],
+    bad: t.Callable[[], orm.Data],
+    error: str,
+) -> None:
+    """A model field typed as a parameterized ORM container declares its outer class and checks its members."""
+    spec = ProcessSpec()
+    spec.input_namespace_from('batch', model)
+    outputs = ProcessSpec()
+    outputs.outputs_from(model)
+    assert (spec.inputs['batch']['values'].valid_type, outputs.outputs['values'].valid_type) == (
+        (container,),
+        (container,),
+    )
+    assert spec.inputs.validate({'batch': {'values': good()}}) is None
+    assert str(spec.inputs.validate({'batch': {'values': bad()}})) == error
+
+
+def test_typed_container_model_field_rejects_native_members() -> None:
+    """A model field typed as an ORM container of plain Python members cannot be stored."""
+    with pytest.raises(TypeError) as excinfo:
+        ProcessSpec().input_namespace_from('batch', _NativeMemberBatch)
+    assert str(excinfo.value) == (
+        'model field `values` with type `DataList` cannot be stored in provenance; use a storable type instead.'
+    )
 
 
 def test_parametrized_valid_type_rejected() -> None:

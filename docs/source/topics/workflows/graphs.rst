@@ -242,6 +242,7 @@ Use ``runtime_config`` to pass execution settings, such as a code and scheduler 
 
 Key settings by the call's name or its ``bind()`` alias.
 Subgraphs add a level, as in ``{'relax': {'add_calc': {'code': code}}}``, but branches and loops do not.
+All items of a ``parallel_map`` share one entry keyed by the map name (see :ref:`map configuration <topics:workflows:graphs:map_config>`).
 
 .. list-table:: Metadata fields by process type
    :header-rows: 1
@@ -679,6 +680,113 @@ A loop can carry a plain Python value, such as a counter that an inline expressi
             keep_going = steps > 0
         return x
 
+Parallel maps over containers
+-----------------------------
+
+``parallel_map`` dispatches a unary task or graph for every element of a ``list[T]`` or ``orm.DataList``, or every value of a ``dict[str, T]`` or ``orm.DataDict``.
+All items are dispatched concurrently before waiting for their results, also outside a ``dataflow()`` block.
+An owned collection gives an owned result: an ``orm.DataList`` for lists and an ``orm.DataDict`` for dictionaries, preserving list order or dictionary keys.
+A native collection mapped to a callable with a native return instead gives a native ``list[U]`` or ``dict[str, U]`` wire to a downstream native-typed input, so the task body sees plain Python values with no ORM accessors.
+The wire is stored as an ``orm.List`` or ``orm.Dict`` to persist provenance, and surfaces as such when reading stored node outputs.
+A callable that returns ORM nodes keeps the owned result even over a native collection.
+The result kind is inferred from the declared collection and the declared return; a return declared as a mix of native values and ORM nodes, or not declared at all, is rejected when the graph is built.
+A native result stores plain values in an ``orm.List`` or ``orm.Dict``, so a callable returning ``Enum`` members (also nested or in a union) is rejected when the graph is built; declare the return as ``EnumData`` or map over an owned container instead.
+For a native ``dict`` result, the stored key order follows the stored ``orm.Dict`` and may differ between storage backends; the pairing of each key with its mapped value is preserved.
+
+.. code:: python
+
+    from aiida import orm
+    from aiida.engine import graph, parallel_map, run, task
+
+    @task
+    def increment(value: int) -> int:
+        return value + 1
+
+    @graph
+    def increment_all(values: orm.DataList) -> orm.DataList:
+        mapped = parallel_map(increment, values)
+        return mapped
+
+    result = run(increment_all, values=orm.DataList([orm.Int(1), orm.Int(2)]))
+    assert [item.value for item in result['result']] == [2, 3]
+
+The mapped callable can also be a multi-step graph:
+
+.. code:: python
+
+    @graph
+    def increment_twice(value: int) -> int:
+        first = increment(value=value)
+        return increment(value=first)
+
+    @graph
+    def apply_graph(values: orm.DataList) -> orm.DataList:
+        return parallel_map(increment_twice, values)
+
+Each list element then runs its own child graph, including all of that graph's tasks.
+
+A typed native collection maps its plain members, and its member type must match the callable input:
+
+.. code:: python
+
+    @graph
+    def increment_numbers(values: list[int]) -> list[int]:
+        return parallel_map(increment, values)
+
+    result = run(increment_numbers, values=[1, 2])
+    assert result['result'].get_list() == [2, 3]
+
+Mapping ``increment`` over a ``list[str]`` fails when the graph is built, because ``str`` members cannot feed the ``int`` input.
+Graphs containing ``parallel_map`` can themselves be mapped over lists of lists.
+``parallel_map`` also works inside ``if`` branches and ``while`` bodies.
+
+The callable must declare exactly one data input, which can be keyword-only, and one data output, neither of which can be a namespace.
+The collection must be a graph input or task output annotated as ``list[T]``, ``dict[str, T]``, ``DataList``, or ``DataDict``.
+Literals, expression results such as slices and comprehensions, and helper results are plain values and cannot drive a map.
+Unions of whole collections, including optional collections, cannot drive a map, because each member is checked against one collection contract.
+Normalize such a value in a task that returns a single collection type before mapping it.
+A task can produce the collection before it is mapped, and downstream tasks can consume the mapped result.
+Members of ``list[T]`` and ``dict[str, T]`` are checked against the callable input when the graph is built, without conversion, so ``bool`` members cannot feed an ``int`` input.
+Type checkers apply the same check through positional signatures only, so mapping a keyword-only callable over ``list[T]`` or ``dict[str, T]`` needs ``# type: ignore[arg-type]``.
+An unparameterized ``list`` or ``dict`` cannot drive a map, because its members would skip that check.
+The inputs of every item, including members of an unparameterized ``DataList`` or ``DataDict``, are validated before any item is launched.
+An invalid item excepts the graph with an error naming the map, the item and, for a mapping, its key, and no item runs.
+Members of a ``DataList`` or ``DataDict`` stay owned by their container, and a process cannot return an owned member.
+A mapped graph that returns its input unchanged is therefore rejected when the graph is built.
+A graph that returns its input only in some ``if`` arms fails each item that takes such an arm; map over a ``list[T]`` or ``dict[str, T]`` to pass members through.
+
+.. _topics:workflows:graphs:map_config:
+
+All items of a map share one ``runtime_config`` entry keyed by the map name, ``map_<callable>``.
+For a mapped graph the entry adds one level, like a subgraph call; for a mapped task it holds the task settings directly.
+A ``CalcJob`` task cannot be mapped directly: its execution inputs and its extra outputs keep it from being unary.
+To run a ``CalcJob`` for every item, wrap the call in a graph with one input and map that graph:
+
+.. code:: python
+
+    @graph
+    def add_to_self(x: int) -> int | float:
+        total = add_calc(x=x, y=x)
+        return total.sum
+
+    @graph
+    def add_all(values: list[int]) -> list[int | float]:
+        return parallel_map(add_to_self, values)
+
+    config = {'map_add_to_self': {'add_calc': {'code': code, 'metadata': {'options': {'max_wallclock_seconds': 600}}}}}
+    outputs, node = run_get_node(add_all, values=[1, 2], runtime_config=config)
+
+A missing code fails at launch, before any item runs, naming the full address ``map_add_to_self.add_calc``.
+Per-item ``runtime_config`` is not supported yet.
+Tasks that declare failures with ``Result`` cannot be mapped yet.
+
+
+Empty collections produce empty containers without dispatching any item tasks.
+A collector task takes the child outputs as provenance inputs and creates the result container from them, cloning owned outputs or storing the plain values of native outputs.
+The graph returns the container without creating any data itself.
+If any item fails or omits its declared output, the graph fails with ``ERROR_TASK_FAILED`` and does not run the collector.
+Map progress is checkpointed, so restarting does not resubmit completed items.
+
 Provenance
 ----------
 
@@ -728,8 +836,8 @@ These are gaps in the current implementation, expected to be closed with further
 * **Stored provenance only:** graphs and their tasks always store their nodes; unstored runs and unstored intermediate nodes are not supported.
 * **No dry runs:** graph metadata rejects ``dry_run``.
 * **Local function tasks:** a function task runs in the interpreter that runs the graph, on a daemon worker when submitted. Running it on a remote computer is not yet supported.
-* **Serial loops:** a ``while`` runs one iteration at a time. Running a task over each item of a collection in parallel requires container data types, which are in development.
-* **No per-iteration outputs:** a graph output holds one node, so a loop cannot return one result per iteration, such as the trajectory of each relaxation step. A task can copy the values into one list node, without links to the original nodes. Container data types, in development, will hold the original nodes in one output.
+* **Serial loops:** a ``while`` runs one iteration at a time. Use ``parallel_map`` to run independent items of a collection in parallel.
+* **No automatic per-iteration outputs:** a ``while`` loop does not collect intermediate results. For independent items, use ``parallel_map`` to collect the results in one container.
 * **No value validators:** port types are checked, and ``PortModel`` fields reject pydantic validators; check values inside a task.
 * **Source-only authoring:** graphs are written as Python source. A graphical editor is planned.
 

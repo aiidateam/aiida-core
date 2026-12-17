@@ -15,7 +15,7 @@ import math
 import operator
 import typing as t
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from aiida.common.exceptions import GraphLanguageError, GraphTypeCheckError
 from aiida.common.loaders import get_object_loader
@@ -82,6 +82,8 @@ class LeafPortDeclaration(_PortDeclarationFields):
 
     types: tuple[type, ...] | None = None
     element: PortDeclaration | None = None
+    # Authoring-only: inferred types can collapse alternatives with the same origin or omit unknown ones.
+    is_union: bool = field(default=False, compare=False, repr=False)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -113,7 +115,9 @@ def join_declarations(first: PortDeclaration, second: PortDeclaration, *, contex
             if first.element is not None and second.element is not None
             else None
         )
-        return LeafPortDeclaration(types=types, element=element, required=required)
+        return LeafPortDeclaration(
+            types=types, element=element, required=required, is_union=first.is_union or second.is_union
+        )
     if isinstance(first, PortNamespaceDeclaration) and isinstance(second, PortNamespaceDeclaration):
         fields = dict(second.fields)
         if fields.keys() == dict(first.fields).keys():
@@ -365,11 +369,8 @@ def declaration_for_annotation(
     annotation = _expanded_annotation(annotation)
     fields = _fields_of(annotation)
     if fields is None:
-        alternatives = (
-            tuple(_unwrap_annotated(item) for item in t.get_args(annotation))
-            if _is_union(annotation)
-            else (annotation,)
-        )
+        is_union: bool = _is_union(annotation)
+        alternatives = tuple(_unwrap_annotated(item) for item in t.get_args(annotation)) if is_union else (annotation,)
         elements: list[PortDeclaration | None] = []
         for alternative in alternatives:
             if alternative is type(None):
@@ -395,6 +396,7 @@ def declaration_for_annotation(
             types=inferred or None,
             # One member contract cannot describe different whole-value alternatives.
             element=elements[0] if len(elements) == 1 else None,
+            is_union=is_union,
             required=required,
             default=default,
             help=resolved_help,

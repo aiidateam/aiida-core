@@ -60,6 +60,23 @@ class Classifier(t.NamedTuple):
     process_type_string: str | None = None
 
 
+class QueryView(t.NamedTuple):
+    """How a class that is not an ORM class is queried: as nodes of an ORM class, filtered and converted."""
+
+    node_class: type[entities.Entity[t.Any, t.Any]]
+    filters: dict[str, t.Any]
+    convert: t.Callable[[t.Any], t.Any] | None
+
+
+@t.runtime_checkable
+class QueryableView(t.Protocol):
+    """A class queried through the nodes it is stored as, such as a v3 ``Data`` class."""
+
+    @classmethod
+    def __aiida_query__(cls, *, include_subtypes: bool, include_unreadable: bool) -> QueryView:
+        """Return the node class, filters and conversion that query this class."""
+
+
 class QueryBuilder:
     """The class to query the AiiDA database.
 
@@ -136,6 +153,8 @@ class QueryBuilder:
         self._projections: dict[str, list[dict[str, dict[str, t.Any]]]] = {}
         # mapping: tag -> field -> return key for iterdict/dict methods
         self._project_map: dict[str, dict[str, str]] = {}
+        # NOT SERIALISABLE: tag -> conversion of the nodes projected with `*`, for tags appended with a data view
+        self._view_converters: dict[str, t.Callable[[t.Any], t.Any]] = {}
         # list of mappings: tag -> list(fields) -> 'order' | 'cast' -> value (str('asc' | 'desc'), str(cast_key))
         self._order_by: list[dict[str, list[dict[str, dict[str, str]]]]] = []
         self._limit: int | None = None
@@ -274,7 +293,7 @@ class QueryBuilder:
 
     def append(
         self,
-        cls: EntityClsType | Sequence[EntityClsType] | None = None,
+        cls: EntityClsType | type[QueryableView] | Sequence[EntityClsType] | None = None,
         entity_type: str | Sequence[str] | None = None,
         tag: str | None = None,
         filters: FilterType | None = None,
@@ -287,6 +306,8 @@ class QueryBuilder:
         joining_keyword: str | None = None,
         joining_value: t.Any | None = None,
         orm_base: str | None = None,
+        include_subtypes: bool = False,
+        include_unreadable: bool = False,
         **kwargs: t.Any,
     ) -> QueryBuilder:
         """Any iterative procedure to build the path for a graph query
@@ -327,6 +348,15 @@ class QueryBuilder:
         :param outerjoin:
             If True, (default is False), will do a left outerjoin
             instead of an inner join
+        :param include_subtypes:
+            Only for a v3 ``Data`` class: also match the data types registered under its entry point name, such as
+            ``core.array.kpoints`` for ``core.array``. ``subclassing`` does not apply to these classes.
+        :param include_unreadable:
+            Only for a v3 ``Data`` class: also match nodes at schema versions that the installed class cannot read.
+            They are returned as raw ``DataNode`` objects.
+
+        A v3 ``Data`` class returns its frozen data for the ``*`` projection. Project ``node`` to get the raw
+        ``DataNode`` instead.
 
         Joining can be specified in two ways:
 
@@ -381,7 +411,25 @@ class QueryBuilder:
                 msg = f'{entity_type} was passed as entity_type, but is not a string'
                 raise TypeError(msg)
 
-        ormclass, classifiers = _get_ormclass(cls, entity_type)
+        view: QueryView | None = None
+        view_cls: type | None = None
+        entity_cls: EntityClsType | Sequence[EntityClsType] | None
+        if isinstance(cls, type) and isinstance(cls, QueryableView):
+            view_cls = cls
+            view = cls.__aiida_query__(include_subtypes=include_subtypes, include_unreadable=include_unreadable)
+            entity_cls = view.node_class
+            if project == 'node' or (isinstance(project, (list, tuple)) and 'node' in project):
+                project = [
+                    '*' if item == 'node' else item for item in ([project] if isinstance(project, str) else project)
+                ]
+                view = QueryView(view.node_class, view.filters, None)
+        elif include_subtypes or include_unreadable:
+            msg = '`include_subtypes` and `include_unreadable` apply only to v3 `Data` classes'
+            raise ValueError(msg)
+        else:
+            entity_cls = t.cast('EntityClsType | Sequence[EntityClsType] | None', cls)
+
+        ormclass, classifiers = _get_ormclass(entity_cls, entity_type)
 
         # TAG #################################
         # Let's get a tag
@@ -402,7 +450,7 @@ class QueryBuilder:
 
         # TAG ALIASING ##############################
         try:
-            self._tags.add(tag, ormclass, cls)
+            self._tags.add(tag, ormclass, view_cls or entity_cls)
         except Exception as exception:
             LOGGER.debug('Exception caught in append, cleaning up: %s', exception)
             self._tags.remove(tag)
@@ -420,6 +468,9 @@ class QueryBuilder:
 
             elif ormclass == EntityTypes.GROUP:
                 self._add_group_type_filter(tag, classifiers, subclassing)
+
+            if view is not None:
+                self.add_filter(tag, view.filters)
 
             # The order has to be first _add_node_type_filter and then add_filter.
             # If the user adds a query on the type column, it overwrites what I did
@@ -561,6 +612,8 @@ class QueryBuilder:
                 'outerjoin': outerjoin,
             }
         )
+        if view is not None and view.convert is not None:
+            self._view_converters[tag] = view.convert
 
         return self
 
@@ -1014,6 +1067,30 @@ class QueryBuilder:
         """
         return self._impl.analyze_query(data=self.as_dict(), execute=execute, verbose=verbose)
 
+    def _column_converters(self) -> list[t.Callable[[t.Any], t.Any] | None]:
+        """Return, for each column of a result row, the conversion of a data view, if any.
+
+        The columns follow the backend's order: the projections of each vertex in path order, then those of the edges.
+        """
+        if not self._view_converters:
+            return []
+        if not any(self._projections.values()):
+            return [self._view_converters.get(self._path[-1]['tag'])]
+        converters: list[t.Callable[[t.Any], t.Any] | None] = []
+        for vertex in self._path:
+            tag = vertex['tag']
+            for projection in self._projections.get(tag, []):
+                key = next(iter(projection))
+                converters.append(self._view_converters.get(tag) if key == '*' else None)
+        return converters
+
+    def _convert_row(self, row: list[t.Any], converters: list[t.Callable[[t.Any], t.Any] | None]) -> list[t.Any]:
+        row = [self._get_aiida_entity_res(item) for item in row]
+        for index, converter in enumerate(converters):
+            if converter is not None and row[index] is not None:
+                row[index] = converter(row[index])
+        return row
+
     @staticmethod
     def _get_aiida_entity_res(value) -> t.Any:
         """Convert a projected query result to front end class if it is an instance of a `BackendEntity`.
@@ -1050,7 +1127,7 @@ class QueryBuilder:
         if result is None:
             return None
 
-        result = [self._get_aiida_entity_res(rowitem) for rowitem in result]
+        result = self._convert_row(result, self._column_converters())
 
         if flat and len(result) == 1:
             return result[0]
@@ -1076,12 +1153,10 @@ class QueryBuilder:
 
         :returns: a generator of lists
         """
+        converters = self._column_converters()
         for item in self._impl.iterall(self.as_dict(), batch_size):
-            # Convert to AiiDA frontend entities (if they are such)
-            for i, item_entry in enumerate(item):
-                item[i] = self._get_aiida_entity_res(item_entry)
-
-            yield item
+            # Convert to AiiDA frontend entities (if they are such), and data views to their frozen data
+            yield self._convert_row(item, converters)
 
     def iterdict(self, batch_size: int | None = 100) -> Iterable[dict[str, dict[str, t.Any]]]:
         """Same as :meth:`.dict`, but returns a generator.
@@ -1096,8 +1171,12 @@ class QueryBuilder:
         :returns: a generator of dictionaries
         """
         for item in self._impl.iterdict(self.as_dict(), batch_size):
-            for key, value in item.items():
-                item[key] = self._get_aiida_entity_res(value)
+            for tag, projected in item.items():
+                for key, value in projected.items():
+                    projected[key] = self._get_aiida_entity_res(value)
+                converter = self._view_converters.get(tag)
+                if converter is not None and projected.get('*') is not None:
+                    projected['*'] = converter(projected['*'])
 
             yield item
 

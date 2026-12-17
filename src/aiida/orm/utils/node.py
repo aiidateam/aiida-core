@@ -82,6 +82,14 @@ def load_node_class(type_string):
         except exceptions.MissingEntryPointError:
             return ProcessNode
 
+    # Other node classes are registered in the `aiida.node` group under their base path, as `DataNode` is. The bare
+    # `data` path is excluded: it is the v2 `Data` entry point, and such type strings are anomalous.
+    if base_path != 'data':
+        try:
+            return load_entry_point('aiida.node', base_path)
+        except exceptions.MissingEntryPointError:
+            pass
+
     # At this point we really have an anomalous type string. At some point, storing nodes with unresolvable type strings
     # was allowed, for example by creating a sub class in a shell and then storing an instance. Attempting to load the
     # node then would fail miserably. This is now no longer allowed, but we need a fallback for existing cases, which

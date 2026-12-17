@@ -303,6 +303,12 @@ class SqliteZipBackend(StorageBackend):
     def query(self) -> orm.SqliteQueryBuilder:
         return orm.SqliteQueryBuilder(self)
 
+    def get_data_schema(self, schema_id: int) -> dict[str, t.Any]:
+        from aiida.storage.sqlite_zip.models import DbDataSchema
+        from aiida.storage.utils import get_data_schema
+
+        return get_data_schema(self.get_session(), DbDataSchema, schema_id)
+
     def _ownership_models(self):
         """Return the archive node and membership models."""
         from aiida.storage.sqlite_zip.models import DbMembership, DbNode

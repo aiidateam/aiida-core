@@ -34,7 +34,7 @@ from aiida.storage.log import STORAGE_LOGGER
 from aiida.storage.psql_dos.migrator import REPOSITORY_UUID_KEY, PsqlDosMigrator
 from aiida.storage.psql_dos.models import base
 from aiida.storage.psql_dos.orm import authinfos, comments, computers, convert, groups, logs, nodes, querybuilder, users
-from aiida.storage.utils import _create_smarter_in_clause
+from aiida.storage.utils import _create_smarter_in_clause, default_bulk_node_data_columns
 
 if t.TYPE_CHECKING:
     from aiida.repository.backend import DiskObjectStoreRepositoryBackend
@@ -371,6 +371,23 @@ class PsqlDosBackend(StorageBackend):
         keys = {key for key, col in mapper.c.items() if with_pk or col not in mapper.primary_key}
         return mapper, keys
 
+    def _data_schema_model(self) -> t.Any:
+        """Return the data schema model class. Overridden by the SQLite backend, which uses converted model copies."""
+        from aiida.storage.psql_dos.models.node import DbDataSchema
+
+        return DbDataSchema
+
+    def store_data_schema(self, schema_hash: str, content: dict[str, t.Any]) -> int:
+        from aiida.storage.utils import store_data_schema
+
+        with nullcontext() if self.in_transaction else self.transaction():
+            return store_data_schema(self.get_session(), self._data_schema_model(), schema_hash, content)
+
+    def get_data_schema(self, schema_id: int) -> dict[str, t.Any]:
+        from aiida.storage.utils import get_data_schema
+
+        return get_data_schema(self.get_session(), self._data_schema_model(), schema_id)
+
     def _ownership_models(self) -> tuple[t.Any, t.Any]:
         """Return the ``(DbNode, DbMembership)`` model classes for this backend.
 
@@ -399,6 +416,7 @@ class PsqlDosBackend(StorageBackend):
             from aiida.storage import ownership
 
             ownership.default_bulk_node_rows(rows)
+            default_bulk_node_data_columns(rows)
             ownership.validate_bulk_node_insert(rows)
         if entity_type is EntityTypes.LINK:
             self._validate_bulk_link_insert(rows)

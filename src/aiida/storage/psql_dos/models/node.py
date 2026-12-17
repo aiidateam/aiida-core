@@ -72,6 +72,19 @@ class DbNode(Base):
         nullable=True,
         index=True,
     )
+    # The columns below are set only for nodes stored from a v3 ``Data`` class. ``data_type`` is the entry point of
+    # that class, the counterpart of ``process_type`` for process nodes. ``data_version`` is kept on the node, rather
+    # than read from its schema, so that queries can filter on readable versions without a join.
+    data_type = Column(String(255), nullable=True, index=True)
+    data_version = Column(Integer, nullable=True)
+    data_schema_id = Column(
+        Integer,
+        ForeignKey('db_dbdataschema.id', deferrable=True, initially='DEFERRED'),
+        nullable=True,
+        index=True,
+    )
+    content_hash = Column(String(64), nullable=True, index=True)
+    hash_scheme = Column(String(32), nullable=True)
 
     # TODO SP: The 'passive_deletes=all' argument here means that SQLAlchemy
     # won't take care of automatic deleting in the DbLink table. This still
@@ -116,6 +129,12 @@ class DbNode(Base):
             postgresql_using='btree',
             postgresql_ops={'process_type': 'varchar_pattern_ops'},
         ),
+        Index(
+            'ix_pat_db_dbnode_data_type',
+            data_type,
+            postgresql_using='btree',
+            postgresql_ops={'data_type': 'varchar_pattern_ops'},
+        ),
     )
 
     @property
@@ -156,6 +175,21 @@ class DbNode(Base):
         if self.label:
             return f'{simplename} node [{self.pk}]: {self.label}'
         return f'{simplename} node [{self.pk}]'
+
+
+class DbDataSchema(Base):
+    """Database model to store the schemas that v3 ``Data`` nodes were written with.
+
+    ``content`` is the canonical schema document of a ``Data`` class at one version: its ``data_type``, its schema
+    version, the ``data_type`` and schema version of each parent class, and the JSON schema of its fields. Many nodes
+    share one row, which is unique on ``hash``, the SHA-256 of the canonical JSON of ``content``.
+    """
+
+    __tablename__ = 'db_dbdataschema'
+
+    id = Column(Integer, primary_key=True)
+    hash = Column(String(64), nullable=False, unique=True)
+    content = Column(JSONB, nullable=False)
 
 
 class DbLink(Base):

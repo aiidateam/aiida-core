@@ -108,6 +108,11 @@ requires-python = '>=3.10'
 
 [project.entry-points.'aiida.cmdline.data.structure.import']
 
+[project.entry-points.'aiida.datatypes']
+'core.array' = 'aiida.data.types.array:ArrayData'
+'core.int' = 'aiida.data.types.base:Int'
+'core.structure' = 'aiida.data.types.structure:StructureData'
+
 [project.entry-points.'aiida.data']
 'core.array' = 'aiida.orm.nodes.data.array.array:ArrayData'
 'core.array.bands' = 'aiida.orm.nodes.data.array.bands:BandsData'
@@ -154,6 +159,7 @@ requires-python = '>=3.10'
 
 [project.entry-points.'aiida.node']
 'data' = 'aiida.orm.nodes.data.data:Data'
+'data_node' = 'aiida.data.node:DataNode'
 'process' = 'aiida.orm.nodes.process.process:ProcessNode'
 'process.calculation' = 'aiida.orm.nodes.process.calculation.calculation:CalculationNode'
 'process.calculation.calcfunction' = 'aiida.orm.nodes.process.calculation.calcfunction:CalcFunctionNode'

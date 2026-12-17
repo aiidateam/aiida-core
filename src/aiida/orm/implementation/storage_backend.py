@@ -368,6 +368,25 @@ class StorageBackend(abc.ABC):
     def get_repository(self) -> AbstractRepositoryBackend:
         """Return the object repository configured for this backend."""
 
+    def store_data_schema(self, schema_hash: str, content: dict[str, t.Any]) -> int:
+        """Store a ``Data`` schema unless one with the same hash is stored already, and return its id.
+
+        :param schema_hash: the SHA-256 hex digest of the canonical JSON of ``content``
+        :param content: the canonical schema document
+        :raises NotImplementedError: if this backend cannot store data schemas.
+        """
+        msg = f'{type(self).__name__} cannot store data schemas.'
+        raise NotImplementedError(msg)
+
+    def get_data_schema(self, schema_id: int) -> dict[str, t.Any]:
+        """Return the schema document stored under ``schema_id``.
+
+        :raises NotImplementedError: if this backend has no data schemas.
+        :raises aiida.common.exceptions.NotExistent: if no schema is stored under ``schema_id``.
+        """
+        msg = f'{type(self).__name__} has no data schemas.'
+        raise NotImplementedError(msg)
+
     @property
     def checkpoint_store(self) -> CheckpointStore:
         """Return the checkpoint file store for this backend."""

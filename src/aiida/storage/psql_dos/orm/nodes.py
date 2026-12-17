@@ -21,6 +21,7 @@ from aiida.common import exceptions
 from aiida.common.lang import override, type_check
 from aiida.common.links import INPUT_LINK_TYPES, LinkType
 from aiida.orm.implementation import BackendNode, BackendNodeCollection
+from aiida.orm.implementation.nodes import BackendDataRecord
 from aiida.orm.implementation.utils import clean_value, validate_attribute_extra_key
 from aiida.storage.psql_dos.models import node as models
 from aiida.storage.psql_dos.orm import entities
@@ -134,6 +135,29 @@ class SqlaNode(entities.SqlaModelEntity[models.DbNode], ExtrasMixin, BackendNode
     @process_type.setter
     def process_type(self, value):
         self.model.process_type = value
+
+    @property
+    def data_record(self):
+        model = self.model
+        if model.data_type is None:
+            return None
+        return BackendDataRecord(
+            data_type=model.data_type,
+            data_version=model.data_version,
+            data_schema_id=model.data_schema_id,
+            content_hash=model.content_hash,
+            hash_scheme=model.hash_scheme,
+        )
+
+    @data_record.setter
+    def data_record(self, value):
+        type_check(value, BackendDataRecord)
+        model = self.model
+        model.data_type = value.data_type
+        model.data_version = value.data_version
+        model.data_schema_id = value.data_schema_id
+        model.content_hash = value.content_hash
+        model.hash_scheme = value.hash_scheme
 
     @property
     def label(self):

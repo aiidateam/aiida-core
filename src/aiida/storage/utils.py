@@ -207,3 +207,46 @@ def _create_smarter_in_clause(
 
     subq = strategy.build_select(coltype=coltype, values=values).scalar_subquery()
     return column.in_(subq)
+
+
+def store_data_schema(session: Session, model: t.Any, schema_hash: str, content: dict[str, t.Any]) -> int:
+    """Return the id of the schema row with ``schema_hash``, inserting it if there is none.
+
+    The insert runs in a savepoint, so that a concurrent writer storing the same schema first only costs a second
+    lookup rather than failing the caller's transaction.
+    """
+    from sqlalchemy.exc import IntegrityError
+
+    existing = session.execute(select(model.id).where(model.hash == schema_hash)).scalar_one_or_none()
+    if existing is not None:
+        return existing
+    try:
+        with session.begin_nested():
+            row = model(hash=schema_hash, content=content)
+            session.add(row)
+            session.flush()
+            return row.id
+    except IntegrityError:
+        return session.execute(select(model.id).where(model.hash == schema_hash)).scalar_one()
+
+
+def get_data_schema(session: Session, model: t.Any, schema_id: int) -> dict[str, t.Any]:
+    """Return the content of the schema row with ``schema_id``."""
+    from aiida.common.exceptions import NotExistent
+
+    content = session.execute(select(model.content).where(model.id == schema_id)).scalar_one_or_none()
+    if content is None:
+        msg = f'No data schema is stored with id {schema_id}.'
+        raise NotExistent(msg)
+    return content
+
+
+#: The node columns of v3 ``Data`` nodes, which rows written before they existed do not carry.
+DATA_NODE_COLUMNS: t.Final = ('data_type', 'data_version', 'data_schema_id', 'content_hash', 'hash_scheme')
+
+
+def default_bulk_node_data_columns(rows: list[dict[str, t.Any]]) -> None:
+    """Leave the v3 ``Data`` columns empty, in place, on node rows written before those columns existed."""
+    for row in rows:
+        for column in DATA_NODE_COLUMNS:
+            row.setdefault(column, None)

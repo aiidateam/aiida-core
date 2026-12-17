@@ -1703,9 +1703,9 @@ def test_graph_with_unimportable_executors_runs_on_daemon(submit_and_await) -> N
     import dataclasses
 
     from aiida.common import _callables as callables
-    from aiida.engine.processes.graphs.ir import ExecutorReference, ProcessTask, TaskIR
+    from aiida.engine.processes.graphs.ir import ExecutorReference, TaskCall, TaskIR
 
-    def payload_task(task: ProcessTask) -> ProcessTask:
+    def payload_task(task: TaskCall) -> TaskCall:
         payload = base64.b64encode(callables.dumps(task.spec.process_class)).decode('ascii')
         spec = TaskIR(
             identifier=task.spec.identifier,
@@ -1715,7 +1715,7 @@ def test_graph_with_unimportable_executors_runs_on_daemon(submit_and_await) -> N
 
     spec = call_programs.chain.build()
     spec = dataclasses.replace(
-        spec, steps=tuple(payload_task(task) for task in spec.steps if isinstance(task, ProcessTask))
+        spec, steps=tuple(payload_task(task) for task in spec.steps if isinstance(task, TaskCall))
     )
     node = submit_and_await(GraphProcess, graph=Dict(dict=spec.to_dict()), graph_inputs={'x': 2, 'y': 3}, timeout=120)
     assert node.is_finished_ok

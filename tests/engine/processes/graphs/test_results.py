@@ -19,7 +19,7 @@ from aiida.common.links import LinkType
 from aiida.common.loaders import get_object_loader
 from aiida.engine import Err, ExitCode, ExitCodeEnum, Ok, Result, task
 from aiida.engine.launch import run_get_node
-from aiida.engine.processes.graphs.ir import BranchControl, GraphIR, ProcessTask, TaskIR
+from aiida.engine.processes.graphs.ir import BranchControl, GraphIR, TaskCall, TaskIR
 from aiida.engine.processes.graphs.lowering import GraphHandle
 from aiida.engine.processes.graphs.results import RestartErrors, _error_types, _result_contract
 from aiida.engine.processes.ports import PORT_NAMESPACE_SEPARATOR
@@ -107,7 +107,7 @@ def test_plain_annotation_has_no_contract() -> None:
 def test_calcjob_task_declares_error_mapping() -> None:
     """A `CalcJob` task maps exit statuses onto declared failures without touching its spec."""
     placed = shelljobs.recover_failing.build().step('fail')
-    assert isinstance(placed, ProcessTask)
+    assert isinstance(placed, TaskCall)
     assert placed.spec.exit_codes == {'COMMAND_FAILED': shelljobs.ShellErrors.COMMAND_FAILED.value}
     assert placed.spec.error_enums == (get_object_loader().identify_object(shelljobs.ShellErrors),)
     assert 'error' in placed.spec.outputs
@@ -119,7 +119,7 @@ def test_calcjob_task_declares_error_mapping() -> None:
 def test_calcjob_task_ir_round_trips_error_mapping() -> None:
     """The exit codes and enum identifiers survive an IR round trip."""
     placed = shelljobs.recover_failing.build().step('fail')
-    assert isinstance(placed, ProcessTask)
+    assert isinstance(placed, TaskCall)
     data = placed.spec.to_dict()
     assert set(data['exit_codes']) == {'COMMAND_FAILED'}
     assert data['error_enums'] == [get_object_loader().identify_object(shelljobs.ShellErrors)]
@@ -131,7 +131,7 @@ def test_calcjob_task_ir_round_trips_error_mapping() -> None:
 def test_legacy_task_ir_without_error_mapping() -> None:
     """Task declarations stored before error enums default to no mapping."""
     placed = shelljobs.copy_and_count.build().step('cat')
-    assert isinstance(placed, ProcessTask)
+    assert isinstance(placed, TaskCall)
     data = placed.spec.to_dict()
     assert 'exit_codes' not in data
     assert 'error_enums' not in data
@@ -337,8 +337,8 @@ def test_legacy_exit_code_preserved() -> None:
 def test_contract_in_ir(declaration: t.Any, handle: t.Any, labels: set[str]) -> None:
     """The declared exit codes and the presence test survive an IR round trip."""
     spec = declaration.build()
-    placed = next(entry for entry in spec.steps if isinstance(entry, ProcessTask))
-    assert isinstance(placed, ProcessTask)
+    placed = next(entry for entry in spec.steps if isinstance(entry, TaskCall))
+    assert isinstance(placed, TaskCall)
     assert isinstance(placed.spec, TaskIR)
     assert set(placed.spec.exit_codes) == labels
     assert placed.spec.exit_codes == {label: handle.spec().exit_codes[label] for label in labels}
@@ -409,7 +409,7 @@ def test_invalid_catch_modifier(declaration: GraphHandle, match: str) -> None:
 def test_catch_can_be_combined_with_alias() -> None:
     spec = results.ratio_fallback.build()
     call = spec.step('signed_ratio')
-    assert isinstance(call, ProcessTask)
+    assert isinstance(call, TaskCall)
     assert call.catch
     assert [name for name, _ in call.output_declaration.fields] == ['value', 'error']
     assert GraphIR.from_dict(spec.to_dict()) == spec
@@ -419,7 +419,7 @@ def test_catch_can_be_combined_with_alias() -> None:
 @pytest.mark.parametrize('declaration', [results.bare_ratio, results.uncaught_ratio], ids=['default', 'explicit-false'])
 def test_uncaught_result_exposes_only_success(declaration: GraphHandle) -> None:
     call = declaration.build().step('divide')
-    assert isinstance(call, ProcessTask)
+    assert isinstance(call, TaskCall)
     assert not call.catch
     assert call.result_port == 'value'
     assert [name for name, _ in call.output_declaration.fields] == ['value']
@@ -438,7 +438,7 @@ def test_uncaught_result_exposes_only_success(declaration: GraphHandle) -> None:
 def test_legacy_task_ir_without_exit_codes() -> None:
     """Task declarations stored before exit codes default to no declared failures."""
     divide = results.ratio_signed.build().step('divide_signed')
-    assert isinstance(divide, ProcessTask)
+    assert isinstance(divide, TaskCall)
     data = divide.spec.to_dict()
     data.pop('exit_codes')
     assert TaskIR.from_dict(data).exit_codes == {}

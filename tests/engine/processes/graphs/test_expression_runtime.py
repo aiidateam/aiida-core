@@ -31,9 +31,9 @@ from aiida.engine.processes.graphs.ir import (
     ExprStep,
     GraphIR,
     OrderDependency,
-    ProcessTask,
     Source,
     StepId,
+    TaskCall,
 )
 from aiida.engine.processes.graphs.lowering import GraphHandle
 from aiida.engine.processes.graphs.port_declarations import (
@@ -64,7 +64,7 @@ def test_nested_call_becomes_an_expression_dependency() -> None:
     """Lower the nested task once and capture its output in the arithmetic step."""
     template = expressions.mixed_expression.build()
     producer, evaluation, *_ = template.steps
-    assert isinstance(producer, ProcessTask)
+    assert isinstance(producer, TaskCall)
     assert producer.inputs == {'y': 2}
     assert isinstance(evaluation, ExprStep)
     assert evaluation.expression == BinaryOperation(
@@ -84,7 +84,7 @@ def test_expression_captures_a_repeated_input_once() -> None:
     """Repeated reads share a dependency even when a task appears between them."""
     template = expressions.repeated_expression_input.build()
     producer, evaluation, _ = template.steps
-    assert isinstance(producer, ProcessTask)
+    assert isinstance(producer, TaskCall)
     assert isinstance(evaluation, ExprStep)
     assert [dependency for dependency in template.dependencies if dependency.target == evaluation.id] == [
         Dependency(Source.GRAPH_INPUT, evaluation.id, 'value', 'operand_0'),
@@ -138,7 +138,7 @@ def test_lower_and_evaluate_builtin_members() -> None:
     assert isinstance(outer.receiver.receiver, BinaryOperation)
     assert outer.receiver.receiver.left == Reference(path='operand_0')
     producer = template.steps[0]
-    assert isinstance(producer, ProcessTask)
+    assert isinstance(producer, TaskCall)
     assert Dependency(producer.id, evaluation[0].id, 'result', 'operand_0') in template.dependencies
     assert GraphIR.from_dict(json.loads(json.dumps(template.to_dict()))) == template
 
@@ -290,7 +290,7 @@ def _alias_graph() -> GraphIR:
                 expression=Reference(path='value'),
                 input_type=NamespaceType(fields=(('value', LeafType(types=(int,))),)),
             ),
-            ProcessTask(id=_CONSUMER_ID, name='doubled', spec=tasks.add._task_spec, inputs={'y': 2}),
+            TaskCall(id=_CONSUMER_ID, name='doubled', spec=tasks.add._task_spec, inputs={'y': 2}),
         ),
         dependencies=(
             Dependency(Source.GRAPH_INPUT, _PRODUCER_ID, 'x', 'value'),
@@ -307,7 +307,7 @@ def _literal_graph() -> GraphIR:
     return GraphIR(
         steps=(
             ExprStep(id=_PRODUCER_ID, name='five', expression=Literal(value=5)),
-            ProcessTask(id=_CONSUMER_ID, name='doubled', spec=tasks.add._task_spec, inputs={'y': 2}),
+            TaskCall(id=_CONSUMER_ID, name='doubled', spec=tasks.add._task_spec, inputs={'y': 2}),
         ),
         dependencies=(Dependency(source=_PRODUCER_ID, target=_CONSUMER_ID, source_port='result', target_port='x'),),
         outputs={'result': Endpoint(step=_CONSUMER_ID, port='result')},
@@ -346,7 +346,7 @@ def test_expression_result_type_checks_wiring(value: str | bytes) -> None:
         GraphIR(
             steps=(
                 ExprStep(id=_PRODUCER_ID, name='text', expression=Literal(value=value)),
-                ProcessTask(id=_CONSUMER_ID, name='doubled', spec=tasks.add._task_spec, inputs={'y': 2}),
+                TaskCall(id=_CONSUMER_ID, name='doubled', spec=tasks.add._task_spec, inputs={'y': 2}),
             ),
             dependencies=(Dependency(source=_PRODUCER_ID, target=_CONSUMER_ID, source_port='result', target_port='x'),),
             outputs={},
@@ -524,7 +524,7 @@ def test_eager_expression_precedes_nested_task(factory: GraphHandle) -> None:
     template = GraphIR.from_dict(json.loads(json.dumps(factory.build().to_dict())))
     [order] = [edge for edge in template.dependencies if isinstance(edge, OrderDependency)]
     assert isinstance(template.step(order.source), ExprStep)
-    assert isinstance(template.step(order.target), ProcessTask)
+    assert isinstance(template.step(order.target), TaskCall)
     assert all(edge.source != order.source for edge in template.incoming(order.target))
 
     failed = GraphRun(template, given={'value': 6, 'divisor': 0})
@@ -590,7 +590,7 @@ def test_step_identity_does_not_depend_on_its_label() -> None:
     template = expressions.expression_name_collision.build()
     previous, task, evaluation, consumer = template.steps
     assert isinstance(evaluation, ExprStep)
-    assert isinstance(task, ProcessTask)
+    assert isinstance(task, TaskCall)
     assert task.name == evaluation.name == 'expression_2'
     assert task.id != evaluation.id
     with pytest.raises(KeyError, match='multiple steps labeled'):

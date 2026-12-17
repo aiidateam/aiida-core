@@ -67,10 +67,8 @@ __all__ = (
     'OrderDependency',
     'OutputTree',
     'ProcessCall',
-    'ProcessTask',
     'Source',
     'StepId',
-    'SubgraphTask',
     'TaskCall',
     'TaskIR',
 )
@@ -1204,11 +1202,6 @@ class TaskCall(ProcessCall):
 
 OutputTree: t.TypeAlias = 'Endpoint | dict[str, OutputTree]'
 """A leaf endpoint or a nested mapping of those regrouping existing nodes."""
-
-
-# Retain the former names for callers of the IR module.
-ProcessTask = TaskCall
-SubgraphTask = GraphCall
 
 
 def _output_port(name: str, declaration: PortDeclaration) -> OutputPort | PortNamespace:

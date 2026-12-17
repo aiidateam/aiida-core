@@ -9,8 +9,9 @@
 """Graphs with execution inputs supplied through `runtime_config`."""
 
 from aiida.calculations.arithmetic.add import ArithmeticAddCalculation
-from aiida.engine import WorkChain, graph, task
+from aiida.engine import WorkChain, graph, parallel_map, task
 from aiida.orm import InstalledCode, Int
+from tests.engine.processes.graphs.programs.tasks import decrement, is_positive
 
 
 @task
@@ -92,3 +93,38 @@ def unconfigured_add(x: int, y: int) -> int | float:
     """Add through a `CalcJob` whose executable arrives at launch."""
     total = add_calc(x=x, y=y)
     return total.sum
+
+
+@graph
+def add_to_self(x: int) -> int | float:
+    """Double a value through a `CalcJob` whose code arrives at launch."""
+    total = add_calc(x=x, y=x)
+    return total.sum
+
+
+@graph
+def map_add_to_self(values: list[int]) -> list[int | float]:
+    """Map a graph holding an unconfigured `CalcJob` call."""
+    return parallel_map(add_to_self, values)
+
+
+@graph
+def map_of_calcjob_maps(nested: list[list[int]]) -> list[list[int | float]]:
+    """Map a graph that itself maps an unconfigured `CalcJob` call."""
+    return parallel_map(map_add_to_self, nested)
+
+
+@graph
+def calcjob_map_in_loop(values: list[int], rounds: int) -> list[int | float]:
+    """Map an unconfigured `CalcJob` call before a loop and in every iteration."""
+    mapped = parallel_map(add_to_self, values)
+    while is_positive(value=rounds):
+        mapped = parallel_map(add_to_self, values)
+        rounds = decrement(value=rounds)
+    return mapped
+
+
+@graph
+def map_inner_configured(values: list[int]) -> list[int]:
+    """Map a graph holding a `WorkChain` whose executable arrives at launch."""
+    return parallel_map(inner_configured, values)

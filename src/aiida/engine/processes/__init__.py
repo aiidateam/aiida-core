@@ -69,6 +69,7 @@ __all__ = (
     'dataflow',
     'graph',
     'if_',
+    'parallel_map',
     'process_handler',
     'return_',
     'task',

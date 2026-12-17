@@ -13,23 +13,33 @@ from __future__ import annotations
 import functools
 import typing as t
 from collections.abc import Mapping, MutableMapping
+from contextlib import ExitStack
 
-from aiida.common.exceptions import GraphTypeCheckError, GraphValidationError
+from aiida.common.exceptions import GraphTypeCheckError, GraphValidationError, InvalidProcessInputsError
 from aiida.common.extendeddicts import AttributesFrozendict
 from aiida.common.lang import override
 from aiida.common.processes import ProcessState
 from aiida.engine.processes.exit_code import ExitCode
 from aiida.engine.processes.graphs.inputs import _at, _prepare_graph_inputs
-from aiida.engine.processes.graphs.ir import Dependency, GraphCall, GraphIR, Source, TaskCall, _input_ports_at
-from aiida.engine.processes.graphs.run import GraphRun, InstanceKey, _Start
+from aiida.engine.processes.graphs.ir import (
+    Dependency,
+    GraphCall,
+    GraphIR,
+    MapCall,
+    Source,
+    TaskCall,
+    _input_ports_at,
+)
+from aiida.engine.processes.graphs.maps import map_collector
+from aiida.engine.processes.graphs.run import GraphRun, InstanceKey, _MapBatch, _MapItem, _Start
 from aiida.engine.processes.graphs.runtime_config import bind_runtime_config, copy_config, merge_runtime_inputs
 from aiida.engine.processes.graphs.tasks import TaskProcess
 from aiida.engine.processes.graphs.validate import validate_process_boundary
 from aiida.engine.processes.ports import PortNamespace
-from aiida.engine.processes.process import Process
+from aiida.engine.processes.process import Process, _PreparedProcess
 from aiida.engine.processes.process_spec import GraphProcessSpec, ProcessSpec
 from aiida.engine.processes.states import Continue, Wait
-from aiida.orm import Dict, GraphNode, Node
+from aiida.orm import Dict, GraphNode, Node, ProcessNode
 from aiida.orm.utils.serialize import serialize_data
 
 __all__ = ('GraphProcess',)
@@ -112,11 +122,16 @@ class GraphProcess(Process):
         super().__init__(*args, **kwargs)
 
     @override
-    def _create_and_setup_db_record(self) -> t.Any:
+    def _prepare_inputs(self) -> None:
+        """Also prepare the inputs for the stored graph, before any node is stored.
+
+        The graph inputs are checked against the graph boundary and serialized, the `runtime_config`
+        input is replaced by its form bound to the graph placements, and the scheduling state starts.
+        """
+        super()._prepare_inputs()
         graph = GraphIR.from_dict(self.inputs[self._GRAPH].get_dict())
         stored = _serialize_graph_inputs(graph, dict(self.inputs.get(self._GRAPH_INPUTS, {})))
         config = bind_runtime_config(graph, self.inputs.get(self._RUNTIME_CONFIG, {}))
-        _store_run_nodes(config)
         self._input_sources = AttributesFrozendict({**self._input_sources, self._GRAPH_INPUTS: stored})
         self._parsed_inputs = AttributesFrozendict(
             {
@@ -126,6 +141,11 @@ class GraphProcess(Process):
             }
         )
         self._run = GraphRun(graph=graph, given=stored)
+
+    @override
+    def _create_and_setup_db_record(self) -> t.Any:
+        # `_prepare_inputs` replaced the input with the bound configuration, whose nodes the checkpoint references.
+        _store_run_nodes(self.inputs.get(self._RUNTIME_CONFIG, {}))
         return super()._create_and_setup_db_record()
 
     @override
@@ -208,8 +228,11 @@ class GraphProcess(Process):
         """Dispatch the ready steps, then wait for them or finish the graph."""
         step = self._run_state.step()
         completed = len(self._run_state.done)
-        for start in step.starts:
-            self._submit(start)
+        for entry in step.dispatches:
+            if isinstance(entry, _MapBatch):
+                self._submit_map_items(entry)
+            else:
+                self._submit(entry)
         # Yield a checkpoint boundary before scheduling successors of inline tasks.
         if len(self._run_state.done) > completed:
             return Continue(self._do_step)
@@ -219,6 +242,33 @@ class GraphProcess(Process):
 
     def _submit(self, start: _Start) -> None:
         """Submit one step instance as a child process with an explicit call link."""
+        process_class, inputs = self._launch_target(start)
+        if issubclass(process_class, TaskProcess) and not start.step.parallel:
+            self._execute_in_process(start, process_class, inputs)
+            return
+        self._record_dispatch(start, self.submit(process_class, **inputs))
+
+    def _submit_map_items(self, batch: _MapBatch) -> None:
+        """Prepare every item of one map before submitting any, so an invalid item leaves no child running.
+
+        This graph owns each prepared child until the runner accepts it, and closes it otherwise.
+        """
+        with ExitStack() as stack:
+            prepared = [stack.enter_context(self._prepare_map_item(batch, item)) for item in batch.items]
+            for item, process in zip(batch.items, prepared, strict=True):
+                self._record_dispatch(item.start, process.submit())
+
+    def _prepare_map_item(self, batch: _MapBatch, item: _MapItem) -> _PreparedProcess:
+        """Validate one map item's child process inputs, naming the item in a rejection."""
+        try:
+            process_class, inputs = self._launch_target(item.start)
+            return process_class._prepare(inputs, runner=self.runner)
+        except (GraphValidationError, InvalidProcessInputsError) as exception:
+            msg = f'{batch.describe(item)} has invalid inputs: {exception}'
+            raise GraphValidationError(msg) from exception
+
+    def _launch_target(self, start: _Start) -> tuple[type[Process], dict[str, t.Any]]:
+        """Return the process class and launch inputs of one step instance, with its call-link label."""
         process_class: type[Process]
         configured = self.inputs.get(self._RUNTIME_CONFIG, {})
         if isinstance(start.step, GraphCall):
@@ -230,14 +280,16 @@ class GraphProcess(Process):
             process_class, inputs = start.step.spec.process_class, start.inputs
             if bindings := configured.get(start.step.name):
                 inputs = merge_runtime_inputs(start.step, bindings, inputs)
+        elif isinstance(start.step, MapCall):
+            process_class, inputs = map_collector(start.step.container, start.step.native_result), start.inputs
         else:
             msg = f'unsupported step `{start.step.name}`.'
             raise GraphTypeCheckError(msg)
         metadata = {**inputs.get('metadata', {}), 'call_link_label': start.call_link_label}
-        if issubclass(process_class, TaskProcess) and not start.step.parallel:
-            self._execute_in_process(start, process_class, inputs, metadata)
-            return
-        node = self.submit(process_class, **{**inputs, 'metadata': metadata})
+        return process_class, {**inputs, 'metadata': metadata}
+
+    def _record_dispatch(self, start: _Start, node: ProcessNode) -> None:
+        """Record a submitted child and report where it runs."""
         assert node.pk is not None
         self._run_state.started(start.key, node.pk)
         if self.runner.is_daemon_runner:
@@ -250,7 +302,6 @@ class GraphProcess(Process):
         start: _Start,
         process_class: type[TaskProcess],
         inputs: dict[str, t.Any],
-        metadata: dict[str, t.Any],
     ) -> None:
         """Execute one function task synchronously, recording its node like a finished child.
 
@@ -263,7 +314,7 @@ class GraphProcess(Process):
         """
         assert self.node.pk is not None
         process = process_class(
-            inputs={**inputs, 'metadata': metadata},
+            inputs=inputs,
             runner=self.runner,
             parent_pid=self.node.pk,
             enable_persistence=False,
@@ -318,12 +369,9 @@ class GraphProcess(Process):
         """Return the step failure exit code, or expose the graph outputs."""
         if (failure := self._run_state.first_failure()) is not None:
             run, failed = failure
-            label = run.call_link_label(failed)
-            if missing := run.missing_outputs(failed):
-                self.report(f'step `{label}` finished without its declared outputs {missing}')
-            for message in run.mistyped_outputs(failed):
-                self.report(f'step `{label}` {message}')
-            return self.exit_codes.ERROR_TASK_FAILED.format(task=label)
+            for report in run.failure_reports(failed):
+                self.report(report)
+            return self.exit_codes.ERROR_TASK_FAILED.format(task=run.call_link_label(failed))
         outputs = self._run_state.outputs()
         if mistyped := self._run_state.mistyped_frame_outputs(outputs):
             for message in mistyped:

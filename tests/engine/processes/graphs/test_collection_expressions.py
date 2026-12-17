@@ -125,7 +125,7 @@ def test_control_flow_rejects_incompatible_contracts(declaration: GraphHandle, m
 
 
 def test_loop_checks_feedback_members_against_initial_contract() -> None:
-    with pytest.raises(GraphTypeCheckError, match=r'loop .* state `values` members has incompatible types'):
+    with pytest.raises(GraphTypeCheckError, match=r'each member of loop .* state `values` has incompatible types'):
         collection_expressions.mismatched_loop_members.build()
 
 
@@ -257,7 +257,7 @@ def wrong_member(text: str) -> int:
 
 
 def test_expression_collection_edge_checks_members() -> None:
-    with pytest.raises(GraphTypeCheckError, match=r'members.*`str` cannot feed `int`'):
+    with pytest.raises(GraphTypeCheckError, match=r'each member of .*`str` cannot feed `int`'):
         wrong_member.build()
 
 

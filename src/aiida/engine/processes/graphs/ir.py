@@ -51,7 +51,7 @@ from aiida.engine.processes.graphs.port_declarations import (
 )
 from aiida.engine.processes.ports import _NATIVE_TYPES, InputPort, OutputPort, PortNamespace, _infer_node_types
 from aiida.engine.processes.process import Process
-from aiida.orm import Code
+from aiida.orm import Code, DataDict, DataList, Dict, List, from_aiida_type
 from aiida.orm.nodes.data.data import Data
 
 __all__ = (
@@ -78,7 +78,53 @@ __all__ = (
 _GRAPH_IR_VERSION: t.Final = '0.1'
 _TASK_IR_VERSION: t.Final = '0.1'
 _CONDITION_PORT: t.Final = 'condition'
-_StepKind: t.TypeAlias = t.Literal['process', 'graph', 'branch', 'loop', 'expression', 'helper']
+_StepKind: t.TypeAlias = t.Literal['process', 'graph', 'branch', 'loop', 'map', 'expression', 'helper']
+
+
+class MapContainer(str, Enum):
+    """The collection kind a map iterates and the owned container kind it collects into."""
+
+    LIST = 'list'
+    DICT = 'dict'
+
+    @property
+    def result_type(self) -> type[DataList[Data]] | type[DataDict[Data]]:
+        """Return the owned container class that collects the item outputs."""
+        return DataList if self is MapContainer.LIST else DataDict
+
+    @property
+    def collection_types(self) -> tuple[type, ...]:
+        """Return the owned and native collection types the map iterates.
+
+        Native collections are declared as `list` or `dict` and arrive as `List` or `Dict` nodes.
+        """
+        return (DataList, List, list) if self is MapContainer.LIST else (DataDict, Dict, dict)
+
+    def members(self, collection: object) -> tuple[list[t.Any], tuple[str, ...] | None]:
+        """Return the members of a collection of this kind in order, with their keys for a mapping.
+
+        Owned containers yield their member nodes; `List` and `Dict` nodes yield their plain members.
+
+        :raises TypeError: if the collection is of another kind.
+        """
+        plain: object = from_aiida_type(collection) if isinstance(collection, (List, Dict)) else collection
+        if self is MapContainer.LIST and isinstance(plain, (DataList, list)):
+            return list(plain), None
+        if self is MapContainer.DICT and isinstance(plain, (DataDict, dict)):
+            keys: tuple[str, ...] = tuple(plain)
+            return [plain[key] for key in keys], keys
+        names = [f'`{kind.__name__}`' for kind in self.collection_types]
+        msg = f'a {self.value} collection is one of {", ".join(names)}, not `{type(collection).__name__}`.'
+        raise TypeError(msg)
+
+
+def _map_container(value: object) -> MapContainer:
+    """Parse a serialized map container kind."""
+    try:
+        return MapContainer(value)
+    except ValueError as exception:
+        msg = f'maps collect `list` or `dict` containers, not `{value}`.'
+        raise GraphTypeCheckError(msg) from exception
 
 
 def _require_version(version: object, supported: str, what: str) -> str:
@@ -774,6 +820,15 @@ class GraphStep(abc.ABC):
                 )
             if kind == 'helper':
                 return HelperCall(spec=TaskIR.from_dict(data['spec']), **common)
+            if kind == 'map':
+                native_result = data.get('native_result', False)
+                if not isinstance(native_result, bool):
+                    msg = 'a map step requires a boolean native-result flag.'
+                    raise GraphTypeCheckError(msg)
+                callee = TaskIR.from_dict(data['spec']) if 'spec' in data else GraphIR.from_dict(data['body'])
+                return MapCall(
+                    callee=callee, container=_map_container(data['container']), native_result=native_result, **common
+                )
             body = GraphIR.from_dict(data['body']) if kind in ('graph', 'branch', 'loop') else None
             if kind == 'graph':
                 if body is None:
@@ -993,6 +1048,213 @@ class LoopControl(GraphStep):
             'condition_port': self.condition_port,
             'max_iterations': self.max_iterations,
         }
+
+
+_ReturnKind: t.TypeAlias = t.Literal['native', 'orm', 'mixed', 'unresolved']
+
+
+def _classify_return_types(kinds: tuple[type, ...] | None) -> _ReturnKind:
+    """Classify declared return types as native values, ORM nodes, a mix, or undecidable."""
+    if kinds is None:
+        return 'unresolved'
+    if len(kinds) == 0 or any(not isinstance(kind, type) or kind is object for kind in kinds):  # type: ignore[redundant-expr]
+        return 'unresolved'
+    stored = [issubclass(kind, Data) for kind in kinds]
+    if all(stored):
+        return 'orm'
+    if not any(stored):
+        return 'native'
+    return 'mixed'
+
+
+def _callee_return(callee: TaskIR | GraphIR) -> tuple[_ReturnKind, LeafPortDeclaration | None]:
+    """Return how the callee's single result is declared, with its native contract when native.
+
+    Function-task contracts and graph output hints retain the declared annotation, while the
+    stored result declaration alone cannot tell a native ``int`` from an ``Int`` node.
+    """
+    if isinstance(callee, TaskIR):
+        spec = callee.process_class.spec()
+        if isinstance(spec, TaskProcessSpec):
+            try:
+                declared = spec.output_contract.select(callee.result_port)
+            except KeyError:
+                return 'unresolved', None
+            if not isinstance(declared, LeafPortDeclaration):
+                return 'unresolved', None
+            kind = _classify_return_types(declared.types)
+            element = replace(declared, types=tuple(dict.fromkeys(declared.types or ()))) if kind == 'native' else None
+            return kind, element
+        if callee.declared_outputs.fields:
+            declared = callee.result_declaration
+            return (_classify_return_types(declared.types if isinstance(declared, LeafPortDeclaration) else None), None)
+        # A process task such as a work chain only exposes stored nodes.
+        return 'orm', None
+    hints = callee.output_typehints.get(callee.result_port)
+    declared = callee.result_declaration
+    if hints is None or not isinstance(declared, LeafPortDeclaration):
+        return 'unresolved', None
+    kind = _classify_return_types(hints)
+    element = replace(declared, types=tuple(dict.fromkeys(hints))) if kind == 'native' else None
+    return kind, element
+
+
+def _unsupported_native_enum_types(declaration: PortDeclaration) -> tuple[type, ...]:
+    """Return declared `Enum` types whose members a native `orm.List`/`orm.Dict` result cannot store.
+
+    Enum returns are stored as `EnumData` nodes, while the native collector stores the plain values
+    unwrapped from item outputs; plain enum members are not cleaned to a storable native value.
+    """
+
+    def declared_enum_types(current: PortDeclaration) -> Iterator[type]:
+        if isinstance(current, PortNamespaceDeclaration):
+            for _, member in current.fields:
+                yield from declared_enum_types(member)
+            return
+        yield from (kind for kind in current.types or () if issubclass(kind, Enum))
+        if current.element is not None:
+            yield from declared_enum_types(current.element)
+
+    return tuple(dict.fromkeys(declared_enum_types(declaration)))
+
+
+@dataclass(frozen=True, kw_only=True)
+class MapCall(ProcessCall):
+    """A fan-out call of one unary task or graph, repeated as a child process per collection element.
+
+    The ``collection`` input receives a `DataList` or `list[T]` wire, or a `DataDict` or
+    `dict[str, T]` wire, and ``callee`` holds the mapped task or graph. ``container`` records the
+    lowered collection kind. A native collection mapped to a native return exposes a
+    ``list[U]`` or ``dict[str, U]`` wire; every other map exposes the owned container.
+    The scheduler dispatches one child per element plus a collector calculation that creates the
+    result container; the graph itself only returns that existing container.
+    """
+
+    KIND: t.ClassVar[_StepKind] = 'map'
+    callee: TaskIR | GraphIR
+    container: MapContainer
+    # Lowering records the inferred result representation, which the stored callee and
+    # container alone cannot reconstruct; omitted map descriptors mean an owned result.
+    native_result: bool = False
+
+    def __post_init__(self) -> None:
+        """Reject maps of a callable that is not unary with one output."""
+        if (reason := self.callee_shape_error(self.callee, f'the callable of map `{self.name}`')) is not None:
+            msg = f'{reason}.'
+            raise GraphTypeCheckError(msg)
+        if self.native_result:
+            kind, element = _callee_return(self.callee)
+            if kind != 'native':
+                msg = f'map `{self.name}` records a native result but its callable does not declare a native return.'
+                raise GraphTypeCheckError(msg)
+            declaration = element if element is not None else self.callee.result_declaration
+            if unsupported := _unsupported_native_enum_types(declaration):
+                names = ', '.join(f'`{kind.__name__}`' for kind in unsupported)
+                stored = 'List' if self.container is MapContainer.LIST else 'Dict'
+                msg = (
+                    f'map `{self.name}` cannot collect {names} into a native `orm.{stored}` result because '
+                    + '`Enum` members cannot be stored as native values; declare the callable return as '
+                    + '`EnumData` or map over an owned container instead'
+                )
+                raise GraphTypeCheckError(msg)
+
+    @staticmethod
+    def callee_shape_error(callee: TaskIR | GraphIR, name: str) -> str | None:
+        """Return why a callable cannot be mapped, naming it as ``name``, or `None` for a unary single-output one."""
+        if MapCall.declares_failures(callee):
+            return (
+                f'`parallel_map` cannot map {name} yet: it declares failures with `Result`; '
+                + 'map a task without declared failures instead'
+            )
+        fields = callee.input_declaration.fields
+        if len(fields) != 1 or not isinstance(fields[0][1], LeafPortDeclaration):
+            return (
+                'maps wire one element into one input, so the callable takes exactly one input; '
+                + f'{name} must declare exactly one input (a data port, not a namespace)'
+            )
+        if not callee.result_port or not isinstance(callee.result_declaration, LeafPortDeclaration):
+            return (
+                'maps collect one output per element into the result container, so the callable returns exactly '
+                + f'one value; {name} must declare a single output; map a unary task or graph with one output instead'
+            )
+        return None
+
+    @staticmethod
+    def declares_failures(callee: TaskIR | GraphIR) -> bool:
+        """Return whether a callable declares failures, which maps do not handle per item yet."""
+        return isinstance(callee, TaskIR) and bool(callee.exit_codes or callee.error_enums)
+
+    @property
+    def item_input_name(self) -> str:
+        """Return the name of the single callee input that receives each member."""
+        return self.callee.input_declaration.fields[0][0]
+
+    @property
+    def item_declaration(self) -> LeafPortDeclaration:
+        """Return the contract of the single callee input that receives each member."""
+        declaration = self.callee.input_declaration.fields[0][1]
+        assert isinstance(declaration, LeafPortDeclaration)
+        return declaration
+
+    def item_call(self) -> TaskCall | GraphCall:
+        """Return the process call dispatching the mapped callee for one element.
+
+        Every item shares the map's name, which keys its `runtime_config` like loop iterations share
+        their body placements; each item dispatches under its own call-link label. Items always
+        dispatch concurrently, like calls in a `dataflow()` block.
+        """
+        if isinstance(self.callee, TaskIR):
+            return TaskCall(id=self.id, name=self.name, spec=self.callee, parallel=True)
+        return GraphCall(id=self.id, name=self.name, body=self.callee, parallel=True)
+
+    @property
+    @override
+    def input_declarations(self) -> tuple[PortNamespaceDeclaration, ...]:
+        """Return the collection input contract, whose members feed the single callee input."""
+        collection = LeafPortDeclaration(types=self.container.collection_types, element=self.item_declaration)
+        return (PortNamespaceDeclaration(fields=(('collection', collection),)),)
+
+    @override
+    def input_ports(self) -> tuple[PortNamespace, ...]:
+        """Return the collection input accepting the lowered container kind."""
+        namespace = PortNamespace('inputs')
+        namespace['collection'] = InputPort('collection', valid_type=self.container.collection_types)
+        return (namespace,)
+
+    @property
+    @override
+    def output_declaration(self) -> PortNamespaceDeclaration:
+        """Describe the result wire: a native collection for a native result, else the owned container."""
+        if not self.native_result:
+            return super().output_declaration
+        kind, element = _callee_return(self.callee)
+        assert kind == 'native' and element is not None
+        # Like every process output declaration, this describes the stored node; the native
+        # member contract rides on `element`, so loop and branch outputs keep a node-backed type.
+        result_type = List if self.container is MapContainer.LIST else Dict
+        leaf = LeafPortDeclaration(types=(result_type,), element=element)
+        return PortNamespaceDeclaration(fields=(('result', leaf),))
+
+    @override
+    def output_ports(self) -> PortNamespace:
+        """Return the single result container of the lowered collection kind."""
+        namespace = PortNamespace('outputs')
+        if self.native_result:
+            # The collector stores a native collection as an `orm.List` or `orm.Dict` node.
+            valid: type[Data] = List if self.container is MapContainer.LIST else Dict
+        else:
+            valid = self.container.result_type
+        namespace['result'] = OutputPort('result', valid_type=valid)
+        return namespace
+
+    @override
+    def to_dict(self) -> dict[str, t.Any]:
+        """Return the step with its mapped callee, container kind, and recorded native result."""
+        callee = {'spec': self.callee.to_dict()} if isinstance(self.callee, TaskIR) else {'body': self.callee.to_dict()}
+        data = {**super().to_dict(), **callee, 'container': self.container.value}
+        if self.native_result:
+            data['native_result'] = True
+        return data
 
 
 @dataclass(frozen=True, kw_only=True)

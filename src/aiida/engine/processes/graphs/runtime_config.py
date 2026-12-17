@@ -21,6 +21,7 @@ from aiida.engine.processes.graphs.ir import (
     GraphIR,
     HelperCall,
     LoopControl,
+    MapCall,
     TaskCall,
 )
 from aiida.engine.processes.ports import PortNamespace
@@ -57,6 +58,24 @@ def _runtime_placements(
             yield from _runtime_placements(step.otherwise, prefix)
         elif isinstance(step, LoopControl):
             yield from _runtime_placements(step.body, prefix)
+        elif isinstance(step, MapCall):
+            # Every item shares the map's placement, like loop iterations share their body placements.
+            item = step.item_call()
+            if isinstance(item, TaskCall):
+                yield (*prefix, step.name), item, graph
+            else:
+                yield from _runtime_placements(item.body, (*prefix, step.name))
+
+
+def _wired_ports(owner: GraphIR, task: TaskCall) -> set[str]:
+    """Return the inputs of a placement that the graph wires at dispatch.
+
+    A map item receives its element through the callee input, never through the map's `collection` edge.
+    """
+    step = owner.step(task.id)
+    if isinstance(step, MapCall):
+        return {step.item_input_name}
+    return {edge.target_port for edge in owner.incoming(task.id)}
 
 
 def _split_call_sites(graph: GraphIR) -> tuple[list[tuple[tuple[str, ...], TaskCall, GraphIR]], set[tuple[str, ...]]]:
@@ -173,7 +192,7 @@ def bind_runtime_config(graph: GraphIR, provided: object) -> dict[str, t.Any]:
             continue
         process_class = task.spec.process_class
         ports = process_class.spec().inputs
-        deferred = {edge.target_port for edge in owner.incoming(task.id)}
+        deferred = _wired_ports(owner, task)
         wired = deferred.union(_literal_paths(ports, task.inputs))
 
         def check(namespace: PortNamespace, mapping: Mapping[str, t.Any], prefix: str = '') -> None:

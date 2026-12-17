@@ -21,6 +21,7 @@ from aiida.engine.processes.graphs.ir import (
     ExprStep,
     HelperCall,
     LoopControl,
+    MapCall,
     OrderDependency,
     OutputTree,
     ProcessCall,
@@ -112,12 +113,15 @@ def _validate_graph_input(graph: GraphIR, boundary: PortNamespace, edge: Depende
     if not ports and not declarations:
         msg = f'input `{name}` refers to unknown input `{step.name}.{path}`.'
         raise GraphTypeCheckError(msg)
+    context = f'graph input `{name}`'
+    if isinstance(step, MapCall):
+        context = f'{context} to {_map_input(step)}'
     for target in ports:
-        _check_types(origin, target, f'graph input `{name}`')
+        _check_types(origin, target, context)
     for declaration in declarations:
         source = declaration_at(graph.input_declaration, name, use_input_defaults=True)
         assert source is not None
-        _check_value_types(source, declaration, f'graph input `{name}`', allow_orm_conversion=True)
+        _check_value_types(source, declaration, context, allow_orm_conversion=True)
 
 
 def _validate_edge(graph: GraphIR, edge: Dependency) -> None:
@@ -155,6 +159,8 @@ def _validate_binding_edge(source: GraphStep, target: GraphStep, source_path: st
     context = f'dependency `{source.name}` to `{target.name}`'
     if isinstance(source, ExprStep) or isinstance(target, ExprStep):
         context = f'dependency `{source.name}.{source_path}` to `{target.name}.{target_path}`'
+    elif isinstance(target, MapCall):
+        context = f'dependency `{source.name}` to {_map_input(target)}'
     if isinstance(target, ProcessCall) and any(
         isinstance(port, PortNamespace) and port.dynamic for port in _input_ports_at(target, target_path)
     ):
@@ -175,6 +181,11 @@ def _validate_binding_edge(source: GraphStep, target: GraphStep, source_path: st
             context,
             allow_orm_conversion=not isinstance(source, ExprStep) or not isinstance(target, ExprStep),
         )
+
+
+def _map_input(step: MapCall) -> str:
+    """Return how errors name the mapped callable input that receives each member of a map collection."""
+    return f'map `{step.name}` input `{step.item_input_name}`'
 
 
 def _validate_loop(graph: GraphIR, step: LoopControl) -> None:
@@ -362,7 +373,7 @@ def _check_value_types(
             _check_value_types(
                 source.element,
                 target.element,
-                f'{context} members',
+                f'each member of {context}',
                 allow_orm_conversion=False,
                 require_static_port_type_compatibility=True,
             )

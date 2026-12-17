@@ -84,6 +84,8 @@ from aiida.engine.processes.graphs.ir import (
     GraphStep,
     HelperCall,
     LoopControl,
+    MapCall,
+    MapContainer,
     OrderDependency,
     OutputTree,
     ProcessCall,
@@ -91,7 +93,9 @@ from aiida.engine.processes.graphs.ir import (
     StepId,
     TaskCall,
     TaskIR,
+    _callee_return,
 )
+from aiida.engine.processes.graphs.maps import parallel_map
 from aiida.engine.processes.graphs.port_declarations import (
     Forward,
     LeafPortDeclaration,
@@ -129,7 +133,7 @@ from aiida.engine.processes.graphs.tasks import (
 from aiida.engine.processes.graphs.validate import validate_process_boundary
 from aiida.engine.processes.ports import _NATIVE_TYPES, _node_type
 from aiida.engine.processes.workchains.workchain import WorkChain
-from aiida.orm import Data
+from aiida.orm import Data, Dict, List
 
 __all__ = ('Forward', 'GraphHandle', 'dataflow', 'graph', 'task')
 
@@ -1899,6 +1903,8 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
             + 'and use its result here instead'
         )
         _reject(state, node=state.deferred, reason=msg)
+    if _is_parallel_map(state, source.func):
+        return _lower_parallel_map(state, source)
     caller = _bind_callable(state, source.func)
     target = caller.callee
     if caller.catch and (not isinstance(target, TaskIR) or not target.exit_codes):
@@ -1952,6 +1958,199 @@ def _lower_process_call(state: _LoweringState, source: ast.Call) -> _Reference:
         return _Reference(step_id, port=call.result_port, contract=call.result_declaration)
     state.steps.append(GraphCall(id=step_id, name=label, inputs=given, body=target))
     return _Reference(step_id, port=target.result_port, contract=target.result_declaration)
+
+
+def _is_parallel_map(state: _LoweringState, expression: ast.expr) -> bool:
+    """Return whether an unshadowed call target resolves to the `parallel_map` authoring operation."""
+    return _unshadowed_module_path(state, expression) is parallel_map
+
+
+def _lower_parallel_map(state: _LoweringState, source: ast.Call) -> _Reference:
+    """Add a map step applying one unary task or graph to every member of a collection."""
+    func, values = _bind_parallel_map_arguments(state, source)
+    caller = _bind_parallel_map_callable(state, func)
+    if (reason := MapCall.callee_shape_error(caller.callee, f'`{caller.name}`')) is not None:
+        _reject(state, node=func, reason=reason)
+    step_id = state.allocate_step()
+    label = _claim_call_label(state, f'map_{caller.name}')
+    collection = _lower_value(state, values)
+    container, kind = _check_parallel_map_collection(state, node=values, value=collection)
+    native_result = False
+    if kind in (list, dict, List, Dict):
+        # A native collection exposes a native result only for a native return; an ORM-valued
+        # return keeps the owned result, and a mixed or undeclared return cannot be inferred.
+        return_kind, _ = _callee_return(caller.callee)
+        if return_kind == 'mixed':
+            msg = (
+                f'maps over a native collection expose one result kind, so `{caller.name}` cannot return '
+                + 'a mix of native values and ORM nodes; declare one return kind or map over an owned container instead'
+            )
+            _reject(state, node=func, reason=msg)
+        if return_kind == 'unresolved':
+            msg = (
+                f'maps over a native collection infer the result from the declared return of `{caller.name}`, '
+                + 'which is not declared as a native or ORM type; '
+                + 'annotate its return or map over an owned container instead'
+            )
+            _reject(state, node=func, reason=msg)
+        native_result = return_kind == 'native'
+    elif issubclass(kind, container.result_type):
+        _check_owned_member_return(state, node=func, caller=caller)
+    _wire(state, step_id, 'collection', collection, {})
+    assert state.order is not None
+    state.order.before(step_id, dependencies=state.dependencies)
+    step = MapCall(
+        id=step_id,
+        name=label,
+        callee=caller.callee,
+        container=container,
+        native_result=native_result,
+        parallel=state.dataflow_block is not None,
+    )
+    state.steps.append(step)
+    return _Reference(step_id, port='result', contract=step.output_declaration.select('result'))
+
+
+def _bind_parallel_map_arguments(state: _LoweringState, source: ast.Call) -> tuple[ast.expr, ast.expr]:
+    """Bind `parallel_map(func, values)` arguments positionally or by keyword, like a Python call."""
+    parameters = ('func', 'values')
+    if len(source.args) > len(parameters) or any(isinstance(argument, ast.Starred) for argument in source.args):
+        msg = 'maps apply one callable to one collection; call `parallel_map(func, values)` instead'
+        _reject(state, node=source, reason=msg)
+    bound: dict[str, ast.expr] = dict(zip(parameters, source.args))
+    for keyword in source.keywords:
+        if keyword.arg is None:
+            msg = 'inputs wire by name, so spreading hides which is which; pass `func` and `values` explicitly instead'
+            _reject(state, node=keyword, reason=msg)
+        if keyword.arg not in parameters:
+            msg = f'`parallel_map` takes `func` and `values`, not `{keyword.arg}`; call `parallel_map(func, values)`'
+            _reject(state, node=keyword, reason=msg)
+        if keyword.arg in bound:
+            msg = f'`{keyword.arg}` is given twice, positionally and by keyword; pass it once instead'
+            _reject(state, node=keyword, reason=msg)
+        bound[keyword.arg] = keyword.value
+    if missing := [name for name in parameters if name not in bound]:
+        names = ', '.join(f'`{name}`' for name in missing)
+        msg = f'maps apply one callable to one collection, and {names} is missing; call `parallel_map(func, values)`'
+        _reject(state, node=source, reason=msg)
+    return bound['func'], bound['values']
+
+
+def _bind_parallel_map_callable(state: _LoweringState, expression: ast.expr) -> _CallTarget:
+    """Resolve the mapped declaration with the rules of a direct call, rejecting call-site options."""
+    if not isinstance(expression, (ast.Name, ast.Attribute)):
+        msg = 'maps apply a registered declaration per element; pass a `@task` or `@graph` by name instead.'
+        _reject(state, node=expression, reason=msg)
+    caller = _bind_callable(state, expression)
+    if caller.helper:
+        msg = (
+            'helpers run as plain Python without a child process, so maps cannot dispatch them; '
+            + f'map `{caller.name}` as a task without `helper=True` instead'
+        )
+        _reject(state, node=expression, reason=msg)
+    if caller.alias is not None or caller.catch or caller.fixed_inputs:
+        msg = (
+            'maps name their items after the mapped declaration and wire only the element; '
+            + 'pass the `@task` or `@graph` itself, without `bind()` or `partial()`, instead'
+        )
+        _reject(state, node=expression, reason=msg)
+    callee = caller.callee
+    if isinstance(callee, TaskIR) and issubclass(callee.process_class, CalcJob):
+        address = f"{{'map_<graph>': {{'{caller.name}': {{...}}}}}}"
+        msg = (
+            f'`CalcJob` tasks declare execution inputs and several outputs, so `{caller.name}` is not unary; '
+            + 'wrap the call in a `@graph` with one input and map that graph, '
+            + f'configuring the call under `runtime_config={address}` instead'
+        )
+        _reject(state, node=expression, reason=msg)
+    return caller
+
+
+def _check_parallel_map_collection(state: _LoweringState, *, node: ast.AST, value: _Value) -> tuple[MapContainer, type]:
+    """Return the container kind and declared class of a collection wire, rejecting any other value."""
+    if not isinstance(value, _Reference) or not isinstance(value.contract, LeafPortDeclaration):
+        msg = (
+            f'maps iterate a stored collection, and {_unstored_collection_reason(value)}; '
+            + 'pass a `list[T]`, `dict[str, T]`, `DataList`, or `DataDict` graph input or task output instead'
+        )
+        _reject(state, node=node, reason=msg)
+    if value.contract.is_union:
+        msg = (
+            'maps check every member against one collection contract, so a union of whole collections, '
+            + 'including an optional one, cannot drive them; '
+            + 'annotate a single collection type or normalize the value in a task before mapping instead'
+        )
+        _reject(state, node=node, reason=msg)
+    if (matched := _collection_container(value.contract.types or ())) is None:
+        msg = (
+            'maps iterate collections element by element, so the collection contract must name its kind; '
+            + 'annotate the collection as `list[T]`, `dict[str, T]`, `DataList`, or `DataDict` instead'
+        )
+        _reject(state, node=node, reason=msg)
+    container, kind = matched
+    if value.contract.element is None and not issubclass(kind, container.result_type):
+        msg = (
+            'native members are checked against the mapped input only through their declared type, '
+            + 'so an unparameterized native collection would feed them unchecked; '
+            + 'annotate the collection as `list[T]` or `dict[str, T]` instead'
+        )
+        _reject(state, node=node, reason=msg)
+    return container, kind
+
+
+def _collection_container(kinds: tuple[type, ...]) -> tuple[MapContainer, type] | None:
+    """Return the container kind and class of a single collection type, or `None` for any other contract."""
+    if len(kinds) != 1 or not isinstance(kind := kinds[0], type):
+        return None
+    for container in MapContainer:
+        if issubclass(kind, container.collection_types):
+            return container, kind
+    return None
+
+
+def _unstored_collection_reason(value: _Value) -> str:
+    """Return why a literal, plain value, or namespace cannot drive a map."""
+    if isinstance(value, _Reference) and not isinstance(value.contract, LeafType):
+        return 'a namespace holds several values'
+    return 'literals, expression results, and helper results are plain values'
+
+
+def _check_owned_member_return(state: _LoweringState, *, node: ast.AST, caller: _CallTarget) -> None:
+    """Reject a graph mapped over an owned container when it returns its input member unchanged."""
+    callee, name = caller.callee, caller.name
+    if not isinstance(callee, GraphIR):
+        return
+    if (passed := _passed_through_input(callee, callee.outputs[callee.result_port])) is None:
+        return
+    msg = (
+        '`DataList` and `DataDict` members stay owned by their container, and processes cannot return one; '
+        + f'`{name}` returns its input `{passed}` unchanged; '
+        + 'compute a new value in the graph, or map over a `list[T]` or `dict[str, T]` instead'
+    )
+    _reject(state, node=node, reason=msg)
+
+
+def _passed_through_input(body: GraphIR, tree: OutputTree | None) -> str | None:
+    """Return the graph input an output returns unchanged, following nested graph calls."""
+    if not isinstance(tree, Endpoint):
+        return None
+    if tree.step is None:
+        return tree.port
+    step = body.step(tree.step)
+    if not isinstance(step, GraphCall):
+        return None
+    inner = _passed_through_input(step.body, step.body.outputs.get(tree.port))
+    return next(
+        (
+            edge.source_port
+            for edge in body.dependencies
+            if isinstance(edge, Dependency)
+            and edge.source is Source.GRAPH_INPUT
+            and edge.target == step.id
+            and edge.target_port == inner
+        ),
+        None,
+    )
 
 
 def _bind_positional(

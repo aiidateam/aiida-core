@@ -102,6 +102,8 @@ def test_loop_checkpoints_hold_only_the_current_iteration(runner, monkeypatch) -
             },
             'iterations': {'0': 3},
             'bodies': {},
+            'maps': {},
+            'map_keys': {},
             'dispatched': [],
             'done': [],
             'call_labels': [

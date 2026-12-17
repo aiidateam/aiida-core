@@ -12,6 +12,7 @@ from contextlib import closing
 
 import pytest
 
+from aiida import orm
 from aiida.calculations.arithmetic.add import ArithmeticAddCalculation
 from aiida.common.exceptions import GraphValidationError
 from aiida.common.links import CALL_LINK_TYPES
@@ -20,7 +21,7 @@ from aiida.engine.persistence import AiidaCheckpointPersister
 from aiida.engine.processes.graphs.ir import GraphIR, TaskIR
 from aiida.engine.processes.graphs.process import GraphProcess
 from aiida.engine.processes.graphs.runtime_config import bind_runtime_config
-from tests.engine.processes.graphs.programs import loops, runtime
+from tests.engine.processes.graphs.programs import loops, parallel_maps, runtime
 
 
 def test_inference(aiida_profile):
@@ -179,3 +180,118 @@ def test_configured_calcjob_run(aiida_profile_clean, aiida_code_installed):
     (child,) = node.called
     assert child.inputs.code.uuid == code.uuid
     assert child.get_option('environment_variables') == {'CONFIG_TEST': 'original'}
+
+
+def _calcjob_items(node: orm.ProcessNode) -> list[orm.CalcJobNode]:
+    """Return every `CalcJob` node called below a graph node, in creation order."""
+    return sorted(
+        (child for child in node.called_descendants if isinstance(child, orm.CalcJobNode)), key=lambda job: job.pk
+    )
+
+
+def test_map_items_share_map_config(aiida_profile_clean, aiida_code_installed):
+    """Every item of a map reads the code and options configured under the map name."""
+    code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')
+    options = {'custom_scheduler_commands': '# mapped'}
+    outputs, node = run_get_node(
+        runtime.map_add_to_self,
+        values=[1, 2],
+        runtime_config={'map_add_to_self': {'add_calc': {'code': code, 'metadata': {'options': options}}}},
+    )
+    assert node.is_finished_ok
+    assert outputs['result'].get_list() == [2, 4]
+    jobs = _calcjob_items(node)
+    assert [(job.inputs.code.uuid, job.get_option('custom_scheduler_commands')) for job in jobs] == [
+        (code.uuid, '# mapped'),
+        (code.uuid, '# mapped'),
+    ]
+
+
+def test_map_missing_code_fails_at_launch(aiida_profile_clean):
+    """A missing code below a map fails before any node is stored, naming the full address."""
+    with pytest.raises(GraphValidationError) as excinfo:
+        run_get_node(runtime.map_add_to_self, values=[1, 2])
+    assert str(excinfo.value) == (
+        'runtime_config placement `map_add_to_self.add_calc`, input `code`: supply a code or a remote_folder.'
+    )
+    assert orm.QueryBuilder().append(orm.ProcessNode).count() == 0
+
+
+def test_map_items_share_workchain_config(aiida_profile_clean, aiida_code_installed):
+    """A `WorkChain` executable below a map and the metadata of a mapped `WorkChain` reach every item."""
+    code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')
+    _, nested = run_get_node(
+        runtime.map_inner_configured,
+        values=[1, 2],
+        runtime_config={'map_inner_configured': {'configured_chain': {'executable': code}}},
+    )
+    _, direct = run_get_node(
+        parallel_maps.map_nonnegative_chain,
+        values=orm.DataList([orm.Int(1), orm.Int(2)]),
+        runtime_config={'map_nonnegative_chain': {'metadata': {'label': 'item'}}},
+    )
+    assert nested.is_finished_ok
+    assert direct.is_finished_ok
+    nested_items = sorted((call for call in nested.called if isinstance(call, orm.GraphNode)), key=lambda n: n.pk)
+    assert [item.called[0].inputs.executable.uuid for item in nested_items] == [code.uuid, code.uuid]
+    assert sorted((call.label, call.process_label) for call in direct.called) == [
+        ('collect_list', 'collect_list'),
+        ('item', 'NonnegativeWorkChain'),
+        ('item', 'NonnegativeWorkChain'),
+    ]
+
+
+@pytest.mark.parametrize(
+    'workflow, given, config, expected',
+    [
+        pytest.param(
+            runtime.map_of_calcjob_maps,
+            {'nested': [[1], [2]]},
+            {'map_map_add_to_self': {'map_add_to_self': {'add_calc': {}}}},
+            [2, 4],
+            id='nested-maps',
+        ),
+        pytest.param(
+            runtime.calcjob_map_in_loop,
+            {'values': [1], 'rounds': 2},
+            {'map_add_to_self': {'add_calc': {}}},
+            [2, 2, 2],
+            id='loop-body',
+        ),
+    ],
+)
+def test_map_config_addresses(aiida_profile_clean, aiida_code_installed, workflow, given, config, expected):
+    """Maps add one level for their callee graph, inside a map or a loop body alike."""
+    code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')
+    leaf = config
+    while leaf:
+        (leaf,) = leaf.values()
+        if leaf == {}:
+            break
+    leaf['code'] = code
+    _, node = run_get_node(workflow, **given, runtime_config=config)
+    assert node.is_finished_ok
+    jobs = _calcjob_items(node)
+    assert [(job.outputs.sum.value, job.inputs.code.uuid) for job in jobs] == [(value, code.uuid) for value in expected]
+
+
+def test_map_config_survives_checkpoint_and_restart(aiida_profile_clean, aiida_code_installed):
+    """A restored map process and a restarted map run both reuse the configured code."""
+    code = aiida_code_installed(default_calc_job_plugin='core.arithmetic.add', filepath_executable='/bin/bash')
+    launch = runtime.map_add_to_self.get_launch_inputs(
+        values=[3], runtime_config={'map_add_to_self': {'add_calc': {'code': code}}}
+    )
+    persister = AiidaCheckpointPersister()
+    with closing(GraphProcess(inputs=launch)) as process:
+        persister.save_checkpoint(process)
+        pid = process.pid
+    with closing(persister.load_checkpoint(pid).decode()) as restored:
+        restored.execute()
+        assert restored.outputs['result'].get_list() == [6]
+        node = restored.node
+    outputs, restarted = run_get_node(node.get_builder_restart())
+    assert outputs['result'].get_list() == [6]
+    assert [job.inputs.code.uuid for job in (*_calcjob_items(node), *_calcjob_items(restarted))] == [
+        code.uuid,
+        code.uuid,
+    ]

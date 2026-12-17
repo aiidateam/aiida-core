@@ -9,6 +9,7 @@
 """Declare source graphs and execute their static task dependencies."""
 
 from aiida.engine.processes.graphs.lowering import Forward, GraphHandle, dataflow, graph, task
+from aiida.engine.processes.graphs.maps import parallel_map
 from aiida.engine.processes.graphs.results import Err, Ok, RestartErrors, Result
 
 __all__ = (
@@ -20,5 +21,6 @@ __all__ = (
     'Result',
     'dataflow',
     'graph',
+    'parallel_map',
     'task',
 )

@@ -2,7 +2,60 @@
 
 ## Unreleased
 
+### Data containers
+
+`aiida.orm.DataList` and `aiida.orm.DataDict` store data nodes in ordered sequences and string-keyed mappings, respectively, and can be used as process inputs and outputs.
+See [Data containers](https://aiida-core.readthedocs.io/en/stable/topics/data_containers.html) for details.
+
+### Helper tasks in graphs
+
+Mark a task function with `@task(helper=True)` for a small computation that a graph body cannot express. The graph calls a helper as a plain Python function within its own step, also inside `dataflow()`, without a process, a node, a call link, or a checkpoint. A helper returns one plain Python value without `Data` types. A helper parameter annotated with a `TypeVar` receives the plain value of a `Bool`, `Int`, `Float`, `Str`, `List`, or `Dict` node, and a graph that binds another node type to it fails to build. A task that receives a helper result records an input node without a creator, and the graph cannot return it directly. A graph that resumes from a checkpoint taken before a helper ran calls the helper again, so helpers must be pure and deterministic. `runtime_config` rejects helper call sites, and only task functions can be helpers.
+
+### Several statements per branch arm in graphs
+
+A branch arm in a `@graph` body holds any sequence of assignments, branches, loops, and `dataflow()` blocks. A name assigned in every arm, or bound before the `if`, is available after the branch; its type joins the types the arms assign. Other names stay inside their arm, and building the graph fails, naming the arm that leaves it unassigned, if code after the branch reads one. `elif` chains follow the same rule across all their arms.
+
 ### Breaking changes
+
+#### Branch call links name the selected arm
+
+Branch control steps now number branches independently of preceding task calls: a first `if` previously named `branch_2` after one task is now `branch_1`. Branch task `CALL` labels previously used `branch_2__add` for either arm; they now identify the selected arm, e.g. `branch_1__if__add` or `branch_1__else__add`. An `elif` remains a nested `if` in the outer `else` region: its label is `branch_1__else__branch_1__if__add`. Update code that reads `CALL` labels; branch numbering also changes static branch identifiers.
+
+#### Function-backed tasks have a dedicated node type
+
+New function-backed `@task` runs are recorded as `aiida.orm.TaskNode` instead of `aiida.orm.CalcFunctionNode`.
+Query `TaskNode` for new task runs or `CalculationNode` to include both calculation types.
+Existing records retain their original type. `@calcfunction` runs and wrapped `CalcJob`s and `WorkChain`s are unchanged.
+Function-backed `@task` runs record `CREATE` links for unstored output nodes and `RETURN` links for stored output nodes, including nodes loaded at runtime rather than passed as inputs.
+
+#### Function tasks run in their owning graph process
+
+Function-backed graph tasks execute synchronously on their owning `GraphProcess` runner with task checkpoint persistence disabled. Their task nodes and provenance links remain unchanged. The graph yields through the engine state machine and checkpoints after each in-process scheduling batch. Nested graphs remain independently scheduled `GraphProcess`es, with their own checkpoints; `CalcJob` and `WorkChain` tasks are also submitted normally.
+
+#### Branch arms and loop iterations run in the graph that contains them
+
+A selected branch arm and each loop iteration run as steps of the containing `GraphProcess` and no longer launch a separate `GraphProcess` with its own `GraphNode`.
+Their call sites follow the usual rules: function tasks run in-process (submitted inside `dataflow()`), while `CalcJob` and `WorkChain` tasks and nested graphs are submitted.
+A branch or loop inside a `dataflow()` block belongs to the block at any nesting depth: its function tasks are submitted, and its steps wait only for their value dependencies. The body of a called graph declares its own `dataflow()` blocks. Lowering rejects a `dataflow()` block opened inside another block of the same graph body.
+The containing graph calls the body tasks directly, under call-link labels that prefix the task name with the body address, e.g. `loop_2_iteration_1__add` or `loop_2_iteration_1__branch_1__if__add`.
+The graph checkpoint keeps the progress of running bodies and only the carried state and iteration count of finished loops; its layout changes while the version stays `0.1`.
+
+`verdi quicksetup` and its Python entry point `aiida.cmdline.commands.cmd_setup.quicksetup` have been removed.
+Use `verdi presto --use-postgres` for automated PostgreSQL setup, `verdi profile setup core.psql_dos` for manual configuration, or `aiida.manage.configuration.create_profile()` to create a profile from Python.
+
+Profile storage migrations for PostgreSQL and SQLite are now upgrade-only: `migrate_down()` raises `NotImplementedError`. SQLite archives also no longer support downgrading from schema revision `main_0003`.
+
+Configuration files are no longer upgraded on load. Run `verdi config upgrade` or call
+`aiida.manage.configuration.load_config(upgrade=True)` to upgrade an older `config.json` or merge a legacy
+`cache_config.yml`. An outdated `config.json` is rejected until explicitly upgraded, and the upgrade keeps a backup.
+
+AiiDA 3.0 development versions require confirmation before `verdi config upgrade`, `verdi presto`, `verdi setup`,
+`verdi profile setup`, `verdi storage migrate`, `verdi archive migrate`, `verdi daemon start`, or `verdi daemon restart`
+proceeds. Accepting the warning sets the existing `warnings.development_version` option to `False` for the whole
+configuration. You can also set it with `verdi config set warnings.development_version False`. The corresponding
+Python APIs raise `aiida.common.ConfirmationRequiredError` while the warning is enabled, without prompting.
+`--non-interactive` and `--force` do not skip the warning. The old warning on profile load and the
+`aiida.manage.manager.Manager.check_version()` method have been removed; the operation-specific checks remain.
 
 `Orbital` and `RealhydrogenOrbital` have moved from `aiida.tools.data.orbital` to `aiida.common.datastructures`. They are re-exported from there for now due to the registered entry points.
 
@@ -23,12 +76,24 @@ The process persistence primitives have been replaced with explicit checkpoint c
 - `Persister` is replaced by `CheckpointPersister`.
 - `AiiDAPersister` is replaced by `AiidaCheckpointPersister`.
 
+New process checkpoints store picklable Python state in files under the profile's `checkpoints` directory.
+The process node's `checkpoints` attribute, formerly inline YAML in the database, now holds a versioned file reference.
+The submitting interpreter and all daemon workers must share access to that directory.
+Only load checkpoints from trusted profiles: unpickling can execute code.
+Existing checkpoints from AiiDA v2 cannot be resumed under this version.
+Finish running processes before upgrading, or restart them under v3.
+Restore backups using the AiiDA version and a compatible Python and dependency environment that created them; checkpoint conversion across major versions is unsupported.
+Storage plugins must provide a shared checkpoint directory through `StorageBackend.get_checkpoint_directory` to save process checkpoints.
+
 The `aiida.manage.tests.pytest_fixtures` module, deprecated since `aiida-core==2.6`, has been removed.
 Use `aiida.tools.pytest_fixtures` instead, which provides the fixtures for plugin packages and can be loaded with:
 ```python
 pytest_plugins = 'aiida.tools.pytest_fixtures'
 ```
 Some fixtures have analogs in `aiida.tools.pytest_fixtures` that are drop-in replacements, but in general, there are differences in the interface and functionality.
+
+`infer_valid_type_from_type_annotation` in `aiida.engine.processes.functions` is removed without replacement; it was internal machinery. Declare port types explicitly.
+`UNSPECIFIED` in `aiida.engine.processes.generic.ports` changed from an empty tuple to a dedicated sentinel object; compare by identity.
 
 #### `Code`: the deprecated data plugin has been removed
 
@@ -74,15 +139,20 @@ Replace `from aiida_shell import launch_shell_job` with `from aiida.tools import
 
 ### Behavior changes
 
-#### Checkpoint class files
+#### Checkpoint files
 
-Serialized process classes are stored as `<node uuid>-<digest>.pkl` in the profile's `checkpoint_classes` directory, with digest references in node checkpoints.
-Backups must include this directory; storage plugins provide its location through `StorageBackend.get_checkpoint_classes_dirpath`.
+Process checkpoints are stored as `<node uuid>-<digest>.pkl` in the profile's `checkpoints` directory, with digest references in node checkpoints.
+Backups must include this directory.
 
-`verdi storage maintain` deletes class files of sealed nodes.
+`verdi node delete` also deletes the checkpoint files of the nodes it deletes.
+`verdi storage backup` deletes checkpoint files of sealed nodes after a successful backup, since deletions skip while the backup holds the checkpoint lock.
+`verdi storage maintain` deletes checkpoint files of sealed nodes.
 `verdi storage maintain --full` also deletes files whose nodes were deleted.
+Without `flock` support, only `verdi storage maintain --full` deletes checkpoint files.
 
 ### Fixes
+
+A failed first checkpoint of a new process now raises to the caller of `run()` or `submit()` and seals the node as excepted, instead of leaving it unsealed in `CREATED`.
 
 ### Deprecations
 

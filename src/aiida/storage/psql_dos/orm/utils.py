@@ -21,7 +21,9 @@ from aiida.common import exceptions
 if t.TYPE_CHECKING:
     from aiida.storage.psql_dos.backend import PsqlDosBackend
 
-IMMUTABLE_MODEL_FIELDS = {'id', 'pk', 'uuid', 'node_type'}
+# Stored ownership references cannot be changed in place (backend-contract immutability), so the wrapper must
+# neither auto-flush nor refresh-away in-memory changes to them: backend guards observe and reject such mutations.
+IMMUTABLE_MODEL_FIELDS = {'id', 'pk', 'uuid', 'node_type', 'owner_id'}
 
 
 class ModelWrapper:
@@ -91,10 +93,14 @@ class ModelWrapper:
         :param key: the name of the model field
         :param value: the value to set
         """
-        setattr(self._model, key, value)
-        if self.is_saved() and self._is_mutable_model_field(key):
-            fields = {key}
-            self._flush(fields=fields)
+        if not self.is_saved() or not self._is_mutable_model_field(key):
+            setattr(self._model, key, value)
+            return
+
+        with self._write() as session:
+            setattr(self._model, key, value)
+            flag_modified(self._model, key)
+            session.add(self._model)
 
     def is_saved(self):
         """Return whether the wrapped model instance is saved in the database.
@@ -109,19 +115,33 @@ class ModelWrapper:
     def save(self):
         """Store the model instance.
 
-        .. note:: If one is currently in a transaction, this method is a no-op.
+        When called inside an explicit transaction, the write joins it through a savepoint, so an integrity
+        failure rolls back only this write: the ambient transaction stays usable and the caller may catch the
+        error and continue.
 
         :raises `aiida.common.IntegrityError`: if a database integrity error is raised during the save.
         """
+        with self._write() as session:
+            session.add(self._model)
+
+    @contextlib.contextmanager
+    def _write(self) -> t.Iterator[Session]:
+        """Isolate a write from the caller's transaction, or commit a standalone write."""
+        session = self.session
+        in_transaction = self._in_transaction()
         try:
-            self.session.add(self._model)
-            if not self._in_transaction():
-                self.session.commit()
+            if in_transaction:
+                # begin_nested() flushes existing changes before creating the savepoint.
+                # Add or modify the model only after entering it.
+                with session.begin_nested():
+                    yield session
             else:
-                self.session.flush()
+                yield session
+                session.commit()
         except IntegrityError as exception:
-            self.session.rollback()
-            raise exceptions.IntegrityError(str(exception))
+            if not in_transaction:
+                session.rollback()
+            raise exceptions.IntegrityError(str(exception)) from exception
 
     def _is_mutable_model_field(self, field):
         """Return whether the field is a mutable field of the model.
@@ -148,10 +168,10 @@ class ModelWrapper:
         :param fields: the model fields whose current value to flush to the database
         """
         if self.is_saved():
-            for field in fields:
-                flag_modified(self._model, field)
-
-            self.save()
+            with self._write() as session:
+                for field in fields:
+                    flag_modified(self._model, field)
+                session.add(self._model)
 
     def _ensure_model_uptodate(self, fields=None):
         """Refresh all fields of the wrapped model instance by fetching the current state of the database instance.

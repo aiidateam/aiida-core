@@ -19,6 +19,7 @@ from aiida.engine.persistence import *
 from aiida.engine.processes import *
 from aiida.engine.runners import *
 from aiida.engine.utils import *
+from aiida.engine.utils import Launchable  # kept public; the defining module stays private.
 
 __all__ = (
     'PORT_NAMESPACE_SEPARATOR',
@@ -32,16 +33,24 @@ __all__ = (
     'CalcJobOutputPort',
     'CalcJobProcessSpec',
     'DaemonClient',
+    'Err',
     'ExitCode',
+    'ExitCodeEnum',
     'ExitCodesNamespace',
+    'Forward',
     'FunctionProcess',
+    'GraphHandle',
     'InputPort',
     'InterruptableFuture',
     'JobManager',
     'JobsList',
+    'Launchable',
     'ObjectLoader',
+    'Ok',
     'OutputPort',
     'PastException',
+    'PortField',
+    'PortModel',
     'PortNamespace',
     'Process',
     'ProcessBuilder',
@@ -50,6 +59,8 @@ __all__ = (
     'ProcessHandlerReport',
     'ProcessSpec',
     'ProcessState',
+    'RestartErrors',
+    'Result',
     'Runner',
     'ToContext',
     'WithNonDb',
@@ -60,8 +71,10 @@ __all__ = (
     'await_processes',
     'calcfunction',
     'construct_awaitable',
+    'dataflow',
     'get_daemon_client',
     'get_object_loader',
+    'graph',
     'if_',
     'interruptable_task',
     'is_process_function',
@@ -71,6 +84,7 @@ __all__ = (
     'run_get_node',
     'run_get_pk',
     'submit',
+    'task',
     'while_',
     'workfunction',
 )

@@ -58,9 +58,7 @@ def _(dbmodel, backend):
 
 @get_backend_entity.register(DbNode)
 def _(dbmodel, backend):
-    """get_backend_entity for SQLA DbNode. It will return an ORM instance since
-    there is not Node backend entity yet.
-    """
+    """Convert a node row to a backend node entity."""
     from aiida.storage.psql_dos.orm import nodes
 
     return nodes.SqlaNode.from_dbmodel(dbmodel, backend)

@@ -444,7 +444,9 @@ class BaseRestartWorkChain(WorkChain):
         :returns: The mapping of output nodes that were attached.
         """
         outputs = self.get_outputs(node)
-        existing_outputs = self.node.base.links.get_outgoing(link_type=LinkType.RETURN).all_link_labels()
+        existing_outputs = self.node.base.links.get_outgoing(
+            link_type=LinkType.RETURN, include_container_members=False
+        ).all_link_labels()
 
         for name, port in self.spec().outputs.items():
             try:

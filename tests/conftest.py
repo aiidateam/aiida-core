@@ -327,13 +327,11 @@ def archive_main_0001():
 
 
 @pytest.fixture(scope='session')
-def archive_main_0002(tmp_path_factory, aiida_config_factory, aiida_profile_factory):
-    """Generate the ``main_0002`` reference simple archive on demand."""
+def archive_main_0002(tmp_path_factory):
+    """Generate the ``main_0002`` reference archive by forward migration."""
     from tests.utils.archives import generate_archive_main_0002
 
-    with aiida_config_factory(tmp_path_factory.mktemp('gen_archive_main_0002_config')) as config:
-        with aiida_profile_factory(config):
-            return generate_archive_main_0002(tmp_path_factory.mktemp('archive_main_0002'))
+    return generate_archive_main_0002(tmp_path_factory.mktemp('archive_main_0002'))
 
 
 @pytest.fixture(scope='session')
@@ -842,6 +840,20 @@ class CliResult:
     def output_lines(self) -> list[str]:
         """Return the output that was written to stdout as a list of lines."""
         return [line for line in self.output.split('\n') if line.strip()]
+
+
+@pytest.fixture
+def unacknowledged_config(isolated_config):
+    """Use the test profile with a configuration that has not acknowledged the development version."""
+    isolated_config.set_option('warnings.development_version', True)
+    isolated_config.store()
+    return isolated_config
+
+
+@pytest.fixture
+def stable_aiida_version(monkeypatch):
+    """Run tests unrelated to development-version confirmation as a stable release."""
+    monkeypatch.setattr('aiida.__version__', '3.0.0')
 
 
 @pytest.fixture

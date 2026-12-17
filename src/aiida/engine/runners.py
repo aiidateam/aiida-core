@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import logging
 import signal
@@ -23,12 +24,13 @@ from aiida.brokers import communicator as broker_communicator
 from aiida.brokers.filters import BroadcastFilter
 from aiida.common import exceptions
 from aiida.engine import transports, utils
-from aiida.engine.processes import Process, ProcessBuilder, ProcessState, futures
+from aiida.engine.processes import FunctionProcess, Process, ProcessState, futures
 from aiida.engine.processes.calcjobs import manager
 from aiida.engine.processes.communications import RemoteProcessThreadController, wrap_communicator
 from aiida.engine.processes.events import get_or_create_event_loop
 from aiida.engine.processes.greenback import run_until_complete
 from aiida.engine.processes.persistence import CheckpointPersister
+from aiida.engine.utils import Launchable
 from aiida.orm import ProcessNode, load_node
 from aiida.plugins.utils import PluginVersionProvider
 
@@ -47,9 +49,8 @@ class ResultAndPk(t.NamedTuple):
     pk: int | None
 
 
-TYPE_RUN_PROCESS = Process | type[Process] | ProcessBuilder
-# run can also be process function, but it is not clear what type this should be
-TYPE_SUBMIT_PROCESS = Process | type[Process] | ProcessBuilder
+TYPE_RUN_PROCESS = Process | type[Process] | Launchable
+TYPE_SUBMIT_PROCESS = Process | type[Process] | Launchable
 
 
 class Runner:
@@ -89,6 +90,7 @@ class Runner:
         self._persister = persister
         self._plugin_version_provider = PluginVersionProvider()
         self._process_tasks: set[asyncio.Task[t.Any]] = set()
+        self._process_finish_callbacks: dict[int, list[Callable[[], t.Any]]] = {}
 
         if communicator is not None:
             self._communicator = wrap_communicator(communicator, self._loop)
@@ -178,14 +180,21 @@ class Runner:
 
         The return value will be the calculation node of the submitted process
 
-        :param process: the process class to submit
+        :param process: the process class, instance, builder, or process function to submit
         :param inputs: the inputs to be passed to the process
         :return: the calculation node of the process
         """
-        assert not utils.is_process_function(process), 'Cannot submit a process function'
         assert not self._closed
 
         inputs = utils.prepare_inputs(inputs, **kwargs)
+        if self._broker_submit:
+            # Resolve the `Launchable` first: instantiating stores the node, so a rejected submit must fail beforehand.
+            target = process.process_class if isinstance(process, Launchable) else process
+            if isinstance(target, FunctionProcess) or (
+                isinstance(target, type) and issubclass(target, FunctionProcess)
+            ):
+                msg = 'cannot submit a process function to the daemon; run it in this process instead.'
+                raise exceptions.InvalidOperation(msg)
         process_inited = self.instantiate_process(process, **inputs)
 
         if not process_inited.metadata.store_provenance:
@@ -201,9 +210,7 @@ class Runner:
             process_inited.close()
             self.controller.continue_process(process_inited.pid, nowait=False, no_reply=True)
         else:
-            task = self.loop.create_task(process_inited.step_until_terminated())
-            self._process_tasks.add(task)
-            task.add_done_callback(self._process_tasks.discard)
+            self._start_process_task(process_inited)
 
         return process_inited.node
 
@@ -212,19 +219,26 @@ class Runner:
     ) -> ProcessNode:
         """Schedule a process to be executed by this runner.
 
-        :param process: the process class to submit
+        :param process: the process class, instance, builder, or process function to schedule
         :param inputs: the inputs to be passed to the process
         :return: the calculation node of the process
         """
-        assert not utils.is_process_function(process), 'Cannot submit a process function'
         assert not self._closed
 
         inputs = utils.prepare_inputs(inputs, **kwargs)
         process_inited = self.instantiate_process(process, **inputs)
-        task = self.loop.create_task(process_inited.step_until_terminated())
+        self._start_process_task(process_inited)
+        return process_inited.node
+
+    def _start_process_task(self, process: Process) -> None:
+        """Step the process to termination in a task on the runner's event loop.
+
+        The task notifies the finish callbacks registered for the process once it ends.
+        """
+        task = self.loop.create_task(process.step_until_terminated())
         self._process_tasks.add(task)
         task.add_done_callback(self._process_tasks.discard)
-        return process_inited.node
+        task.add_done_callback(functools.partial(self._notify_process_finish, process))
 
     def _run(
         self, process: TYPE_RUN_PROCESS, inputs: dict[str, t.Any] | None = None, **kwargs: t.Any
@@ -233,7 +247,7 @@ class Runner:
 
         The return value will be the results of the completed process
 
-        :param process: the process class or process function to run
+        :param process: the process class, instance, builder, or process function to run
         :param inputs: the inputs to be passed to the process
         :return: tuple of the outputs of the process and the calculation node
         """
@@ -242,6 +256,8 @@ class Runner:
         inputs = utils.prepare_inputs(inputs, **kwargs)
 
         if utils.is_process_function(process):
+            # Inline shortcut: a process function always runs in-process, so resolving it through
+            # `instantiate_process` first would only rebuild the same call. `schedule` stays on the protocol.
             result, node = process.run_get_node(**inputs)  # type: ignore[union-attr]
             return result, node
 
@@ -276,7 +292,7 @@ class Runner:
 
         The return value will be the results of the completed process
 
-        :param process: the process class or process function to run
+        :param process: the process class, instance, builder, or process function to run
         :param inputs: the inputs to be passed to the process
         :return: the outputs of the process
         """
@@ -290,7 +306,7 @@ class Runner:
 
         The return value will be the results of the completed process
 
-        :param process: the process class or process function to run
+        :param process: the process class, instance, builder, or process function to run
         :param inputs: the inputs to be passed to the process
         :return: tuple of the outputs of the process and the calculation node
         """
@@ -304,7 +320,7 @@ class Runner:
 
         The return value will be the results of the completed process
 
-        :param process: the process class or process function to run
+        :param process: the process class, instance, builder, or process function to run
         :param inputs: the inputs to be passed to the process
         :return: tuple of the outputs of the process and process node pk
         """
@@ -340,6 +356,9 @@ class Runner:
                 event.set()
                 if self.communicator:
                     self.communicator.remove_broadcast_subscriber(subscriber_identifier)
+                self._discard_process_finish_callback(pk, finish_callback)
+
+        finish_callback = functools.partial(inline_callback, event)
 
         broadcast_filter = BroadcastFilter(functools.partial(inline_callback, event), sender=pk)
         for state in [ProcessState.FINISHED, ProcessState.KILLED, ProcessState.EXCEPTED]:
@@ -348,7 +367,27 @@ class Runner:
         if self.communicator:
             LOGGER.info('adding subscriber for broadcasts of %d', pk)
             self.communicator.add_broadcast_subscriber(broadcast_filter, subscriber_identifier)
-        self._poll_process(node, functools.partial(inline_callback, event))
+        elif not self._broker_submit and not node.is_terminated:
+            # Local runners have no broadcast to learn about the terminal state of a scheduled
+            # process; the process notifies the registered callbacks as soon as it finishes.
+            self._process_finish_callbacks.setdefault(pk, []).append(finish_callback)
+        self._poll_process(node, finish_callback)
+
+    def _notify_process_finish(self, process: Process, _task: asyncio.Task[t.Any]) -> None:
+        """Call the finish callbacks of a locally scheduled process once it reaches a terminal state."""
+        node = process.node
+        if node.pk is None or not node.is_terminated:
+            return
+        for callback in self._process_finish_callbacks.pop(node.pk, ()):
+            self._loop.call_soon(callback)
+
+    def _discard_process_finish_callback(self, pk: int, callback: Callable[[], t.Any]) -> None:
+        """Remove a finish callback that already fired through another path, such as the polling fallback."""
+        callbacks = self._process_finish_callbacks.get(pk, [])
+        with contextlib.suppress(ValueError):
+            callbacks.remove(callback)
+        if not callbacks:
+            self._process_finish_callbacks.pop(pk, None)
 
     def get_process_future(self, pk: int) -> futures.ProcessFuture:
         """Return a future for a process.

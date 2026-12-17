@@ -9,10 +9,11 @@
 
 Migration steps:
 
-1. :func:`~aiida.storage.migrations.legacy_ssh.migrate_ssh_transports`: migrate SSH computers to the
+1. Create storage for owned containers.
+2. :func:`~aiida.storage.migrations.legacy_ssh.migrate_ssh_transports`: migrate SSH computers to the
    asynchronous ``core.ssh`` transport plugin.
-2. :func:`_migrate_legacy_codes`: migrate the deprecated ``Code`` data plugin.
-3. :func:`_migrate_code_hidden_extra`: rename the visibility extra on built-in Code nodes.
+3. :func:`_migrate_legacy_codes`: migrate the deprecated ``Code`` data plugin.
+4. :func:`_migrate_code_hidden_extra`: rename the visibility extra on built-in Code nodes.
 
 The legacy paramiko-based ``core.ssh`` transport plugin was removed in v3.0, and the asynchronous plugin (formerly
 ``core.ssh_async``) took over its entry point name. Consequently:
@@ -25,9 +26,9 @@ The legacy paramiko-based ``core.ssh`` transport plugin was removed in v3.0, and
   they are written out as an OpenSSH client configuration entry and replaced by the alias of that
   entry. See :mod:`~aiida.storage.migrations.legacy_ssh`.
 
-Note that neither step has an inverse: once both kinds of computers share the ``core.ssh`` transport
-type they can no longer be told apart, and the parameters that were converted are gone from the
-database. The downgrade therefore only restores the schema revision.
+The data migrations have no inverse. In particular, once both kinds of computers share the ``core.ssh`` transport
+type they can no longer be told apart, and the converted parameters are gone from the database. Downgrades are
+therefore not supported.
 
 Revision ID: main_0003
 Revises: main_0002
@@ -40,6 +41,7 @@ from sqlalchemy import text
 from aiida.storage.log import MIGRATE_LOGGER
 from aiida.storage.migrations.legacy_code import INSTALLED_NODE_TYPE, LEGACY_NODE_TYPE, PORTABLE_NODE_TYPE
 from aiida.storage.migrations.legacy_ssh import migrate_ssh_transports
+from aiida.storage.migrations.main_0003_owned_containers import create_ownership_schema
 
 revision = 'main_0003'
 down_revision = 'main_0002'
@@ -128,11 +130,15 @@ def _migrate_code_hidden_extra(conn):
 
 def upgrade():
     """Migrations for the upgrade."""
+    # PostgreSQL cannot alter db_dbnode after data updates have queued deferred trigger events.
+    create_ownership_schema()
     conn = op.get_bind()
     migrate_ssh_transports(conn)
     _migrate_legacy_codes(conn)
     _migrate_code_hidden_extra(conn)
 
 
-def downgrade():
-    """Migrations for the downgrade."""
+def downgrade() -> None:
+    """Reject downgrading because the data migrations cannot be reversed."""
+    msg = 'Downgrading from main_0003 is not supported.'
+    raise NotImplementedError(msg)

@@ -47,6 +47,7 @@ __all__ += (
     'get_config_option',
     'get_config_path',
     'get_profile',
+    'load_config',
     'load_profile',
     'reset_config',
 )
@@ -66,25 +67,26 @@ if t.TYPE_CHECKING:
 CONFIG: t.Optional['Config'] = None
 
 
-def get_config_path():
+def get_config_path() -> str:
     """Returns path to aiida configuration file."""
     from aiida.manage.configuration.settings import DEFAULT_CONFIG_FILE_NAME, AiiDAConfigDir
 
     return os.path.join(AiiDAConfigDir.get(), DEFAULT_CONFIG_FILE_NAME)
 
 
-def load_config(create=False) -> 'Config':
+def load_config(create=False, *, upgrade: bool = False) -> 'Config':
     """Instantiate Config object representing an AiiDA configuration file.
 
     Warning: Contrary to :func:`~aiida.manage.configuration.get_config`, this function is uncached and will always
     create a new Config object. You may want to call :func:`~aiida.manage.configuration.get_config` instead.
 
     :param create: if True, will create the configuration file if it does not already exist
-    :type create: bool
+    :param upgrade: upgrade an outdated configuration file and merge any legacy ``cache_config.yml`` file
 
     :return: the config
-    :rtype: :class:`~aiida.manage.configuration.config.Config`
     :raises aiida.common.MissingConfigurationError: if the configuration file could not be found and create=False
+    :raises aiida.common.ConfigurationVersionError: if the file cannot be loaded without an upgrade or downgrade
+    :raises aiida.common.ConfirmationRequiredError: if upgrading on a development build without acknowledgement
     """
     from aiida.common import exceptions
     from aiida.manage.configuration.config import Config
@@ -96,12 +98,14 @@ def load_config(create=False) -> 'Config':
         raise exceptions.MissingConfigurationError(msg)
 
     try:
-        config = Config.from_file(filepath)
+        config = Config.from_file(filepath, upgrade=upgrade)
     except ValueError as exc:
         msg = f'configuration file {filepath} contains invalid JSON'
         raise exceptions.ConfigurationError(msg) from exc
 
-    _merge_deprecated_cache_yaml(config, filepath)
+    if upgrade:
+        _merge_deprecated_cache_yaml(config, filepath)
+        reset_config()
 
     return config
 
@@ -191,11 +195,14 @@ def profile_context(profile: 'Profile | str | None' = None, allow_switch=False) 
 
     manager = get_manager()
     current_profile = manager.get_profile()
-    yield manager.load_profile(profile, allow_switch)
-    if current_profile is None:
-        manager.unload_profile()
-    else:
-        manager.load_profile(current_profile, allow_switch=True)
+    loaded_profile = manager.load_profile(profile, allow_switch)
+    try:
+        yield loaded_profile
+    finally:
+        if current_profile is None:
+            manager.unload_profile()
+        else:
+            manager.load_profile(current_profile, allow_switch=True)
 
 
 def create_default_user(
@@ -267,6 +274,7 @@ def create_profile(
     :param storage_config: The configuration necessary to initialise and connect to the storage backend.
     :param broker_backend: The entry point to the :class:`aiida.brokers.Broker` implementation to use for the broker.
     :param broker_config: The configuration necessary to initialise and connect to the broker.
+    :raises aiida.common.ConfirmationRequiredError: If the development build has not been acknowledged.
     """
     profile: Profile = config.create_profile(
         name=name,

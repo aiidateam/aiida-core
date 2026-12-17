@@ -30,7 +30,7 @@ from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequenc
 from aiida.common.extendeddicts import AttributesFrozendict
 from aiida.common.lang import type_check
 
-__all__: tuple[str, ...] = ()
+__all__: tuple[str, ...] = ('UNSPECIFIED',)
 
 
 def is_mutable_property(cls: t.Any, attribute: str) -> bool:
@@ -43,13 +43,49 @@ def is_mutable_property(cls: t.Any, attribute: str) -> bool:
 
 
 _LOGGER = logging.getLogger(__name__)
-UNSPECIFIED = ()
+
+
+class _Unspecified:
+    """Sentinel for absent port values, stable under copying.
+
+    Exposed ports are deep-copied, so a bare ``object()`` would lose
+    identity and leak into values as an unknown default. This singleton
+    survives copying, pickling, and reads in tracebacks.
+
+    Compare by identity (``is``), never by truthiness or equality: unlike the
+    previous ``()`` default, the singleton is truthy.
+    """
+
+    __slots__ = ()
+
+    def __copy__(self) -> _Unspecified:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, t.Any]) -> _Unspecified:
+        return self
+
+    def __reduce__(self) -> str:
+        return 'UNSPECIFIED'
+
+    def __repr__(self) -> str:
+        return 'UNSPECIFIED'
+
+
+UNSPECIFIED = _Unspecified()
 
 VALIDATOR_SIGNATURE_DEPRECATION_WARNING = """the validator `{}` has a signature that only takes a single argument.
     This has been deprecated and the new signature is `validator(value, port)` where the `port` argument will be the
     port instance to which the validator has been assigned."""
 
 VALIDATOR_TYPE = Callable[[t.Any, 'Port'], str | None]
+
+
+def call_validator(validator: VALIDATOR_TYPE, value: object, port: Port) -> str | None:
+    """Run a port validator, including validators with the legacy one-argument signature."""
+    if len(inspect.getfullargspec(validator).args) == 1:
+        warnings.warn(VALIDATOR_SIGNATURE_DEPRECATION_WARNING.format(validator.__name__))
+        return validator(value)  # type: ignore[call-arg]
+    return validator(value, port)
 
 
 class PortValidationError(Exception):
@@ -112,7 +148,7 @@ class Port:
         :return: the string representation
 
         """
-        return json.dumps(self.get_description())
+        return json.dumps(self.get_description(), default=str)
 
     def get_description(self) -> dict[str, t.Any]:
         """Return a description of the Port, which will be a dictionary of its attributes
@@ -225,12 +261,7 @@ class Port:
             )
 
         if not validation_error and self.validator is not None and value is not UNSPECIFIED:
-            spec = inspect.getfullargspec(self.validator)
-            if len(spec[0]) == 1:
-                warnings.warn(VALIDATOR_SIGNATURE_DEPRECATION_WARNING.format(self.validator.__name__))
-                result = self.validator(value)  # type: ignore[call-arg]
-            else:
-                result = self.validator(value, self)
+            result = call_validator(self.validator, value, self)
             if result is not None:
                 assert isinstance(result, str), 'Validator returned non string type'
                 validation_error = result
@@ -368,7 +399,7 @@ class PortNamespace(collections.abc.MutableMapping, Port):
             self.dynamic = dynamic
 
     def __str__(self) -> str:
-        return json.dumps(self.get_description(), sort_keys=True, indent=4)
+        return json.dumps(self.get_description(), sort_keys=True, indent=4, default=str)
 
     def __iter__(self) -> Iterator[str]:
         return self._ports.__iter__()
@@ -642,7 +673,7 @@ class PortNamespace(collections.abc.MutableMapping, Port):
         return result
 
     def validate(
-        self, port_values: Mapping[str, t.Any] | None = None, breadcrumbs: Sequence[str] = ()
+        self, port_values: Mapping[str, t.Any] | _Unspecified | None = None, breadcrumbs: Sequence[str] = ()
     ) -> PortValidationError | None:
         """
         Validate the namespace port itself and subsequently all the port_values it contains
@@ -655,12 +686,16 @@ class PortNamespace(collections.abc.MutableMapping, Port):
         breadcrumbs_local = (*breadcrumbs, self.name)
         message: str | None
 
-        if not port_values:
+        if port_values is None or port_values is UNSPECIFIED:
+            port_values = {}
+
+        if isinstance(port_values, tuple) and not port_values:
+            # Historical shorthand for an empty namespace.
             port_values = {}
 
         if not isinstance(port_values, collections.abc.Mapping):
             # Defensive check: the port values originate from user input, so the annotation is not guaranteed
-            message = f'specified value is of type {type(port_values)} which is not sub class of `Mapping`'  # type: ignore[unreachable]
+            message = f'specified value is of type {type(port_values)} which is not sub class of `Mapping`'
             return PortValidationError(message, breadcrumbs_to_port(breadcrumbs_local))
 
         # Turn the port values into a normal dictionary and create a shallow copy. The `validate_ports` method to which

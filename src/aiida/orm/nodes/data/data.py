@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+from typing_extensions import Self
+
 from aiida.common import exceptions
 from aiida.common.lang import override
 from aiida.common.links import LinkType
@@ -68,7 +70,8 @@ class Data(Node):
         """
         return self.clone()
 
-    def clone(self):
+    @override
+    def clone(self) -> Self:
         """Create a clone of the Data node.
 
         :returns: an unstored clone of this Data node
@@ -78,6 +81,7 @@ class Data(Node):
         backend_clone = self.backend_entity.clone()
         clone = from_backend_entity(self.__class__, backend_clone)
         clone.base.attributes.reset(copy.deepcopy(self.base.attributes.all))
+        clone.base.extras.reset(copy.deepcopy(self.base.extras.all))
         clone.base.repository._clone(self.base.repository)
 
         return clone

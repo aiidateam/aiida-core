@@ -141,6 +141,14 @@ def generate_class_instance(tmp_path, chdir_tmp_path, aiida_localhost):
             )
             return instance
 
+        if data_class is orm.DataList:
+            instance = data_class([orm.Int(1), orm.Int(2)])
+            return instance
+
+        if data_class is orm.DataDict:
+            instance = data_class({'a': orm.Int(1)})
+            return instance
+
         if data_class is orm.ContainerizedCode:
             return orm.ContainerizedCode(
                 label='test_containerized_code',
@@ -181,6 +189,25 @@ def test_constructor():
     node = orm.Data(source=source)
     assert isinstance(node, orm.Data)
     assert node.source == source
+
+
+@pytest.mark.parametrize('stored', [False, True])
+def test_clone_extras_independent(stored: bool) -> None:
+    """Editing nested extras on a clone does not change its source or sibling."""
+    source = orm.Data()
+    if stored:
+        source.store()
+    source.base.extras.set('nested', {'values': [0]})
+    clone = source.clone()
+    sibling = source.clone()
+
+    nested = clone.base.extras.get('nested')
+    nested['values'].append(1)
+    clone.base.extras.set('nested', nested)
+
+    assert clone.base.extras.get('nested') == {'values': [0, 1]}
+    assert source.base.extras.get('nested') == {'values': [0]}
+    assert sibling.base.extras.get('nested') == {'values': [0]}
 
 
 def test_data_exporters(data_plugin, generate_class_instance, tmp_path):

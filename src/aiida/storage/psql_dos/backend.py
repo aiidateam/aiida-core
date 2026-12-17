@@ -19,6 +19,7 @@ from contextlib import contextmanager, nullcontext
 
 from disk_objectstore import Container, backup_utils
 from sqlalchemy import column, insert, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, scoped_session, sessionmaker
 
 from aiida.common import exceptions
@@ -28,6 +29,7 @@ from aiida.common.pydantic import AiiDABaseModel, MetadataField
 from aiida.manage.configuration.profile import Profile
 from aiida.orm.entities import EntityTypes
 from aiida.orm.implementation import BackendEntity, StorageBackend
+from aiida.orm.implementation.storage_backend import MembershipDeletion
 from aiida.storage.log import STORAGE_LOGGER
 from aiida.storage.psql_dos.migrator import REPOSITORY_UUID_KEY, PsqlDosMigrator
 from aiida.storage.psql_dos.models import base
@@ -36,6 +38,7 @@ from aiida.storage.utils import _create_smarter_in_clause
 
 if t.TYPE_CHECKING:
     from aiida.repository.backend import DiskObjectStoreRepositoryBackend
+    from aiida.storage.ownership import OwnershipWriteModels
 
 __all__ = ('PsqlDosBackend',)
 
@@ -154,6 +157,9 @@ class PsqlDosBackend(StorageBackend):
 
     @classmethod
     def migrate(cls, profile: Profile) -> None:
+        from aiida.common.development import require_development_version_acknowledgement
+
+        require_development_version_acknowledgement()
         with cls.migrator(profile) as migrator:
             migrator.migrate()
 
@@ -256,8 +262,8 @@ class PsqlDosBackend(StorageBackend):
         container = Container(get_filepath_container(self.profile))
         return DiskObjectStoreRepositoryBackend(container=container)
 
-    def get_checkpoint_classes_dirpath(self) -> pathlib.Path:
-        return get_filepath_container(profile=self.profile).parent / self._CHECKPOINT_CLASSES_DIRNAME
+    def get_checkpoint_directory(self) -> pathlib.Path:
+        return get_filepath_container(profile=self.profile).parent / self._CHECKPOINT_DIRNAME
 
     @property
     def authinfos(self) -> authinfos.SqlaAuthInfoCollection:
@@ -295,19 +301,39 @@ class PsqlDosBackend(StorageBackend):
         """Open a transaction to be used as a context manager.
 
         If there is an exception within the context then the changes will be rolled back and the state will be as before
-        entering. Transactions can be nested.
+        entering. Transactions can be nested. Rollback callbacks registered via
+        :meth:`add_rollback_callback <aiida.orm.implementation.storage_backend.StorageBackend.add_rollback_callback>`
+        fire when their scope rolls back and are handed to the parent scope on a clean nested exit.
         """
         session = self.get_session()
-        if session.in_transaction():
-            with session.begin_nested() as savepoint:
-                yield session
-                savepoint.commit()
-            session.commit()
-        else:
-            with session.begin():
+        scope = self._push_rollback_scope()
+        try:
+            if session.in_nested_transaction():
+                # Already inside an explicit transaction: join it through a savepoint and let the outermost
+                # transaction own the commit, so nested work rolls back together with the outer transaction on failure.
+                with session.begin_nested():
+                    yield session
+            elif session.in_transaction():
+                # An autobegun transaction (for example from preceding reads) is active, but no explicit outer
+                # transaction owns the commit, so commit on successful exit as before.
                 with session.begin_nested() as savepoint:
                     yield session
                     savepoint.commit()
+                try:
+                    session.commit()
+                except SQLAlchemyError:
+                    session.rollback()
+                    raise
+            else:
+                with session.begin():
+                    with session.begin_nested() as savepoint:
+                        yield session
+                        savepoint.commit()
+        except BaseException:
+            self._fail_rollback_scope(scope)
+            raise
+        else:
+            self._merge_rollback_scope(scope)
 
     @property
     def in_transaction(self) -> bool:
@@ -345,6 +371,23 @@ class PsqlDosBackend(StorageBackend):
         keys = {key for key, col in mapper.c.items() if with_pk or col not in mapper.primary_key}
         return mapper, keys
 
+    def _ownership_models(self) -> tuple[t.Any, t.Any]:
+        """Return the ``(DbNode, DbMembership)`` model classes for this backend.
+
+        Overridden by the SQLite backend, which uses converted model copies.
+        """
+        from aiida.storage.psql_dos.models.node import DbMembership, DbNode
+
+        return DbNode, DbMembership
+
+    def get_ownership_write_models(self) -> OwnershipWriteModels:
+        """Return the mapped classes for ownership writes, using the active backend's models."""
+        from aiida.storage.ownership import OwnershipWriteModels
+
+        node_model, membership_model = self._ownership_models()
+        link_mapper, _ = self._get_mapper_from_entity(EntityTypes.LINK, with_pk=True)
+        return OwnershipWriteModels(node_model, membership_model, link_mapper.class_)
+
     def bulk_insert(self, entity_type: EntityTypes, rows: list[dict], allow_defaults: bool = False) -> list[int]:
         mapper, keys = self._get_mapper_from_entity(entity_type, False)
         if not rows:
@@ -352,6 +395,13 @@ class PsqlDosBackend(StorageBackend):
         if entity_type in (EntityTypes.COMPUTER, EntityTypes.LOG, EntityTypes.AUTHINFO):
             for row in rows:
                 row['_metadata'] = row.pop('metadata')
+        if entity_type is EntityTypes.NODE:
+            from aiida.storage import ownership
+
+            ownership.default_bulk_node_rows(rows)
+            ownership.validate_bulk_node_insert(rows)
+        if entity_type is EntityTypes.LINK:
+            self._validate_bulk_link_insert(rows)
         if allow_defaults:
             for row in rows:
                 if not keys.issuperset(row):
@@ -370,6 +420,13 @@ class PsqlDosBackend(StorageBackend):
             result = session.execute(insert(mapper).returning(mapper, column('id')), rows).fetchall()
         return [row.id for row in result]
 
+    def _validate_bulk_link_insert(self, rows: list[dict]) -> None:
+        """Validate bulk provenance links against container ownership rules."""
+        from aiida.storage import ownership as ownership_contract
+
+        node_model, _ = self._ownership_models()
+        ownership_contract.validate_link_rows(self.get_session(), node_model, rows)
+
     def bulk_update(self, entity_type: EntityTypes, rows: list[dict]) -> None:
         mapper, keys = self._get_mapper_from_entity(entity_type, True)
         if not rows:
@@ -381,6 +438,17 @@ class PsqlDosBackend(StorageBackend):
             if not keys.issuperset(row):
                 msg = f'Incorrect fields given for {entity_type}: {set(row)} not subset of {keys}'
                 raise IntegrityError(msg)
+        if entity_type is EntityTypes.NODE:
+            # Stored ownership and membership cannot be changed in place (no triggers; the backend
+            # contract is the enforcement boundary).
+            from aiida.storage import ownership as ownership_contract
+
+            ownership_contract.validate_bulk_node_update(rows)
+        if entity_type is EntityTypes.LINK:
+            from aiida.storage.ownership import validate_provenance_link_type
+
+            for row in rows:
+                validate_provenance_link_type(row.get('type'))
         session = self.get_session()
         with nullcontext() if self.in_transaction else self.transaction():
             session.execute(update(mapper), rows)
@@ -412,9 +480,16 @@ class PsqlDosBackend(StorageBackend):
             postgres.drop_dbuser(config['database_username'])
             LOGGER.report(f'Deleted database user `{config["database_username"]}`.')
 
-    def delete_nodes_and_connections(self, pks_to_delete: Iterable[int]) -> None:
-        from aiida.storage.psql_dos.models.group import DbGroupNode
-        from aiida.storage.psql_dos.models.node import DbLink, DbNode
+    def get_membership_deletion(self, pks_to_delete: Iterable[int]) -> MembershipDeletion:
+        """Return the membership changes for surviving nodes."""
+        from aiida.storage.ownership import get_membership_deletion
+
+        return get_membership_deletion(self.get_session(), *self._ownership_models(), list(pks_to_delete))
+
+    def delete_nodes_and_connections(
+        self, pks_to_delete: Iterable[int], *, membership: MembershipDeletion | None = None
+    ) -> None:
+        from aiida.storage import ownership as ownership_contract
 
         if not self.in_transaction:
             raise AssertionError('Cannot delete nodes and links outside a transaction')
@@ -422,22 +497,20 @@ class PsqlDosBackend(StorageBackend):
         pks = list(pks_to_delete)
 
         session = self.get_session()
-        # Delete the membership of these nodes to groups.
-        session.query(DbGroupNode).filter(
-            _create_smarter_in_clause(session=session, column=DbGroupNode.dbnode_id, values=pks)
-        ).delete(synchronize_session='fetch')
-        # Delete the links coming out of the nodes marked for deletion.
-        session.query(DbLink).filter(
-            _create_smarter_in_clause(session=session, column=DbLink.input_id, values=pks)
-        ).delete(synchronize_session='fetch')
-        # Delete the links pointing to the nodes marked for deletion.
-        session.query(DbLink).filter(
-            _create_smarter_in_clause(session=session, column=DbLink.output_id, values=pks)
-        ).delete(synchronize_session='fetch')
-        # Delete the actual nodes
-        session.query(DbNode).filter(_create_smarter_in_clause(session=session, column=DbNode.id, values=pks)).delete(
-            synchronize_session='fetch'
-        )
+        node_model, membership_model = self._ownership_models()
+        ownership_contract.prepare_membership_deletion(session, node_model, membership_model, pks, plan=membership)
+        group_node_model = self._get_mapper_from_entity(EntityTypes.GROUP_NODE, with_pk=True)[0].class_
+        link_model = self._get_mapper_from_entity(EntityTypes.LINK, with_pk=True)[0].class_
+        # Use the active backend's mapped classes so the deletes also update its session identity map.
+        for model, id_column in (
+            (group_node_model, group_node_model.dbnode_id),
+            (link_model, link_model.input_id),
+            (link_model, link_model.output_id),
+            (node_model, node_model.id),
+        ):
+            session.query(model).filter(
+                _create_smarter_in_clause(session=session, column=id_column, values=pks)
+            ).delete(synchronize_session='fetch')
 
     def get_backend_entity(self, model: base.Base) -> BackendEntity:
         """Return the backend entity that corresponds to the given Model instance
@@ -534,11 +607,11 @@ class PsqlDosBackend(StorageBackend):
             if not dry_run:
                 repository.delete_objects(list(unreferenced_objects))
 
-            # Not part of the repository, so the sweep above cannot see them: a checkpoint is a node attribute and
-            # the class it carries is a file beside the container, which nothing references once its node is gone.
-            orphaned = self.delete_orphaned_checkpoint_class_files(only_sealed=not full, dry_run=dry_run)
+            # Not part of the repository, so the sweep above cannot see them: a checkpoint is a node attribute
+            # referencing a file beside the container, which nothing references once its node is gone.
+            orphaned = self.delete_orphaned_checkpoint_files(only_sealed=not full, dry_run=dry_run)
             action: str = 'Would delete' if dry_run else 'Deleting'
-            STORAGE_LOGGER.info(f'{action} {len(orphaned)} orphaned process class files ...')
+            STORAGE_LOGGER.info(f'{action} {len(orphaned)} orphaned checkpoint files ...')
 
             STORAGE_LOGGER.info('Starting repository-specific operations ...')
             repository.maintain(live=not full, dry_run=dry_run, **kwargs)
@@ -655,23 +728,25 @@ class PsqlDosBackend(StorageBackend):
             manager, container, path / 'container', prev_backup=prev_backup / 'container' if prev_backup else None
         )
 
-        # step 5: back up the checkpoint class files
-        self._backup_checkpoint_classes(manager=manager, path=path, prev_backup=prev_backup)
+        # step 5: back up the checkpoint files
+        self._backup_checkpoints(manager=manager, path=path, prev_backup=prev_backup)
 
-    def _backup_checkpoint_classes(
+    def _backup_checkpoints(
         self,
         manager: backup_utils.BackupManager,
         path: pathlib.Path,
         prev_backup: pathlib.Path | None = None,
     ) -> None:
-        """Back up class files required to restore checkpoints carrying serialized classes."""
-        checkpoints: pathlib.Path = self.get_checkpoint_classes_dirpath()
+        """Back up published checkpoint files, skipping files staged by unfinished writes."""
+        checkpoints: pathlib.Path = self.get_checkpoint_directory()
 
         if not checkpoints.exists():
             return
 
-        STORAGE_LOGGER.report('Backing up checkpoint class files')
-        manager.call_rsync(src=checkpoints, dest=path, link_dest=prev_backup, dest_trailing_slash=True)
+        STORAGE_LOGGER.report('Backing up checkpoint files')
+        manager.call_rsync(
+            src=checkpoints, dest=path, link_dest=prev_backup, dest_trailing_slash=True, extra_args=['--exclude=.*']
+        )
 
     def _backup(
         self,

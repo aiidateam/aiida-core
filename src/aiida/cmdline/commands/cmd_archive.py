@@ -153,10 +153,13 @@ def create(
     groups,
     nodes,
     force,
+    input_forward,
     input_calc_forward,
+    contains_forward,
     input_work_forward,
     create_backward,
     return_backward,
+    call_backward,
     call_calc_backward,
     call_work_backward,
     include_comments,
@@ -204,10 +207,13 @@ def create(
             entities.extend(nodes)
 
     kwargs = {
+        'input_forward': input_forward,
         'input_calc_forward': input_calc_forward,
+        'contains_forward': contains_forward,
         'input_work_forward': input_work_forward,
         'create_backward': create_backward,
         'return_backward': return_backward,
+        'call_backward': call_backward,
         'call_calc_backward': call_calc_backward,
         'call_work_backward': call_work_backward,
         'include_authinfos': include_authinfos,
@@ -250,6 +256,7 @@ def create(
 )
 def migrate(input_file, output_file, force, in_place, version):
     """Migrate an archive to a more recent schema version."""
+    from aiida.cmdline.utils.common import confirm_development_version
     from aiida.common.progress_reporter import set_progress_bar_tqdm, set_progress_reporter
     from aiida.tools.archive.abstract import get_format
 
@@ -262,6 +269,8 @@ def migrate(input_file, output_file, force, in_place, version):
         echo.echo_critical(
             'no output file specified. Please add --in-place flag if you would like to migrate in place.'
         )
+
+    confirm_development_version()
 
     if AIIDA_LOGGER.level <= logging.REPORT:  # type: ignore[attr-defined]
         set_progress_bar_tqdm(leave=AIIDA_LOGGER.level <= logging.INFO)
@@ -478,6 +487,7 @@ def _import_archive_and_migrate(
     """
     import urllib.request
 
+    from aiida.cmdline.utils.common import confirm_development_version
     from aiida.common.folders import SandboxFolder
     from aiida.tools.archive.abstract import get_format
     from aiida.tools.archive.exceptions import ImportTestRun
@@ -508,6 +518,7 @@ def _import_archive_and_migrate(
         except IncompatibleStorageSchema as exception:
             if try_migration:
                 echo.echo_report(f'incompatible version detected for {archive}, trying migration')
+                confirm_development_version()
                 try:
                     new_path = str(temp_folder.get_abs_path('migrated_archive.aiida'))
                     archive_format.migrate(archive_path, new_path, archive_format.latest_version, compression=0)

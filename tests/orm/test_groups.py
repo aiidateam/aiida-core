@@ -824,3 +824,62 @@ class TestGroupExtras:
         extras = {'extra_one': 'value', 'extra_two': 'value'}
         self.group.base.extras.set_many(extras)
         assert set(self.group.base.extras.keys()) == set(extras)
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_child_add_does_not_add_parent_or_siblings():
+    from aiida.orm import DataList, Group, Int
+    from aiida.orm.nodes.data.container import is_owned
+
+    container = DataList([Int(1), Int(2)]).store()
+    group = Group(label='g1').store()
+    child = container[0]
+    group.add_nodes(child)
+    assert {node.uuid for node in group.nodes} == {child.uuid}
+    assert is_owned(child)
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_child_remove_does_not_remove_parent_or_siblings():
+    from aiida.orm import DataList, Group, Int
+
+    container = DataList([Int(1), Int(2)]).store()
+    group = Group(label='g1r').store()
+    group.add_nodes([container, *container])
+    group.remove_nodes(container[0])
+    assert {node.uuid for node in group.nodes} == {container.uuid, container[1].uuid}
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_add_and_remove_container_selects_only_container():
+    from aiida.orm import DataList, Group, Int
+
+    container = DataList([Int(1)]).store()
+    group = Group(label='g2').store()
+    group.add_nodes(container)
+    assert {node.uuid for node in group.nodes} == {container.uuid}
+    group.add_nodes(container[0])
+    group.remove_nodes(container)
+    assert {node.uuid for node in group.nodes} == {container[0].uuid}
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_group_updates_with_nested_ownership():
+    """Selecting either nested or root containers does not include owned or referenced members."""
+    from aiida.orm import DataList, Group, Int
+
+    reference = Int(1).store()
+    standalone = Int(2).store()
+    root = DataList([DataList([Int(3)]), reference]).store()
+    nested = root[0]
+    leaf = nested[0]
+    assert root[1].pk == reference.pk
+    group = Group(label='nested-ownership').store()
+
+    group.add_nodes([standalone, nested])
+    assert {node.pk for node in group.nodes} == {nested.pk, standalone.pk}
+
+    group.add_nodes([root, leaf])
+    assert {node.pk for node in group.nodes} == {root.pk, nested.pk, leaf.pk, standalone.pk}
+    group.remove_nodes(root)
+    assert {node.pk for node in group.nodes} == {nested.pk, leaf.pk, standalone.pk}

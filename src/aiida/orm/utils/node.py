@@ -34,9 +34,11 @@ def load_node_class(type_string):
     :return: a sub class of `Node`
     :raises `~aiida.common.exceptions.IncompatibleStorageSchema`: if the type string is that of the removed ``Code``
         plugin, meaning the storage still has to be migrated.
+    :raises `~aiida.common.exceptions.MissingEntryPointError`: if the concrete container plugin is missing.
     """
     from aiida.orm import Data, Node, ProcessNode
     from aiida.plugins.entry_point import load_entry_point
+    from aiida.storage.ownership import CONTAINER_NODE_TYPES
 
     if type_string == '':
         return Node
@@ -63,12 +65,14 @@ def load_node_class(type_string):
     if base_path.startswith('node.'):
         base_path = base_path.removeprefix('node.')
 
-    # If the Data plugin is not available we fall back on the base Data class
+    # Do not fall back to plain Data for built-in containers: it cannot expose their membership.
     if base_path.startswith('data.'):
         entry_point_name = base_path.removeprefix('data.')
         try:
             return load_entry_point('aiida.data', entry_point_name)
         except exceptions.MissingEntryPointError:
+            if type_string in CONTAINER_NODE_TYPES:
+                raise
             return Data
 
     # If the Process plugin is not available we fall back on the base ProcessNode class

@@ -18,7 +18,8 @@ import inspect
 import logging
 import traceback
 import typing as t
-from collections.abc import Iterable, Iterator, Mapping, MutableMapping
+from collections.abc import Hashable, Iterable, Iterator, Mapping, MutableMapping
+from functools import partial
 from types import TracebackType
 from uuid import UUID
 
@@ -48,12 +49,31 @@ from aiida.engine.processes.utils import prune_mapping
 from aiida.engine.utils import InterruptableFuture
 from aiida.orm.implementation.utils import clean_value
 from aiida.orm.nodes.process.calculation.calcjob import CalcJobNode
-from aiida.orm.utils import serialize
 
 if t.TYPE_CHECKING:
     from aiida.engine.runners import Runner
 
 __all__ = ('Process', 'ProcessState')
+
+
+def _with_runtime_values(port: InputPort | PortNamespace | None, original: t.Any, runtime: t.Any) -> t.Any:
+    """Rebuild a supplied mapping shape holding runtime values.
+
+    Prepared trees may hold injected defaults absent from the supplied inputs;
+    following the supplied space keeps those out of the raw inputs.
+    """
+    if isinstance(port, PortNamespace) and isinstance(original, Mapping) and isinstance(runtime, Mapping):
+        return AttributesFrozendict(
+            {key: _with_runtime_values(port.get(key), original[key], runtime[key]) for key in original}
+        )
+    return runtime
+
+
+def _copy_nested_mappings(value: t.Any) -> t.Any:
+    """Recursively copy nested mappings without cloning the values they hold."""
+    if isinstance(value, Mapping):
+        return {key: _copy_nested_mappings(subvalue) for key, subvalue in value.items()}
+    return value
 
 
 @process_persistence.auto_persist('_parent_pid', '_enable_persistence')
@@ -79,6 +99,12 @@ class Process(ProcessBase):
     @classmethod
     def spec(cls) -> ProcessSpec:
         return super().spec()  # type: ignore[return-value]
+
+    @property
+    @override
+    def output_ports(self) -> PortNamespace:
+        """Return the AiiDA output namespace for this process instance."""
+        return self.spec().outputs
 
     @classmethod
     def define(cls, spec: ProcessSpec) -> None:  # type: ignore[override]
@@ -116,7 +142,7 @@ class Process(ProcessBase):
             valid_type=bool,
             help='Do not consider the cache for this process, ignoring all other caching configuration rules.',
         )
-        spec.inputs.valid_type = orm.Data
+        spec.inputs.valid_type = (orm.Data,)
         spec.inputs.dynamic = False  # Settings a ``valid_type`` automatically makes it dynamic, so we reset it again
         spec.exit_code(
             1, 'ERROR_UNSPECIFIED', invalidates_cache=True, message='The process has failed with an unspecified error.'
@@ -166,10 +192,12 @@ class Process(ProcessBase):
         from aiida.manage import manager
 
         self._runner = runner if runner is not None else manager.get_manager().get_runner()
+        self._input_sources: AttributesFrozendict = AttributesFrozendict({})
+        self._provenance_inputs: dict[str, t.Any] | None = None
         # assert self._runner.communicator is not None, 'communicator not set for runner'
 
         super().__init__(
-            inputs=self.spec().inputs.serialize(inputs),
+            inputs=inputs,
             logger=logger,
             loop=self._runner.loop,
             communicator=self._runner.communicator,
@@ -256,7 +284,11 @@ class Process(ProcessBase):
     def _save_checkpoint(self) -> None:
         """Save the current state in a chechpoint if persistence is enabled and the process state is not terminal
 
-        If the persistence call excepts with a PersistenceError, it will be caught and a warning will be logged.
+        If the persistence call excepts with a PersistenceError after the `CREATED` state, it will be caught and a
+        warning will be logged.
+
+        :raises ~aiida.engine.processes.exceptions.PersistenceError: If the first checkpoint, saved in
+            the `CREATED` state, fails. The daemon loads a submitted process from that checkpoint.
         """
         if self._enable_persistence and not self._state.is_terminal():
             if self.runner.persister is None:
@@ -268,6 +300,8 @@ class Process(ProcessBase):
             try:
                 self.runner.persister.save_checkpoint(self)
             except process_exceptions.PersistenceError:
+                if self._state.LABEL is ProcessState.CREATED:
+                    raise
                 self.logger.exception(
                     'Exception trying to save checkpoint, this means you will '
                     'not be able to restart in case of a crash until the next successful checkpoint.'
@@ -287,6 +321,7 @@ class Process(ProcessBase):
             assert self.node.is_stored
 
         out_state[self.SaveKeys.CALC_ID.value] = self.pid
+        out_state['provenance_inputs'] = self._flat_inputs()
 
     def get_provenance_inputs_iterator(self) -> Iterator[tuple[str, InputPort | PortNamespace]]:
         """Get provenance input iterator.
@@ -315,6 +350,18 @@ class Process(ProcessBase):
 
         load_context = load_context.copyextend(loop=self._runner.loop, communicator=self._runner.communicator)
         super().load_instance_state(saved_state, load_context)
+        self._input_sources = self.raw_inputs if self.raw_inputs is not None else self.inputs
+        runtime = self.spec().inputs.prepare(self.inputs).runtime
+        assert isinstance(runtime, AttributesFrozendict)
+        self._parsed_inputs = runtime
+        if 'provenance_inputs' in saved_state:
+            self._provenance_inputs = dict(saved_state['provenance_inputs'])
+        else:
+            # Checkpoints predating provenance inputs carry only converted values: keep the
+            # original nodes from the raw inputs so provenance links still point at them.
+            self._provenance_inputs = None
+            inputs = self.spec().inputs.serialize(dict(self._input_sources))
+            self._provenance_inputs = dict(self._flatten_inputs(self.spec().inputs, inputs))
 
         if self.SaveKeys.CALC_ID.value in saved_state:
             self._bind_node(orm.load_node(saved_state[self.SaveKeys.CALC_ID.value]))  # type: ignore[arg-type]
@@ -454,6 +501,21 @@ class Process(ProcessBase):
         for key, value in out_dict.items():
             self.out(key, value)
 
+    @override
+    def _pre_process_inputs(self, inputs: dict[str, t.Any]) -> AttributesFrozendict:
+        """Keep provenance sources separate from the values validated and consumed at runtime."""
+        prepared = super()._pre_process_inputs(inputs)
+        resolved = self.spec().inputs.prepare(prepared)
+        namespace = self.spec().inputs
+        assert isinstance(resolved.sources, AttributesFrozendict)
+        self._input_sources = resolved.sources
+        self._raw_inputs = _with_runtime_values(
+            namespace, self.raw_inputs if self.raw_inputs is not None else {}, resolved.runtime
+        )
+        self._provenance_inputs = None
+        assert isinstance(resolved.runtime, AttributesFrozendict)
+        return resolved.runtime
+
     def on_create(self) -> None:
         """Called when a Process is created."""
         super().on_create()
@@ -463,6 +525,30 @@ class Process(ProcessBase):
             if isinstance(current, Process):
                 self._parent_pid = current.pid  # type: ignore[assignment]
         self._pid = self._create_and_setup_db_record()
+
+    @override
+    def transition_failed(
+        self, initial_state: Hashable, final_state: Hashable, exception: Exception, trace: TracebackType
+    ) -> None:
+        """Finalize a stored node before the base class reraises a failed CREATED entry.
+
+        `on_create` stores the node before the `CREATED` checkpoint commits, so a checkpoint failure
+        would otherwise leave a stored, unsealed, checkpoint-less node. Each finalization write is
+        best-effort and the original error is always reraised.
+        """
+        node: orm.ProcessNode | None = self._node
+        if final_state == ProcessState.CREATED and node is not None and node.is_stored:
+            formatted: str = ''.join(traceback.format_exception(type(exception), exception, trace)).rstrip()
+            for finalize in (
+                partial(node.set_process_state, ProcessState.EXCEPTED),
+                partial(node.set_exception, formatted),
+                node.seal,
+            ):
+                try:
+                    finalize()
+                except Exception:  # Best-effort: a finalization failure must not mask the original error.
+                    self.logger.exception('Failed to finalize process node<%s> after failed creation.', node.pk)
+        super().transition_failed(initial_state, final_state, exception, trace)
 
     @override
     def on_entered(self, from_state: process_states.State | None) -> None:
@@ -557,7 +643,13 @@ class Process(ProcessBase):
 
         """
         super().on_paused(msg)
-        self._save_checkpoint()
+        try:
+            self._save_checkpoint()
+        except process_exceptions.PersistenceError:
+            self.logger.exception(
+                'Exception trying to save checkpoint, this means you will '
+                'not be able to restart in case of a crash until the next successful checkpoint.'
+            )
         self.node.pause()
 
     @override
@@ -672,14 +764,18 @@ class Process(ProcessBase):
                 self.node.store_all()
                 if self.node.is_finished_ok:
                     self._state = Finished(self, None, True)
-                    for entry in self.node.base.links.get_outgoing(link_type=LinkType.RETURN):
+                    for entry in self.node.base.links.get_outgoing(
+                        link_type=LinkType.RETURN, include_container_members=False
+                    ):
                         if entry.link_label.endswith(f'_{entry.node.pk}'):
                             continue
                         label = entry.link_label.replace(PORT_NAMESPACE_SEPARATOR, self.spec().namespace_separator)
                         self.out(label, entry.node)
                     # This is needed for CalcJob. In that case, the outputs are
                     # returned regardless of whether they end in '_pk'
-                    for entry in self.node.base.links.get_outgoing(link_type=LinkType.CREATE):
+                    for entry in self.node.base.links.get_outgoing(
+                        link_type=LinkType.CREATE, include_container_members=False
+                    ):
                         label = entry.link_label.replace(PORT_NAMESPACE_SEPARATOR, self.spec().namespace_separator)
                         self.out(label, entry.node)
             except exceptions.ModificationNotAllowed:
@@ -695,47 +791,73 @@ class Process(ProcessBase):
         return UUID(self.node.uuid)
 
     @override
-    def _encode_input_args(self, inputs: dict[str, t.Any]) -> str:
-        """Encode input arguments such that they may be saved in a CheckpointPayload
+    def _encode_input_args(self, inputs: t.Any) -> t.Any:
+        """Return a copy of the nested input mappings.
+
+        The checkpoint pickler stores nodes by reference, so copying the mappings keeps the payload
+        independent of the live process without cloning the stored nodes.
 
         :param inputs: A mapping of the inputs as passed to the process
-        :return: The encoded (serialized) inputs
+        :return: A copy of the nested mappings
         """
-        return serialize.serialize(inputs)
+        return _copy_nested_mappings(inputs)
 
     @override
-    def _decode_input_args(self, encoded: str) -> dict[str, t.Any]:
-        """Decode saved input arguments as they came from the saved instance state CheckpointPayload
+    def _decode_input_args(self, encoded: t.Any) -> t.Any:
+        """Return a copy of the nested restored mappings.
 
-        :param encoded: encoded (serialized) inputs
-        :return: The decoded input args
+        The decoded process must not alias the retained payload, so emitting an output after one decode
+        does not leak into a later decode of the same payload.
+
+        :param encoded: The inputs from the checkpoint payload
+        :return: A copy of the nested mappings
         """
-        return serialize.deserialize_unsafe(encoded)
+        return _copy_nested_mappings(encoded)
 
     def update_outputs(self) -> None:
         """Attach new outputs to the node since the last call.
 
         Does nothing, if self.metadata.store_provenance is False.
         """
+        from aiida.orm.nodes.data.container import is_owned
+
         if self.metadata.store_provenance is False:
             return
 
-        outputs_flat = self._flat_outputs()
+        outputs_flat = {
+            PORT_NAMESPACE_SEPARATOR.join(path): output
+            for path, output in self._flatten_outputs(self.output_ports, self.outputs)
+        }
         outputs_stored = self.node.base.links.get_outgoing(
-            link_type=(LinkType.CREATE, LinkType.RETURN)
+            link_type=(LinkType.CREATE, LinkType.RETURN), include_container_members=False
         ).all_link_labels()
-        outputs_new = set(outputs_flat.keys()) - set(outputs_stored)
+        outputs_new = set(outputs_flat) - set(outputs_stored)
 
         for link_label, output in outputs_flat.items():
             if link_label not in outputs_new:
                 continue
 
+            if isinstance(self.node, orm.TaskNode) and output.is_stored:
+                output.base.links.add_incoming(self.node, LinkType.RETURN, link_label)
+                continue
+
+            if isinstance(output, orm.Data) and is_owned(output):
+                if isinstance(self.node, orm.CalculationNode):
+                    hint = 'call clone() explicitly to create an independent output'
+                else:
+                    hint = 'return the whole standalone container instead'
+                msg = f'processes cannot return an owned container member ({output!r}); {hint}'
+                raise exceptions.InvalidOperation(msg)
+
             if isinstance(self.node, orm.CalculationNode):
+                if isinstance(output, orm.DataContainer) and output.is_stored:
+                    msg = 'calculations must return a new container; clone a stored container before returning it'
+                    raise exceptions.ValidationError(msg)
                 output.base.links.add_incoming(self.node, LinkType.CREATE, link_label)
+                output.store()
             elif isinstance(self.node, orm.WorkflowNode):
                 output.base.links.add_incoming(self.node, LinkType.RETURN, link_label)
-
-            output.store()
+                output.store()
 
     def _build_process_label(self) -> str:
         """Construct the process label that should be set on ``ProcessNode`` instances for this process class.
@@ -772,7 +894,10 @@ class Process(ProcessBase):
             if isinstance(parent_calc, orm.CalculationNode):
                 raise exceptions.InvalidOperation('calling processes from a calculation type process is forbidden.')
 
-            if isinstance(self.node, orm.CalculationNode):
+            if isinstance(parent_calc, orm.GraphNode) or isinstance(self.node, (orm.TaskNode, orm.GraphNode)):
+                self.node.base.links.add_incoming(parent_calc, LinkType.CALL, self.metadata.call_link_label)
+
+            elif isinstance(self.node, orm.CalculationNode):
                 self.node.base.links.add_incoming(parent_calc, LinkType.CALL_CALC, self.metadata.call_link_label)
 
             elif isinstance(self.node, orm.WorkflowNode):
@@ -837,7 +962,9 @@ class Process(ProcessBase):
         # within the ``metadata`` port namespace, this may not always be the case. The ``_filter_serializable_metadata``
         # method will filter out all ports that set ``is_metadata=True`` no matter where in the namespace they are
         # defined so this approach is more robust for the future.
-        serializable_inputs = self._filter_serializable_metadata(self.spec().inputs, self.raw_inputs)
+        raw_inputs = self.raw_inputs if self.raw_inputs is not None else {}
+        provided = self.spec().inputs.prepare(raw_inputs).runtime
+        serializable_inputs = self._filter_serializable_metadata(self.spec().inputs, provided)
         pruned = prune_mapping(serializable_inputs)
         self.node.set_metadata_inputs(pruned)
 
@@ -849,7 +976,10 @@ class Process(ProcessBase):
                 continue
 
             # Need this special case for tests that use ProcessNodes as classes
-            if isinstance(self.node, orm.CalculationNode):
+            if isinstance(self.node, (orm.TaskNode, orm.GraphNode)):
+                self.node.base.links.add_incoming(node, LinkType.INPUT, name)
+
+            elif isinstance(self.node, orm.CalculationNode):
                 self.node.base.links.add_incoming(node, LinkType.INPUT_CALC, name)
 
             elif isinstance(self.node, orm.WorkflowNode):
@@ -900,25 +1030,18 @@ class Process(ProcessBase):
         return result or None
 
     def _flat_inputs(self) -> dict[str, t.Any]:
-        """Return a flattened version of the parsed inputs dictionary.
+        """Return flattened provenance inputs, serializing database leaves after runtime validation.
 
-        The eventual keys will be a concatenation of the nested keys. Note that the `metadata` dictionary, if present,
-        is not passed, as those are dealt with separately in `_setup_metadata`.
+        Original nodes are retained separately from the runtime values they supply.
+        Metadata and non-database ports are omitted according to their declarations.
 
-        :return: flat dictionary of parsed inputs
+        :return: flat dictionary of provenance inputs.
 
         """
-        inputs = {key: value for key, value in self.inputs.items() if key != self.spec().metadata_key}
-        return dict(self._flatten_inputs(self.spec().inputs, inputs))
-
-    def _flat_outputs(self) -> dict[str, t.Any]:
-        """Return a flattened version of the registered outputs dictionary.
-
-        The eventual keys will be a concatenation of the nested keys.
-
-        :return: flat dictionary of parsed outputs
-        """
-        return dict(self._flatten_outputs(self.spec().outputs, self.outputs))
+        if self._provenance_inputs is None:
+            inputs = self.spec().inputs.serialize(dict(self._input_sources))
+            self._provenance_inputs = dict(self._flatten_inputs(self.spec().inputs, inputs))
+        return dict(self._provenance_inputs)
 
     def _flatten_inputs(
         self,
@@ -952,6 +1075,9 @@ class Process(ProcessBase):
                 except (KeyError, TypeError):
                     nested_port = None
 
+                if nested_port is None and isinstance(port, PortNamespace) and (port.is_metadata or port.non_db):
+                    continue
+
                 sub_items = self._flatten_inputs(
                     port=nested_port, port_value=value, parent_name=prefixed_key, separator=separator
                 )
@@ -967,40 +1093,24 @@ class Process(ProcessBase):
         self,
         port: OutputPort | PortNamespace | None,
         port_value: t.Any,
-        parent_name: str = '',
-        separator: str = PORT_NAMESPACE_SEPARATOR,
-    ) -> list[tuple[str, t.Any]]:
-        """Function that will recursively flatten the outputs dictionary.
-
-        :param port: port against which to map the port value, can be OutputPort or PortNamespace
-        :param port_value: value for the current port, can be a Mapping
-        :param parent_name: the parent key with which to prefix the keys
-        :param separator: character to use for the concatenation of keys
-
-        :return: flat list of outputs
-
-        """
+        path: tuple[str, ...] = (),
+    ) -> Iterator[tuple[tuple[str, ...], t.Any]]:
+        """Yield output leaves with their original port paths."""
         if (port is None and isinstance(port_value, orm.Node)) or isinstance(port, OutputPort):
-            return [(parent_name, port_value)]
+            yield path, port_value
+            return
 
         if (port is None and isinstance(port_value, Mapping)) or isinstance(port, PortNamespace):
-            items = []
             for name, value in port_value.items():
-                prefixed_key = parent_name + separator + name if parent_name else name
-
                 try:
                     nested_port = t.cast(OutputPort | PortNamespace, port[name]) if port else None
                 except (KeyError, TypeError):
                     nested_port = None
 
-                sub_items = self._flatten_outputs(
-                    port=nested_port, port_value=value, parent_name=prefixed_key, separator=separator
-                )
-                items.extend(sub_items)
-            return items
+                yield from self._flatten_outputs(nested_port, value, (*path, name))
+            return
 
         assert port is None, port
-        return []
 
     def exposed_inputs(
         self, process_class: type[Process], namespace: str | None = None, agglomerate: bool = True
@@ -1065,7 +1175,9 @@ class Process(ProcessBase):
         # maps the exposed name to all outputs that belong to it
         top_namespace_map = collections.defaultdict(list)
         link_types = (LinkType.CREATE, LinkType.RETURN)
-        process_outputs_dict = node.base.links.get_outgoing(link_type=link_types).nested()
+        process_outputs_dict = node.base.links.get_outgoing(
+            link_type=link_types, include_container_members=False
+        ).nested()
 
         for port_name in process_outputs_dict:
             top_namespace = port_name.split(namespace_separator)[0]

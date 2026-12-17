@@ -1,5 +1,6 @@
 """Test export and import of AiiDA archives to/from a temporary profile."""
 
+from contextlib import closing
 from pathlib import Path
 
 from aiida import orm
@@ -48,3 +49,25 @@ def test_basic(tmp_path):
     assert node.get_content() == text_data
 
     backend2.close()
+
+
+def test_owned_container_round_trip(tmp_path):
+    """Temporary SQLite uses the shared writer for subtree storage and archive merge."""
+    archive = tmp_path / 'containers.aiida'
+    source = SqliteTempBackend.create_profile(filepath=str(tmp_path / 'source'))
+    destination = SqliteTempBackend.create_profile(filepath=str(tmp_path / 'destination'))
+    with closing(SqliteTempBackend(source)) as backend:
+        leaf = orm.Int(42, backend=backend)
+        nested = orm.DataDict({'answer': leaf}, backend=backend)
+        root = orm.DataList([nested], backend=backend).store()
+        expected_uuids = (root.uuid, nested.uuid, leaf.uuid)
+        create_archive(None, backend=backend, filename=archive)
+
+    with closing(SqliteTempBackend(destination)) as backend:
+        import_archive(archive, backend=backend)
+        import_archive(archive, backend=backend)
+        (reloaded,) = orm.QueryBuilder(backend=backend).append(orm.DataList).one()
+        reloaded_nested = reloaded[0]
+        reloaded_leaf = reloaded_nested['answer']
+        assert (reloaded.uuid, reloaded_nested.uuid, reloaded_leaf.uuid) == expected_uuids
+        assert reloaded_leaf.value == 42

@@ -17,6 +17,11 @@ In this simple case, therefore, in order to have a consistent provenance, whenev
 This is just one of the many rules that must be considered when trying to manually edit a provenance database.
 The key message to remember is that AiiDA will not only delete or export the nodes explicitly targeted by the user, but will also include any other nodes that are needed for keeping a consistent provenance in the resulting database.
 
+For :class:`~aiida.orm.TaskNode` and :class:`~aiida.orm.GraphNode`, the corresponding input and call link types are ``INPUT`` and ``CALL``, without the calculation or workflow suffix.
+Export includes a task or graph's inputs and a caller's callees by default; use ``input_forward`` or ``call_backward`` to control traversal in the opposite directions.
+Deleting an input also deletes tasks and graphs that use it, and deleting a called process also deletes its caller.
+Use ``call_forward`` to control whether deleting a caller also deletes its callees.
+
 It is also worth noting that if you do successive exports of partial information, AiiDA will be able to reconstruct links that might have been broken when dividing the data for export.
 So if you first where to export the previous graph, and then you exported the next section of your full database:
 

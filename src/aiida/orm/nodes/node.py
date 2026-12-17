@@ -631,8 +631,8 @@ class Node(Entity['BackendNode', NodeCollection['Node']], metaclass=AbstractNode
         """Copying a Node is not supported in general, but only for the Data sub class."""
         raise exceptions.InvalidOperation('copying a base Node is not supported')
 
-    def __deepcopy__(self, memo: t.Any) -> t.NoReturn:
-        """Deep copying a Node is not supported in general, but only for the Data sub class."""
+    def __deepcopy__(self, memo: t.Any) -> Self:
+        """Reject deep copying unless a subclass implements it."""
         raise exceptions.InvalidOperation('deep copying a base Node is not supported')
 
     def _validate(self) -> bool:
@@ -818,9 +818,12 @@ class Node(Entity['BackendNode', NodeCollection['Node']], metaclass=AbstractNode
         return self.backend_entity.mtime
 
     def store_all(self) -> Self:
-        """Store the node, together with all input links.
+        """Store the node, together with all input links, atomically.
 
-        Unstored nodes from cached incoming linkswill also be stored.
+        Unstored nodes from cached incoming links will also be stored. The inputs and this node are stored inside a
+        single backend transaction, so a failure rolls everything back instead of leaving partially stored inputs
+        behind. Repository content written before the failure is not rolled back; it becomes unreferenced and is
+        cleaned up by the regular storage maintenance.
         """
         if self.is_stored:
             msg = f'Node<{self.pk}> is already stored'
@@ -830,11 +833,12 @@ class Node(Entity['BackendNode', NodeCollection['Node']], metaclass=AbstractNode
         for link_triple in self.base.links.incoming_cache:
             link_triple.node._verify_are_parents_stored()
 
-        for link_triple in self.base.links.incoming_cache:
-            if not link_triple.node.is_stored:
-                link_triple.node.store()
+        with self.backend.transaction():
+            for link_triple in self.base.links.incoming_cache:
+                if not link_triple.node.is_stored:
+                    link_triple.node.store()
 
-        return self.store()
+            return self.store()
 
     def store(self) -> Self:
         """Store the node in the database while saving its attributes and repository directory.
@@ -846,6 +850,10 @@ class Node(Entity['BackendNode', NodeCollection['Node']], metaclass=AbstractNode
             already stored, will be automatically stored. The others will remain unstored.
         """
         if not self.is_stored:
+            # Owned container members cannot be frozen independently of their ownership root.
+            if getattr(self, '_container_owner', None) is not None:
+                msg = 'owned container members cannot be stored independently; store the ownership root instead'
+                raise exceptions.ModificationNotAllowed(msg)
             # Call `_validate_storability` directly and not in `_validate` in case sub class forgets to call the super.
             self._validate_storability()
             self._validate()
@@ -931,7 +939,8 @@ class Node(Entity['BackendNode', NodeCollection['Node']], metaclass=AbstractNode
 
     def _add_outputs_from_cache(self, cache_node: Node) -> None:
         """Replicate the output links and nodes from the cached node onto this node."""
-        for entry in cache_node.base.links.get_outgoing(link_type=LinkType.CREATE):
+        # Storing a cloned container root recreates its member links with the new UUIDs.
+        for entry in cache_node.base.links.get_outgoing(link_type=LinkType.CREATE, include_container_members=False):
             new_node = entry.node.clone()
             new_node.base.links.add_incoming(self, link_type=LinkType.CREATE, link_label=entry.link_label)
             new_node.store()

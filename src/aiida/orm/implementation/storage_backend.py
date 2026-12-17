@@ -14,10 +14,11 @@ import abc
 import typing as t
 from collections.abc import Iterable
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from pathlib import Path
 
 from aiida.common.log import AIIDA_LOGGER
-from aiida.orm.implementation.checkpoint_class_store import CheckpointClassStore
+from aiida.orm.implementation.checkpoint_store import CheckpointStore
 
 if t.TYPE_CHECKING:
     from disk_objectstore.backup_utils import BackupManager
@@ -38,11 +39,22 @@ if t.TYPE_CHECKING:
     from aiida.orm.users import User
     from aiida.repository.backend.abstract import AbstractRepositoryBackend
 
-__all__ = ('StorageBackend',)
+__all__ = ('MembershipDeletion', 'RollbackCallback', 'StorageBackend')
 
 LOGGER = AIIDA_LOGGER.getChild('orm.implementation.storage_backend')
 
 TransactionType = t.TypeVar('TransactionType')
+
+#: Zero-argument callable restoring a caller's in-memory state after a backend transaction rolls back.
+RollbackCallback = t.Callable[[], None]
+
+
+@dataclass(frozen=True)
+class MembershipDeletion:
+    """Membership effects on surviving nodes when deleting part of a container tree."""
+
+    detached: frozenset[int] = frozenset()
+    edited_containers: frozenset[int] = frozenset()
 
 
 class StorageBackend(abc.ABC):
@@ -64,8 +76,8 @@ class StorageBackend(abc.ABC):
 
     read_only = False
 
-    _CHECKPOINT_CLASSES_DIRNAME: str = 'checkpoint_classes'
-    """Directory name for digest-referenced checkpoint class files."""
+    _CHECKPOINT_DIRNAME: str = 'checkpoints'
+    """Directory name for digest-referenced checkpoint files."""
 
     @classmethod
     @abc.abstractmethod
@@ -102,6 +114,7 @@ class StorageBackend(abc.ABC):
         If the schema version is already the latest version, this method does nothing. If the storage is uninitialised,
         this method will raise an exception.
 
+        :raises ConfirmationRequiredError: If the development-version acknowledgement has not been saved.
         :raises: :class`~aiida.common.exceptions.UnreachableStorage` if the storage cannot be accessed.
         :raises: :class:`~aiida.common.exceptions.StorageMigrationError` if the storage is not initialised.
         """
@@ -120,6 +133,7 @@ class StorageBackend(abc.ABC):
         self._profile = profile
         self._default_user: User | None = None
         self._autogroup = AutogroupManager(self)
+        self._rollback_callback_scopes: list[list[RollbackCallback]] = []
 
     @abc.abstractmethod
     def __str__(self) -> str:
@@ -161,7 +175,7 @@ class StorageBackend(abc.ABC):
         from aiida.orm.autogroup import AutogroupManager
 
         try:
-            shutil.rmtree(path=self.get_checkpoint_classes_dirpath(), ignore_errors=True)
+            shutil.rmtree(path=self.get_checkpoint_directory(), ignore_errors=True)
         except NotImplementedError:
             pass
 
@@ -242,6 +256,67 @@ class StorageBackend(abc.ABC):
     def in_transaction(self) -> bool:
         """Return whether a transaction is currently active."""
 
+    def add_rollback_callback(self, callback: RollbackCallback) -> None:
+        """Register a callback to restore caller state if the transaction rolls back.
+
+        On a successful nested exit, callbacks move to the enclosing transaction so
+        an outer rollback can still undo its in-memory effects. Without an active
+        transaction, or when the outermost transaction commits, callbacks are discarded.
+
+        Callbacks run on the thread performing the rollback. Exceptions from callbacks
+        are logged without masking the original error or preventing other callbacks.
+
+        :param callback: zero-argument callable invoked at most once.
+        """
+        scopes = getattr(self, '_rollback_callback_scopes', None)
+        if not scopes:
+            return
+        scopes[-1].append(callback)
+
+    def _push_rollback_scope(self) -> list[RollbackCallback]:
+        """Open a new rollback-callback scope for one :meth:`transaction` entry."""
+        scopes = getattr(self, '_rollback_callback_scopes', None)
+        if scopes is None:
+            scopes = self._rollback_callback_scopes = []
+        scope: list[RollbackCallback] = []
+        scopes.append(scope)
+        return scope
+
+    def _merge_rollback_scope(self, scope: list[RollbackCallback]) -> None:
+        """Close ``scope`` after a clean exit, handing its callbacks to the parent scope.
+
+        The callbacks of an outermost scope are discarded since its work persisted.
+        """
+        scopes = getattr(self, '_rollback_callback_scopes', None)
+        if not scopes:
+            return
+        for index, candidate in enumerate(scopes):
+            if candidate is scope:
+                del scopes[index]
+                break
+        else:
+            return
+        if scopes:
+            scopes[-1].extend(scope)
+
+    def _fail_rollback_scope(self, scope: list[RollbackCallback]) -> None:
+        """Close ``scope`` after a rollback, invoking its callbacks exactly once.
+
+        Only the failed scope's callbacks fire; enclosing scopes keep theirs for their own outcome.
+        """
+        scopes = getattr(self, '_rollback_callback_scopes', None)
+        if scopes:
+            for index, candidate in enumerate(scopes):
+                if candidate is scope:
+                    del scopes[index]
+                    break
+        for callback in reversed(scope):
+            try:
+                callback()
+            except Exception:
+                # Rollback recovery must not mask the original failure.
+                LOGGER.exception('transaction rollback callback failed')
+
     @abc.abstractmethod
     def bulk_insert(self, entity_type: EntityTypes, rows: list[dict], allow_defaults: bool = False) -> list[int]:
         """Insert a list of entities into the database, directly into a backend transaction.
@@ -272,15 +347,21 @@ class StorageBackend(abc.ABC):
         """Delete the storage and all the data."""
         raise NotImplementedError()
 
+    def get_membership_deletion(self, pks_to_delete: Iterable[int]) -> MembershipDeletion:
+        """Return the effects of deleting these nodes on surviving nodes' membership."""
+        return MembershipDeletion()
+
     @abc.abstractmethod
-    def delete_nodes_and_connections(self, pks_to_delete: Iterable[int]) -> None:
+    def delete_nodes_and_connections(
+        self, pks_to_delete: Iterable[int], *, membership: MembershipDeletion | None = None
+    ) -> None:
         """Delete all nodes corresponding to pks in the input and any links to/from them.
 
         This method is intended to be used within a transaction context.
 
         :param pks_to_delete: an iterable of node pks to delete
-
-        :raises: ``AssertionError`` if a transaction is not active
+        :param membership: approved changes to surviving members and containers; by default, reject partial units
+        :raises AssertionError: if a transaction is not active
         """
 
     @abc.abstractmethod
@@ -288,37 +369,34 @@ class StorageBackend(abc.ABC):
         """Return the object repository configured for this backend."""
 
     @property
-    def checkpoint_class_store(self) -> CheckpointClassStore:
-        """Return the class-file store for this backend."""
-        return CheckpointClassStore(storage=self)
+    def checkpoint_store(self) -> CheckpointStore:
+        """Return the checkpoint file store for this backend."""
+        return CheckpointStore(storage=self)
 
-    def get_checkpoint_classes_dirpath(self) -> Path:
-        """Return the shared directory for checkpoint class files.
+    def get_checkpoint_directory(self) -> Path:
+        """Return the shared directory for checkpoint files.
 
-        :raises NotImplementedError: If this backend does not support class-file persistence.
+        :raises NotImplementedError: If this backend does not support checkpoint persistence.
         """
-        msg: str = (
-            f'`{self.__class__.__name__}` defines no directory for checkpoint class files, so a process whose '
-            'class travels in its checkpoint cannot be persisted on it: implement '
-            '`get_checkpoint_classes_dirpath`.'
-        )
+        msg: str = f'`{self.__class__.__name__}` must implement `get_checkpoint_directory` to save checkpoints.'
         raise NotImplementedError(msg)
 
-    def delete_orphaned_checkpoint_class_files(self, *, only_sealed: bool = True, dry_run: bool = False) -> list[Path]:
-        """Delete class files of sealed nodes, and of deleted nodes unless restricted to sealed owners.
+    def delete_orphaned_checkpoint_files(self, *, only_sealed: bool = True, dry_run: bool = False) -> list[Path]:
+        """Delete checkpoint files of sealed nodes, and of deleted nodes unless restricted to sealed owners.
 
         Unsealed nodes retain all files to protect concurrent checkpoint writes. Files whose owners may be
         uncommitted elsewhere are retained unless `only_sealed` is `False`.
 
         :param only_sealed: Collect sealed owners only. `False` additionally collects files with no visible
-            owner, and requires exclusive profile access with no concurrent transactions.
+            owner and deletes where the filesystem cannot lock. It requires exclusive profile access with no
+            concurrent transactions or backups.
         :param dry_run: Report eligible files without deleting them.
         :returns: Deleted paths, or eligible paths for `dry_run`. Transactions defer deletion;
             removal failures are logged and retained for a later attempt.
         """
         from aiida.orm import ProcessNode, QueryBuilder
 
-        owned: dict[Path, str] = dict(self.checkpoint_class_store.iter_files())
+        owned: dict[Path, str] = dict(self.checkpoint_store.iter_files())
 
         if not owned or self.in_transaction:
             return []
@@ -345,7 +423,7 @@ class StorageBackend(abc.ABC):
         if dry_run:
             return orphaned
 
-        return self.checkpoint_class_store.discard_files(paths=orphaned)
+        return self.checkpoint_store.discard_orphans(paths=orphaned, force=not only_sealed)
 
     @abc.abstractmethod
     def set_global_variable(
@@ -483,6 +561,8 @@ class StorageBackend(abc.ABC):
     ) -> None:
         """Create a backup of the storage contents.
 
+        After a successful backup, delete checkpoint files belonging to sealed process nodes.
+
         :param dest: The path to the destination folder.
         :param keep: The number of backups to keep in the target destination, if the backend supports it.
         :raises ValueError: If the input parameters are invalid.
@@ -505,7 +585,8 @@ class StorageBackend(abc.ABC):
         backup_manager = self._validate_or_init_backup_folder(dest, keep)
 
         try:
-            self._backup(dest, keep)
+            with self.checkpoint_store.retain_files():
+                self._backup(dest, keep)
         except NotImplementedError:
             success, stdout = backup_manager.run_cmd(['ls', '-A', str(backup_manager.path)])
 
@@ -524,6 +605,7 @@ class StorageBackend(abc.ABC):
 
         STORAGE_LOGGER.report(f'Overwriting the `{DEFAULT_CONFIG_FILE_NAME} file.')
         self._write_backup_config(backup_manager)
+        self.delete_orphaned_checkpoint_files(only_sealed=True)
 
     def get_info(self, detailed: bool = False) -> dict[str, t.Any]:
         """Return general information on the storage.

@@ -14,7 +14,7 @@ import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from sqlalchemy import and_, join, select
+from sqlalchemy import and_, join, null, select, union_all
 from sqlalchemy.dialects.postgresql import array
 from sqlalchemy.orm import Query, aliased
 from sqlalchemy.orm.util import AliasedClass
@@ -25,6 +25,8 @@ from sqlalchemy.types import Integer
 
 from aiida.common.links import LinkType
 from aiida.storage.psql_dos.models.base import Model
+
+_ANCESTRY_LINK_TYPES = (LinkType.CREATE.value, LinkType.INPUT_CALC.value, LinkType.INPUT.value)
 
 
 class _EntityMapper(t.Protocol):
@@ -41,6 +43,9 @@ class _EntityMapper(t.Protocol):
 
     @property
     def Link(self) -> type[Model]: ...
+
+    @property
+    def Membership(self) -> type[Model]: ...
 
     @property
     def User(self) -> type[Model]: ...
@@ -115,6 +120,8 @@ class SqlaJoiner:
                 'with_comment': self._join_comment_node,
                 'with_incoming': self._join_node_outputs,
                 'with_outgoing': self._join_node_inputs,
+                'with_owner': self._join_node_owner,
+                'with_members': self._join_node_members,
                 'with_descendants': self._join_node_ancestors_recursive,
                 'with_ancestors': self._join_node_descendants_recursive,
                 'with_computer': self._join_computer_node,
@@ -348,40 +355,92 @@ class SqlaJoiner:
 
         return JoinReturn(new_query)
 
-    def _join_node_outputs(self, joined_entity, entity_to_join, isouterjoin: bool, **_kw):
-        """:param joined_entity: The (aliased) ORMclass that is an input
-        :param entity_to_join: The (aliased) ORMClass that is an output.
+    def _join_node_owner(self, joined_entity, entity_to_join, isouterjoin: bool, **_kw):
+        """Join a member to its immediate container, exposing the membership edge.
 
-        **joined_entity** and **entity_to_join** are joined with a link
-        from **joined_entity** as input to **enitity_to_join** as output
-        (**enitity_to_join** is *with_incoming* **joined_entity**)
+        :param joined_entity: member node alias.
+        :param entity_to_join: container node alias.
         """
-        _check_dbentities((joined_entity, self._entities.Node), (entity_to_join, self._entities.Node), 'with_incoming')
-
-        aliased_edge = aliased(self._entities.Link)
+        _check_dbentities((joined_entity, self._entities.Node), (entity_to_join, self._entities.Node), 'with_owner')
+        aliased_edge = aliased(self._entities.Membership)
 
         def new_query(q):
-            return q.join(aliased_edge, aliased_edge.input_id == joined_entity.id, isouter=isouterjoin).join(
-                entity_to_join, aliased_edge.output_id == entity_to_join.id, isouter=isouterjoin
+            return q.join(aliased_edge, aliased_edge.child_id == joined_entity.id, isouter=isouterjoin).join(
+                entity_to_join, aliased_edge.owner_id == entity_to_join.id, isouter=isouterjoin
             )
 
         return JoinReturn(new_query, aliased_edge)
 
-    def _join_node_inputs(self, joined_entity, entity_to_join, isouterjoin: bool, **_kw):
-        """:param joined_entity: The (aliased) ORMclass that is an output
-        :param entity_to_join: The (aliased) ORMClass that is an input.
+    def _join_node_members(self, joined_entity, entity_to_join, isouterjoin: bool, **_kw):
+        """Join a container to its immediate members, exposing the membership edge.
 
-        **joined_entity** and **entity_to_join** are joined with a link
-        from **joined_entity** as output to **enitity_to_join** as input
-        (**enitity_to_join** is *with_outgoing* **joined_entity**)
-
+        :param joined_entity: container node alias.
+        :param entity_to_join: member node alias.
         """
-        _check_dbentities((joined_entity, self._entities.Node), (entity_to_join, self._entities.Node), 'with_outgoing')
-        aliased_edge = aliased(self._entities.Link)
+        _check_dbentities((joined_entity, self._entities.Node), (entity_to_join, self._entities.Node), 'with_members')
+        aliased_edge = aliased(self._entities.Membership)
 
         def new_query(q):
-            return q.join(aliased_edge, aliased_edge.output_id == joined_entity.id).join(
-                entity_to_join, aliased_edge.input_id == entity_to_join.id, isouter=isouterjoin
+            return q.join(aliased_edge, aliased_edge.owner_id == joined_entity.id, isouter=isouterjoin).join(
+                entity_to_join, aliased_edge.child_id == entity_to_join.id, isouter=isouterjoin
+            )
+
+        return JoinReturn(new_query, aliased_edge)
+
+    def _join_node_outputs(self, joined_entity, entity_to_join, isouterjoin: bool, *, provenance_only=False, **_kw):
+        """Join outgoing neighbours, including container members unless restricted to provenance.
+
+        Use ``with_members`` to filter or project membership positions and keys.
+
+        :param joined_entity: source node alias.
+        :param entity_to_join: target node alias.
+        """
+        _check_dbentities((joined_entity, self._entities.Node), (entity_to_join, self._entities.Node), 'with_incoming')
+
+        return self._join_node_edges(
+            joined_entity, entity_to_join, outgoing=True, isouterjoin=isouterjoin, provenance_only=provenance_only
+        )
+
+    def _join_node_inputs(self, joined_entity, entity_to_join, isouterjoin: bool, *, provenance_only=False, **_kw):
+        """Join incoming neighbours, including the containing node unless restricted to provenance.
+
+        Use ``with_owner`` to filter or project membership positions and keys.
+
+        :param joined_entity: target node alias.
+        :param entity_to_join: source node alias.
+        """
+        _check_dbentities((joined_entity, self._entities.Node), (entity_to_join, self._entities.Node), 'with_outgoing')
+        return self._join_node_edges(
+            joined_entity, entity_to_join, outgoing=False, isouterjoin=isouterjoin, provenance_only=provenance_only
+        )
+
+    def _join_node_edges(
+        self, joined_entity, entity_to_join, *, outgoing: bool, isouterjoin: bool, provenance_only: bool
+    ) -> JoinReturn:
+        """Join through one row per edge, exposing link fields only for provenance edges."""
+        link = self._entities.Link
+        membership = self._entities.Membership
+        if provenance_only:
+            aliased_edge = aliased(link)
+            source, target = aliased_edge.input_id, aliased_edge.output_id
+        else:
+            edges = union_all(
+                select(link, link.input_id.label('source_id'), link.output_id.label('target_id')),
+                select(
+                    *(null().label(column.key) for column in link.__table__.columns),
+                    membership.owner_id.label('source_id'),
+                    membership.child_id.label('target_id'),
+                ),
+            ).subquery()
+            aliased_edge = aliased(link, edges)
+            source, target = edges.c.source_id, edges.c.target_id
+
+        if not outgoing:
+            source, target = target, source
+
+        def new_query(query: Query) -> Query:
+            return query.join(aliased_edge, source == joined_entity.id, isouter=isouterjoin).join(
+                entity_to_join, target == entity_to_join.id, isouter=isouterjoin
             )
 
         return JoinReturn(new_query, aliased_edge)
@@ -399,7 +458,7 @@ class SqlaJoiner:
         link2 = aliased(self._entities.Link)
         node1 = aliased(self._entities.Node)
 
-        link_filters = link1.type.in_((LinkType.CREATE.value, LinkType.INPUT_CALC.value))  # follow input / create links
+        link_filters = link1.type.in_(_ANCESTRY_LINK_TYPES)
         in_recursive_filters = self._entities.build_filters(node1, filter_dict)
         if in_recursive_filters is None:
             filters = link_filters
@@ -441,7 +500,7 @@ class SqlaJoiner:
                         link2.input_id == aliased_walk.c.descendant_id,
                     )
                 )
-                .where(link2.type.in_((LinkType.CREATE.value, LinkType.INPUT_CALC.value)))
+                .where(link2.type.in_(_ANCESTRY_LINK_TYPES))
             )
         )  # .alias()
 
@@ -466,7 +525,7 @@ class SqlaJoiner:
         link2 = aliased(self._entities.Link)
         node1 = aliased(self._entities.Node)
 
-        link_filters = link1.type.in_((LinkType.CREATE.value, LinkType.INPUT_CALC.value))  # follow input / create links
+        link_filters = link1.type.in_(_ANCESTRY_LINK_TYPES)
         in_recursive_filters = self._entities.build_filters(node1, filter_dict)
         if in_recursive_filters is None:
             filters = link_filters
@@ -508,7 +567,7 @@ class SqlaJoiner:
                         link2.output_id == aliased_walk.c.ancestor_id,
                     )
                 )
-                .where(link2.type.in_((LinkType.CREATE.value, LinkType.INPUT_CALC.value)))
+                .where(link2.type.in_(_ANCESTRY_LINK_TYPES))
                 # I can't follow RETURN or CALL links
             )
         )

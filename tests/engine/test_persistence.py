@@ -8,17 +8,20 @@
 ###########################################################################
 """Test persisting via the AiidaCheckpointPersister.
 
-Tests share one profile, so the class directory holds foreign files. Tests snapshot
+Tests share one profile, so the checkpoint directory holds foreign files. Tests snapshot
 its entries before acting and assert diffs, with premises pinning the snapshot.
 """
 
 import asyncio
+import contextlib
 import hashlib
+import logging
 import os
 import pathlib
-import re
+import subprocess
+import sys
 import typing as t
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from uuid import uuid4
 
 import pytest
@@ -26,6 +29,7 @@ import pytest
 from aiida import orm
 from aiida.common import _callables as callables
 from aiida.common import loaders
+from aiida.common.links import LinkType
 from aiida.common.processes import ProcessState
 from aiida.engine import Process, WorkChain, run
 from aiida.engine.persistence import AiidaCheckpointPersister
@@ -45,6 +49,12 @@ from aiida.manage import get_manager
 from aiida.manage.configuration import Profile
 from aiida.orm.implementation import StorageBackend
 from tests.utils.processes import DummyProcess
+
+TransitionSnapshot: t.TypeAlias = tuple[ProcessState | None, str | None, list[str]]
+CHECKPOINT_FAILURE_MESSAGE: t.Final = (
+    'Exception trying to save checkpoint, this means you will '
+    'not be able to restart in case of a crash until the next successful checkpoint.'
+)
 
 
 class MetadataCheckpointSerializable(CheckpointSerializable):
@@ -329,77 +339,64 @@ def make_process(aiida_profile: Profile):
         instance.close()
 
 
-def dirpath() -> pathlib.Path:
-    """Return the loaded profile's checkpoint class directory."""
-    return get_manager().get_profile_storage().get_checkpoint_classes_dirpath()
+def checkpoint_directory() -> pathlib.Path:
+    """Return the loaded profile's checkpoint file directory."""
+    return get_manager().get_profile_storage().get_checkpoint_directory()
 
 
-def checkpoint_classes() -> set[str]:
-    """Return checkpoint class directory entry names."""
-    if not dirpath().exists():
+def checkpoint_files() -> set[str]:
+    """Return checkpoint directory entry names."""
+    if not checkpoint_directory().exists():
         return set()
 
-    return {path.name for path in dirpath().iterdir()}
+    return {path.name for path in checkpoint_directory().iterdir()}
 
 
-def carried_digest(node: orm.ProcessNode) -> str | None:
-    """Return the checkpoint's first digest reference, or `None`."""
-    match = re.search(r'sha256:([0-9a-f]{64})', node.checkpoint)
-
-    return match.group(1) if match else None
-
-
-def record_a_different_class(monkeypatch: pytest.MonkeyPatch, live: Process) -> None:
-    """Patch serialization to record a different, loadable class for `live`."""
-    original: Callable[..., bytes] = callables.dumps
-
-    def changed(*, value: type[Process]) -> bytes:
-        return original(value=PaddedWorkChain if value is type(live) else value)
-
-    monkeypatch.setattr(target=callables, name='dumps', value=changed)
+def checkpoint_digest(node: orm.ProcessNode) -> str:
+    """Read the SHA-256 reference stored on the node."""
+    assert node.checkpoint is not None
+    version, digest = node.checkpoint.split(':')
+    assert version == 'checkpoint-pickle-v1'
+    assert len(digest) == 64
+    return digest
 
 
-def test_importable_process_class_writes_no_class_file(
-    persister: AiidaCheckpointPersister, make_process: Callable[..., Process]
+@pytest.mark.parametrize('padding', [pytest.param(0, id='empty'), pytest.param(LARGE_CONTEXT_PADDING, id='large')])
+@pytest.mark.parametrize('carried', [pytest.param(False, id='importable'), pytest.param(True, id='carried')])
+def test_checkpoint_is_one_raw_pickle_with_a_fixed_size_database_reference(
+    persister: AiidaCheckpointPersister, make_process: Callable[..., Process], padding: int, carried: bool
 ):
-    """Importable process classes require no checkpoint class file."""
-    live = make_process()
-    before = checkpoint_classes()
+    """The database reference does not grow with the state or carried class."""
+    live = make_process(padding=padding, carried=carried)
+    before = checkpoint_files()
     persister.save_checkpoint(live)
 
-    assert carried_digest(live.node) is None
-    assert checkpoint_classes() == before
-    assert persister.load_checkpoint(live.pid)['_pid'] == live.pid
+    node = orm.load_node(live.pid)
+    assert node.checkpoint is not None
+    assert len(node.checkpoint) == len('checkpoint-pickle-v1:') + 64
+    digest = checkpoint_digest(node)
+    filename = f'{live.node.uuid}-{digest}.pkl'
+    assert checkpoint_files() - before == {filename}
+
+    data = (checkpoint_directory() / filename).read_bytes()
+    assert data.startswith(b'\x80\x05')  # Pickle protocol 5.
+    if padding:
+        assert b'x' * padding in data
+    assert (META__CLASS_BYTES in persister.load_checkpoint(live.pid)[META]) is carried
 
 
-@pytest.mark.parametrize('padding', [0, LARGE_CONTEXT_PADDING])
-def test_checkpoints_remain_attributes_while_carried_classes_use_files(
-    persister: AiidaCheckpointPersister, make_process: Callable[..., Process], padding: int
-):
-    """Checkpoints remain node attributes at every tested size; carried classes use files."""
-    live = make_process(padding=padding, carried=True)
-    before = checkpoint_classes()
-    persister.save_checkpoint(live)
-
-    digest = carried_digest(live.node)
-
-    assert digest is not None
-    assert checkpoint_classes() - before == {f'{live.node.uuid}-{digest}.pkl'}
-    assert live.node.checkpoint.startswith('!aiida:bundle'), 'the bundle itself still lives on the node'
-    assert '!!binary' not in live.node.checkpoint, 'no bytes in the attributes column'
-
-
-def test_checkpoint_digest_matches_the_stored_class_bytes(
+def test_checkpoint_digest_matches_the_stored_checkpoint_bytes(
     persister: AiidaCheckpointPersister, make_process: Callable[..., Process]
 ):
-    """The checkpoint digest matches the stored class bytes."""
+    """The checkpoint digest matches the stored checkpoint bytes."""
     live = make_process(carried=True)
     persister.save_checkpoint(live)
 
-    digest = carried_digest(live.node)
-    assert digest is not None, 'premise: this process carries a class'
+    digest = checkpoint_digest(live.node)
 
-    assert digest == hashlib.sha256((dirpath() / f'{live.node.uuid}-{digest}.pkl').read_bytes()).hexdigest()
+    assert (
+        digest == hashlib.sha256((checkpoint_directory() / f'{live.node.uuid}-{digest}.pkl').read_bytes()).hexdigest()
+    )
 
 
 @pytest.mark.parametrize('carried', [False, True])
@@ -411,6 +408,175 @@ def test_importable_and_carried_checkpoints_round_trip(
     persister.save_checkpoint(live)
 
     assert persister.load_checkpoint(live.pid)['_pid'] == live.pid
+
+
+def test_checkpoint_restores_python_objects_and_shared_references(
+    persister: AiidaCheckpointPersister, make_process: Callable[..., Process]
+):
+    """A dynamic object and its closure can share state, including cycles and stored nodes."""
+    from dataclasses import dataclass
+
+    @dataclass
+    class Local:
+        values: list
+        node: orm.Node
+
+    live = make_process()
+    node = live.node.inputs.x
+    values: list = []
+    values.append(values)
+    live.ctx.data = Local(values, node)
+    live.ctx.callback = lambda: (values, node)
+    live.ctx.inputs = live.node.inputs
+
+    persister.save_checkpoint(live)
+    live.close()
+    restored = persister.load_checkpoint(live.pid).decode()
+    try:
+        restored_values, restored_node = restored.ctx.callback()
+        assert restored_values is restored.ctx.data.values
+        assert restored_values[0] is restored_values
+        assert restored_node is restored.ctx.data.node
+        assert restored_node.uuid == node.uuid
+        assert restored.ctx.inputs.x.uuid == node.uuid
+    finally:
+        restored.close()
+
+
+def test_checkpoint_keeps_inputs_as_node_references(
+    persister: AiidaCheckpointPersister, make_process: Callable[..., Process]
+):
+    """Raw and provenance inputs reach the pickle as objects, so one stored node restores as one object."""
+    from aiida.engine.processes.generic.process import CheckpointPayloadKeys
+
+    live = make_process()
+    persister.save_checkpoint(live)
+    loaded = persister.load_checkpoint(live.pid)
+
+    raw = loaded[CheckpointPayloadKeys.INPUTS_RAW]['x']
+    provenance = loaded['provenance_inputs']['x']
+    assert raw.uuid == live.inputs.x.uuid
+    assert raw is provenance
+
+
+def test_encode_decode_input_args_snapshot_mappings():
+    """Encoded and decoded inputs are new mappings, so a decoded process never aliases the payload."""
+    from aiida.engine import Process
+
+    process = Process.__new__(Process)
+    source: dict[str, int] = {'x': 1}
+    encoded = process._encode_input_args(source)
+    assert encoded == source and encoded is not source
+    decoded = process._decode_input_args(encoded)
+    assert decoded == encoded and decoded is not encoded
+    decoded['y'] = 2
+    assert 'y' not in encoded and 'y' not in source
+
+
+def test_encode_decode_input_args_copy_nested_mappings():
+    """Nested mappings are copied, so mutating one decode leaves later decodes untouched."""
+    from aiida.engine import Process
+
+    process = Process.__new__(Process)
+    leaf = orm.Int(1)
+    source: dict[str, t.Any] = {'nested': {'second': leaf}}
+    encoded = process._encode_input_args(source)
+    assert encoded == source and encoded is not source
+    assert encoded['nested'] is not source['nested']
+    assert encoded['nested']['second'] is leaf
+
+    first = process._decode_input_args(encoded)
+    assert first['nested'] is not encoded['nested']
+    assert first['nested']['second'] is leaf
+    first['nested']['second'] = orm.Int(2)
+
+    second = process._decode_input_args(encoded)
+    assert second['nested']['second'] is leaf
+
+
+def test_checkpoint_restores_group_and_computer_references(
+    persister: AiidaCheckpointPersister, make_process: Callable[..., Process], aiida_localhost: orm.Computer
+):
+    """Groups and computers round-trip as UUID references to their stored entities."""
+    live = make_process()
+    group = orm.Group(label=str(uuid4())).store()
+    live.ctx.references = [group, aiida_localhost]
+
+    persister.save_checkpoint(live)
+    live.close()
+    restored = persister.load_checkpoint(live.pid).decode()
+    try:
+        assert [(type(entity), entity.uuid) for entity in restored.ctx.references] == [
+            (type(group), group.uuid),
+            (type(aiida_localhost), aiida_localhost.uuid),
+        ]
+    finally:
+        restored.close()
+
+
+@pytest.mark.parametrize(
+    ('link_type', 'incoming'),
+    [(LinkType.INPUT_CALC, 1), ((LinkType.CREATE, LinkType.RETURN), False)],
+)
+def test_checkpoint_link_manager_round_trip(
+    make_process: Callable[..., Process], link_type: LinkType | tuple[LinkType, ...], incoming: bool | int
+) -> None:
+    """Restore single or mixed link types and normalize the direction to a boolean."""
+    from aiida.engine import _checkpoint_pickle
+    from aiida.engine.processes.persistence import CheckpointPayload
+    from aiida.orm.utils.managers import NodeLinksManager
+
+    make_process()
+    node = orm.Int(3).store()
+    manager = NodeLinksManager(node=node, link_type=link_type, incoming=incoming)
+    payload = CheckpointPayload({'manager': manager})
+    restored = _checkpoint_pickle.loads_unsafe(_checkpoint_pickle.dumps(payload))['manager']
+
+    assert isinstance(restored, NodeLinksManager)
+    assert restored._link_type == link_type
+    assert restored._incoming is bool(incoming)
+
+
+@pytest.mark.parametrize(
+    'checkpoint',
+    [
+        pytest.param('!aiida:bundle {}', id='yaml-bundle'),
+        pytest.param('!!python/object/apply:builtins.print [unexpected]', id='yaml-object-tag'),
+        pytest.param('checkpoint-pickle-v2:' + 'a' * 64, id='unknown-version'),
+    ],
+)
+def test_checkpoint_rejects_unsupported_formats(persister, make_process, checkpoint: str, monkeypatch):
+    """Unsupported checkpoints raise a format error without invoking YAML deserialization."""
+    from aiida.engine.processes.exceptions import PersistenceError
+    from aiida.orm.utils import serialize
+
+    live = make_process()
+    live.node.set_checkpoint(checkpoint)
+
+    def fail(value):
+        pytest.fail('unsupported checkpoint was deserialized')
+
+    monkeypatch.setattr(serialize, 'deserialize_unsafe', fail)
+    with pytest.raises(PersistenceError, match=rf'^Process<{live.pid}> has an unsupported checkpoint format\.$'):
+        persister.load_checkpoint(live.pid)
+    assert live.node.checkpoint == checkpoint
+
+
+def test_checkpoint_rejects_an_unstored_node_without_replacing_the_previous_checkpoint(
+    persister: AiidaCheckpointPersister, make_process: Callable[..., Process]
+):
+    """Nodes must be stored before they can be referenced by a checkpoint."""
+    from aiida.engine.processes.exceptions import PersistenceError
+
+    live = make_process()
+    persister.save_checkpoint(live)
+    original = live.node.checkpoint
+    live.ctx.unstored = orm.Int(2)
+
+    with pytest.raises(PersistenceError, match='is not stored'):
+        persister.save_checkpoint(live)
+
+    assert live.node.checkpoint == original
 
 
 def test_carried_bytes_deserialize_to_the_original_class(
@@ -442,7 +608,7 @@ def test_returned_payload_equals_loaded_and_decodes(
         restored.close()
 
 
-def test_loading_class_bytes_checks_the_digest(
+def test_loading_checkpoint_checks_the_digest(
     persister: AiidaCheckpointPersister, make_process: Callable[..., Process]
 ):
     """A referenced file containing different bytes fails before deserialization."""
@@ -450,8 +616,8 @@ def test_loading_class_bytes_checks_the_digest(
 
     live = make_process(carried=True)
     persister.save_checkpoint(live)
-    digest = carried_digest(live.node)
-    filepath = dirpath() / f'{live.node.uuid}-{digest}.pkl'
+    digest = checkpoint_digest(live.node)
+    filepath = checkpoint_directory() / f'{live.node.uuid}-{digest}.pkl'
     original = filepath.read_bytes()
     try:
         filepath.write_bytes(b'wrong class bytes')
@@ -462,9 +628,9 @@ def test_loading_class_bytes_checks_the_digest(
 
 
 @pytest.mark.usefixtures('aiida_profile')
-def test_class_file_write_syncs_parent_directory(monkeypatch):
+def test_checkpoint_write_syncs_parent_directory(monkeypatch):
     """The profile directory is synchronized before a new class directory can be referenced."""
-    from aiida.orm.implementation.checkpoint_class_store import CheckpointClassStore, ProcessClassBytes
+    from aiida.orm.implementation.checkpoint_store import CheckpointBytes, CheckpointStore
 
     synced: list[tuple[int, int]] = []
     fsync = os.fsync
@@ -475,12 +641,12 @@ def test_class_file_write_syncs_parent_directory(monkeypatch):
         fsync(descriptor)
 
     monkeypatch.setattr(target=os, name='fsync', value=record)
-    files = CheckpointClassStore(storage=get_manager().get_profile_storage())
+    files = CheckpointStore(storage=get_manager().get_profile_storage())
     node_uuid: str = str(uuid4())
-    content = ProcessClassBytes(content=b'class bytes')
+    content = CheckpointBytes(content=b'class bytes')
     try:
-        files.write(node_uuid=node_uuid, class_bytes=content)
-        for directory in (dirpath().parent, dirpath()):
+        files.write(node_uuid=node_uuid, data=content)
+        for directory in (checkpoint_directory().parent, checkpoint_directory()):
             info = directory.stat()
             assert (info.st_dev, info.st_ino) in synced
     finally:
@@ -488,132 +654,111 @@ def test_class_file_write_syncs_parent_directory(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ('style', 'checksum_key'),
+    ('checkpoint', 'digest'),
     [
-        pytest.param('block', 'checksum', id='block'),
-        pytest.param('flow', 'checksum', id='flow'),
-        pytest.param('quoted', 'checksum', id='quoted'),
-        pytest.param('block', 'class_bytes', id='context-class-bytes'),
+        pytest.param(None, None, id='absent'),
+        pytest.param('{}', None, id='yaml'),
+        pytest.param('checkpoint-pickle-v2:' + 'a' * 64, None, id='unknown-version'),
+        pytest.param('checkpoint-pickle-v1:' + 'a' * 64, 'a' * 64, id='valid'),
+        pytest.param('checkpoint-pickle-v1:' + 'A' * 64, None, id='uppercase'),
+        pytest.param('checkpoint-pickle-v1:' + 'z' * 64, None, id='non-hex'),
+        pytest.param('checkpoint-pickle-v1:' + 'a' * 63, None, id='short'),
+        pytest.param('checkpoint-pickle-v1:' + 'a' * 65, None, id='long'),
     ],
 )
-def test_class_digest_reads_checkpoint_metadata(style: str, checksum_key: str):
-    """YAML presentation and context values preserve the metadata class-file reference."""
-    import yaml
+def test_checkpoint_digest_accepts_only_supported_references(checkpoint: str | None, digest: str | None):
+    """Cleanup extracts digests only from valid references in the supported format."""
+    from aiida.engine.persistence import _checkpoint_digest
 
-    from aiida.engine.persistence import _carried_digest_in
-    from aiida.engine.processes.persistence import META, META__CLASS_BYTES
-
-    payload: dict = {
-        META: {META__CLASS_BYTES: 'sha256:' + 'a' * 64},
-        'context': {checksum_key: 'sha256:' + 'b' * 64, 'large': 'context ' * 10000},
-    }
-    checkpoint: str = yaml.safe_dump(
-        payload, default_flow_style=style == 'flow', default_style='"' if style == 'quoted' else None
-    )
-    assert _carried_digest_in(checkpoint=checkpoint) == 'a' * 64
+    assert _checkpoint_digest(checkpoint=checkpoint) == digest
 
 
-@pytest.mark.parametrize(
-    'checkpoint',
-    [
-        pytest.param(None, id='absent'),
-        pytest.param('{}', id='no-metadata'),
-        pytest.param('[', id='invalid-yaml'),
-        pytest.param('!!python/object/apply:builtins.print [unexpected]', id='object-tag'),
-    ],
-)
-def test_class_digest_ignores_missing_or_unreadable_metadata(checkpoint: str | None):
-    """Unusable metadata defers cleanup without constructing YAML objects."""
-    from aiida.engine.persistence import _carried_digest_in
-
-    assert _carried_digest_in(checkpoint=checkpoint) is None
-
-
-def test_class_digest_ignores_unavailable_context_types():
-    """An unavailable context type leaves the class-file reference readable."""
-    from aiida.engine.persistence import _carried_digest_in
-    from aiida.engine.processes.persistence import META
-
-    checkpoint: str = (
-        f"'{META}':\n  class_bytes: sha256:{'a' * 64}\ncontext:\n  helper: !enum 'no.such.module:Missing|x'\n"
-    )
-    assert _carried_digest_in(checkpoint=checkpoint) == 'a' * 64
-
-
-def test_class_digest_defers_ambiguous_metadata(caplog):
-    """Duplicate metadata references emit a warning and defer cleanup."""
-    from aiida.engine.persistence import _carried_digest_in
-    from aiida.engine.processes.persistence import META
-
-    checkpoint: str = f"'{META}':\n  class_bytes: sha256:{'a' * 64}\n  class_bytes: sha256:{'b' * 64}\n"
-    assert _carried_digest_in(checkpoint=checkpoint) is None
-    assert 'Ambiguous checkpoint class references' in caplog.text
-
-
-@pytest.mark.parametrize(
-    'class_changes',
-    (
-        # A bundle changes far more often than the class it carries, and then both saves refer to one file.
-        False,
-        # Only a class that changed reaches the discard of the file the last save wrote.
-        True,
-    ),
-)
-def test_rewriting_leaves_exactly_one_class_byte_file(
-    persister: AiidaCheckpointPersister,
-    make_process: Callable[..., Process],
-    monkeypatch: pytest.MonkeyPatch,
-    class_changes: bool,
+@pytest.mark.parametrize('carried', [pytest.param(False, id='importable'), pytest.param(True, id='carried')])
+def test_rewriting_keeps_only_the_current_checkpoint(
+    persister: AiidaCheckpointPersister, make_process: Callable[..., Process], carried: bool
 ):
-    """Rewriting retains the current class file, reusing its path when the class is unchanged."""
-    live = make_process(carried=True)
-    before = checkpoint_classes()
+    """Unchanged state isn't rewritten; changed state supersedes the previous file."""
+    live = make_process(carried=carried)
+    before = checkpoint_files()
     persister.save_checkpoint(live)
-    first = carried_digest(live.node)
+    first = checkpoint_digest(live.node)
+    path = checkpoint_directory() / f'{live.node.uuid}-{first}.pkl'
+    original_inode = path.stat().st_ino
 
-    if class_changes:
-        record_a_different_class(monkeypatch, live)
+    persister.save_checkpoint(live)
+    assert checkpoint_digest(live.node) == first
+    assert path.stat().st_ino == original_inode
 
     live.ctx.padding += 'more'
     persister.save_checkpoint(live)
-    current = carried_digest(live.node)
-
-    assert (current != first) is class_changes
-    assert checkpoint_classes() - before == {f'{live.node.uuid}-{current}.pkl'}
+    current = checkpoint_digest(live.node)
+    assert current != first
+    assert checkpoint_files() - before == {f'{live.node.uuid}-{current}.pkl'}
     assert persister.load_checkpoint(live.pid)['_pid'] == live.pid
 
 
-def test_deleting_the_checkpoint_drops_the_class_byte_file(
+def test_resaving_restores_a_missing_checkpoint_file(
+    persister: AiidaCheckpointPersister, make_process: Callable[..., Process]
+):
+    """A file lost after its reference was stored is rewritten on the next save."""
+    live = make_process()
+    before = checkpoint_files()
+    persister.save_checkpoint(live)
+    digest = checkpoint_digest(live.node)
+    path = checkpoint_directory() / f'{live.node.uuid}-{digest}.pkl'
+    path.unlink()
+    assert checkpoint_files() == before
+
+    persister.save_checkpoint(live)
+    assert checkpoint_digest(live.node) == digest
+    assert checkpoint_files() - before == {path.name}
+
+
+def test_resaving_rewrites_a_corrupted_checkpoint_file(
+    persister: AiidaCheckpointPersister, make_process: Callable[..., Process]
+):
+    """A file with unreadable bytes and a matching reference is rewritten on the next save."""
+    live = make_process()
+    persister.save_checkpoint(live)
+    digest = checkpoint_digest(live.node)
+    path = checkpoint_directory() / f'{live.node.uuid}-{digest}.pkl'
+    path.write_bytes(b'not a checkpoint')
+
+    persister.save_checkpoint(live)
+
+    assert persister.load_checkpoint(live.pid)['_pid'] == live.pid
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == checkpoint_digest(live.node)
+
+
+def test_deleting_the_checkpoint_drops_the_checkpoint_file(
     persister: AiidaCheckpointPersister, make_process: Callable[..., Process]
 ):
     """Checkpoint deletion clears the attribute and removes the class file with it."""
     live = make_process(carried=True)
-    before = checkpoint_classes()
+    before = checkpoint_files()
     persister.save_checkpoint(live)
     persister.delete_checkpoint(live.pid)
 
     assert live.node.checkpoint is None
-    assert checkpoint_classes() == before
+    assert checkpoint_files() == before
 
 
 @pytest.mark.parametrize('operation', ['replace', 'delete'])
 def test_checkpoint_survives_transaction_rollback(
     persister: AiidaCheckpointPersister,
     make_process: Callable[..., Process],
-    monkeypatch: pytest.MonkeyPatch,
     operation: str,
 ):
-    """Rollback preserves the class file referenced by the restored checkpoint."""
+    """Rollback preserves the file referenced by the restored checkpoint."""
     live = make_process(carried=True)
     persister.save_checkpoint(live)
     original = live.node.checkpoint
-    digest = carried_digest(live.node)
+    digest = checkpoint_digest(live.node)
     storage = get_manager().get_profile_storage()
 
     with pytest.raises(RuntimeError, match='rollback'):
         with storage.transaction():
             if operation == 'replace':
-                record_a_different_class(monkeypatch, live)
                 live.ctx.padding += 'changed'
                 persister.save_checkpoint(live)
             else:
@@ -621,12 +766,12 @@ def test_checkpoint_survives_transaction_rollback(
             raise RuntimeError('rollback')
 
     assert orm.load_node(live.pid).checkpoint == original
-    assert f'{live.node.uuid}-{digest}.pkl' in checkpoint_classes()
+    assert f'{live.node.uuid}-{digest}.pkl' in checkpoint_files()
     assert persister.load_checkpoint(live.pid)['_pid'] == live.pid
 
 
 def test_temporary_class_files_are_outside_repository_objects(aiida_config_tmp, aiida_profile_factory):
-    """Class files share cleanup with the repository without becoming object keys."""
+    """Checkpoint files share cleanup with the repository without becoming object keys."""
     from aiida.storage.sqlite_temp import SqliteTempBackend
 
     with aiida_profile_factory(aiida_config_tmp, storage_backend='core.sqlite_temp'):
@@ -634,7 +779,7 @@ def test_temporary_class_files_are_outside_repository_objects(aiida_config_tmp, 
         assert isinstance(storage, SqliteTempBackend)
         repository = storage.get_repository()
         before = set(repository.list_objects())
-        directory = storage.get_checkpoint_classes_dirpath()
+        directory = storage.get_checkpoint_directory()
         directory.mkdir(parents=True, exist_ok=True)
         (directory / 'class.pkl').write_bytes(b'class bytes')
         assert set(repository.list_objects()) == before
@@ -650,9 +795,9 @@ def test_a_staged_file_carries_the_node_uuid(
     replace = os.replace
 
     def record(source: str, destination: str) -> None:
-        # A checkpoint save renames more than this one file, so only the ones landing in the class byte directory
+        # A checkpoint save renames more than this one file, so only the ones landing in the checkpoint directory
         # are this test's business.
-        if pathlib.Path(destination).parent == dirpath():
+        if pathlib.Path(destination).parent == checkpoint_directory():
             staged.append(pathlib.Path(source).name)
 
         return replace(source, destination)
@@ -671,37 +816,36 @@ def test_a_partial_write_left_by_a_killed_worker_is_dropped(
 ):
     """Checkpoint deletion removes staged files left by interrupted writes."""
     live = make_process(carried=True)
-    before = checkpoint_classes()
+    before = checkpoint_files()
     persister.save_checkpoint(live)
 
-    staged = dirpath() / f'.{live.node.uuid}-{uuid4().hex}'
+    staged = checkpoint_directory() / f'.{live.node.uuid}-{uuid4().hex}'
     staged.write_bytes(b'half of a pickle')
-    assert staged.name in checkpoint_classes(), 'premise: the staged file is there to be collected'
+    assert staged.name in checkpoint_files(), 'premise: the staged file is there to be collected'
 
     persister.delete_checkpoint(live.pid)
 
-    assert checkpoint_classes() == before
+    assert checkpoint_files() == before
 
 
 def test_superseded_file_cleanup_ignores_a_context_checksum(
-    persister: AiidaCheckpointPersister, make_process: Callable[..., Process], monkeypatch: pytest.MonkeyPatch
+    persister: AiidaCheckpointPersister, make_process: Callable[..., Process]
 ):
-    """A context checksum does not interfere with superseded class-file cleanup."""
+    """A context checksum does not interfere with superseded file cleanup."""
     live = make_process(carried=True)
-    before = checkpoint_classes()
+    before = checkpoint_files()
 
     live.ctx.checksum = f'sha256:{"a" * 64}'
     persister.save_checkpoint(live)
-    first = carried_digest(live.node)
-    assert first is not None and first != 'a' * 64, 'premise: the class is carried, and is not the checksum'
+    first = checkpoint_digest(live.node)
+    assert first != 'a' * 64, 'premise: the checkpoint is not the checksum'
 
-    record_a_different_class(monkeypatch, live)
     live.ctx.padding += 'more'
     persister.save_checkpoint(live)
-    current = carried_digest(live.node)
+    current = checkpoint_digest(live.node)
 
-    assert current != first, 'premise: the second checkpoint carries a different class'
-    assert checkpoint_classes() - before == {f'{live.node.uuid}-{current}.pkl'}
+    assert current != first, 'premise: the second checkpoint carries different state'
+    assert checkpoint_files() - before == {f'{live.node.uuid}-{current}.pkl'}
 
 
 def test_maintenance_preserves_an_uncommitted_owner(
@@ -714,15 +858,15 @@ def test_maintenance_preserves_an_uncommitted_owner(
         with storage.transaction():
             live: Process = make_process(carried=True)
             persister.save_checkpoint(live)
-            digest: str = carried_digest(live.node)
+            digest: str = checkpoint_digest(live.node)
             assert not collector.in_transaction
             owners: int = (
                 orm.QueryBuilder(backend=collector).append(orm.ProcessNode, filters={'uuid': live.node.uuid}).count()
             )
             assert owners == 0
-            dropped = collector.delete_orphaned_checkpoint_class_files()
+            dropped = collector.delete_orphaned_checkpoint_files()
             assert f'{live.node.uuid}-{digest}.pkl' not in [path.name for path in dropped]
-        assert f'{live.node.uuid}-{digest}.pkl' in checkpoint_classes()
+        assert f'{live.node.uuid}-{digest}.pkl' in checkpoint_files()
         assert persister.load_checkpoint(live.pid)['_pid'] == live.pid
     finally:
         collector.close()
@@ -734,25 +878,25 @@ def test_maintenance_defers_uncommitted_sealing(
     """A seal that can roll back cannot make its checkpoint files collectible."""
     live = make_process(carried=True)
     persister.save_checkpoint(live)
-    digest = carried_digest(live.node)
+    digest = checkpoint_digest(live.node)
     storage = get_manager().get_profile_storage()
     with pytest.raises(RuntimeError, match='rollback'):
         with storage.transaction():
             live.node.seal()
-            assert storage.delete_orphaned_checkpoint_class_files() == []
-            assert storage.delete_orphaned_checkpoint_class_files(dry_run=True) == []
+            assert storage.delete_orphaned_checkpoint_files() == []
+            assert storage.delete_orphaned_checkpoint_files(dry_run=True) == []
             msg = 'rollback'
             raise RuntimeError(msg)
     assert not orm.load_node(live.pid).is_sealed
-    assert f'{live.node.uuid}-{digest}.pkl' in checkpoint_classes()
+    assert f'{live.node.uuid}-{digest}.pkl' in checkpoint_files()
     assert persister.load_checkpoint(live.pid)['_pid'] == live.pid
 
 
 def _populate_mixed_directory(
     storage: StorageBackend,
 ) -> tuple[list[pathlib.Path], tuple[pathlib.Path, pathlib.Path]]:
-    """Write foreign and orphaned class files, returning both groups."""
-    directory = storage.get_checkpoint_classes_dirpath()
+    """Write foreign and orphaned checkpoint files, returning both groups."""
+    directory = storage.get_checkpoint_directory()
     directory.mkdir(parents=True, exist_ok=True)
     owner = str(uuid4())
     foreign = [directory / f'{owner}-notes.txt', directory / f'{owner}-{"a" * 32}']
@@ -771,7 +915,7 @@ def test_live_collection_ignores_incomplete_formats():
     storage = get_manager().get_profile_storage()
     _, (finished, staged) = _populate_mixed_directory(storage)
 
-    dropped = storage.delete_orphaned_checkpoint_class_files()
+    dropped = storage.delete_orphaned_checkpoint_files()
 
     assert finished not in dropped and staged not in dropped
 
@@ -785,7 +929,7 @@ def test_exclusive_collection_takes_complete_formats():
     _, (finished, staged) = _populate_mixed_directory(storage)
 
     with ProfileAccessManager(storage.profile).lock():
-        collected = set(storage.delete_orphaned_checkpoint_class_files(only_sealed=False))
+        collected = set(storage.delete_orphaned_checkpoint_files(only_sealed=False))
 
     assert {finished, staged} <= collected
 
@@ -798,17 +942,17 @@ def test_collection_preserves_foreign_files():
     storage = get_manager().get_profile_storage()
     foreign, _ = _populate_mixed_directory(storage)
 
-    storage.delete_orphaned_checkpoint_class_files()
+    storage.delete_orphaned_checkpoint_files()
     with ProfileAccessManager(storage.profile).lock():
-        storage.delete_orphaned_checkpoint_class_files(only_sealed=False)
+        storage.delete_orphaned_checkpoint_files(only_sealed=False)
 
     assert all(path.read_bytes() == b'foreign content' for path in foreign)
 
 
-def test_maintenance_keeps_a_live_class_byte_file(
+def test_maintenance_keeps_a_live_checkpoint_file(
     persister: AiidaCheckpointPersister, make_process: Callable[..., Process]
 ):
-    """Live maintenance preserves class files required to load running processes."""
+    """Live maintenance preserves checkpoint files required to load running processes."""
     live = make_process(carried=True)
     persister.save_checkpoint(live)
 
@@ -821,36 +965,60 @@ def test_maintenance_keeps_a_live_class_byte_file(
 def test_maintenance_drops_the_file_of_a_deleted_node(
     persister: AiidaCheckpointPersister, make_process: Callable[..., Process]
 ):
-    """Live maintenance retains deleted owners' class files; full maintenance collects them."""
+    """Live maintenance retains deleted owners' checkpoint files; full maintenance collects them."""
     from aiida.tools import delete_nodes
 
     live = make_process(carried=True)
-    before = checkpoint_classes()
     persister.save_checkpoint(live)
-    assert checkpoint_classes() != before, 'premise: a file was written for this node'
-    filename = f'{live.node.uuid}-{carried_digest(live.node)}.pkl'
-
-    delete_nodes([live.node.pk], dry_run=False)
+    filename = f'{live.node.uuid}-{checkpoint_digest(live.node)}.pkl'
     storage = get_manager().get_profile_storage()
+
+    # A reader or backup holding the lock leaves the file to maintenance.
+    with storage.checkpoint_store.retain_files():
+        delete_nodes([live.node.pk], dry_run=False)
+    assert filename in checkpoint_files(), 'premise: node deletion left the file'
+
     storage.maintain(full=False)
-    assert filename in checkpoint_classes()
+    assert filename in checkpoint_files()
     storage.maintain(full=True)
-    assert filename not in checkpoint_classes()
+    assert filename not in checkpoint_files()
 
 
 def test_maintenance_drops_the_file_of_a_sealed_node(
     persister: AiidaCheckpointPersister, make_process: Callable[..., Process]
 ):
-    """Live maintenance collects class files retained by sealed nodes."""
+    """Live maintenance collects checkpoint files retained by sealed nodes."""
     live = make_process(carried=True)
     persister.save_checkpoint(live)
-    filename = f'{live.node.uuid}-{carried_digest(live.node)}.pkl'
-    assert filename in checkpoint_classes(), 'premise: a file was written for this node'
+    filename = f'{live.node.uuid}-{checkpoint_digest(live.node)}.pkl'
+    assert filename in checkpoint_files(), 'premise: a file was written for this node'
     live.node.seal()
 
     get_manager().get_profile_storage().maintain(full=False)
 
-    assert filename not in checkpoint_classes()
+    assert filename not in checkpoint_files()
+
+
+def test_live_maintenance_defers_without_file_locking(
+    persister: AiidaCheckpointPersister, make_process: Callable[..., Process], monkeypatch: pytest.MonkeyPatch
+):
+    """Live maintenance defers collection where the platform provides no file locking."""
+    live = make_process(carried=True)
+    persister.save_checkpoint(live)
+    filename = f'{live.node.uuid}-{checkpoint_digest(live.node)}.pkl'
+    live.node.seal()
+    monkeypatch.setitem(sys.modules, 'fcntl', None)
+
+    # `maintain(full=False)` runs this step and also `tqdm`, which crashes without `fcntl` on `tqdm==4.45`.
+    storage = get_manager().get_profile_storage()
+    storage.delete_orphaned_checkpoint_files(only_sealed=True)
+
+    assert filename in checkpoint_files()
+
+    # Exclusive profile access, as in full maintenance, still collects without locking.
+    storage.delete_orphaned_checkpoint_files(only_sealed=False)
+
+    assert filename not in checkpoint_files()
 
 
 def test_maintenance_keeps_a_live_file_beside_an_orphaned_one(
@@ -859,20 +1027,20 @@ def test_maintenance_keeps_a_live_file_beside_an_orphaned_one(
     """Maintenance collects sealed owners' files while retaining unsealed owners' files."""
     live = make_process(carried=True)
     sealed = make_process(carried=True)
-    before = checkpoint_classes()
+    before = checkpoint_files()
 
     persister.save_checkpoint(live)
     persister.save_checkpoint(sealed)
     sealed.node.seal()
 
-    written = checkpoint_classes() - before
+    written = checkpoint_files() - before
     kept = {name for name in written if name.startswith(live.node.uuid)}
     dropped = {name for name in written if name.startswith(sealed.node.uuid)}
     assert kept and dropped, 'premise: each of the two nodes has a file of its own'
 
     get_manager().get_profile_storage().maintain(full=False)
 
-    assert checkpoint_classes() - before == kept
+    assert checkpoint_files() - before == kept
 
 
 def test_collection_dry_run_reports_eligible_files(
@@ -882,13 +1050,14 @@ def test_collection_dry_run_reports_eligible_files(
     live = make_process(carried=True)
     persister.save_checkpoint(live)
     live.node.seal()
-    before = checkpoint_classes()
+    before = checkpoint_files()
 
     storage = get_manager().get_profile_storage()
-    would_drop = storage.delete_orphaned_checkpoint_class_files(dry_run=True)
+    would_drop = storage.delete_orphaned_checkpoint_files(dry_run=True)
 
-    assert [path.name for path in would_drop] == sorted(name for name in before if name.startswith(live.node.uuid))
-    assert checkpoint_classes() == before
+    expected = sorted(name for name in before if name.startswith(live.node.uuid))
+    assert sorted(path.name for path in would_drop if path.name.startswith(live.node.uuid)) == expected
+    assert checkpoint_files() == before
 
 
 def test_maintenance_survives_a_file_it_cannot_delete(
@@ -898,7 +1067,7 @@ def test_maintenance_survives_a_file_it_cannot_delete(
     live = make_process(carried=True)
     persister.save_checkpoint(live)
     live.node.seal()
-    before = checkpoint_classes()
+    before = checkpoint_files()
     assert before, 'premise: there is a file to collect'
 
     def refuse(self, missing_ok: bool = False) -> None:
@@ -908,34 +1077,34 @@ def test_maintenance_survives_a_file_it_cannot_delete(
     monkeypatch.setattr(target=pathlib.Path, name='unlink', value=refuse)
     storage = get_manager().get_profile_storage()
 
-    assert storage.delete_orphaned_checkpoint_class_files() == [], 'a file that stayed is not reported as dropped'
+    assert storage.delete_orphaned_checkpoint_files() == [], 'a file that stayed is not reported as dropped'
 
     monkeypatch.undo()
 
-    assert checkpoint_classes() == before, 'and it is still there for the next run'
+    assert checkpoint_files() == before, 'and it is still there for the next run'
 
 
 def test_maintain_dry_run_preserves_collectible_files(
     persister: AiidaCheckpointPersister, make_process: Callable[..., Process]
 ):
-    """`maintain(dry_run=True)` preserves collectible class files."""
+    """`maintain(dry_run=True)` preserves collectible checkpoint files."""
     live = make_process(carried=True)
     persister.save_checkpoint(live)
     live.node.seal()
-    before = checkpoint_classes()
+    before = checkpoint_files()
     assert before, 'premise: there is a file to collect'
 
     get_manager().get_profile_storage().maintain(full=False, dry_run=True)
 
-    assert checkpoint_classes() == before
+    assert checkpoint_files() == before
 
 
 @pytest.mark.usefixtures('persister')
 def test_maintenance_leaves_a_file_it_cannot_attribute():
     """Maintenance preserves files with unrecognized checkpoint-class filenames."""
     storage = get_manager().get_profile_storage()
-    dirpath().mkdir(parents=True, exist_ok=True)
-    foreign = dirpath() / 'not-a-class-byte-file.txt'
+    checkpoint_directory().mkdir(parents=True, exist_ok=True)
+    foreign = checkpoint_directory() / 'not-a-class-byte-file.txt'
     foreign.write_text('left here by something else')
 
     storage.maintain(full=False)
@@ -944,26 +1113,66 @@ def test_maintenance_leaves_a_file_it_cannot_attribute():
     foreign.unlink()
 
 
-def test_a_deleted_node_leaves_a_class_byte_file_carrying_its_uuid(
+def test_node_deletion_deletes_checkpoint_files(
     persister: AiidaCheckpointPersister, make_process: Callable[..., Process]
 ):
-    """Node deletion leaves class files identifiable by the deleted node's UUID."""
+    """Node deletion deletes the checkpoint files of deleted nodes and keeps those of other nodes."""
+    from aiida.tools import delete_nodes
+
+    before = checkpoint_files()
+    deleted = make_process(carried=True)
+    kept = make_process(carried=True)
+    persister.save_checkpoint(deleted)
+    persister.save_checkpoint(kept)
+    assert len(checkpoint_files() - before) == 2, 'premise: each node has a file'
+
+    delete_nodes([deleted.node.pk], dry_run=False)
+
+    assert checkpoint_files() - before == {f'{kept.node.uuid}-{checkpoint_digest(kept.node)}.pkl'}
+
+
+@pytest.mark.parametrize(
+    'in_caller_transaction', [pytest.param(False, id='top-level'), pytest.param(True, id='in-caller-transaction')]
+)
+def test_failed_node_deletion_keeps_nodes_and_checkpoint_files(
+    persister: AiidaCheckpointPersister,
+    make_process: Callable[..., Process],
+    monkeypatch: pytest.MonkeyPatch,
+    in_caller_transaction: bool,
+):
+    """A failed node deletion rolls back its partial deletes, also when the caller catches the error and commits."""
     from aiida.tools import delete_nodes
 
     live = make_process(carried=True)
     persister.save_checkpoint(live)
-    uuid = live.node.uuid
-    delete_nodes([live.node.pk], dry_run=False)
+    filename: str = f'{live.node.uuid}-{checkpoint_digest(live.node)}.pkl'
+    backend: StorageBackend = get_manager().get_profile_storage()
+    original = backend.delete_nodes_and_connections
+    during: list[list[int]] = []
 
-    assert any(name.startswith(uuid) for name in checkpoint_classes())
-    remaining = orm.QueryBuilder().append(orm.Node, filters={'uuid': uuid}).all()
-    assert not remaining
+    def stored() -> list[int]:
+        builder = orm.QueryBuilder(backend=backend).append(orm.ProcessNode, filters={'id': live.pid}, project='id')
+        return builder.all(flat=True)
+
+    def fail(*args: t.Any, **kwargs: t.Any) -> None:
+        original(*args, **kwargs)
+        during.append(stored())
+        raise RuntimeError('deletion failed')
+
+    monkeypatch.setattr(backend, 'delete_nodes_and_connections', fail)
+    with backend.transaction() if in_caller_transaction else contextlib.nullcontext():
+        with pytest.raises(RuntimeError, match='deletion failed'):
+            delete_nodes([live.pid], dry_run=False)
+
+    assert during == [[]], 'premise: the node was deleted before the failure'
+    assert stored() == [live.pid]
+    assert filename in checkpoint_files()
 
 
-def test_deleting_the_checkpoint_on_a_storage_without_class_byte_files(
+def test_deleting_the_checkpoint_on_a_storage_without_checkpoint_files(
     persister: AiidaCheckpointPersister, make_process: Callable[..., Process], monkeypatch: pytest.MonkeyPatch
 ):
-    """Checkpoint deletion succeeds when storage has no class-file directory support."""
+    """Checkpoint deletion succeeds when storage has no checkpoint-file directory support."""
     from aiida.manage import get_manager
 
     live = make_process()
@@ -973,9 +1182,7 @@ def test_deleting_the_checkpoint_on_a_storage_without_class_byte_files(
         msg = 'keeps no checkpoint class files'
         raise NotImplementedError(msg)
 
-    monkeypatch.setattr(
-        type(get_manager().get_profile_storage()), name='get_checkpoint_classes_dirpath', value=keeps_none
-    )
+    monkeypatch.setattr(type(get_manager().get_profile_storage()), name='get_checkpoint_directory', value=keeps_none)
 
     persister.delete_checkpoint(live.pid)
 
@@ -985,18 +1192,17 @@ def test_deleting_the_checkpoint_on_a_storage_without_class_byte_files(
 def test_checkpoint_deletion_drops_the_reference_before_the_file(
     persister: AiidaCheckpointPersister, make_process: Callable[..., Process], monkeypatch: pytest.MonkeyPatch
 ):
-    """Delete the checkpoint attribute before its class file to prevent dangling references."""
+    """Delete the checkpoint attribute before its pickle file to prevent dangling references."""
     live = make_process(carried=True)
-    before = checkpoint_classes()
+    before = checkpoint_files()
     persister.save_checkpoint(live)
-    digest = carried_digest(live.node)
-    assert digest is not None, 'premise: this process carries a class'
+    digest = checkpoint_digest(live.node)
 
     seen: list[set[str]] = []
     original = type(live.node).delete_checkpoint
 
     def observe(self) -> None:
-        seen.append(checkpoint_classes())
+        seen.append(checkpoint_files())
         original(self)
 
     monkeypatch.setattr(target=type(live.node), name='delete_checkpoint', value=observe)
@@ -1007,32 +1213,23 @@ def test_checkpoint_deletion_drops_the_reference_before_the_file(
     assert f'{live.node.uuid}-{digest}.pkl' in seen[0], (
         'the file has to outlive the attribute that refers to it, so a kill between the two leaves only an orphan'
     )
-    assert checkpoint_classes() == before, 'and both are gone once it returns'
+    assert checkpoint_files() == before, 'and both are gone once it returns'
 
 
 def test_checkpoint_save_writes_the_file_before_the_reference(
     persister: AiidaCheckpointPersister, make_process: Callable[..., Process], monkeypatch: pytest.MonkeyPatch
 ):
-    """Publish class bytes before updating the checkpoint, retaining the old file until then."""
+    """Publish checkpoint bytes before updating the checkpoint, retaining the old file until then."""
 
     live = make_process(carried=True)
     persister.save_checkpoint(live)
-    first = carried_digest(live.node)
-
-    # The class has to differ between the two saves, or the file the second one writes is already on disk from the
-    # first and either ordering looks the same.
-    original_dumps: Callable[..., bytes] = callables.dumps
-
-    def changed(*, value: type[Process]) -> bytes:
-        return b'a different class' if value is type(live) else original_dumps(value=value)
-
-    monkeypatch.setattr(target=callables, name='dumps', value=changed)
+    first = checkpoint_digest(live.node)
 
     seen: list[set[str]] = []
     original = type(live.node).set_checkpoint
 
     def observe(self, *, checkpoint: str) -> None:
-        seen.append(checkpoint_classes())
+        seen.append(checkpoint_files())
         original(self, checkpoint=checkpoint)
 
     monkeypatch.setattr(target=type(live.node), name='set_checkpoint', value=observe)
@@ -1040,11 +1237,169 @@ def test_checkpoint_save_writes_the_file_before_the_reference(
     persister.save_checkpoint(live)
     monkeypatch.undo()
 
-    current = carried_digest(live.node)
+    current = checkpoint_digest(live.node)
 
-    assert current != first, 'the class has to change, or the ordering is unobservable'
+    assert current != first, 'the state has to change, or the ordering is unobservable'
     assert seen, 'the attribute was never written, so the ordering was not exercised'
     assert f'{live.node.uuid}-{current}.pkl' in seen[0], (
         'the bytes have to be on disk before the attribute refers to them'
     )
     assert f'{live.node.uuid}-{first}.pkl' in seen[0], 'the superseded file still revives the process until then'
+
+
+_CROSS_SEED_MODULE: t.Final[str] = """\
+from aiida import orm
+from aiida.common.extendeddicts import AttributesFrozendict
+from aiida.engine import WorkChain
+
+KEY = AttributesFrozendict({'role': 'lookup'})
+
+
+class CrossSeedWorkChain(WorkChain):
+    @classmethod
+    def define(cls, spec):
+        super().define(spec)
+        spec.input('x', valid_type=orm.Int)
+        spec.outline(cls.check)
+
+    def check(self):
+        assert self.ctx.lookup[KEY] == self.inputs.x.value
+"""
+
+_CROSS_SEED_RESUME: t.Final[str] = """\
+import sys
+from pathlib import Path
+
+from aiida import load_profile, orm
+from aiida.manage.configuration.settings import AiiDAConfigDir
+
+AiiDAConfigDir.set(Path(sys.argv[1]))
+load_profile(sys.argv[2])
+
+from aiida.engine.persistence import AiidaCheckpointPersister
+from aiida.engine.processes.persistence import CheckpointContext
+from aiida.manage import get_manager
+
+pk = int(sys.argv[3])
+payload = AiidaCheckpointPersister().load_checkpoint(pk)
+payload.decode(CheckpointContext(runner=get_manager().get_runner())).execute()
+node = orm.load_node(pk)
+print(node.process_state.value, node.exit_status)
+"""
+
+
+def test_checkpoint_resumes_under_another_hash_seed(
+    persister: AiidaCheckpointPersister, aiida_profile: Profile, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A checkpoint saved here finishes in a fresh interpreter with a different `PYTHONHASHSEED`."""
+    _ = (tmp_path / 'cross_seed.py').write_text(_CROSS_SEED_MODULE)
+    _ = (tmp_path / 'resume.py').write_text(_CROSS_SEED_RESUME)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    from cross_seed import KEY, CrossSeedWorkChain  # type: ignore[import-not-found]
+
+    process = instantiate_process(get_manager().get_runner(), CrossSeedWorkChain, x=orm.Int(7))
+    process.ctx.lookup = {KEY: 7}
+    persister.save_checkpoint(process)
+    process.close()
+
+    seed: str = '2' if os.environ.get('PYTHONHASHSEED') == '1' else '1'
+    pythonpath: str = os.pathsep.join(filter(None, [str(tmp_path), os.environ.get('PYTHONPATH')]))
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(tmp_path / 'resume.py'),
+            str(get_manager().get_config().dirpath),
+            aiida_profile.name,
+            str(process.node.pk),
+        ],
+        capture_output=True,
+        text=True,
+        env={**os.environ, 'PYTHONHASHSEED': seed, 'PYTHONPATH': pythonpath},
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.splitlines()[-1] == 'finished 0', completed.stderr
+
+
+@pytest.fixture
+def transition_observer(
+    make_process: Callable[..., Process], persister: AiidaCheckpointPersister
+) -> Iterator[tuple[Process, Callable[[], TransitionSnapshot]]]:
+    """Observe committed state on a separate connection during a checkpoint transition."""
+    live = make_process()
+    persister.save_checkpoint(live)
+    storage = live.node.backend
+    observer = type(storage)(profile=storage.profile)
+
+    def snapshot() -> TransitionSnapshot:
+        node = orm.ProcessNode.get_collection(backend=observer).get(pk=live.pid)
+        result = (node.process_state, node.checkpoint, node.base.links.get_outgoing().all_link_labels())
+        observer.get_session().rollback()
+        return result
+
+    try:
+        yield live, snapshot
+    finally:
+        observer.close()
+
+
+def test_failed_creation_checkpoint_finalizes_node(aiida_profile: Profile, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed first checkpoint reraises while leaving the stored node sealed and excepted."""
+    from aiida.engine.processes.exceptions import PersistenceError
+    from aiida.orm.implementation.checkpoint_store import CheckpointStore
+
+    seen: dict[str, str] = {}
+
+    def fail(store: CheckpointStore, *, node_uuid: str, data: t.Any) -> None:
+        seen['uuid'] = node_uuid
+        raise OSError('no disk')
+
+    monkeypatch.setattr(CheckpointStore, 'write', fail)
+    with pytest.raises(PersistenceError, match='no disk'):
+        PaddedWorkChain(inputs={'x': orm.Int(1)})
+
+    node = orm.load_node(seen['uuid'])
+    assert node.process_state == ProcessState.EXCEPTED
+    assert node.exception is not None
+    assert node.is_sealed
+    assert node.checkpoint is None
+
+
+def test_missing_persister_still_allows_pause(
+    transition_observer: tuple[Process, Callable[[], TransitionSnapshot]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pause retains its historical log-and-continue behavior when checkpointing fails."""
+    live, snapshot = transition_observer
+    old = snapshot()
+    monkeypatch.setattr(live.runner, '_persister', None)
+    assert live.pause() is True
+    assert live.paused
+    assert live.node.paused
+    assert snapshot() == old
+
+
+def test_failed_checkpoint_still_allows_pause(
+    transition_observer: tuple[Process, Callable[[], TransitionSnapshot]],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Pausing in the `CREATED` state logs a failed checkpoint save and still pauses."""
+    from aiida.engine.processes.exceptions import PersistenceError
+    from aiida.orm.implementation.checkpoint_store import CheckpointStore
+
+    live, snapshot = transition_observer
+    old = snapshot()
+    assert live.state == ProcessState.CREATED, 'premise: a failed save in this state raises'
+
+    def fail(store: CheckpointStore, **kwargs: t.Any) -> None:
+        raise OSError('publication failed')
+
+    monkeypatch.setattr(CheckpointStore, 'write', fail)
+    assert live.pause() is True
+    assert live.paused
+    assert live.node.paused
+    assert snapshot() == old
+    errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert [record.getMessage() for record in errors] == [CHECKPOINT_FAILURE_MESSAGE]
+    assert isinstance(errors[0].exc_info[1], PersistenceError)

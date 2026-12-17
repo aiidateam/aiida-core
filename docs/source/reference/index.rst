@@ -7,6 +7,7 @@ Reference
 
    command_line
    configuration_schema
+   graph_python
    api/index
    rest_api
    cheatsheet

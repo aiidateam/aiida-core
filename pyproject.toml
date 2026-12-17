@@ -123,6 +123,8 @@ requires-python = '>=3.10'
 'core.code.installed' = 'aiida.orm.nodes.data.code.installed:InstalledCode'
 'core.code.installed.shell' = 'aiida.orm.nodes.data.code.shell:ShellCode'
 'core.code.portable' = 'aiida.orm.nodes.data.code.portable:PortableCode'
+'core.data_dict' = 'aiida.orm.nodes.data.container:DataDict'
+'core.data_list' = 'aiida.orm.nodes.data.container:DataList'
 'core.dict' = 'aiida.orm.nodes.data.dict:Dict'
 'core.entry_point' = 'aiida.orm.nodes.data.entry_point:EntryPointData'
 'core.enum' = 'aiida.orm.nodes.data.enum:EnumData'
@@ -156,7 +158,9 @@ requires-python = '>=3.10'
 'process.calculation' = 'aiida.orm.nodes.process.calculation.calculation:CalculationNode'
 'process.calculation.calcfunction' = 'aiida.orm.nodes.process.calculation.calcfunction:CalcFunctionNode'
 'process.calculation.calcjob' = 'aiida.orm.nodes.process.calculation.calcjob:CalcJobNode'
+'process.calculation.task' = 'aiida.orm.nodes.process.calculation.task:TaskNode'
 'process.workflow' = 'aiida.orm.nodes.process.workflow.workflow:WorkflowNode'
+'process.workflow.graph' = 'aiida.orm.nodes.process.workflow.graph:GraphNode'
 'process.workflow.workchain' = 'aiida.orm.nodes.process.workflow.workchain:WorkChainNode'
 'process.workflow.workfunction' = 'aiida.orm.nodes.process.workflow.workfunction:WorkFunctionNode'
 
@@ -304,8 +308,6 @@ tui = [
   'trogon'
 ]
 tutorials = [
-  'aiida-shell>=0.9.0',
-  'aiida-workgraph>=0.9.0',
   'gsrd>=0.2.0'
 ]
 

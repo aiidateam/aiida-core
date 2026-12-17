@@ -13,18 +13,20 @@
 from __future__ import annotations
 
 import typing as t
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 
-from graphviz import Digraph
+from graphviz import Digraph, escape, nohtml
 
 from aiida import orm
 from aiida.common import LinkType
+from aiida.common.links import INPUT_LINK_TYPES
 from aiida.manage import get_manager
 from aiida.orm.utils.links import LinkPair
 from aiida.tools.graph.graph_traversers import traverse_graph
 
 if t.TYPE_CHECKING:
     from aiida.orm.implementation import StorageBackend
+    from aiida.tools.graph.graph_traversers import MembershipEdge
 
 __all__ = ('Graph', 'default_link_styles', 'default_node_styles', 'default_node_sublabels', 'pstate_node_styles')
 
@@ -46,6 +48,8 @@ def default_link_styles(link_pair: LinkPair, add_label: bool, add_type: bool) ->
     :param add_type: include link type
     """
     style = {
+        LinkType.INPUT: {'style': 'solid', 'color': '#000000'},
+        LinkType.CALL: {'style': 'dotted', 'color': '#000000'},
         LinkType.INPUT_CALC: {
             'style': 'solid',
             'color': '#000000',  # black
@@ -70,14 +74,16 @@ def default_link_styles(link_pair: LinkPair, add_label: bool, add_type: bool) ->
             'style': 'dashed',
             'color': '#000000',  # black
         },
+        LinkType.CONTAINS: {'style': 'dashed', 'color': 'gray40'},
     }[link_pair.link_type]
 
+    label = escape(link_pair.link_label) if link_pair.link_type is LinkType.CONTAINS else link_pair.link_label
     if add_label and not add_type:
-        style['label'] = link_pair.link_label
+        style['label'] = label
     elif add_type and not add_label:
         style['label'] = link_pair.link_type.name
     elif add_label and add_type:
-        style['label'] = f'{link_pair.link_type.name}\n{link_pair.link_label}'
+        style['label'] = nohtml(f'{link_pair.link_type.name}\n{label}')
 
     return style
 
@@ -109,6 +115,7 @@ def default_node_styles(node: orm.Node) -> dict:
     if isinstance(node, orm.Code):
         return code_style
 
+    function_style = {'shape': 'rectangle', 'style': 'filled', 'fillcolor': '#de707f77', 'penwidth': 0}
     node_type_map = {
         'process.calculation.calcjob.CalcJobNode.': {
             'shape': 'rectangle',
@@ -116,12 +123,8 @@ def default_node_styles(node: orm.Node) -> dict:
             'fillcolor': '#de707fff',  # red
             'penwidth': 0,
         },
-        'process.calculation.calcfunction.CalcFunctionNode.': {
-            'shape': 'rectangle',
-            'style': 'filled',
-            'fillcolor': '#de707f77',  # red
-            'penwidth': 0,
-        },
+        orm.CalcFunctionNode.class_node_type: function_style,
+        orm.TaskNode.class_node_type: function_style,
         'process.workflow.workchain.WorkChainNode.': {
             'shape': 'rectangle',
             'style': 'filled',
@@ -150,6 +153,7 @@ def pstate_node_styles(node: orm.Node) -> dict:
 
     default = {'shape': 'rectangle', 'pencolor': 'black'}
 
+    function_style = {'shape': 'ellipse', 'style': 'filled', 'penwidth': 0, 'fillcolor': '#ffffffff'}
     process_map = {
         'process.calculation.calcjob.CalcJobNode.': {
             'shape': 'ellipse',
@@ -157,12 +161,8 @@ def pstate_node_styles(node: orm.Node) -> dict:
             'penwidth': 0,
             'fillcolor': '#ffffffff',
         },
-        'process.calculation.calcfunction.CalcFunctionNode.': {
-            'shape': 'ellipse',
-            'style': 'filled',
-            'penwidth': 0,
-            'fillcolor': '#ffffffff',
-        },
+        orm.CalcFunctionNode.class_node_type: function_style,
+        orm.TaskNode.class_node_type: function_style,
         'process.workflow.workchain.WorkChainNode.': {
             'shape': 'polygon',
             'sides': '6',
@@ -514,6 +514,8 @@ class Graph:
             link_types_list = [
                 LinkType.CREATE,
                 LinkType.RETURN,
+                LinkType.INPUT,
+                LinkType.CALL,
                 LinkType.INPUT_CALC,
                 LinkType.INPUT_WORK,
                 LinkType.CALL_CALC,
@@ -524,6 +526,21 @@ class Graph:
         else:
             link_types_list = link_types
         return tuple(getattr(LinkType, link.upper()) if isinstance(link, str) else link for link in link_types_list)
+
+    def _add_membership_edges(
+        self,
+        nodes: dict[int, orm.Node],
+        memberships: Iterable[MembershipEdge],
+        annotate_links: LinkAnnotateType,
+    ) -> None:
+        """Draw membership edges in their stored container-to-member direction."""
+        for edge in memberships:
+            label = edge.key if edge.key is not None else str(edge.position)
+            link_pair = LinkPair(LinkType.CONTAINS, label)
+            style = self._link_styles(
+                link_pair, add_label=annotate_links in ('label', 'both'), add_type=annotate_links in ('type', 'both')
+            )
+            self.add_edge(nodes[edge.owner_id], nodes[edge.child_id], link_pair, style=style)
 
     def add_incoming(
         self,
@@ -575,6 +592,8 @@ class Graph:
                 link_pair, add_label=annotate_links in ['label', 'both'], add_type=annotate_links in ['type', 'both']
             )
             self.add_edge(source_node, target_node, link_pair, style=link_style)
+
+        self._add_membership_edges(traversed_nodes, traversed_graph.get('memberships', ()), annotate_links)
 
         if return_pks:
             return list(traversed_nodes.keys())
@@ -632,6 +651,8 @@ class Graph:
             )
             self.add_edge(source_node, target_node, link_pair, style=link_style)
 
+        self._add_membership_edges(traversed_nodes, traversed_graph.get('memberships', ()), annotate_links)
+
         if return_pks:
             return list(traversed_nodes.keys())
         # else:
@@ -680,7 +701,7 @@ class Graph:
                 max_iterations=1,
                 get_links=True,
                 backend=self.backend,
-                links_backward=[LinkType.INPUT_WORK, LinkType.INPUT_CALC],
+                links_backward=INPUT_LINK_TYPES,
             )
             traversed_graph['nodes'] = traversed_graph['nodes'].union(traversed_outputs['nodes'])
             traversed_graph['links'] = (traversed_graph['links'] or set()).union(traversed_outputs['links'] or set())
@@ -719,6 +740,8 @@ class Graph:
                 link_pair, add_label=annotate_links in ['label', 'both'], add_type=annotate_links in ['type', 'both']
             )
             self.add_edge(source_node, target_node, link_pair, style=link_style)
+
+        self._add_membership_edges(traversed_nodes, traversed_graph.get('memberships', ()), annotate_links)
 
     def recurse_ancestors(
         self,
@@ -802,6 +825,8 @@ class Graph:
                 link_pair, add_label=annotate_links in ['label', 'both'], add_type=annotate_links in ['type', 'both']
             )
             self.add_edge(source_node, target_node, link_pair, style=link_style)
+
+        self._add_membership_edges(traversed_nodes, traversed_graph.get('memberships', ()), annotate_links)
 
     def add_origin_to_targets(
         self,

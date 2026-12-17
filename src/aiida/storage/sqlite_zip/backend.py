@@ -39,6 +39,7 @@ from aiida.common.pydantic import AiiDABaseModel, MetadataField
 from aiida.manage import Profile
 from aiida.orm.entities import EntityTypes
 from aiida.orm.implementation import StorageBackend
+from aiida.orm.implementation.storage_backend import MembershipDeletion
 from aiida.repository.backend.abstract import AbstractRepositoryBackend, InfoDictType
 from aiida.storage.sqlite_zip import orm
 from aiida.storage.sqlite_zip.utils import (
@@ -235,7 +236,8 @@ class SqliteZipBackend(StorageBackend):
 
     @classmethod
     def migrate(cls, profile: Profile) -> t.NoReturn:
-        raise NotImplementedError('use the :func:`aiida.storage.sqlite_zip.migrator.migrate` function directly.')
+        msg = 'Use aiida.tools.archive.abstract.get_format().migrate() to migrate an archive.'
+        raise NotImplementedError(msg)
 
     def __init__(self, profile: Profile):
         from aiida.storage.sqlite_zip.migrator import validate_storage
@@ -300,6 +302,12 @@ class SqliteZipBackend(StorageBackend):
 
     def query(self) -> orm.SqliteQueryBuilder:
         return orm.SqliteQueryBuilder(self)
+
+    def _ownership_models(self):
+        """Return the archive node and membership models."""
+        from aiida.storage.sqlite_zip.models import DbMembership, DbNode
+
+        return DbNode, DbMembership
 
     def get_backend_entity(self, model):
         """Return the backend entity that corresponds to the given Model instance."""
@@ -367,7 +375,9 @@ class SqliteZipBackend(StorageBackend):
             filepath.unlink()
             LOGGER.report(f'Deleted archive at `{filepath}`.')
 
-    def delete_nodes_and_connections(self, pks_to_delete: Iterable[int]) -> None:
+    def delete_nodes_and_connections(
+        self, pks_to_delete: Iterable[int], *, membership: MembershipDeletion | None = None
+    ) -> None:
         raise ReadOnlyError()
 
     def get_global_variable(self, key: str) -> t.NoReturn:

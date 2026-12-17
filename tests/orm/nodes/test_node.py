@@ -123,6 +123,44 @@ class TestNode:
         assert Custom.entry_point is None
 
 
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_add_incoming_joins_ambient_transaction(backend):
+    """A backend link write must roll back with the enclosing transaction."""
+    source = Data().store()
+    target = WorkflowNode().store()
+
+    with pytest.raises(RuntimeError, match='boom'):
+        with backend.transaction():
+            target.backend_entity.add_incoming(source.backend_entity, LinkType.INPUT_WORK, 'input')
+            assert target.base.links.get_incoming().one().node.uuid == source.uuid
+            raise RuntimeError('boom')
+
+    assert target.base.links.get_incoming().all() == []
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_store_all_is_atomic(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A late failure rolls back new inputs but leaves previously stored inputs alone."""
+    stored = Data().store()
+    unstored = Data()
+    target = CalculationNode()
+    target.base.links.add_incoming(stored, LinkType.INPUT_CALC, 'existing')
+    target.base.links.add_incoming(unstored, LinkType.INPUT_CALC, 'new')
+
+    def fail_store() -> None:
+        assert unstored.is_stored
+        msg = 'target store fails'
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(target, 'store', fail_store)
+    with pytest.raises(RuntimeError, match='target store fails'):
+        target.store_all()
+
+    with pytest.raises(exceptions.NotExistent):
+        load_node(uuid=unstored.uuid)
+    assert load_node(uuid=stored.uuid).pk == stored.pk
+
+
 class TestNodeAttributesExtras:
     """Test for node attributes and extras."""
 
@@ -664,7 +702,7 @@ class TestNodeLinks:
     def test_node_indegree_unique_pair(self):
         """Test that the validation of links with indegree `unique_pair` works correctly
 
-        The example here is a `DataNode` that has two incoming links with the same label, but with different types.
+        The example here is a `Data` that has two incoming links with the same label, but with different types.
         This is legal and should pass validation.
         """
         caller = WorkflowNode().store()
@@ -683,7 +721,7 @@ class TestNodeLinks:
     def test_node_indegree_unique_triple(self):
         """Test that the validation of links with indegree `unique_triple` works correctly
 
-        The example here is a `DataNode` that has two incoming RETURN links with the same label, but from different
+        The example here is a `Data` that has two incoming RETURN links with the same label, but from different
         source nodes. This is legal and should pass validation.
         """
         return_one = WorkflowNode()
@@ -1040,3 +1078,18 @@ def test_iter_repo_keys():
         '3c9683017f9e4bf33d0fbedd26bf143fd72de9b9dd145441b75f0604047ea28e',
         '89dc6ae7f06a9f46b565af03eab0ece0bf6024d3659b7e3a1d03573cfeb0b59d',
     }
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_orm_single_row_delete_requires_expansion():
+    """ORM ``nodes.delete`` rejects owned-child and container targets (closure UX)."""
+    from aiida.common.exceptions import IntegrityError
+    from aiida.orm import DataList
+
+    container = DataList([Int(1), Int(2)])
+    container.store()
+    child_pk = load_node(container.pk)[0].pk
+    with pytest.raises(IntegrityError, match=r'[Ee]xpand|[Oo]wnership unit|[Oo]wned'):
+        load_node(container.pk).backend.nodes.delete(child_pk)
+    with pytest.raises(IntegrityError, match=r'[Ee]xpand|[Oo]wnership unit|[Ss]ubtree'):
+        load_node(container.pk).backend.nodes.delete(container.pk)

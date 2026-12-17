@@ -16,9 +16,10 @@ from pathlib import Path
 
 from aiida.common import exceptions
 from aiida.common.lang import classproperty
-from aiida.common.links import LinkType
+from aiida.common.links import CALL_LINK_TYPES, INPUT_LINK_TYPES, LinkType
 from aiida.common.processes import ProcessState
 from aiida.orm.nodes.caching import NodeCaching
+from aiida.orm.nodes.data.container import DataContainer
 from aiida.orm.nodes.links import NodeLinks
 from aiida.orm.nodes.node import Node
 from aiida.orm.pydantic import OrmMetadataField
@@ -50,6 +51,11 @@ class ProcessNodeCaching(NodeCaching):
 
         return super().should_use_cache()
 
+    def _has_container_inputs(self) -> bool:
+        """Return whether the process has a container among its stored or pending inputs."""
+        inputs = self._node.base.links.get_incoming(link_type=INPUT_LINK_TYPES, include_container_members=False)
+        return any(isinstance(entry.node, DataContainer) for entry in inputs)
+
     @property
     def is_valid_cache(self) -> bool:
         """Return whether the node is valid for caching
@@ -59,12 +65,32 @@ class ProcessNodeCaching(NodeCaching):
         if not (super().is_valid_cache and self._node.is_finished and self._node.is_sealed):
             return False
 
+        from aiida.orm.nodes.process.calculation.task import TaskNode
+
+        if isinstance(self._node, TaskNode) and self._node.base.links.get_outgoing(link_type=LinkType.RETURN).all():
+            # Matching input hashes do not guarantee the same returned node identities.
+            return False
+
+        if self._has_container_inputs():
+            # Archive merges can change membership without updating the process's recorded hash.
+            stored_hash = self.get_hash()
+            if stored_hash is None or stored_hash != self.compute_hash():
+                return False
+
+        outputs = self._node.base.links.get_outgoing(
+            node_class=DataContainer, link_type=LinkType.CREATE, include_container_members=False
+        )
+        for entry in outputs:
+            # Membership edits invalidate the root hash; older archives may have a stale hash.
+            caching = entry.node.base.caching
+            stored_hash = caching.get_hash()
+            if stored_hash is None or stored_hash != caching.compute_hash():
+                return False
+
         try:
             process_class = self._node.process_class
         except ValueError as exc:
-            self._node.logger.warning(
-                f"Not considering {self} for caching, '{exc!r}' when accessing its process class."
-            )
+            self._node.logger.warning(f'Not considering Node<{self._node.pk}> as a cache source: {exc}')
             return False
 
         # For process functions, the `process_class` does not have an is_valid_cache attribute
@@ -89,9 +115,11 @@ class ProcessNodeCaching(NodeCaching):
         res.update(
             {
                 'inputs': {
-                    entry.link_label: entry.node.base.caching.compute_hash()
+                    entry.link_label: entry.node.base.caching.compute_hash(
+                        ignore_errors=not isinstance(entry.node, DataContainer)
+                    )
                     for entry in self._node.base.links.get_incoming(
-                        link_type=(LinkType.INPUT_CALC, LinkType.INPUT_WORK)
+                        link_type=INPUT_LINK_TYPES, include_container_members=False
                     )
                     if entry.link_label not in self._hash_ignored_inputs
                 }
@@ -276,7 +304,7 @@ class ProcessNode(Sealable, Node):
         :return: `~aiida.engine.processes.builder.ProcessBuilder` instance
         """
         builder = self.process_class.get_builder()
-        inputs = self.base.links.get_incoming(link_type=(LinkType.INPUT_CALC, LinkType.INPUT_WORK)).nested()
+        inputs = self.base.links.get_incoming(link_type=INPUT_LINK_TYPES, include_container_members=False).nested()
         self.recursive_merge(inputs, self.get_metadata_inputs() or {})
         builder._update(inputs)
         return builder
@@ -592,26 +620,24 @@ class ProcessNode(Sealable, Node):
 
     @property
     def checkpoint(self) -> str | None:
-        """Return the checkpoint bundle for the process.
+        """Return the reference to the process checkpoint.
 
-        Carried classes use digest references.
-        :meth:`aiida.engine.persistence.AiidaCheckpointPersister.load_checkpoint` restores their bytes.
+        Use :meth:`aiida.engine.persistence.AiidaCheckpointPersister.load_checkpoint` to load the state.
 
-        :returns: the checkpoint bundle, or None if the process has none
+        :returns: the checkpoint reference, or `None` if the process has none
         """
         return self.base.attributes.get(self.CHECKPOINT_KEY, None)
 
     def set_checkpoint(self, checkpoint: str) -> None:
-        """Set the checkpoint bundle for the process.
+        """Set the process checkpoint reference.
 
-        :param checkpoint: The serialized bundle with digest references for carried classes.
+        :param checkpoint: Versioned checkpoint file reference.
         """
         return self.base.attributes.set(self.CHECKPOINT_KEY, checkpoint)
 
     def delete_checkpoint(self) -> None:
-        """Delete the checkpoint bundle from this node's attributes.
+        """Delete the checkpoint reference from this node's attributes.
 
-        Class files remain;
         :meth:`~aiida.engine.persistence.AiidaCheckpointPersister.delete_checkpoint` also attempts file cleanup.
         """
         try:
@@ -652,7 +678,7 @@ class ProcessNode(Sealable, Node):
 
         :returns: list of process nodes called by this process
         """
-        return self.base.links.get_outgoing(link_type=(LinkType.CALL_CALC, LinkType.CALL_WORK)).all_nodes()
+        return self.base.links.get_outgoing(link_type=CALL_LINK_TYPES).all_nodes()
 
     @property
     def called_descendants(self) -> list[ProcessNode]:
@@ -675,7 +701,7 @@ class ProcessNode(Sealable, Node):
         :returns: process node that called this process node instance or None
         """
         try:
-            caller = self.base.links.get_incoming(link_type=(LinkType.CALL_CALC, LinkType.CALL_WORK)).one().node
+            caller = self.base.links.get_incoming(link_type=CALL_LINK_TYPES).one().node
         except ValueError:
             return None
         return caller

@@ -12,7 +12,7 @@ import pytest
 
 from aiida.common.links import LinkType
 from aiida.common.progress_reporter import ProgressReporterAbstract, set_progress_reporter
-from aiida.tools.graph.graph_traversers import get_nodes_delete, traverse_graph
+from aiida.tools.graph.graph_traversers import MembershipEdge, get_nodes_delete, traverse_graph
 
 
 def create_minimal_graph():
@@ -475,3 +475,104 @@ class TestTraversalProgress:
         """No progress reporter should be created when there is nothing to traverse."""
         traverse_graph([], links_forward=[LinkType.CREATE])
         assert reporter_events == []
+
+
+def test_contains_backward_finds_creator_without_siblings():
+    """An opt-in ownership step reaches the creator without taking a forward step into siblings."""
+    from aiida.engine import calcfunction, run_get_node
+    from aiida.orm import DataDict, Int
+
+    @calcfunction
+    def make_summary():
+        return DataDict({'total': Int(5), 'count': Int(2)})
+
+    summary, calculation = run_get_node(make_summary)
+    member = summary['total']
+    result = traverse_graph([member.pk], links_backward=[LinkType.CONTAINS, LinkType.CREATE], get_links=True)
+
+    assert result['nodes'] == {member.pk, summary.pk, calculation.pk}
+    assert result['memberships'] == {MembershipEdge(summary.pk, member.pk, 0, 'total')}
+    assert {link.link_type for link in result['links']} == {LinkType.CREATE.value}
+
+
+def test_contains_forward_reaches_nested_members():
+    """Forward ownership traversal counts one hop per edge and descends into nested containers."""
+    from aiida.orm import DataList, Int
+
+    outer = DataList([DataList([Int(1)])]).store()
+    inner = outer[0]
+    leaf = inner[0]
+    one_hop = traverse_graph([outer.pk], max_iterations=1, links_forward=[LinkType.CONTAINS])
+    assert one_hop == {'nodes': {outer.pk, inner.pk}, 'links': None}
+
+    result = traverse_graph([outer.pk], links_forward=[LinkType.CONTAINS], get_links=True)
+    assert result['nodes'] == {outer.pk, inner.pk, leaf.pk}
+    assert result['memberships'] == {
+        MembershipEdge(outer.pk, inner.pk, 0, None),
+        MembershipEdge(inner.pk, leaf.pk, 0, None),
+    }
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_delete_container_without_following_members(caplog):
+    from aiida.common.exceptions import NotExistent
+    from aiida.orm import DataList, Group, Int, load_node
+    from aiida.orm.nodes.data.container import is_owned
+    from aiida.tools import delete_nodes
+
+    reference = Int(3).store()
+    container = DataList([DataList([Int(1)]), Int(2), reference]).store()
+    nested, child, _ = container
+    leaf = nested[0]
+    root_pk = container.pk
+    group = Group(label='keep-members').store()
+    group.add_nodes([container, nested, child, leaf, reference])
+
+    assert delete_nodes([root_pk], contains_forward=False) == ({root_pk}, False)
+    assert 'Owned members to detach' in caplog.text
+    assert is_owned(child)
+    assert delete_nodes([root_pk], dry_run=False, contains_forward=False) == ({root_pk}, True)
+    with pytest.raises(NotExistent):
+        load_node(root_pk)
+    assert {node.uuid for node in group.nodes} == {nested.uuid, child.uuid, leaf.uuid, reference.uuid}
+    assert not is_owned(nested)
+    assert not is_owned(child)
+    assert is_owned(leaf)
+    assert load_node(nested.uuid)[0].uuid == leaf.uuid
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+@pytest.mark.parametrize('owned', [True, False])
+@pytest.mark.parametrize('contains_forward', [True, False])
+def test_delete_member_keeps_its_container(caplog, owned, contains_forward):
+    from aiida.orm import DataList, Int
+    from aiida.tools import delete_nodes
+
+    child = Int(1)
+    if not owned:
+        child.store()
+    sibling = Int(2)
+    container = DataList([child, sibling]).store()
+    child_pk = container[0].pk
+    assert delete_nodes([child_pk], contains_forward=contains_forward) == ({child_pk}, False)
+    assert f'Surviving containers that will lose members: [{container.pk}]' in caplog.text
+    assert [member.value for member in container] == [1, 2]
+    assert delete_nodes([child_pk], dry_run=False, contains_forward=contains_forward) == ({child_pk}, True)
+    assert [member.uuid for member in container] == [sibling.uuid]
+    assert container.base.caching.get_hash() is None
+
+
+@pytest.mark.usefixtures('aiida_profile_clean')
+def test_delete_container_follows_owned_children_but_not_references():
+    from aiida.common.exceptions import NotExistent
+    from aiida.orm import DataList, Int, load_node
+    from aiida.tools import delete_nodes
+
+    reference = Int(2).store()
+    root = DataList([DataList([Int(1)]), reference]).store()
+    expected = {root.pk, root[0].pk, root[0][0].pk}
+    assert delete_nodes([root.pk], dry_run=False) == (expected, True)
+    for pk in expected:
+        with pytest.raises(NotExistent):
+            load_node(pk)
+    assert load_node(reference.uuid).value == 2

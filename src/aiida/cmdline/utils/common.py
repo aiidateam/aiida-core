@@ -32,6 +32,41 @@ if t.TYPE_CHECKING:
 __all__ = ('is_verbose',)
 
 
+def confirm_development_version() -> None:
+    """Ask once per configuration on a 3.0.0 development build.
+
+    :raises click.Abort: if the user declines or no confirmation can be read
+    """
+    import click
+
+    from aiida.common.development import DEVELOPMENT_VERSION_WARNING_OPTION, is_development_version
+    from aiida.manage import configuration
+    from aiida.manage.configuration.config import Config
+
+    if not is_development_version():
+        return
+
+    filepath = configuration.get_config_path()
+    if Config.has_development_version_acknowledgement(filepath):
+        return
+
+    lines = (
+        'This is a development version. Do not use it in production.',
+        'The data you produce will not be compatible with the stable release.',
+        'Continuing disables the development-version warning for this setup.',
+    )
+    width = max(map(len, lines))
+    border = f'+{"-" * (width + 2)}+'
+    message = '\n'.join((border, *(f'| {line:<{width}} |' for line in lines), border))
+    click.secho(message, fg='yellow', err=True)
+    click.confirm('I understand. Continue with this development version?', abort=True, err=True)
+    Config.record_development_version_acknowledgement(filepath)
+
+    # Keep normal configuration writes in this command from dropping the saved option.
+    if configuration.CONFIG is not None and Path(configuration.CONFIG.filepath) == Path(filepath):
+        configuration.CONFIG.set_option(DEVELOPMENT_VERSION_WARNING_OPTION, False)
+
+
 def tabulate(table, **kwargs):
     """A dummy wrapper to hide the import cost of tabulate"""
     import tabulate as tb
@@ -171,17 +206,19 @@ def get_node_info(node: orm.Node, include_summary: bool = True) -> str:
     :return: a string summary of the node including a description of all its links and log messages
     """
     from aiida import orm
-    from aiida.common.links import LinkType
+    from aiida.common.links import CALL_LINK_TYPES, INPUT_LINK_TYPES, LinkType
 
     if include_summary:
         result = get_node_summary(node)
     else:
         result = ''
 
-    nodes_caller = node.base.links.get_incoming(link_type=(LinkType.CALL_CALC, LinkType.CALL_WORK))
-    nodes_called = node.base.links.get_outgoing(link_type=(LinkType.CALL_CALC, LinkType.CALL_WORK))
-    nodes_input = node.base.links.get_incoming(link_type=(LinkType.INPUT_CALC, LinkType.INPUT_WORK))
-    nodes_output = node.base.links.get_outgoing(link_type=(LinkType.CREATE, LinkType.RETURN))
+    nodes_caller = node.base.links.get_incoming(link_type=CALL_LINK_TYPES)
+    nodes_called = node.base.links.get_outgoing(link_type=CALL_LINK_TYPES)
+    nodes_input = node.base.links.get_incoming(link_type=INPUT_LINK_TYPES, include_container_members=False)
+    nodes_output = node.base.links.get_outgoing(
+        link_type=(LinkType.CREATE, LinkType.RETURN), include_container_members=False
+    )
 
     if nodes_input:
         result += f'\n{format_nested_links(nodes_input.nested(), headers=["Inputs", "PK", "Type"])}'
@@ -318,8 +355,10 @@ def get_calcjob_report(calcjob: orm.CalcJobNode) -> str:
     return '\n'.join(report)
 
 
-def get_process_function_report(node: orm.CalcFunctionNode | orm.WorkFunctionNode) -> str:
-    """Return a multi line string representation of the log messages and output of a given process function node
+def get_process_function_report(
+    node: orm.CalcFunctionNode | orm.GraphNode | orm.TaskNode | orm.WorkFunctionNode,
+) -> str:
+    """Return a multi line string representation of the log messages of a process node
 
     :param node: the node
     :return: a string representation of the log messages

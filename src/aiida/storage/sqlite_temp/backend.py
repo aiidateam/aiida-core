@@ -22,6 +22,7 @@ from pathlib import Path
 from tempfile import mkdtemp
 
 from sqlalchemy import column, insert, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from aiida.common.exceptions import ClosedStorage, IntegrityError
@@ -31,13 +32,15 @@ from aiida.common.pydantic import AiiDABaseModel, MetadataField
 from aiida.manage.configuration import Profile
 from aiida.orm.entities import EntityTypes
 from aiida.orm.implementation import BackendEntity, StorageBackend
+from aiida.orm.implementation.storage_backend import MembershipDeletion
 from aiida.repository.backend.sandbox import SandboxRepositoryBackend
 from aiida.storage.sqlite_zip import models, orm
 from aiida.storage.sqlite_zip.migrator import get_schema_version_head
-from aiida.storage.sqlite_zip.utils import create_sqla_engine
+from aiida.storage.sqlite_zip.utils import create_sqla_engine, sqlite_transaction
 
 if t.TYPE_CHECKING:
     from aiida.repository.backend.abstract import InfoDictType
+    from aiida.storage.ownership import OwnershipWriteModels
 
 __all__ = ('SqliteTempBackend',)
 
@@ -198,10 +201,10 @@ class SqliteTempBackend(StorageBackend):
             self._session.commit()
         return self._session
 
-    def get_checkpoint_classes_dirpath(self) -> Path:
+    def get_checkpoint_directory(self) -> Path:
         if self._closed or self._resources.root is None:
             raise ClosedStorage(str(self))
-        return Path(self._resources.root.abspath) / self._CHECKPOINT_CLASSES_DIRNAME
+        return Path(self._resources.root.abspath) / self._CHECKPOINT_DIRNAME
 
     def get_repository(self) -> SandboxShaRepositoryBackend:
         if self._closed or not self._repo:
@@ -217,17 +220,33 @@ class SqliteTempBackend(StorageBackend):
         """Open a transaction to be used as a context manager.
 
         If there is an exception within the context then the changes will be rolled back and the state will be as before
-        entering. Transactions can be nested.
+        entering. Transactions can be nested. Rollback callbacks registered via
+        :meth:`add_rollback_callback <aiida.orm.implementation.storage_backend.StorageBackend.add_rollback_callback>`
+        fire when their scope rolls back and are handed to the parent scope on a clean nested exit.
         """
         session = self.get_session()
-        if session.in_transaction():
-            with session.begin_nested():
-                yield session
-            session.commit()
+        scope = self._push_rollback_scope()
+        try:
+            with sqlite_transaction(session=session):
+                if session.in_nested_transaction():
+                    # Already inside an explicit transaction: join it and let the outermost transaction own the commit,
+                    # so nested work rolls back together with the outer transaction on failure.
+                    with session.begin_nested():
+                        yield session
+                else:
+                    # No explicit outer transaction owns the commit, so commit on successful exit.
+                    with session.begin_nested():
+                        yield session
+                    try:
+                        session.commit()
+                    except SQLAlchemyError:
+                        session.rollback()
+                        raise
+        except BaseException:
+            self._fail_rollback_scope(scope)
+            raise
         else:
-            with session.begin():
-                with session.begin_nested():
-                    yield session
+            self._merge_rollback_scope(scope)
 
     def _clear(self) -> None:
         raise NotImplementedError
@@ -284,32 +303,24 @@ class SqliteTempBackend(StorageBackend):
         """
         from sqlalchemy import inspect as sqla_inspect
 
-        from aiida.storage.sqlite_zip.models import (
-            DbAuthInfo,
-            DbComment,
-            DbComputer,
-            DbGroup,
-            DbGroupNodes,
-            DbLink,
-            DbLog,
-            DbNode,
-            DbUser,
-        )
+        from aiida.storage.sqlite_zip.models import MAP_ENTITY_TYPE_TO_MODEL
 
-        model = {
-            EntityTypes.AUTHINFO: DbAuthInfo,
-            EntityTypes.COMMENT: DbComment,
-            EntityTypes.COMPUTER: DbComputer,
-            EntityTypes.GROUP: DbGroup,
-            EntityTypes.LOG: DbLog,
-            EntityTypes.NODE: DbNode,
-            EntityTypes.USER: DbUser,
-            EntityTypes.LINK: DbLink,
-            EntityTypes.GROUP_NODE: DbGroupNodes,
-        }[entity_type]
+        model = MAP_ENTITY_TYPE_TO_MODEL[entity_type]
         mapper = sqla_inspect(model).mapper  # type: ignore[union-attr]
         keys = {key for key, col in mapper.c.items() if with_pk or col not in mapper.primary_key}
         return mapper, keys
+
+    def _ownership_models(self) -> tuple[t.Any, t.Any]:
+        """Return the ``(DbNode, DbMembership)`` model classes for this backend."""
+        from aiida.storage.sqlite_zip.models import DbMembership, DbNode
+
+        return DbNode, DbMembership
+
+    def get_ownership_write_models(self) -> OwnershipWriteModels:
+        """Return the SQLite mapped classes for ownership writes."""
+        from aiida.storage.ownership import OwnershipWriteModels
+
+        return OwnershipWriteModels(models.DbNode, models.DbMembership, models.DbLink)
 
     def bulk_insert(self, entity_type: EntityTypes, rows: list[dict], allow_defaults: bool = False) -> list[int]:
         mapper, keys = self._get_mapper_from_entity(entity_type, False)
@@ -318,6 +329,18 @@ class SqliteTempBackend(StorageBackend):
         if entity_type in (EntityTypes.COMPUTER, EntityTypes.LOG, EntityTypes.AUTHINFO):
             for row in rows:
                 row['_metadata'] = row.pop('metadata')
+        if entity_type is EntityTypes.NODE:
+            from aiida.storage import ownership as ownership_contract
+
+            # Ownership columns default to standalone for rows predating them; existing standalone
+            # nodes remain standalone through migration.
+            ownership_contract.default_bulk_node_rows(rows)
+            ownership_contract.validate_bulk_node_insert(rows)
+        if entity_type is EntityTypes.LINK:
+            from aiida.storage import ownership as ownership_contract
+
+            node_model, _ = self._ownership_models()
+            ownership_contract.validate_link_rows(self.get_session(), node_model, rows)
         if allow_defaults:
             for row in rows:
                 if not keys.issuperset(row):
@@ -344,6 +367,17 @@ class SqliteTempBackend(StorageBackend):
             if not keys.issuperset(row):
                 msg = f'Incorrect fields given for {entity_type}: {set(row)} not subset of {keys}'
                 raise IntegrityError(msg)
+        if entity_type is EntityTypes.NODE:
+            # Stored ownership and membership cannot be changed in place (no triggers; the backend
+            # contract is the enforcement boundary).
+            from aiida.storage import ownership as ownership_contract
+
+            ownership_contract.validate_bulk_node_update(rows)
+        if entity_type is EntityTypes.LINK:
+            from aiida.storage.ownership import validate_provenance_link_type
+
+            for row in rows:
+                validate_provenance_link_type(row.get('type'))
         session = self.get_session()
         with nullcontext() if self.in_transaction else self.transaction():
             session.execute(update(mapper), rows)
@@ -353,7 +387,9 @@ class SqliteTempBackend(StorageBackend):
         assert self._repo
         self._repo.erase()
 
-    def delete_nodes_and_connections(self, pks_to_delete: Iterable[int]) -> None:
+    def delete_nodes_and_connections(
+        self, pks_to_delete: Iterable[int], *, membership: MembershipDeletion | None = None
+    ) -> None:
         raise NotImplementedError
 
 

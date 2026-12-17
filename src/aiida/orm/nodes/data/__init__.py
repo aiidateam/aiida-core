@@ -17,6 +17,7 @@ from aiida.orm.nodes.data.base import *
 from aiida.orm.nodes.data.bool import *
 from aiida.orm.nodes.data.cif import *
 from aiida.orm.nodes.data.code import *
+from aiida.orm.nodes.data.container import *
 from aiida.orm.nodes.data.data import *
 from aiida.orm.nodes.data.dict import *
 from aiida.orm.nodes.data.entry_point import *
@@ -44,6 +45,9 @@ __all__ = (
     'Code',
     'ContainerizedCode',
     'Data',
+    'DataContainer',
+    'DataDict',
+    'DataList',
     'Dict',
     'EntryPointData',
     'EnumData',
@@ -75,6 +79,7 @@ __all__ = (
     'XyData',
     'cif_from_ase',
     'find_bandgap',
+    'from_aiida_type',
     'has_pycifrw',
     'pycifrw_from_cif',
     'to_aiida_type',

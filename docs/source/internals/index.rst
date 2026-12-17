@@ -7,6 +7,7 @@ Internal architecture
     storage/index
     plugin_system
     engine
+    graphs
     broker
     rest_api
 

@@ -582,7 +582,7 @@ class JobInfo(DefaultFieldsAttributeDict):
     def _serialize_job_state(job_state: JobState) -> str:
         """Return the serialized value of the JobState instance."""
         if not isinstance(job_state, JobState):
-            msg = f'invalid type for value {job_state}, should be an instance of `JobState`'  # type: ignore[unreachable]
+            msg = f'invalid type for value {job_state}, should be an instance of `JobState`'
             raise TypeError(msg)
 
         return job_state.value
@@ -621,7 +621,7 @@ class JobInfo(DefaultFieldsAttributeDict):
 
         if value['timezone'] is None:
             # naive date
-            return datetime.strptime(value['date'], '%Y-%m-%dT%H:%M:%S.%f')  # type: ignore[unreachable]
+            return datetime.strptime(value['date'], '%Y-%m-%dT%H:%M:%S.%f')
         if value['timezone'] == 'UTC':
             return make_aware(datetime.strptime(value['date'], '%Y-%m-%dT%H:%M:%S.%f'), timezone.utc)
 

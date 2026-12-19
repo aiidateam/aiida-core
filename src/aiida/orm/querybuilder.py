@@ -623,7 +623,7 @@ class QueryBuilder:
 
         for order_spec in order_by:
             if not isinstance(order_spec, dict):
-                msg = (  # type: ignore[unreachable]
+                msg = (
                     f'Invalid input for order_by statement: {order_spec!r}\n'
                     'Expecting a dictionary like: {tag: field} or {tag: [field1, field2, ...]}'
                 )
@@ -939,7 +939,7 @@ class QueryBuilder:
         :returns: self
         """
         if not isinstance(value, bool):
-            msg = f'distinct() takes a boolean as parameter, not {value!r}'  # type: ignore[unreachable]
+            msg = f'distinct() takes a boolean as parameter, not {value!r}'
             raise TypeError(msg)
         self._distinct = value
         return self

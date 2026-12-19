@@ -1282,7 +1282,7 @@ class Node(Entity['BackendNode', NodeCollection['Node']], metaclass=AbstractNode
         """
 
         if not isinstance(model, cls.WriteModel):
-            msg = f'expected `{cls.WriteModel.__name__}` model, got `{type(model).__name__}`'  # type: ignore[unreachable]
+            msg = f'expected `{cls.WriteModel.__name__}` model, got `{type(model).__name__}`'
             raise ValueError(msg)
 
         fields = model._to_orm_field_values()
@@ -1346,7 +1346,7 @@ class Node(Entity['BackendNode', NodeCollection['Node']], metaclass=AbstractNode
         :return: the constructed node instance
         """
         if not isinstance(model, cls.ConstructorModel):
-            msg = f'expected `ConstructorModel`, got `{type(model).__name__}`'  # type: ignore[unreachable]
+            msg = f'expected `ConstructorModel`, got `{type(model).__name__}`'
             raise ValueError(msg)
         fields = model._to_orm_field_values()
         fields.update(**fields.pop('args'))
@@ -1361,7 +1361,7 @@ class Node(Entity['BackendNode', NodeCollection['Node']], metaclass=AbstractNode
         :return: the constructed node instance
         """
         if not isinstance(model, cls.CliModel):
-            msg = f'expected `{cls.CliModel.__name__}` model, got `{type(model).__name__}`'  # type: ignore[unreachable]
+            msg = f'expected `{cls.CliModel.__name__}` model, got `{type(model).__name__}`'
             raise ValueError(msg)
         fields = model._to_orm_field_values()
         return cls(**fields)

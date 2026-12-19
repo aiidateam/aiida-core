@@ -53,7 +53,7 @@ def construct_awaitable(target: Awaitable | ProcessNode) -> Awaitable:
     if isinstance(target, ProcessNode):
         awaitable_target = AwaitableTarget.PROCESS
     else:
-        msg = f'invalid class for awaitable target: {type(target)}'  # type: ignore[unreachable]
+        msg = f'invalid class for awaitable target: {type(target)}'
         raise ValueError(msg)
 
     awaitable = Awaitable(

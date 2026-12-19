@@ -339,11 +339,11 @@ class NodeRepository:
         """
         self._check_mutability()
 
-        if isinstance(handle, io.StringIO):  # type: ignore[unreachable]
-            handle = io.BytesIO(handle.read().encode('utf-8'))  # type: ignore[unreachable]
+        if isinstance(handle, io.StringIO):
+            handle = io.BytesIO(handle.read().encode('utf-8'))
 
-        if isinstance(handle, tempfile._TemporaryFileWrapper):  # type: ignore[unreachable]
-            if 'b' in handle.file.mode:  # type: ignore[unreachable]
+        if isinstance(handle, tempfile._TemporaryFileWrapper):
+            if 'b' in handle.file.mode:
                 handle = io.BytesIO(handle.read())
             else:
                 handle = io.BytesIO(handle.read().encode('utf-8'))

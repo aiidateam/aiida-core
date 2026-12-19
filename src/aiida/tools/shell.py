@@ -233,7 +233,7 @@ def prepare_computer(computer: Computer | None = None) -> Computer:
     from aiida.common.datastructures import NodeNumberJobResource
 
     if computer is not None and not isinstance(computer, Computer):
-        msg = f'`metadata.options.computer` should be instance of `Computer` but got: {type(computer)}.'  # type: ignore[unreachable]
+        msg = f'`metadata.options.computer` should be instance of `Computer` but got: {type(computer)}.'
         raise TypeError(msg)
 
     if computer is None:

@@ -121,7 +121,7 @@ class Manager:
         if profile is None or isinstance(profile, str):
             profile = self.get_config().get_profile(profile)
         elif not isinstance(profile, Profile):
-            msg = f'profile must be None, a string, or a Profile instance, got: {type(profile)}'  # type: ignore[unreachable]
+            msg = f'profile must be None, a string, or a Profile instance, got: {type(profile)}'
             raise TypeError(msg)
 
         # If a profile is loaded and the specified profile UUID is that of the currently loaded, do nothing

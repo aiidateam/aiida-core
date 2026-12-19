@@ -90,11 +90,11 @@ class ArrayData(Data):
                     elif isinstance(array, np.ndarray):
                         arrays[key] = array.tolist()
                     else:
-                        msg = f'`arrays` should be an iterable or dictionary of iterables but got: {value}'  # type: ignore[unreachable]
+                        msg = f'`arrays` should be an iterable or dictionary of iterables but got: {value}'
                         raise TypeError(msg)
                 return arrays
             else:
-                msg = f'`arrays` should be an iterable or dictionary of iterables but got: {value}'  # type: ignore[unreachable]
+                msg = f'`arrays` should be an iterable or dictionary of iterables but got: {value}'
                 raise TypeError(msg)
 
     array_prefix = 'array|'

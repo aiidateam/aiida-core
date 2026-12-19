@@ -214,8 +214,8 @@ class SlurmScheduler(BashCliScheduler):
             command.append(f'-u{user}')
 
         if jobs:
-            if isinstance(jobs, str):  # type: ignore[unreachable]
-                joblist = [jobs]  # type: ignore[unreachable]
+            if isinstance(jobs, str):
+                joblist = [jobs]
             else:
                 if not isinstance(jobs, (tuple, list)):
                     raise TypeError("If provided, the 'jobs' variable must be a string or a list of strings")

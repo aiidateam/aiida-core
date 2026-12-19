@@ -651,7 +651,7 @@ class Dependency:
         _decode_step_id(self.target)
         # Deserialized data can violate the constructor's annotations.
         if not isinstance(self.source_port, str) or not isinstance(self.target_port, str):  # type: ignore[redundant-expr]
-            msg = 'a dependency must name both ports as strings.'  # type: ignore[unreachable]
+            msg = 'a dependency must name both ports as strings.'
             raise GraphTypeCheckError(msg)
         if self.source is Source.GRAPH_INPUT and not self.source_port:
             msg = 'a graph-input dependency must name an input port as its source.'

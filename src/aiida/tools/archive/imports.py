@@ -776,13 +776,13 @@ def _merge_node_extras(
             for key in old_keys_only:
                 final_extras[key] = old_extras[key]
         elif mode[0] != 'n':
-            msg = f"Unknown first letter of the update extras mode: '{mode}'. Should be either 'k' or 'n'"  # type: ignore[unreachable]
+            msg = f"Unknown first letter of the update extras mode: '{mode}'. Should be either 'k' or 'n'"
             raise ImportValidationError(msg)
         if mode[1] == 'c':
             for key in new_keys_only:
                 final_extras[key] = new_extras[key]
         elif mode[1] != 'n':
-            msg = f"Unknown second letter of the update extras mode: '{mode}'. Should be either 'c' or 'n'"  # type: ignore[unreachable]
+            msg = f"Unknown second letter of the update extras mode: '{mode}'. Should be either 'c' or 'n'"
             raise ImportValidationError(msg)
         if mode[2] == 'u':
             for key in collided_keys:
@@ -791,7 +791,7 @@ def _merge_node_extras(
             for key in collided_keys:
                 final_extras[key] = old_extras[key]
         elif mode[2] != 'd':
-            msg = f"Unknown third letter of the update extras mode: '{mode}'. Should be one of 'u'/'l'/'a'/'d'"  # type: ignore[unreachable]
+            msg = f"Unknown third letter of the update extras mode: '{mode}'. Should be one of 'u'/'l'/'a'/'d'"
             raise ImportValidationError(msg)
         return {'id': backend_id, 'extras': final_extras}
 
@@ -901,7 +901,7 @@ def _import_comments(
                     progress.update(nrows)
 
         else:
-            msg = f'Unknown merge_comments value: {merge_comments}.'  # type: ignore[unreachable]
+            msg = f'Unknown merge_comments value: {merge_comments}.'
             raise ImportValidationError(msg)
     if new_comments:
         # add new comments and update backend_uuid_id with their uuid -> id mapping

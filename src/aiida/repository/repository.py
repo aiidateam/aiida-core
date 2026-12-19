@@ -343,7 +343,7 @@ class Repository:
             filepath = pathlib.PurePath(filepath)
 
         if not isinstance(filepath, pathlib.PurePath):
-            msg = f'filepath `{filepath}` is not of type `str` nor `pathlib.PurePath`.'  # type: ignore[unreachable]
+            msg = f'filepath `{filepath}` is not of type `str` nor `pathlib.PurePath`.'
             raise TypeError(msg)
 
         if not filepath.is_absolute():
@@ -512,7 +512,7 @@ class Repository:
             target = pathlib.Path(target)
 
         if not isinstance(target, pathlib.Path):
-            msg = f'path `{path}` is not of type `str` nor `pathlib.Path`.'  # type: ignore[unreachable]
+            msg = f'path `{path}` is not of type `str` nor `pathlib.Path`.'
             raise TypeError(msg)
 
         if not target.is_absolute():

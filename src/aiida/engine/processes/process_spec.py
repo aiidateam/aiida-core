@@ -285,7 +285,7 @@ class ProcessSpec(spec.ProcessSpec):
             with this exit code will not be considered for caching
         """
         if not isinstance(status, int):
-            msg = f'status should be of integer type and not of {type(status)}'  # type: ignore[unreachable]
+            msg = f'status should be of integer type and not of {type(status)}'
             raise TypeError(msg)
 
         if status < 0:
@@ -293,15 +293,15 @@ class ProcessSpec(spec.ProcessSpec):
             raise ValueError(msg)
 
         if not isinstance(label, str):
-            msg = f'label should be of str type and not of {type(label)}'  # type: ignore[unreachable]
+            msg = f'label should be of str type and not of {type(label)}'
             raise TypeError(msg)
 
         if not isinstance(message, str):
-            msg = f'message should be of str type and not of {type(message)}'  # type: ignore[unreachable]
+            msg = f'message should be of str type and not of {type(message)}'
             raise TypeError(msg)
 
         if not isinstance(invalidates_cache, bool):
-            msg = f'invalidates_cache should be of type bool and not of {type(invalidates_cache)}'  # type: ignore[unreachable]
+            msg = f'invalidates_cache should be of type bool and not of {type(invalidates_cache)}'
             raise TypeError(msg)
 
         self._exit_codes[label] = ExitCode(status, message, invalidates_cache=invalidates_cache)

@@ -489,7 +489,7 @@ class DaemonClient:
         elif self._ENDPOINT_PROTOCOL == ControllerProtocol.TCP:
             endpoint = self.get_tcp_endpoint(self.get_circus_port())
         else:
-            msg = f'invalid controller protocol {self._ENDPOINT_PROTOCOL}'  # type: ignore[unreachable]
+            msg = f'invalid controller protocol {self._ENDPOINT_PROTOCOL}'
             raise ValueError(msg)
 
         return endpoint
@@ -507,7 +507,7 @@ class DaemonClient:
         elif self._ENDPOINT_PROTOCOL == ControllerProtocol.TCP:
             endpoint = self.get_tcp_endpoint()
         else:
-            msg = f'invalid controller protocol {self._ENDPOINT_PROTOCOL}'  # type: ignore[unreachable]
+            msg = f'invalid controller protocol {self._ENDPOINT_PROTOCOL}'
             raise ValueError(msg)
 
         return endpoint
@@ -525,7 +525,7 @@ class DaemonClient:
         elif self._ENDPOINT_PROTOCOL == ControllerProtocol.TCP:
             endpoint = self.get_tcp_endpoint()
         else:
-            msg = f'invalid controller protocol {self._ENDPOINT_PROTOCOL}'  # type: ignore[unreachable]
+            msg = f'invalid controller protocol {self._ENDPOINT_PROTOCOL}'
             raise ValueError(msg)
 
         return endpoint

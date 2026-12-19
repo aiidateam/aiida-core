@@ -216,7 +216,7 @@ def ensure_coroutine(fct: Callable[..., t.Any]) -> Callable[..., Awaitable[t.Any
     """Return a coroutine function for a callable."""
     if not callable(fct):
         # Defensive check: callers can reach this with values loaded from a persisted state
-        msg = 'fct must be callable'  # type: ignore[unreachable]
+        msg = 'fct must be callable'
         raise TypeError(msg)
 
     # Normalize a callable class to its ``__call__`` method before checking whether it is a coroutine function.
@@ -347,7 +347,7 @@ def set_process_state_change_timestamp(node: ProcessNode) -> None:
         # This will only occur for testing, as in general users cannot launch plain Process classes
         return
     else:
-        msg = f'unsupported calculation node type {type(node)}'  # type: ignore[unreachable]
+        msg = f'unsupported calculation node type {type(node)}'
         raise ValueError(msg)
 
     key = PROCESS_STATE_CHANGE_KEY.format(process_type)

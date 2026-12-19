@@ -112,7 +112,7 @@ class XyData(ArrayData):
                 return value
             if isinstance(value, np.ndarray):
                 return value.tolist()
-            msg = f'`x_array` should be an iterable but got: {value}'  # type: ignore[unreachable]
+            msg = f'`x_array` should be an iterable but got: {value}'
             raise TypeError(msg)
 
         @field_validator('y_arrays', mode='before')
@@ -127,7 +127,7 @@ class XyData(ArrayData):
                 return value.tolist()
             if isinstance(value, Sequence):
                 return value
-            msg = f'`y_arrays` should be an iterable but got: {value}'  # type: ignore[unreachable]
+            msg = f'`y_arrays` should be an iterable but got: {value}'
             raise TypeError(msg)
 
     def __init__(

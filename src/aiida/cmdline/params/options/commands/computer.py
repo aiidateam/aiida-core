@@ -49,7 +49,7 @@ def should_call_default_mpiprocs_per_machine(ctx: click.Context) -> bool:
     job_resource_cls = get_job_resource_cls(ctx)
     if job_resource_cls is None:
         # Odd situation...
-        return False  # type: ignore[unreachable]
+        return False
 
     return job_resource_cls.accepts_default_mpiprocs_per_machine()
 
@@ -64,7 +64,7 @@ def should_call_default_memory_per_machine(ctx: click.Context) -> bool:
 
     if job_resource_cls is None:
         # Odd situation...
-        return False  # type: ignore[unreachable]
+        return False
 
     return job_resource_cls.accepts_default_memory_per_machine()
 

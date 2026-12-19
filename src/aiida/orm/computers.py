@@ -561,7 +561,7 @@ class Computer(entities.Entity['BackendComputer', ComputerCollection]):
     def set_shebang(self, val: str) -> None:
         """:param str val: A valid shebang line"""
         if not isinstance(val, str):
-            msg = f'{val} is invalid. Input has to be a string'  # type: ignore[unreachable]
+            msg = f'{val} is invalid. Input has to be a string'
             raise ValueError(msg)
         if not val.startswith('#!'):
             msg = f'{val} is invalid. A shebang line has to start with #!'

@@ -123,9 +123,9 @@ def event(
 
         return transition
 
-    if inspect.isfunction(from_states):  # type: ignore[unreachable]
+    if inspect.isfunction(from_states):
         # Support the bare ``@event`` form, where ``from_states`` is the decorated function
-        return wrapper(from_states)  # type: ignore[unreachable]
+        return wrapper(from_states)
 
     return wrapper
 

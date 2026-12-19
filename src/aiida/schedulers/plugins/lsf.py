@@ -292,8 +292,8 @@ class LsfScheduler(BashCliScheduler):
             command.append(f'-u{user}')
 
         if jobs:
-            if isinstance(jobs, str):  # type: ignore[unreachable]
-                command.append(jobs)  # type: ignore[unreachable]
+            if isinstance(jobs, str):
+                command.append(jobs)
             else:
                 command.append(' '.join(jobs))
 

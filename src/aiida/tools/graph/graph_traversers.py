@@ -191,7 +191,7 @@ def validate_traversal_rules(
     :param call_work_backward: will traverse CALL_WORK links in the backward direction.
     """
     if not isinstance(ruleset, GraphTraversalRules):
-        msg = f'ruleset input must be of type aiida.common.links.GraphTraversalRules\ninstead, it is: {type(ruleset)}'  # type: ignore[unreachable]
+        msg = f'ruleset input must be of type aiida.common.links.GraphTraversalRules\ninstead, it is: {type(ruleset)}'
         raise TypeError(msg)
 
     rules_applied: dict[str, bool] = {}
@@ -209,7 +209,7 @@ def validate_traversal_rules(
             follow = traversal_rules.pop(name)
 
             if not isinstance(follow, bool):
-                msg = f'the value of rule {name} must be boolean, but it is: {follow}'  # type: ignore[unreachable]
+                msg = f'the value of rule {name} must be boolean, but it is: {follow}'
                 raise ValueError(msg)
 
         if follow:
@@ -273,7 +273,7 @@ def traverse_graph(
 
     if max_iterations is None:
         max_iterations = t.cast('int', inf)
-    elif not (isinstance(max_iterations, int) or max_iterations is inf):  # type: ignore[unreachable]
+    elif not (isinstance(max_iterations, int) or max_iterations is inf):
         raise TypeError('Max_iterations has to be an integer or infinity')
 
     links_forward = list(links_forward)
@@ -281,11 +281,11 @@ def traverse_graph(
 
     for linktype in links_forward:
         if not isinstance(linktype, LinkType):
-            msg = f'links_forward should contain links, but one of them is: {type(linktype)}'  # type: ignore[unreachable]
+            msg = f'links_forward should contain links, but one of them is: {type(linktype)}'
             raise TypeError(msg)
     for linktype in links_backward:
         if not isinstance(linktype, LinkType):
-            msg = f'links_backward should contain links, but one of them is: {type(linktype)}'  # type: ignore[unreachable]
+            msg = f'links_backward should contain links, but one of them is: {type(linktype)}'
             raise TypeError(msg)
 
     provenance_forward = [linktype.value for linktype in links_forward if linktype is not LinkType.CONTAINS]
@@ -294,7 +294,7 @@ def traverse_graph(
     membership_backward = LinkType.CONTAINS in links_backward
 
     if not isinstance(starting_pks, Iterable):
-        msg = f'starting_pks must be an iterable\ninstead, it is {type(starting_pks)}'  # type: ignore[unreachable]
+        msg = f'starting_pks must be an iterable\ninstead, it is {type(starting_pks)}'
         raise TypeError(msg)
 
     if any(not isinstance(pk, int) for pk in starting_pks):

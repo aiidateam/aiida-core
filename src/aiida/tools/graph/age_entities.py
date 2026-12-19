@@ -291,7 +291,7 @@ class DirectedEdgeSet(AbstractSetContainer):
 
     def _check_input_for_set(self, input_for_set: tuple[t.Any, ...]) -> tuple[t.Any, ...]:
         if not isinstance(input_for_set, tuple):
-            msg = f'value for `input_for_set` {input_for_set} is not a tuple'  # type: ignore[unreachable]
+            msg = f'value for `input_for_set` {input_for_set} is not a tuple'
             raise TypeError(msg)
         if len(input_for_set) != len(self._edge_identifiers):
             inputs_len = len(input_for_set)
@@ -380,7 +380,7 @@ class Basket:
                 return input_object
 
             else:
-                msg = (  # type: ignore[unreachable]
+                msg = (
                     f'Input object is of type {input_object}.\n'
                     'Instead, it should be either None or one of:\n'
                     f' - {AiidaEntitySet}\n - {list}\n - {tuple}\n - {set}\n'
@@ -394,7 +394,7 @@ class Basket:
                 return DirectedEdgeSet(aiida_cls_to=cls_to, aiida_cls_from=cls_from)
 
             if not isinstance(var, DirectedEdgeSet):
-                msg = f'{keyword} has to be an instance of DirectedEdgeSet or None'  # type: ignore[unreachable]
+                msg = f'{keyword} has to be an instance of DirectedEdgeSet or None'
                 raise TypeError(msg)
 
             if var.aiida_cls_from is not cls_from:

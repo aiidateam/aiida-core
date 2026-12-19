@@ -168,8 +168,8 @@ class PbsBaseClass(BashCliScheduler):
             command.append(f'-u{user}')
 
         if jobs:
-            if isinstance(jobs, str):  # type: ignore[unreachable]
-                command.append(f'{escape_for_bash(jobs)}')  # type: ignore[unreachable]
+            if isinstance(jobs, str):
+                command.append(f'{escape_for_bash(jobs)}')
             else:
                 try:
                     command.append(f'{" ".join(escape_for_bash(j) for j in jobs)}')

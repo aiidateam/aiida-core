@@ -191,7 +191,7 @@ def submit_and_await(started_daemon_client):
         elif isinstance(submittable, ProcessNode):
             node = submittable
         else:
-            msg = f'type of submittable `{type(submittable)}` is not supported.'  # type: ignore[unreachable]
+            msg = f'type of submittable `{type(submittable)}` is not supported.'
             raise ValueError(msg)
 
         start_time = time.monotonic()

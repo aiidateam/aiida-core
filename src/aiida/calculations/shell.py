@@ -155,7 +155,7 @@ class ShellJob(CalcJob):
         if isinstance(arguments, list):
             return List(arguments)  # type: ignore[no-untyped-call]
 
-        msg = f'`arguments` should be a string or a list of strings but got: {type(value)}'  # type: ignore[unreachable]
+        msg = f'`arguments` should be a string or a list of strings but got: {type(value)}'
         raise TypeError(msg)
 
     @classmethod

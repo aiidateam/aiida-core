@@ -424,7 +424,7 @@ class QbFieldFilters:
         """Resolve redundant filters and nested logical operators."""
 
         if not isinstance(other, QbFieldFilters):
-            msg = f'cannot combine QbFieldFilters and {type(other)}'  # type: ignore[unreachable]
+            msg = f'cannot combine QbFieldFilters and {type(other)}'
             raise TypeError(msg)
 
         # same filters

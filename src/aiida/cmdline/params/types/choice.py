@@ -37,7 +37,7 @@ class LazyChoice(click.ParamType, t.Generic[T]):
     def __init__(self, get_choices: t.Callable[[], t.Iterable[T]]):
         """Construct a new instance."""
         if not callable(get_choices):
-            msg = f"Must pass a callable, got '{get_choices}'"  # type: ignore[unreachable]
+            msg = f"Must pass a callable, got '{get_choices}'"
             raise TypeError(msg)
 
         super().__init__()

@@ -211,7 +211,7 @@ class Scheduler(metaclass=abc.ABCMeta):
         elif job_tmpl.shebang is None:
             script_lines.append('#!/bin/bash')
         else:
-            msg = f'Invalid shebang set: {job_tmpl.shebang}'  # type: ignore[unreachable]
+            msg = f'Invalid shebang set: {job_tmpl.shebang}'
             raise ValueError(msg)
 
         script_header = self._get_submit_script_header(job_tmpl)

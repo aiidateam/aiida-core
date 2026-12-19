@@ -110,8 +110,8 @@ class DirectScheduler(BashCliScheduler):
         command = 'ps -xo pid,stat,user,time'
 
         if jobs:
-            if isinstance(jobs, str):  # type: ignore[unreachable]
-                command += f' {escape_for_bash(jobs)}'  # type: ignore[unreachable]
+            if isinstance(jobs, str):
+                command += f' {escape_for_bash(jobs)}'
             else:
                 try:
                     command += f' {" ".join(escape_for_bash(job) for job in jobs if job)}'

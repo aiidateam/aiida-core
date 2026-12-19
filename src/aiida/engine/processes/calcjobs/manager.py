@@ -159,7 +159,7 @@ class JobsList:
                     # immutable frozenset). If this warning fires, there may be
                     # a race condition or other issue where job_id was removed
                     # from _job_update_requests.
-                    self.logger.warning(  # type: ignore[unreachable]
+                    self.logger.warning(
                         f'This should not happen: polled job_id {job_id} '
                         f'not in _job_update_requests {self._job_update_requests}'
                     )

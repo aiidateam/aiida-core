@@ -74,7 +74,7 @@ class GroupPath:
 
         """
         if not issubclass(cls, orm.Group):
-            msg = f'cls must a subclass of Group: {cls}'  # type: ignore[unreachable]
+            msg = f'cls must a subclass of Group: {cls}'
             raise TypeError(msg)
 
         self._delimiter = '/'
@@ -150,7 +150,7 @@ class GroupPath:
     def __truediv__(self, path: str) -> GroupPath:
         """Return a child ``GroupPath``, with a new path formed by appending ``path`` to the current path."""
         if not isinstance(path, str):
-            msg = f'path is not a string: {path}'  # type: ignore[unreachable]
+            msg = f'path is not a string: {path}'
             raise TypeError(msg)
         path = self._validate_path(path)
         child = GroupPath(

@@ -510,7 +510,7 @@ class PortNamespace(collections.abc.MutableMapping, Port):
             )
 
         if not isinstance(name, str):
-            msg = f'name has to be a string type, not {type(name)}'  # type: ignore[unreachable]
+            msg = f'name has to be a string type, not {type(name)}'
             raise ValueError(msg)
 
         if not name:
@@ -541,7 +541,7 @@ class PortNamespace(collections.abc.MutableMapping, Port):
         :raises: ValueError if any sub namespace is occupied by a non-namespace port
         """
         if not isinstance(name, str):
-            msg = f'name has to be a string type, not {type(name)}'  # type: ignore[unreachable]
+            msg = f'name has to be a string type, not {type(name)}'
             raise ValueError(msg)
 
         if not name:

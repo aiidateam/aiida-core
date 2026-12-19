@@ -343,7 +343,7 @@ class SgeScheduler(BashCliScheduler):
             try:
                 job_element = job.getElementsByTagName('JB_job_number').pop(0)
                 element_child = job_element.childNodes.pop(0)
-                this_job.job_id = str(element_child.data).strip()
+                this_job.job_id = str(element_child.data).strip()  # type: ignore[union-attr]
                 if not this_job.job_id:
                     raise SchedulerError
             except SchedulerError:
@@ -356,7 +356,7 @@ class SgeScheduler(BashCliScheduler):
             try:
                 job_element = job.getElementsByTagName('state').pop(0)
                 element_child = job_element.childNodes.pop(0)
-                job_state_string = str(element_child.data).strip()
+                job_state_string = str(element_child.data).strip()  # type: ignore[union-attr]
                 try:
                     this_job.job_state = _MAP_STATUS_SGE[job_state_string]
                 except KeyError:
@@ -369,21 +369,21 @@ class SgeScheduler(BashCliScheduler):
             try:
                 job_element = job.getElementsByTagName('JB_owner').pop(0)
                 element_child = job_element.childNodes.pop(0)
-                this_job.job_owner = str(element_child.data).strip()
+                this_job.job_owner = str(element_child.data).strip()  # type: ignore[union-attr]
             except IndexError:
                 self.logger.warning(f"No 'job_owner' field for job id {this_job.job_id}")
 
             try:
                 job_element = job.getElementsByTagName('JB_name').pop(0)
                 element_child = job_element.childNodes.pop(0)
-                this_job.title = str(element_child.data).strip()
+                this_job.title = str(element_child.data).strip()  # type: ignore[union-attr]
             except IndexError:
                 self.logger.warning(f"No 'title' field for job id {this_job.job_id}")
 
             try:
                 job_element = job.getElementsByTagName('queue_name').pop(0)
                 element_child = job_element.childNodes.pop(0)
-                this_job.queue_name = str(element_child.data).strip()
+                this_job.queue_name = str(element_child.data).strip()  # type: ignore[union-attr]
             except IndexError:
                 if this_job.job_state == JobState.RUNNING:
                     self.logger.warning(f"No 'queue_name' field for job id {this_job.job_id}")
@@ -391,7 +391,7 @@ class SgeScheduler(BashCliScheduler):
             try:
                 job_element = job.getElementsByTagName('JB_submission_time').pop(0)
                 element_child = job_element.childNodes.pop(0)
-                time_string = str(element_child.data).strip()
+                time_string = str(element_child.data).strip()  # type: ignore[union-attr]
                 try:
                     this_job.submission_time = self._parse_time_string(time_string)
                 except ValueError:
@@ -402,7 +402,7 @@ class SgeScheduler(BashCliScheduler):
                 try:
                     job_element = job.getElementsByTagName('JAT_start_time').pop(0)
                     element_child = job_element.childNodes.pop(0)
-                    time_string = str(element_child.data).strip()
+                    time_string = str(element_child.data).strip()  # type: ignore[union-attr]
                     try:
                         this_job.dispatch_time = self._parse_time_string(time_string)
                     except ValueError:
@@ -419,7 +419,7 @@ class SgeScheduler(BashCliScheduler):
                 try:
                     job_element = job.getElementsByTagName('slots').pop(0)
                     element_child = job_element.childNodes.pop(0)
-                    this_job.num_mpiprocs = int(str(element_child.data).strip())
+                    this_job.num_mpiprocs = int(str(element_child.data).strip())  # type: ignore[union-attr]
                 except IndexError:
                     self.logger.warning(f"No 'slots' field for job id {this_job.job_id}")
 

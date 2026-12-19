@@ -136,7 +136,7 @@ class PsqlDosMigrator:
             stmt = select(self.django_version_table.c.name).where(self.django_version_table.c.app == 'db')
             stmt = stmt.order_by(desc(self.django_version_table.c.id)).limit(1)
             try:
-                return self.connection.execute(stmt).scalar()
+                return self.connection.execute(stmt).scalar()  # type: ignore[no-any-return]
             except (OperationalError, ProgrammingError):
                 self.connection.rollback()
         return version

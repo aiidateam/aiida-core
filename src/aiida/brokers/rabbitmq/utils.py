@@ -74,7 +74,7 @@ def get_rmq_url(
     if path and not path.startswith('/'):
         path = f'/{path}'
 
-    return urlunparse((scheme, netloc, path, parameters, query, fragment))  # type: ignore[no-any-return]
+    return urlunparse((scheme, netloc, path, parameters, query, fragment))
 
 
 def get_launch_queue_name(prefix: str | None = None) -> str:

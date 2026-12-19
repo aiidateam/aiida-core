@@ -8,6 +8,8 @@
 ###########################################################################
 """`verdi process` command."""
 
+import typing as t
+
 import click
 
 from aiida.cmdline.commands.cmd_verdi import verdi
@@ -552,7 +554,7 @@ def process_repair(manager, broker, dry_run, force):
         else:
             echo.echo_success('No unreferenced database connections found.')
 
-    active_processes = get_active_processes(project='id')
+    active_processes = t.cast(list[int], get_active_processes(project='id'))
     process_tasks = get_process_tasks(broker)
 
     set_active_processes = set(active_processes)

@@ -108,7 +108,7 @@ def import_archive(
     type_check(merge_extras, tuple)
     if len(merge_extras) != 3:
         raise ValueError('merge_extras not of length 3')
-    if not (merge_extras[0] in ['k', 'n'] and merge_extras[1] in ['c', 'n'] and merge_extras[2] in ['l', 'u', 'd']):
+    if not (merge_extras[0] in ['k', 'n'] and merge_extras[1] in ['c', 'n'] and merge_extras[2] in ['l', 'u', 'd']):  # type: ignore[redundant-expr]
         raise ValueError('merge_extras contains invalid values')
     if merge_comments not in ('leave', 'newest', 'overwrite'):
         msg = f'merge_comments not in {("leave", "newest", "overwrite")!r}'

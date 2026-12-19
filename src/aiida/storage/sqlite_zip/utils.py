@@ -76,7 +76,7 @@ def _json_contains(lhs: str | bytes | bytearray | dict | list, rhs: str | bytes 
             rhs = json.loads(rhs)
     except json.JSONDecodeError:
         return 0
-    return int(_contains(lhs, rhs))  # type: ignore[arg-type]
+    return int(_contains(lhs, rhs))
 
 
 def register_json_contains(dbapi_connection, _):

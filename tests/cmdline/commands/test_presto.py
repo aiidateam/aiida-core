@@ -251,3 +251,46 @@ def test_detect_postgres_config_error_reports_updated_dsn(monkeypatch):
 
     assert 'secret-password' not in str(exc_info.value)
     assert 'password' not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ('hostname', 'port', 'expected_host', 'expected_port'),
+    [
+        ('localhost', 5432, 'localhost', 5432),
+        ('::1', 5433, '::1', 5433),
+        ('/tmp/pg-custom', 5433, '/tmp/pg-custom', 5433),
+        (None, 5432, None, 5432),
+        ('', 0, None, None),
+    ],
+)
+def test_create_sqlalchemy_engine_host_forms(monkeypatch, hostname, port, expected_host, expected_port):
+    """Test ``create_sqlalchemy_engine`` passes structured URLs for all host forms."""
+    import sqlalchemy
+
+    from aiida.storage.psql_dos import utils as psql_utils
+
+    captured = {}
+
+    def fake_create_engine(url, **kwargs):
+        captured['url'] = url
+        return object()
+
+    monkeypatch.setattr(sqlalchemy, 'create_engine', fake_create_engine)
+
+    psql_utils.create_sqlalchemy_engine(
+        {
+            'database_hostname': hostname,
+            'database_port': port,
+            'database_username': 'aiida',
+            'database_password': 'p@ss:word/1',
+            'database_name': 'aiidadb',
+        }
+    )
+
+    url = captured['url']
+    assert isinstance(url, sqlalchemy.URL)
+    assert url.host == expected_host
+    assert url.port == expected_port
+    assert url.username == 'aiida'
+    assert url.password == 'p@ss:word/1'
+    assert url.database == 'aiidadb'

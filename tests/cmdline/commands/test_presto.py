@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from aiida.cmdline.commands.cmd_presto import get_default_presto_profile_name, verdi_presto
+from aiida.cmdline.commands.cmd_presto import detect_postgres_config, get_default_presto_profile_name, verdi_presto
 from aiida.manage.configuration import profile_context
 from aiida.manage.configuration.config import Config
 from aiida.orm import Computer
@@ -180,3 +180,117 @@ def test_presto_profile_name_exists(run_cli_command, config_with_profile_factory
 
         Error: Invalid value for --profile-name: The profile `custom-presto` already exists.
         """)
+
+
+@pytest.mark.parametrize(
+    'dsn_host, expected_host',
+    (
+        ('db.example', 'db.example'),
+        (None, 'localhost'),
+    ),
+)
+def test_detect_postgres_config_uses_updated_dsn(monkeypatch, dsn_host, expected_host):
+    """Test ``detect_postgres_config`` uses connection details updated by interactive ``Postgres`` setup."""
+    from aiida.manage.external import postgres as postgres_mod
+
+    class FakePostgres:
+        def __init__(self, interactive, quiet, dbinfo):
+            self.is_connected = True
+            self.dsn = {
+                'host': dsn_host,
+                'port': 5433,
+                'user': dbinfo['user'],
+                'password': dbinfo['password'],
+                'dbname': 'template1',
+            }
+
+        def create_dbuser_db_safe(self, dbname, dbuser, dbpass):
+            return dbuser, dbname
+
+    monkeypatch.setattr(postgres_mod, 'Postgres', FakePostgres)
+
+    config = detect_postgres_config(
+        profile_name='presto-custom',
+        postgres_hostname='localhost',
+        postgres_port=5432,
+        postgres_username='postgres',
+        postgres_password='',
+        non_interactive=False,
+    )
+
+    assert config['database_hostname'] == expected_host
+    assert config['database_port'] == 5433
+
+
+def test_detect_postgres_config_error_reports_updated_dsn(monkeypatch):
+    """Test ``detect_postgres_config`` error message includes updated ``postgres.dsn`` without password."""
+    from aiida.manage.external import postgres as postgres_mod
+
+    class FakePostgres:
+        def __init__(self, interactive, quiet, dbinfo):
+            self.is_connected = False
+            self.dsn = {
+                'host': 'localhost',
+                'port': 5433,
+                'user': 'postgres',
+                'password': 'secret-password',
+                'dbname': 'template1',
+            }
+
+    monkeypatch.setattr(postgres_mod, 'Postgres', FakePostgres)
+
+    with pytest.raises(ConnectionError, match=r"'port': 5433") as exc_info:
+        detect_postgres_config(
+            profile_name='presto-custom',
+            postgres_hostname='localhost',
+            postgres_port=5432,
+            postgres_username='postgres',
+            postgres_password='',
+            non_interactive=False,
+        )
+
+    assert 'secret-password' not in str(exc_info.value)
+    assert 'password' not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ('hostname', 'port', 'expected_host', 'expected_port'),
+    [
+        ('localhost', 5432, 'localhost', 5432),
+        ('::1', 5433, '::1', 5433),
+        ('/tmp/pg-custom', 5433, '/tmp/pg-custom', 5433),
+        (None, 5432, None, 5432),
+        ('', 0, None, None),
+    ],
+)
+def test_create_sqlalchemy_engine_host_forms(monkeypatch, hostname, port, expected_host, expected_port):
+    """Test ``create_sqlalchemy_engine`` passes structured URLs for all host forms."""
+    import sqlalchemy
+
+    from aiida.storage.psql_dos import utils as psql_utils
+
+    captured = {}
+
+    def fake_create_engine(url, **kwargs):
+        captured['url'] = url
+        return object()
+
+    monkeypatch.setattr(sqlalchemy, 'create_engine', fake_create_engine)
+
+    psql_utils.create_sqlalchemy_engine(
+        {
+            'database_hostname': hostname,
+            'database_port': port,
+            'database_username': 'aiida',
+            'database_password': 'p@ss:word/1',
+            'database_name': 'aiidadb',
+        }
+    )
+
+    url = captured['url']
+    assert isinstance(url, sqlalchemy.URL)
+    assert url.host == expected_host
+    assert url.port == expected_port
+    assert url.username == 'aiida'
+    assert url.password == 'p@ss:word/1'
+    assert url.database == 'aiidadb'

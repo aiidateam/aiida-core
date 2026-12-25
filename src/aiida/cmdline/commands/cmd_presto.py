@@ -80,7 +80,8 @@ def detect_postgres_config(
     postgres = Postgres(interactive=not non_interactive, quiet=False, dbinfo=dbinfo)
 
     if not postgres.is_connected:
-        msg = f'Failed to connect to the PostgreSQL server using parameters: {dbinfo}'
+        safe_dsn = {key: value for key, value in postgres.dsn.items() if key != 'password'}
+        msg = f'Failed to connect to the PostgreSQL server using parameters: {safe_dsn}'
         raise ConnectionError(msg)
 
     database_name = f'aiida-{profile_name}'
@@ -98,8 +99,8 @@ def detect_postgres_config(
     aiida_config_folder = AiiDAConfigDir.get()
 
     return {
-        'database_hostname': postgres_hostname,
-        'database_port': postgres_port,
+        'database_hostname': postgres.dsn.get('host') or postgres_hostname,
+        'database_port': postgres.dsn.get('port') or postgres_port,
         'database_name': database_name,
         'database_username': database_username,
         'database_password': database_password,

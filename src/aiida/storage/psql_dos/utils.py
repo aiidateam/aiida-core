@@ -39,23 +39,17 @@ def create_sqlalchemy_engine(config: PsqlConfig) -> Engine:
         See https://docs.sqlalchemy.org/en/13/core/engines.html?highlight=create_engine#sqlalchemy.create_engine for
         more info.
     """
-    from urllib.parse import quote_plus
+    from sqlalchemy import URL, create_engine
 
-    from sqlalchemy import create_engine
-
-    # The hostname may be `None`, which is a valid value in the case of peer authentication for example. In this case
-    # it should be converted to an empty string, because otherwise the `None` will be converted to string literal "None"
-    hostname = config['database_hostname'] or ''
-    separator = ':' if config['database_port'] else ''
-    password = quote_plus(config['database_password'])
-
-    engine_url = 'postgresql+psycopg://{user}:{password}@{hostname}{separator}{port}/{name}'.format(
-        separator=separator,
-        user=config['database_username'],
-        password=password,
-        hostname=hostname,
-        port=config['database_port'],
-        name=config['database_name'],
+    # The hostname may be `None` (peer authentication), an IPv6 address, or a Unix socket path.
+    # Passing a structured URL preserves all host forms without string interpolation bugs.
+    engine_url = URL.create(
+        'postgresql+psycopg',
+        username=config['database_username'],
+        password=config['database_password'],
+        host=config['database_hostname'] or None,
+        port=config['database_port'] or None,
+        database=config['database_name'],
     )
     return create_engine(
         engine_url,
